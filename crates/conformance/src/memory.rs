@@ -14,7 +14,7 @@ use shikumi_outputs::Generations;
 use shikumi_state::Database;
 use shikumi_state::memory::Machine;
 use shikumi_testing::MEMORY;
-use shikumi_trace::{Line, Memory, Trace};
+use shikumi_trace::{Memory, Trace};
 use shikumi_transport::StoreTransport;
 
 use crate::HarnessError;
@@ -48,9 +48,7 @@ fn room_for_the_case(machine: &Machine) -> Result<(), String> {
     }
 }
 
-fn io(path: &Path) -> impl FnOnce(std::io::Error) -> HarnessError + '_ {
-    move |error| HarnessError::Usage(format!("{}: {error}", path.display()))
-}
+use crate::rust::io;
 
 /// says, on stderr, what the memory filesystem at `path` and the machine have free, as `whose`,
 /// beside the reserve and the bound a root there would compute.
@@ -76,8 +74,10 @@ fn say_room(whose: &str, path: &Path) {
 pub(crate) async fn run(context: &Context<'_>, report: &mut Report) -> Result<(), HarnessError> {
     say_room(&format!("the guest's {MEMORY}"), Path::new(MEMORY));
     let mut command = crate::engine::child_command(Child::Memory, context.salt, context.work_dir)?;
-    shikumi_testing::with_memory(command.as_std_mut(), ROOMY);
-    let output = command.output().await.map_err(engine_error)?;
+    shikumi_testing::with_memory(&mut command, ROOMY);
+    let output = shikumi_parallel::process::output(command)
+        .await
+        .map_err(engine_error)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     eprint!("{}", String::from_utf8_lossy(&output.stderr));
     if !output.status.success() {
@@ -139,23 +139,45 @@ fn used(path: &Path) -> Result<u64, HarnessError> {
 fn memory_of(trace: &Path) -> Result<String, HarnessError> {
     let text = std::fs::read_to_string(trace).map_err(io(trace))?;
     let lines = shikumi_trace::read(&text).map_err(engine_error)?;
-    Ok(lines
-        .iter()
-        .find_map(|line| match line {
-            Line::Build(build) => Some(
-                build
-                    .memory
-                    .map_or("null".to_owned(), |memory| memory.as_str().to_owned()),
-            ),
-            _ => None,
-        })
-        .unwrap_or_else(|| "no build line".to_owned()))
+    Ok(shikumi_trace::build_line(&lines).map_or_else(
+        || "no build line".to_owned(),
+        |build| {
+            build
+                .memory
+                .map_or("null".to_owned(), |memory| memory.as_str().to_owned())
+        },
+    ))
+}
+
+/// what a build's trace says of the daemon processes that served it: whether its daemon line gave
+/// a connection its process, or else what the reading had to go on.
+fn daemon_of(trace: &Path) -> Result<String, HarnessError> {
+    let text = std::fs::read_to_string(trace).map_err(io(trace))?;
+    let lines = shikumi_trace::read(&text).map_err(engine_error)?;
+    let Some(daemon) = shikumi_trace::build_line(&lines).and_then(|build| build.daemon.as_deref())
+    else {
+        return Ok("no daemon line".to_owned());
+    };
+    Ok(
+        if daemon
+            .connections
+            .iter()
+            .any(|connection| connection.served.is_some())
+        {
+            "a connection's process named".to_owned()
+        } else {
+            format!(
+                "none named: {} open, {} found, {} unread, {} in a form not read",
+                daemon.open, daemon.found, daemon.unread, daemon.other_form
+            )
+        },
+    )
 }
 
 /// the low-memory fall-back, on a workspace the Rust backend builds with this harness as its
 /// owner: three builds, each after an edit, with the filesystem made small before the second,
-/// which keeps the worktree's sessions in memory and works on disk, and given its room back before
-/// the third, which works in memory again.
+/// which works on disk, and given its room back before the third, which works in memory again.
+/// the worktree's sessions rest in the user's cache throughout.
 async fn fall_back(
     context: &Context<'_>,
     toolchain: &shikumi_rust::Toolchain,
@@ -183,7 +205,8 @@ async fn fall_back(
     let salt = format!("memory-{}", context.salt.as_str());
     crate::rust::workspace(&root, &salt, toolchain).await?;
     let owner = std::env::current_exe().map_err(engine_error)?;
-    let sessions = shikumi_rust::sessions_dir(&root);
+    let cache = shikumi_state::CacheDir::for_user().map_err(engine_error)?;
+    let sessions = shikumi_rust::sessions_of(&cache, &root).dir;
     let generations = Generations::for_worktree(&root, NonZeroUsize::MIN);
     let lib = root
         .join("crates")
@@ -227,8 +250,16 @@ async fn fall_back(
             memory.as_str(),
             memory_of(&trace)?,
         );
+        // each pinned implementation's per-connection process is read from procfs as the build
+        // ends; only a real daemon shows its form was read right.
+        Said::checked(
+            CASE,
+            &format!("{step}: the daemon process that served it"),
+            "a connection's process named",
+            daemon_of(&trace)?,
+        );
         let on_disk = std::fs::symlink_metadata(&sessions).is_ok_and(|meta| meta.is_dir());
-        // every step leaves the worktree's sessions at rest on disk, wherever it worked.
+        // every step leaves the worktree's sessions at rest in the cache, wherever it worked.
         Said::checked(
             CASE,
             &format!("{step}: the worktree's sessions on disk"),
@@ -237,16 +268,15 @@ async fn fall_back(
         );
         let executables = std::mem::take(&mut built.executables);
         drop(built);
-        // the owner's last work is the root's upkeep, which writes the build's sessions in memory
-        // back to disk; and a test that reads its package at run time reads the package's source
-        // in the store, which the owner adds when the build handed it over.
+        // a test that reads its package at run time reads the package's source in the store,
+        // which the owner adds when the build handed it over.
         shikumi_engine::wait_for_owner(&generations)
             .await
             .map_err(engine_error)?;
         for executable in executables.iter().filter(|executable| executable.test) {
-            let ran = tokio::process::Command::new(&executable.path)
-                .current_dir(&executable.directory)
-                .output()
+            let mut test = std::process::Command::new(&executable.path);
+            test.current_dir(&executable.directory);
+            let ran = shikumi_parallel::process::output(test)
                 .await
                 .map_err(io(&executable.path))?;
             if !ran.status.success() {

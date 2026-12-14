@@ -30,9 +30,9 @@ pub fn rounds_in(traces: &Path, candidate: &str) -> Result<Vec<Round>, String> {
         if !Path::new(&cargo).exists() || !Path::new(&format!("{shikumi}.stderr")).exists() {
             break;
         }
-        let (_, lines) = crate::traces::read(&read(&format!("{shikumi}.jsonl"))?)?;
+        let trace = crate::traces::read(&read(&format!("{shikumi}.jsonl"))?)?;
         let shikumi_runs = crate::rustc_runs::runs(&read(&format!("{shikumi}.stderr"))?)?;
-        let on_path = on_path(&shikumi_runs, &path_stretches(&lines));
+        let on_path = on_path(&shikumi_runs, &path_stretches(trace.view()));
         rounds.push(Round {
             shikumi: shikumi_runs,
             cargo: crate::rustc_runs::runs(&read(&cargo)?)?,
@@ -64,14 +64,12 @@ fn package_of(unit: &str) -> Option<(String, String)> {
     (at > 0).then(|| (parts[..at].join("_"), parts[at].to_owned()))
 }
 
-fn path_stretches(lines: &[Line]) -> OnPath {
-    let started = lines
-        .iter()
-        .find_map(|line| match line {
-            Line::Header(header) => Some(header.started_at_monotonic_ns),
-            _ => None,
-        })
-        .unwrap_or(0);
+fn path_stretches(
+    crate::traces::Lines {
+        started_ns: started,
+        lines,
+    }: crate::traces::Lines<'_>,
+) -> OnPath {
     let spans: Vec<Span> = lines
         .iter()
         .filter_map(|line| match line {
@@ -456,7 +454,6 @@ fn name(tool: Tool) -> &'static str {
     }
 }
 
-/// what differs for one unit beyond what differs for every unit, in a few words.
 /// one unit the summary names, as lines: which way it went and by how much, its walls and CPU
 /// times and reading, then the flags only it was given, one a line so none runs off a terminal.
 fn carrying(comparison: &Comparison, unit: &Compared) -> String {
@@ -721,11 +718,10 @@ mod tests {
 
     const MS: u64 = 1_000_000;
 
-    /// a run of the unit `name` that took `wall` and `cpu` ms, with `args` after its name.
     // the comparison shows only what differs in what the tools asked rustc for. a package's
     // directory is named by the package, not where each tool keeps it, and a flag that spells
-    // out rustc's default reads as leaving it off: jj's units differed by both alone, burying the
-    // flags that did differ. a real difference still shows beside them.
+    // out rustc's default reads as leaving it off, or a unit that differs by those alone would
+    // bury the flags that do differ. a real difference still shows beside them.
     #[test]
     fn a_location_or_a_spelled_out_default_is_no_difference() {
         let with = |args: &[&str], dir: &str| RustcRun {
@@ -780,6 +776,7 @@ mod tests {
         text.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
+    /// a run of the unit `name` that took `wall` and `cpu` ms, with `args` after its name.
     fn run(name: &str, wall: u64, cpu: u64, args: &[&str]) -> RustcRun {
         let mut all = vec!["--crate-name".to_owned(), name.to_owned()];
         all.extend(args.iter().map(|arg| (*arg).to_owned()));
@@ -802,7 +799,7 @@ mod tests {
     }
 
     // two builds of one crate with the same features, each linking another build of a
-    // dependency, are two units under either tool, as jj's pest and stacker were, and pair
+    // dependency, are two units under either tool, and pair
     // across the tools by what they link, however each tool names its files.
     #[test]
     fn builds_of_one_crate_linking_other_builds_are_two_units() {
@@ -955,8 +952,8 @@ mod tests {
     }
 
     // what differs alike for every unit, such as the caller's environment Cargo's rustc inherits,
-    // is said once, and each unit lists only what's left: under each unit it was jj's 37,132
-    // lines, 250 units over again.
+    // is said once, and each unit lists only what's left, rather than the same lines again under
+    // every unit.
     #[test]
     fn what_every_unit_shares_is_said_once() {
         let with_env = |mut run: RustcRun, env: &[(&str, &str)]| {
@@ -1093,17 +1090,15 @@ mod tests {
     // the path's stretches are put on the timer's clock by the header's start.
     #[test]
     fn the_path_s_stretches_are_on_the_monotonic_clock() {
-        let (major, minor) = (
-            shikumi_trace::TraceVersion::MAJOR,
-            shikumi_trace::TraceVersion::MINOR,
+        let text = crate::trace_text::trace(
+            5_000_000_000,
+            &[crate::trace_text::started(
+                shikumi_trace::Step::Compile,
+                Some("a-1.0.0-codegen"),
+                (10, 30),
+            )],
         );
-        let text = format!(
-            r#"{{"kind":"header","schema_version":{{"major":{major},"minor":{minor}}},"started_at_unix_ms":1,"started_at_monotonic_ns":5000000000}}
-{{"kind":"span","step":"compile","unit":"a-1.0.0-codegen","start_ns":10,"end_ns":30,"released":[{{"kind":"start"}}],"runtime_thread":null,"stopped":false,"task":null}}
-"#
-        );
-        let lines = shikumi_trace::read(&text).unwrap();
-        let path = path_stretches(&lines);
+        let path = path_stretches(crate::traces::read(&text).unwrap().view());
         assert_eq!(path.stretches, [(5_000_000_010, 5_000_000_030)]);
         assert_eq!(path.packages, [("a".to_owned(), "1.0.0".to_owned())].into());
     }

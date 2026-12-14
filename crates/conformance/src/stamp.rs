@@ -1,11 +1,12 @@
 //! the one build time: a build script that has the C compiler stamp `__DATE__` and `__TIME__`
-//! into what it sets for rustc, as libmimalloc-sys's does through its C sources. under each
+//! into what it sets for rustc, as libmimalloc-sys 0.1.49's does through its C sources
+//! (c_src/mimalloc/v3/src/options.c, `mi_options_print_out`). under each
 //! executor, from an empty start, the stamp is the date and time `SOURCE_DATE_EPOCH` gives at
 //! `shikumi_action::builder::BUILD_TIME`, not the wall clock, so the script's output is the same
 //! on every build. the workspace is its own, so the cases that compare the two executors' bytes
 //! never see its outputs.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use shikumi_engine::{Choice, Plan};
@@ -17,7 +18,7 @@ use shikumi_transport::StoreTransport;
 use crate::HarnessError;
 use crate::engine::{Context, engine_error};
 use crate::report::Report;
-use crate::rust::{io, located, lock, plan, rust_engine};
+use crate::rust::{located, lock, plan, rust_engine, write_files};
 
 /// the case every check here reports under.
 const CASE: &str = "rust-build-time";
@@ -66,7 +67,8 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
         let root = work.join("ws");
         write(&root, context.salt.as_str()).await?;
         lock(toolchain, &root).await?;
-        let sessions = matches!(choice, Choice::Edit).then(|| root.join(".shikumi/roots/sessions"));
+        let sessions = matches!(choice, Choice::Edit)
+            .then(|| crate::rust::sessions_of(&work.join("engine"), &root));
         let engine = rust_engine(&store, &work.join("engine"), choice, sessions).await?;
         let plan = plan(context, toolchain, &root).await?;
         let built = engine
@@ -110,19 +112,10 @@ fn stamped(output: &Path) -> Result<String, HarnessError> {
 
 /// writes the workspace, with the run's salt in its package so every run builds afresh.
 async fn write(root: &Path, salt: &str) -> Result<(), HarnessError> {
-    let (root, salt) = (root.to_owned(), salt.to_owned());
-    shikumi_parallel::blocking(move || {
-        for (path, contents) in WORKSPACE
-            .iter()
-            .map(|&(path, contents)| (path, contents.to_owned()))
-            .chain([("stamp/salt", salt)])
-        {
-            let target: PathBuf = root.join(path);
-            let parent = target.parent().expect("a file is in a directory");
-            std::fs::create_dir_all(parent).map_err(io(parent))?;
-            std::fs::write(&target, contents).map_err(io(&target))?;
-        }
-        Ok::<_, HarnessError>(())
-    })
-    .await
+    let files = WORKSPACE
+        .iter()
+        .map(|&(path, contents)| (path, contents.to_owned()))
+        .chain([("stamp/salt", salt.to_owned())])
+        .collect();
+    write_files(root, files).await
 }

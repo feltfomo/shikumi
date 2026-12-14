@@ -81,9 +81,7 @@ impl Sum {
     }
 }
 
-fn mib(bytes: u64) -> f64 {
-    bytes as f64 / (1024.0 * 1024.0)
-}
+use crate::mib;
 
 /// `flushes` as a table, one row each, then their sums by the step enclosing them, in the order
 /// those first enclose one, and over all.

@@ -1,10 +1,5 @@
-//! the Nix daemon's switches off its CPU while an ingest owner waits on it: what each daemon
-//! connection blocked in during the owner's adds, by kernel stack, so a slow add is named by what
-//! the daemon waited for rather than guessed at.
-//!
-//! the windows are the observer's `daemoncpu` lines, one per `shikumi ingest --wait`, on the
-//! monotonic clock its captures use. the system-wide capture records each switch out of a CPU, not
-//! the switch back in, so a switch is counted, not timed.
+//! the Nix daemon's samples inside windows of a system-wide capture, by kernel stack: its switches
+//! off its CPU while an ingest owner waits on it, or over a build's hold.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -18,6 +13,9 @@ const FRAMES: usize = 6;
 /// the command the daemon's connection processes run under.
 const DAEMON: &str = "nix-daemon";
 
+/// what a sample with no kernel frames is counted under: a cpu-clock sample taken in the program.
+pub(super) const IN_THE_PROGRAM: &str = "in the program";
+
 /// one owner wait, from an observer's `daemoncpu` line: the owner's pid, the round its worktree
 /// names, and when the daemon's capture was on for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,8 +26,9 @@ pub struct OwnerWait {
     pub to_ns: u64,
 }
 
-/// the owner waits in an observer's perf-extra.tsv, from its `daemoncpu` lines: `daemoncpu <pid>
-/// <on ns> <off ns> <enable> <disable> <worktree>`. any other line is another capture's.
+/// the owner waits in an observer's perf-extra.tsv, from its `daemoncpu` lines, one per
+/// `shikumi ingest --wait`, on the monotonic clock its captures use: `daemoncpu <pid> <on ns>
+/// <off ns> <enable> <disable> <worktree>`. any other line is another capture's.
 pub fn owner_waits(extra: &str) -> Result<Vec<OwnerWait>, String> {
     let round_of = |what: &str| {
         let at = what.find("/round-")? + "/round-".len();
@@ -62,31 +61,37 @@ pub fn owner_waits(extra: &str) -> Result<Vec<OwnerWait>, String> {
         .collect()
 }
 
-/// each round's count of the daemon's switches off its CPU within `waits`, by kernel stack, and
-/// the same over every round; a round of `None` is a wait whose worktree named none.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct DaemonSwitches {
-    pub by_round: BTreeMap<Option<u32>, BTreeMap<String, u64>>,
+/// the daemon's samples within each window, keyed as the windows are, by kernel stack, and the
+/// same over every window. an owner's windows are keyed by round, `None` for a wait whose worktree
+/// named none.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DaemonSamples<K> {
+    pub by_window: BTreeMap<K, BTreeMap<String, u64>>,
     pub total: BTreeMap<String, u64>,
-    pub waits: usize,
+    pub windows: usize,
 }
 
-/// the daemon's switches in `system`, a system-wide capture of context switches with kernel
-/// chains, within `waits`, its frames named from `kallsyms`, this boot's symbols. the capture is
-/// read within the waits only, on every core, as `bar late` reads it.
-pub fn daemon_switches(
+/// the daemon's samples in `system`, a system-wide capture with kernel chains, within `windows`,
+/// each a key and its span on the capture's clock, its frames named from `kallsyms`, this boot's
+/// symbols. the capture is read within the windows only, on every core, as `bar late` reads it.
+/// windows that overlap are refused, since a sample in both would count twice in the total; an
+/// owner's waits and a job's builds never do.
+pub fn daemon_samples<K: Ord + Clone>(
     system: &Path,
-    waits: &[OwnerWait],
+    windows: &[(K, u64, u64)],
     kallsyms: &Path,
-) -> Result<DaemonSwitches, String> {
-    let windows: Vec<(u64, u64)> = waits
-        .iter()
-        .map(|wait| (wait.from_ns, wait.to_ns))
-        .collect();
-    let (read, _) = crate::perf_data::read(system, &windows)?;
-    let text = std::fs::read_to_string(kallsyms)
-        .map_err(|e| format!("reading {}: {e}", kallsyms.display()))?;
-    let symbols = Symbols::of(&text)?;
+) -> Result<DaemonSamples<K>, String> {
+    let spans: Vec<(u64, u64)> = windows.iter().map(|(_, from, to)| (*from, *to)).collect();
+    let mut ordered = spans.clone();
+    ordered.sort_unstable();
+    if let Some(pair) = ordered.windows(2).find(|pair| pair[1].0 < pair[0].1) {
+        return Err(format!(
+            "the windows {:?} and {:?} overlap, so a sample in both would count twice",
+            pair[0], pair[1]
+        ));
+    }
+    let (read, _) = crate::perf_data::read(system, &spans)?;
+    let symbols = Symbols::read(kallsyms)?;
     symbols.check(read.kernel_text)?;
     // a process's command, by its main thread's COMM records, which are the ones a read keeps; a
     // daemon connection's other threads are named by the process they're in.
@@ -106,34 +111,33 @@ pub fn daemon_switches(
             })
             .unwrap_or("")
     };
-    let mut sorted: Vec<&OwnerWait> = waits.iter().collect();
-    sorted.sort_by_key(|wait| wait.from_ns);
-    let mut counted = DaemonSwitches {
-        waits: waits.len(),
-        ..DaemonSwitches::default()
+    let mut sorted: Vec<&(K, u64, u64)> = windows.iter().collect();
+    sorted.sort_by_key(|(_, from, _)| *from);
+    let mut counted = DaemonSamples {
+        by_window: BTreeMap::new(),
+        total: BTreeMap::new(),
+        windows: windows.len(),
     };
     for sample in read
         .samples
         .iter()
         .filter(|sample| named(sample.pid, sample.at_ns) == DAEMON)
     {
-        let k = sorted.partition_point(|wait| wait.from_ns <= sample.at_ns);
-        let Some(wait) = k.checked_sub(1).map(|k| sorted[k]) else {
+        let k = sorted.partition_point(|(_, from, _)| *from <= sample.at_ns);
+        let Some((key, _, to)) = k.checked_sub(1).map(|k| sorted[k]) else {
             continue;
         };
-        if sample.at_ns > wait.to_ns {
+        if sample.at_ns > *to {
             continue;
         }
-        let stack = sample
-            .kernel
-            .iter()
-            .take(FRAMES)
-            .map(|ip| symbols.name(*ip).unwrap_or("[unknown]"))
-            .collect::<Vec<_>>()
-            .join(" <- ");
+        let stack = if sample.kernel.is_empty() {
+            IN_THE_PROGRAM.to_owned()
+        } else {
+            symbols.chain(&sample.kernel, FRAMES)
+        };
         *counted
-            .by_round
-            .entry(wait.round)
+            .by_window
+            .entry(key.clone())
             .or_default()
             .entry(stack.clone())
             .or_default() += 1;
@@ -144,19 +148,19 @@ pub fn daemon_switches(
 
 /// `switches` as a table: every stack over all rounds with its count and share, most first, then
 /// each round's three commonest.
-pub fn render_owner(switches: &DaemonSwitches) -> String {
+pub fn render_owner(switches: &DaemonSamples<Option<u32>>) -> String {
     let all: u64 = switches.total.values().sum();
     let mut out = format!(
         "the daemon's switches off its CPU in {} owner waits: {all}, counted, not timed, since the \
          capture records each switch out and not the switch back in\n\n| switches | share | kernel stack, innermost first |\n| --- | --- | --- |\n",
-        switches.waits
+        switches.windows
     );
     for (stack, count) in ranked(&switches.total) {
         let share = 100.0 * *count as f64 / all.max(1) as f64;
         out.push_str(&format!("| {count} | {share:.1}% | {stack} |\n"));
     }
     out.push_str("\n| round | switches | commonest stacks |\n| --- | --- | --- |\n");
-    for (round, counts) in &switches.by_round {
+    for (round, counts) in &switches.by_window {
         let round = round.map_or_else(|| "-".to_owned(), |round| round.to_string());
         let sum: u64 = counts.values().sum();
         let top: Vec<String> = ranked(counts)
@@ -170,7 +174,7 @@ pub fn render_owner(switches: &DaemonSwitches) -> String {
 }
 
 /// `counts`, most first, a tie in stack order, so the table reads the same however it was counted.
-fn ranked(counts: &BTreeMap<String, u64>) -> Vec<(&String, &u64)> {
+pub(super) fn ranked(counts: &BTreeMap<String, u64>) -> Vec<(&String, &u64)> {
     let mut ranked: Vec<(&String, &u64)> = counts.iter().collect();
     ranked.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
     ranked
@@ -181,6 +185,27 @@ mod tests {
     use super::*;
 
     const MS: u64 = 1_000_000;
+
+    // two windows that overlap are refused before the capture is read, naming both, since a
+    // sample in both would count twice in the total; windows that only touch are taken.
+    #[test]
+    fn overlapping_windows_are_refused_before_the_capture_is_read() {
+        let missing = Path::new("/nonexistent/capture");
+        let refused = daemon_samples(
+            missing,
+            &[("a", 0, 10 * MS), ("b", 5 * MS, 20 * MS)],
+            missing,
+        )
+        .unwrap_err();
+        assert!(refused.contains("overlap"), "{refused}");
+        let touching = daemon_samples(
+            missing,
+            &[("a", 0, 10 * MS), ("b", 10 * MS, 20 * MS)],
+            missing,
+        )
+        .unwrap_err();
+        assert!(!touching.contains("overlap"), "{touching}");
+    }
 
     // an owner wait's `daemoncpu` line gives its window and the round its worktree names; another
     // capture's line is passed over.
@@ -227,21 +252,8 @@ mod tests {
              0000000000001020 t do_futex\n0000000000001030 t btrfs_sync_file\n",
         )
         .unwrap();
-        let waits = [
-            OwnerWait {
-                pid: 99,
-                round: Some(3),
-                from_ns: 0,
-                to_ns: 50 * MS,
-            },
-            OwnerWait {
-                pid: 98,
-                round: Some(4),
-                from_ns: 400 * MS,
-                to_ns: 450 * MS,
-            },
-        ];
-        let counted = daemon_switches(&system, &waits, &kallsyms).unwrap();
+        let waits = [(Some(3), 0, 50 * MS), (Some(4), 400 * MS, 450 * MS)];
+        let counted = daemon_samples(&system, &waits, &kallsyms).unwrap();
         let futex = "futex_wait <- do_futex".to_owned();
         let sync = "btrfs_sync_file".to_owned();
         assert_eq!(
@@ -250,7 +262,7 @@ mod tests {
             "the switch at 300 ms is outside every wait and the shikumi one isn't the daemon's"
         );
         assert_eq!(
-            counted.by_round,
+            counted.by_window,
             BTreeMap::from([
                 (Some(3), BTreeMap::from([(futex, 2)])),
                 (Some(4), BTreeMap::from([(sync, 1)])),

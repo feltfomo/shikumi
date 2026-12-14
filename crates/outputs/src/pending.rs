@@ -1,12 +1,12 @@
 //! the generation a build names for its worktree's ingest owner to write, in a file beside the
 //! generations, `pending`; who writes it, and when, is in docs/architecture/execution.md,
-//! under The generation. every write of it is whole, and none is synced: the records it names are the state
-//! database's, which keeps its own commits, and a file an unclean end of the system leaves torn
-//! is read as a build that never said what it roots.
+//! under The generation. every write of it is whole, and none is synced: the records it names are
+//! the state database's, which keeps its own commits, and a file an unclean end of the system
+//! leaves torn is read as a build that never said what it roots.
 //!
 //! the file says the keep count the build was given, then, once the build has said what it roots,
-//! `outputs`, `snapshots` and `local`, each followed by a listing as the generations' snapshot
-//! listings are. a file from before the cache has no `local` listing, and nothing in it was local.
+//! `outputs` and `local`, each followed by a listing as the generations' local listings are. a
+//! file from before the cache has no `local` listing, and nothing in it was local.
 
 use std::io;
 use std::num::NonZeroUsize;
@@ -17,10 +17,12 @@ use crate::roots::{Generations, Rooted, list, listed, replace};
 const PENDING: &str = "pending";
 /// the line that starts the file, then the keep count.
 const KEEP: &str = "keep ";
-/// the lines that start the outputs' and the snapshots' listings.
+/// the lines that start the outputs' and the local paths' listings.
 const OUTPUTS: &str = "outputs";
-const SNAPSHOTS: &str = "snapshots";
 const LOCAL: &str = "local";
+/// the line an older version started a listing of its warm state's snapshots with, between the
+/// two: no generation roots a snapshot any more, so that listing reads as nothing.
+const RETIRED_SNAPSHOTS: &str = "snapshots";
 
 /// what a worktree's generations directory says is on its way.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +71,6 @@ impl Generations {
         let mut text = format!("{KEEP}{}\n", pending.keep);
         if let Some(rooted) = &pending.rooted {
             text.push_str(&format!("{OUTPUTS}\n{}", list(rooted.outputs())));
-            text.push_str(&format!("{SNAPSHOTS}\n{}", list(rooted.snapshots())));
             text.push_str(&format!("{LOCAL}\n{}", list(rooted.local())));
         }
         std::fs::create_dir_all(self.dir())?;
@@ -114,14 +115,16 @@ fn parse(bytes: &[u8]) -> Option<PendingGeneration> {
     let rooted = match rest.as_slice() {
         [] => None,
         [OUTPUTS, rest @ ..] => {
-            let at = rest.iter().position(|line| *line == SNAPSHOTS)?;
-            let (snapshots, local) = match rest[at + 1..].iter().position(|line| *line == LOCAL) {
-                Some(local) => (&rest[at + 1..at + 1 + local], &rest[at + 2 + local..]),
-                None => (&rest[at + 1..], &[][..]),
+            let (listing, local) = match rest.iter().position(|line| *line == LOCAL) {
+                Some(at) => (&rest[..at], &rest[at + 1..]),
+                None => (rest, &[][..]),
+            };
+            let outputs = match listing.iter().position(|line| *line == RETIRED_SNAPSHOTS) {
+                Some(at) => &listing[..at],
+                None => listing,
             };
             Some(Rooted::listed(
-                listed(rest[..at].iter().copied()).ok()?,
-                listed(snapshots.iter().copied()).ok()?,
+                listed(outputs.iter().copied()).ok()?,
                 listed(local.iter().copied()).ok()?,
             ))
         }
@@ -144,7 +147,7 @@ mod tests {
 
     // a directory says nothing is coming until a build begins recording paths pending, then that
     // something is, with its keep count and no set, then what the build roots, until the owner
-    // clears it; a set read back is the set written, outputs and snapshots apart.
+    // clears it; a set read back is the set written, outputs and local paths apart.
     #[test]
     fn a_pending_generation_reads_back_as_each_step_left_it() {
         let directory = tempfile::tempdir().unwrap();
@@ -158,7 +161,6 @@ mod tests {
         assert_eq!(generations.pending().unwrap(), Some(begun));
         let rooted = Rooted::listed(
             BTreeSet::from([path("a"), path("b")]),
-            BTreeSet::from([path("snapshot")]),
             BTreeSet::from([path("b")]),
         );
         generations.record_pending(&rooted).unwrap();
@@ -182,7 +184,6 @@ mod tests {
         let generations = Generations::new(directory.path().join("roots"), NonZeroUsize::MIN);
         let rooted = Rooted::listed(
             BTreeSet::from([path("stored"), path("local")]),
-            BTreeSet::new(),
             BTreeSet::from([path("local")]),
         );
         generations.record_pending(&rooted).unwrap();
@@ -191,6 +192,27 @@ mod tests {
             BTreeSet::from([path("local")]),
             "a just-made output named for the owner can be evicted"
         );
+    }
+
+    // a set an older version named listed its warm state's snapshots between its outputs and its
+    // local paths, a snapshot among the local ones: it reads back as its outputs and their local
+    // paths alone, so an older worktree's owner roots no snapshot.
+    #[test]
+    fn an_older_set_s_snapshots_read_as_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let generations = Generations::new(directory.path().join("roots"), NonZeroUsize::MIN);
+        std::fs::create_dir_all(generations.dir()).unwrap();
+        let (out, local, snapshot) = (path("out"), path("local"), path("out-session"));
+        let older = format!(
+            "keep 1\noutputs\n{out}\n{local}\nsnapshots\n{snapshot}\nlocal\n{local}\n{snapshot}\n",
+            out = out.base_name(),
+            local = local.base_name(),
+            snapshot = snapshot.base_name(),
+        );
+        std::fs::write(generations.dir().join(PENDING), older).unwrap();
+        let read = generations.pending().unwrap().unwrap().rooted.unwrap();
+        assert_eq!(read.outputs(), &BTreeSet::from([out, local.clone()]));
+        assert_eq!(read.local(), &BTreeSet::from([local]));
     }
 
     // a handover's writes of the pending file and the generations' lists are whole and never

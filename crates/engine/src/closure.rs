@@ -208,13 +208,21 @@ enum Known {
     /// claims it, and a unit that reaches it claimed waits for that answer rather than asking
     /// again. the sender sends once the answer is in, and is dropped unsent if the asking failed
     /// or was cancelled, which hands the path to whoever comes next.
-    Asking(watch::Receiver<Option<SpanId>>),
+    Asking(watch::Receiver<Answer>),
+}
+
+/// where an asking unit's answer about a path stands: still asked, or in, with the span that read
+/// it where the build's trace kept one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    Asking,
+    In(Option<SpanId>),
 }
 
 /// where a path stands for a unit learning its inputs.
 enum Found {
     Known(Arc<[Id]>),
-    Waiting(watch::Receiver<Option<SpanId>>),
+    Waiting(watch::Receiver<Answer>),
     Unclaimed,
 }
 
@@ -223,7 +231,7 @@ enum Found {
 #[derive(Default)]
 struct Sorted {
     next: Vec<StorePath>,
-    waiting: Vec<(StorePath, watch::Receiver<Option<SpanId>>)>,
+    waiting: Vec<(StorePath, watch::Receiver<Answer>)>,
     unclaimed: Vec<StorePath>,
 }
 
@@ -297,7 +305,7 @@ impl Table {
         }
     }
 
-    fn claim(&mut self, path: &StorePath, answered: watch::Receiver<Option<SpanId>>) {
+    fn claim(&mut self, path: &StorePath, answered: watch::Receiver<Answer>) {
         let id = self.id(path);
         self.paths[id as usize].known = Some(Known::Asking(answered));
     }
@@ -412,7 +420,7 @@ impl Closures {
         let mut seen: HashSet<StorePath> = HashSet::new();
         let mut frontier: Vec<StorePath> = inputs.iter().cloned().collect();
         while !frontier.is_empty() {
-            let asking = watch::channel(None);
+            let asking = watch::channel(Answer::Asking);
             let mut sorted = Sorted::default();
             // a round follows every reference it already knows before it asks about the rest, so
             // a chain of known paths, such as nodes naming nodes, costs no query of its own.
@@ -460,20 +468,22 @@ impl Closures {
                     )
                     .await;
                 let infos = infos?;
-                chain.wait_for(span);
+                if let Some(span) = span {
+                    chain.wait_for(span);
+                }
                 let mut table = self.write();
                 for info in &infos {
                     table.record(&info.path, info.references.iter());
                 }
                 drop(table);
                 // every waiter on these paths finds them known now.
-                let _ = asking.0.send(Some(span));
+                let _ = asking.0.send(Answer::In(span));
                 frontier.extend(mine);
             }
             for (path, mut answered) in waiting {
                 // an error means the asker gave up; the path is looked at again either way.
-                if let Ok(answer) = answered.wait_for(Option::is_some).await
-                    && let Some(span) = *answer
+                if let Ok(answer) = answered.wait_for(|answer| *answer != Answer::Asking).await
+                    && let Answer::In(Some(span)) = *answer
                 {
                     chain.wait_for(span);
                 }

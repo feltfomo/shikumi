@@ -1,17 +1,12 @@
 //! the per-user state database: the one file where every Shikumi command on a machine keeps the
 //! state they share, and the only code that opens it. provenance records, the action index and the
-//! source-reads index, the warm manifest's last-used times, the store snapshots of warm state, the
-//! index of Shikumi's own cache and the worktrees it keeps outputs for live here, and the memo
-//! table and the format cache will. it isn't a contract, since no other program reads it, but its
-//! schema is versioned with migrations so a newer Shikumi opens an older database.
-//!
-//! every access is a transaction, writes under the write lock from their start, so concurrent
-//! commands in different worktrees never lose each other's writes. a process's writes go through
-//! its one committer, which groups those queued together into one transaction. the calls block;
-//! async code uses the `_blocking` forms, which wait without holding a runtime thread.
+//! source-reads index, the warm manifest's last-used times, the records of kept warm sessions, the
+//! index of Shikumi's own cache and the worktrees it keeps outputs for live here. it isn't a
+//! contract, since no other program reads it, but its schema is versioned with migrations so a
+//! newer Shikumi opens an older database. how its transactions and its committer work is in
+//! docs/architecture/roots-and-state.md.
 
 mod actions;
-mod boot;
 mod cache;
 mod commit;
 mod database;
@@ -24,21 +19,22 @@ mod provenance;
 mod reads;
 mod reproducibility;
 mod schema;
-mod snapshots;
+mod sessions;
 pub mod turns;
 mod warm;
 
 use std::path::{Path, PathBuf};
 
-pub use boot::Boot;
-pub use cache::{CacheDir, Cached, CachedCopy, CachedKind, CopyStats, Homed, cache_home};
+pub use cache::{CacheDir, Cached, CachedCopy, CopyStats, Homed, cache_home};
+pub use commit::WriteTimes;
 pub use database::{Busy, Contention, Database, Read, Write};
 pub use error::StateError;
 pub use provenance::{Confirmation, Facts, Home, OutputRecord, Redistribution};
 pub use reads::{Recorded, SourceReads};
 pub use reproducibility::{Evidence, Reproducibility};
+pub use sessions::KeptSession;
 pub use shikumi_contract::{Family, Provenance};
-pub use snapshots::{Shareable, Snapshot};
+pub use shikumi_stat::Boot;
 
 /// the per-user directory Shikumi keeps its state in: `$XDG_STATE_HOME/shikumi`, or
 /// `~/.local/state/shikumi` when that's unset, the same on Linux and macOS.
@@ -107,8 +103,8 @@ impl StateDir {
         self.0.join("handed")
     }
 
-    /// where builds kept their outputs' copies pending the store's adds before Shikumi's cache:
-    /// nothing writes or reads it any more, and the owner removes what's left of it.
+    /// a directory of outputs' copies pending the store's adds, which nothing writes or reads, and
+    /// the owner removes where it finds one.
     pub fn retired_pending(&self) -> PathBuf {
         self.0.join("pending")
     }

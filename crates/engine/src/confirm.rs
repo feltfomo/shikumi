@@ -95,6 +95,7 @@ pub(crate) async fn confirm<T: StoreTransport + Send + Sync + 'static>(
         height: 1,
         unit: 0,
     };
+    trace.height(&unit, priority.height);
     let _room = crate::queue::Claim {
         queue: &engine.units,
         priority,

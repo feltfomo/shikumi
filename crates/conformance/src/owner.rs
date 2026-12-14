@@ -14,9 +14,7 @@ use crate::HarnessError;
 use crate::engine::{Context, engine_error};
 use crate::report::Report;
 
-fn io(path: &Path) -> impl FnOnce(std::io::Error) -> HarnessError + '_ {
-    move |error| HarnessError::Usage(format!("{}: {error}", path.display()))
-}
+use crate::rust::io;
 
 /// beside a case's workspace, a file whose lock, while the case holds it, holds back the owner
 /// this harness runs for that workspace, before it takes temporary roots of its own.
@@ -56,12 +54,8 @@ fn held_by(trace: &Path) -> Result<Vec<String>, HarnessError> {
     // a trace the run just wrote is the trace crate's own version, which its own reader takes.
     let lines = shikumi_trace::read(&text)
         .map_err(|error| HarnessError::Usage(format!("{}: {error}", trace.display())))?;
-    Ok(lines
-        .into_iter()
-        .find_map(|line| match line {
-            shikumi_trace::Line::Build(build) => Some(build.held),
-            _ => None,
-        })
+    Ok(shikumi_trace::build_line(&lines)
+        .map(|build| build.held.clone())
         .unwrap_or_default())
 }
 
@@ -70,10 +64,9 @@ async fn nix_store(args: &[&str], paths: &[String]) -> Result<String, HarnessErr
     if paths.is_empty() {
         return Ok(String::new());
     }
-    let output = tokio::process::Command::new("nix-store")
-        .args(args)
-        .args(paths)
-        .output()
+    let mut command = std::process::Command::new("nix-store");
+    command.args(args).args(paths);
+    let output = shikumi_parallel::process::output(command)
         .await
         .map_err(|source| HarnessError::Usage(format!("can't run 'nix-store': {source}")))?;
     Ok(format!(

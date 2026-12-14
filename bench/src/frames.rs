@@ -225,7 +225,7 @@ pub struct Summary {
 impl Summary {
     /// the throughput the median wall gives, in MiB a second.
     pub fn mib_per_second(&self) -> f64 {
-        self.size as f64 / f64::from(1 << 20) / (self.wall_ns.max(1) as f64 / 1e9)
+        crate::mib(self.size) / (self.wall_ns.max(1) as f64 / 1e9)
     }
 }
 

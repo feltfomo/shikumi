@@ -1,4 +1,4 @@
-//! the runtime thread's parks as the trace's wake lines give them, each with what ended it.
+//! a build's workers' parks as the trace's wake lines give them, each with what ended it.
 
 use shikumi_trace::{Line, WakeSite, WakeSource, WokenBy};
 
@@ -15,8 +15,8 @@ pub struct Parks {
 /// and whether it names where the job that woke it was started.
 #[derive(Debug, Clone)]
 pub(super) struct Park {
-    from: u64,
-    to: u64,
+    pub(super) from: u64,
+    pub(super) to: u64,
     pub(super) named: String,
     pub(super) by: Option<WokenBy>,
     pub(super) sited: bool,
@@ -40,12 +40,16 @@ fn woke_named(source: WakeSource, by: Option<WokenBy>, site: Option<&WakeSite>) 
 }
 
 impl Parks {
-    /// the trace's parks, or none from a trace version that writes no wake lines.
-    pub fn of(lines: &[Line], end_ns: u64) -> Option<Self> {
+    /// the parks of the worker whose thread is `worker` in the trace, or none from a trace version
+    /// that writes no wake lines. a trace from before workers names no thread on any line, so
+    /// `worker` none reads its one runtime thread's.
+    pub fn of(lines: &[Line], end_ns: u64, worker: Option<u32>) -> Option<Self> {
         let wakes: Vec<(u64, WakeSource, Option<WokenBy>, Option<&WakeSite>)> = lines
             .iter()
             .filter_map(|line| match line {
-                Line::Wake(wake) => Some((wake.at_ns, wake.source, wake.by, wake.site.as_ref())),
+                Line::Wake(wake) if wake.counters.and_then(|read| read.thread) == worker => {
+                    Some((wake.at_ns, wake.source, wake.by, wake.site.as_ref()))
+                }
                 _ => None,
             })
             .collect();
@@ -93,14 +97,16 @@ impl Parks {
         Some(parks)
     }
 
+    // one worker's parks are made in its wake lines' order and never overlap, so each list is
+    // sorted by its start and a time falls in at most the last one starting at or before it.
     pub(super) fn closed_at(&self, ns: u64) -> Option<&Park> {
-        self.closed
-            .iter()
-            .find(|park| park.from <= ns && ns < park.to)
+        let after = self.closed.partition_point(|park| park.from <= ns);
+        self.closed[..after].last().filter(|park| ns < park.to)
     }
 
     pub(super) fn open_at(&self, ns: u64) -> bool {
-        self.open.iter().any(|(from, to)| *from <= ns && ns < *to)
+        let after = self.open.partition_point(|&(from, _)| from <= ns);
+        self.open[..after].last().is_some_and(|&(_, to)| ns < to)
     }
 
     pub(super) fn edges(&self) -> impl Iterator<Item = u64> + '_ {
@@ -145,6 +151,7 @@ mod tests {
                 at_ns: at_ms * MS,
                 by,
                 site: None,
+                counters: None,
             })
         };
         let lines = [
@@ -154,11 +161,10 @@ mod tests {
             woken(60, None),
         ];
         let observed = Observed {
-            parks: Parks::of(&lines, 100 * MS),
+            parks: Parks::of(&lines, 100 * MS, None),
             thread: None,
             without: Unobserved::NoRecord,
             locks: Vec::new(),
-            counts: false,
         };
         let broken = &break_down(&[late(10, 60)], &observed)[0];
         let parts: Vec<(Part, u64)> = broken.parts.clone().into_iter().collect();
@@ -185,11 +191,10 @@ mod tests {
             wake(60, WakeSource::Park),
         ];
         let observed = Observed {
-            parks: Parks::of(&lines, 100 * MS),
+            parks: Parks::of(&lines, 100 * MS, None),
             thread: None,
             without: Unobserved::NoRecord,
             locks: Vec::new(),
-            counts: false,
         };
         let broken = &break_down(&[late(0, 80)], &observed)[0];
         let parts: Vec<(Part, u64)> = broken.parts.clone().into_iter().collect();
@@ -226,11 +231,10 @@ mod tests {
             woken_from(70, WokenBy::Blocking, None),
         ];
         let observed = Observed {
-            parks: Parks::of(&lines, 100 * MS),
+            parks: Parks::of(&lines, 100 * MS, None),
             thread: None,
             without: Unobserved::NoRecord,
             locks: Vec::new(),
-            counts: false,
         };
         let broken = &break_down(&[late(0, 70)], &observed)[0];
         let parts: Vec<(String, u64)> = broken
@@ -276,11 +280,10 @@ mod tests {
             woken_from(30, WokenBy::Thread, None),
         ];
         let observed = Observed {
-            parks: Parks::of(&lines, 100 * MS),
+            parks: Parks::of(&lines, 100 * MS, None),
             thread: None,
             without: Unobserved::NoRecord,
             locks: Vec::new(),
-            counts: false,
         };
         let broken = &break_down(&[late(0, 30)], &observed)[0];
         let parts: Vec<(String, u64)> = broken
@@ -322,11 +325,10 @@ mod tests {
             woken_from(50, WokenBy::Driver, None),
         ];
         let observed = Observed {
-            parks: Parks::of(&lines, 100 * MS),
+            parks: Parks::of(&lines, 100 * MS, None),
             thread: None,
             without: Unobserved::NoRecord,
             locks: vec![(30 * MS, 40 * MS, "/state/ingest.lock".to_owned())],
-            counts: false,
         };
         let broken = break_down(&[late(0, 60)], &observed);
         let parts: Vec<(String, u64)> = broken[0]
@@ -370,6 +372,9 @@ mod tests {
                 admission: crate::late::Admission::default(),
                 timeline: crate::late::Timeline::of(&[], &[]),
                 on_cpu: None,
+                held: Vec::new(),
+                held_on_cpu: None,
+                starts: crate::late::Starts::default(),
             }],
             None,
         );
@@ -384,7 +389,7 @@ mod tests {
             rendered.contains(
                 "; remainder 0.000 ms; remainder parked until a wake from a blocking-pool job or a \
                  thread no site, lock wait or kernel chain names 20.000 ms; scheduler: not split: \
-                 its trace's version records no scheduler counters\n"
+                 the worker that started it has no reading from before its lateness began\n"
             ),
             "{rendered}"
         );
@@ -420,11 +425,10 @@ mod tests {
             woken_from(60, WokenBy::Blocking, None),
         ];
         let observed = Observed {
-            parks: Parks::of(&lines, 100 * MS),
+            parks: Parks::of(&lines, 100 * MS, None),
             thread: Some(thread_of(&switches, 7, 0)),
             without: Unobserved::OutsideCapture,
             locks: Vec::new(),
-            counts: false,
         };
         let broken = &break_down(&[late(10, 60)], &observed)[0];
         let parts: Vec<(String, u64)> = broken

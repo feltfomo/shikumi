@@ -1,0 +1,10 @@
+[package]
+name = "c"
+version = "0.1.0"
+edition = "2024"
+
+[build-dependencies]
+b = { path = "../b" }
+
+[lints]
+workspace = true

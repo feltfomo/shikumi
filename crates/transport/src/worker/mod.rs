@@ -7,6 +7,7 @@ mod connection;
 mod hold;
 #[cfg(feature = "trust-probes")]
 mod probes;
+mod served;
 pub(crate) mod wire;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -31,6 +32,7 @@ use crate::{
 
 pub use self::connection::{Endpoint, LOCAL_SOCKET};
 pub use self::hold::WorkerHold;
+pub use self::served::{Connections, OpenedConnection, Served, UnreadProcess};
 
 /// the fewest paths worth a connection the pool already has open to itself. below this a split
 /// costs a daemon worker's turn more than the parallel replies save.
@@ -60,6 +62,8 @@ pub struct WorkerStore {
     stages: Arc<AddStages>,
     /// how much of a NAR goes into one frame: [`FRAME`] unless [`WorkerStore::with_frame`] set it.
     frame: usize,
+    /// when each connection either pool opened was opened, for [`WorkerStore::connections`].
+    openings: Arc<served::Openings>,
 }
 
 /// the task opening the rest of a store's operations pool. dropped with its store, it's aborted,
@@ -153,21 +157,41 @@ impl WorkerStore {
     /// and `connections` NAR reads run at once; more wait for a slot. `store_dir` must be the
     /// daemon's store, since every path is computed against it.
     pub fn new(endpoint: Endpoint, store_dir: StoreDir, connections: NonZeroUsize) -> Self {
-        let hello = Arc::new(OnceLock::new());
+        let shared = connection::Shared::default();
+        let (hello, openings) = (shared.hello.clone(), shared.openings.clone());
         Self {
             operations: Arc::new(Pool::new(
                 endpoint.clone(),
                 store_dir.clone(),
                 connections,
-                hello.clone(),
+                shared.clone(),
             )),
-            nars: Arc::new(Pool::new(endpoint, store_dir, connections, hello.clone())),
+            nars: Arc::new(Pool::new(endpoint, store_dir, connections, shared)),
             hello,
             opened: tokio::sync::OnceCell::new(),
             filling: OnceLock::new(),
             stages: Arc::default(),
             frame: FRAME,
+            openings,
         }
+    }
+
+    /// the connections the store opened since this was last asked, with the daemon process that
+    /// served each one still open where it could be told apart, and this process's scheduling
+    /// class. it lists every process in procfs, so a build or an owner asks it only for a trace
+    /// it keeps, as the last step before its build line, timed as a step of its own; over
+    /// `ssh-ng` no process here served them.
+    pub async fn connections(&self) -> served::Connections {
+        let openings = self.openings.clone();
+        let local = matches!(self.endpoint(), Endpoint::Socket(_));
+        shikumi_parallel::blocking(move || {
+            served::read(
+                &served::Procfs::here(),
+                (std::process::id(), local),
+                &openings,
+            )
+        })
+        .await
     }
 
     /// this store with `bytes` of a NAR in each frame its adds send, for a measurement that sets
@@ -1635,6 +1659,37 @@ mod tests {
         });
     }
 
+    // every connection the store's pools open is read back once, with when it began, connected
+    // and was greeted in that order, and none given a process here: the fake daemon serves from
+    // this process, and no `nix-daemon --for` this test's pid runs.
+    #[test]
+    fn a_store_says_when_each_connection_it_opened_was_opened() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("socket");
+        runtime().block_on(async {
+            let (_seen, _daemon) = fake_daemon(UnixListener::bind(&socket).unwrap(), Vec::new());
+            let store = WorkerStore::connect(
+                Endpoint::Socket(socket.clone()),
+                StoreDir::default(),
+                NonZeroUsize::MIN,
+            )
+            .await
+            .unwrap();
+            let connections = store.connections().await;
+            // the operations pool's two and the NAR reads' one.
+            assert_eq!(connections.opened.len(), 3, "{connections:?}");
+            for opened in &connections.opened {
+                assert!(
+                    opened.began_ns <= opened.connected_ns
+                        && opened.connected_ns <= opened.greeted_ns,
+                    "{opened:?}"
+                );
+                assert_eq!(opened.served, None);
+            }
+            assert!(store.connections().await.opened.is_empty());
+        });
+    }
+
     // a fill dropped before its greets first ran, as a store dropped straight after `open` drops
     // its fill, still ends every greet it counted: one left pending would keep each later caller
     // with no idle connection waiting for it for good.
@@ -1648,7 +1703,7 @@ mod tests {
                 Endpoint::Socket(socket.clone()),
                 StoreDir::default(),
                 NonZeroUsize::new(4).unwrap(),
-                Arc::default(),
+                connection::Shared::default(),
             ));
             // polled once, the fill spawns its greets, and it's dropped before this task yields,
             // so the one-thread runtime hasn't run any of them.

@@ -57,7 +57,8 @@ macro_rules! parallel {
 
 /// every job the blocking pool runs is started through shikumi-parallel, which records the call
 /// that started it for the wake line it ends. a job `tokio::fs` starts itself carries no call,
-/// so its wake would name no code.
+/// so its wake would name no code, and a program `tokio::process` spawns holds the runtime's
+/// worker until the program's exec.
 pub(crate) const BLOCKING: Confinement = Confinement {
     names: &[
         Confined {
@@ -77,6 +78,14 @@ pub(crate) const BLOCKING: Confinement = Confinement {
                 "`shikumi_parallel::blocking` or `start_blocking`, in ",
                 parallel!(),
                 ", which records the call that started it for the wake it ends"
+            ),
+        },
+        Confined {
+            name: Name::Path(b"tokio", b"process"),
+            message: concat!(
+                "`tokio::process` spawns a program on the thread that asks, which waits there for ",
+                "its exec; start it with `shikumi_parallel::process::spawn`, `output` or ",
+                "`status`, in crates/parallel/src/process.rs, which spawns it on the blocking pool"
             ),
         },
     ],
@@ -202,6 +211,42 @@ pub(crate) const SLEEPS: Confinement = Confinement {
         ("crates/testing/", "what tests share"),
         ("tools/", "the repository's own checks"),
     ],
+    tests: Tests::PassedOver,
+};
+
+/// every thread a Shikumi process starts outside its pools is started through
+/// `shikumi_parallel::thread`, which names it, records its start, counts it for the readers and
+/// leaves it to its owner to join. std's spawn, scope and builder, and Rayon's pool builder, are
+/// the ways around it. Rayon's scopes run on the shared pool and start no thread.
+pub(crate) const THREADS: Confinement = Confinement {
+    names: &[
+        Confined {
+            name: Name::Path(b"thread", b"spawn"),
+            message: "`thread::spawn` starts a thread outside shikumi-parallel, detached from its \
+                      owner; start it with `shikumi_parallel::thread::dedicated`, which names, \
+                      counts and joins it",
+        },
+        Confined {
+            name: Name::Path(b"thread", b"scope"),
+            message: "`thread::scope` opens a scope whose threads start outside shikumi-parallel; \
+                      open it with `shikumi_parallel::thread::beside`, whose threads are named \
+                      and counted",
+        },
+        Confined {
+            name: Name::Path(b"thread", b"Builder"),
+            message: "`thread::Builder` starts a thread outside shikumi-parallel; start it with \
+                      `shikumi_parallel::thread::named`, which names, counts and joins it",
+        },
+        Confined {
+            name: Name::Ident(b"ThreadPoolBuilder"),
+            message: "a Rayon pool of its own starts threads outside shikumi-parallel; run the \
+                      work on the data-parallel pool shikumi-parallel sizes",
+        },
+    ],
+    owners: &[(
+        "crates/parallel/src/",
+        "the crate every thread outside the pools is started through",
+    )],
     tests: Tests::PassedOver,
 };
 
@@ -513,6 +558,27 @@ mod tests {
         }
     }
 
+    // `tokio::process` is found however it's reached: a command made or converted by its full
+    // path, its types named in a `use` group, or the module imported, in a test module as well;
+    // and its finding names the wrapper.
+    #[test]
+    fn a_planted_tokio_process_is_found() {
+        let source = "use tokio::process::{Child, Command};\n\
+                      use tokio::{io, process};\n\
+                      async fn a() { tokio::process::Command::from(c).spawn()?; }\n\
+                      #[cfg(test)]\n\
+                      mod tests { fn b() { tokio::process::Command::new(p); } }\n";
+        assert_eq!(found(&BLOCKING, source), [(1, 5), (2, 5), (3, 16), (5, 22)]);
+        for finding in BLOCKING.check("crates/a/src/lib.rs", source.as_bytes()) {
+            assert!(
+                finding.message().contains("shikumi_parallel::process")
+                    && finding.message().contains("crates/parallel/src/process.rs"),
+                "the finding doesn't name the wrapper: {}",
+                finding.message()
+            );
+        }
+    }
+
     // the wrappers, the word in a comment or a string, an identifier that only contains it, std's
     // `fs`, Tokio's other modules and a `fs` nested deeper in a group, aren't a start.
     #[test]
@@ -578,6 +644,25 @@ mod tests {
         assert!(REMOVAL.applies("crates/rust-builder/src/session.rs"));
         assert!(REMOVAL.applies("crates/rust-builder/src/main.rs"));
         assert!(!REMOVAL.applies("crates/engine/Cargo.toml"));
+    }
+
+    // a thread started around shikumi-parallel is found however it's named, and the crate's own
+    // starts, Rayon's pool scopes, the words in text and test modules aren't.
+    #[test]
+    fn a_planted_thread_is_found() {
+        let source = "fn a() { std::thread::spawn(f); thread::scope(|s| s.spawn(g)); }\n\
+                      fn b() { std::thread::Builder::new().spawn(h); }\n\
+                      fn c() { rayon::ThreadPoolBuilder::new(); }\n\
+                      fn d() { shikumi_parallel::thread::dedicated(\"x\", f); }\n\
+                      fn e() { shikumi_parallel::thread::beside(|s| s.start(\"y\", g)); }\n\
+                      fn f() { rayon::in_place_scope(|s| s.spawn(|_| ())); }\n\
+                      const A: &str = \"thread::spawn\";\n\
+                      #[cfg(test)]\n\
+                      mod tests { fn g() { std::thread::spawn(h); } }\n";
+        assert_eq!(
+            found(&THREADS, source),
+            [(1, 15), (1, 33), (2, 15), (3, 17)]
+        );
     }
 
     // std's and Tokio's commands are found however they're named: by their full path, through a

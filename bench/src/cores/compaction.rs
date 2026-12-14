@@ -2,7 +2,7 @@
 //! counters and kcompactd's CPU between the samples around the step, so a late step can be set
 //! beside the compaction in its round and row.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use super::*;
@@ -30,26 +30,14 @@ struct Point<'a> {
 /// each of `steps`, as the breakdown paired them, with the compaction between the last sample at
 /// or before its start and the first at or after its end; a step outside the samples has none.
 pub fn compaction(record: &Record, steps: &[JobStep]) -> Vec<StepCompaction> {
-    // a sample lists a process only when it changed, so each kcompactd's ticks are carried
-    // forward from its last listing.
-    let mut ticks: HashMap<ProcessKey, u64> = HashMap::new();
-    let mut total = 0u64;
     let points: Vec<Point> = record
         .samples
         .iter()
-        .map(|sample| {
-            for process in &sample.processes {
-                if process.comm.as_str().starts_with("kcompactd") {
-                    let now = process.user_ticks + process.system_ticks;
-                    let was = ticks.insert(process.key(), now).unwrap_or(now);
-                    total += now.saturating_sub(was);
-                }
-            }
-            Point {
-                at_ns: sample.at_ns,
-                kcompactd_ticks: total,
-                counters: sample.compaction.as_ref(),
-            }
+        .zip(super::kernel::threads_ticks(record, "kcompactd"))
+        .map(|(sample, kcompactd_ticks)| Point {
+            at_ns: sample.at_ns,
+            kcompactd_ticks,
+            counters: sample.compaction.as_ref(),
         })
         .collect();
     let tick_ns = NS_PER_SECOND / record.header.ticks_per_second.get();

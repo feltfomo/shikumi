@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use shikumi_derivation::{Hashing, StorePath};
 use shikumi_parallel::rayon::prelude::*;
-use shikumi_state::{CacheDir, Cached, CachedKind, CopyStats, Database, lock};
+use shikumi_state::{CacheDir, Cached, CopyStats, Database, lock};
 
 use crate::{EngineError, Plan};
 
@@ -325,12 +325,9 @@ pub(crate) enum Stop {
 }
 
 /// lands each of `paths` whose row still names a front-tier copy in the disk tier, as one batch,
-/// returning what each came to in `paths`' order. under the paths' locks it reads their rows
-/// again, then checks each copy holds its stats, copies it under a temporary name, hashing it
-/// against the hash it's addressed with, and syncs that copy's files and directories, all side by
-/// side, each in its own copy's thread; then puts every copy no live lease names at its stable
-/// name, syncs the names, and only then records them landed, in one write. what a crash leaves, a
-/// temporary name or a stable name no row names as landed, the sweep removes.
+/// returning what each came to in `paths`' order. a path is recorded landed only once its checked
+/// copy and the names directory are synced, and what a crash leaves the sweep removes, as
+/// docs/architecture/cache.md says.
 pub(crate) fn land(
     cache: &CacheDir,
     database: &Database,
@@ -538,13 +535,12 @@ pub(crate) mod durable {
 /// on the way, so the hash is of exactly the bytes the copy was made from.
 fn copy_hashing(from: &Path, to: &Path) -> io::Result<shikumi_derivation::Sha256> {
     let (reader, writer) = io::pipe()?;
-    std::thread::scope(|scope| {
-        let dumping = scope.spawn(move || {
-            let _site = shikumi_parallel::thread_site();
+    shikumi_parallel::thread::beside(|scope| {
+        let dumping = scope.start("dump", move || {
             let mut out = io::BufWriter::new(writer);
             shikumi_derivation::dump_into(from, &mut out)?;
             out.flush()
-        });
+        })?;
         let restored = restore_hashing(reader, to);
         dumping.join().expect("a NAR's dump never panics")?;
         restored
@@ -552,9 +548,9 @@ fn copy_hashing(from: &Path, to: &Path) -> io::Result<shikumi_derivation::Sha256
 }
 
 /// restores the NAR `nar` reads into `to`, hashing every byte it reads, what follows the NAR's
-/// end included, so the hash is of exactly what was read; the one way a copy or a seed is made
-/// from a NAR and held to its hash.
-pub(crate) fn restore_hashing(nar: impl Read, to: &Path) -> io::Result<shikumi_derivation::Sha256> {
+/// end included, so the hash is of exactly what was read; the one way a copy is made from a NAR
+/// and held to its hash.
+fn restore_hashing(nar: impl Read, to: &Path) -> io::Result<shikumi_derivation::Sha256> {
     let mut reading = HashingReader {
         inner: io::BufReader::with_capacity(1 << 20, nar),
         hashing: Hashing::new(io::sink()),
@@ -690,7 +686,7 @@ pub async fn ready_to_run<T: shikumi_transport::StoreTransport + Send + Sync + '
 }
 
 /// `row`'s copy in `cache` as what the store adds: the address it's cached under, and its NAR,
-/// dumped from an output's tree or streamed from a snapshot's file, which is a NAR already.
+/// dumped from the output's tree.
 pub(crate) fn source_nar(
     row: &Cached,
     cache: &CacheDir,
@@ -706,14 +702,8 @@ pub(crate) fn source_nar(
         )
         .map_err(|error| EngineError::self_reference(row.path.name(), error))?;
     let copy = row.copy(cache);
-    let nar = match row.kind {
-        CachedKind::Output => shikumi_transport::produced(move |mut out| {
-            shikumi_derivation::dump_into(&copy, &mut out)
-        }),
-        CachedKind::Snapshot => {
-            shikumi_transport::produced(move |out| io::copy(&mut File::open(&copy)?, out).map(drop))
-        }
-    };
+    let nar =
+        shikumi_transport::produced(move |mut out| shikumi_derivation::dump_into(&copy, &mut out));
     Ok(shikumi_transport::SourceNar {
         address,
         nar_size: row.bytes,
@@ -904,8 +894,8 @@ pub(crate) fn remove(at: &Path) -> io::Result<()> {
 
 /// removes what no row needs from the cache's own directories: what a writer that's gone left in
 /// the landing directory, and every stable name no row names, whether a crash left it before its
-/// record or eviction let its row go. a writer anywhere, another worktree's owner copying a
-/// snapshot included, may be at work while it runs: a live writer's directory is locked, and a
+/// record or eviction let its row go. a writer anywhere, another worktree's owner landing a copy
+/// included, may be at work while it runs: a live writer's directory is locked, and a
 /// name being put and recorded is under its path's lock, so the sweep passes over both.
 pub(crate) fn sweep(cache: &CacheDir, database: &Database) -> Result<(), EngineError> {
     let io = |at: &Path| {
@@ -1290,7 +1280,6 @@ mod tests {
     fn record(database: &Database, front: &Path, name: &str) -> Cached {
         let row = Cached {
             path: path(name),
-            kind: CachedKind::Output,
             nar_hash: nar_hash(front),
             bytes: 8,
             references: Vec::new(),
@@ -1472,13 +1461,13 @@ mod tests {
 
     // the sweep takes only what a writer that's gone left: a live writer's temporary, and a
     // stable name its writer still holds the path's lock over between the rename and the record,
-    // as an owner copying a snapshot outside the lane does, stay; once each writer lets go, the
-    // sweep takes what no row names.
+    // as an owner landing a copy does, stay; once each writer lets go, the sweep takes what no
+    // row names.
     #[test]
     fn the_sweep_leaves_what_a_live_writer_holds() {
         let (fixture, _) = fixture();
         let writing = Writing::new(&fixture.cache).unwrap();
-        let temporary = writing.join("snapshot");
+        let temporary = writing.join("copy");
         std::fs::write(&temporary, "half written").unwrap();
         let unrecorded = path("unrecorded");
         let named = fixture.cache.named(&unrecorded);
@@ -1494,7 +1483,7 @@ mod tests {
         // a writer that died left its directory with nothing holding its lock.
         let dead = fixture.cache.landing().join("dead");
         std::fs::create_dir(&dead).unwrap();
-        std::fs::write(dead.join("snapshot"), "never finished").unwrap();
+        std::fs::write(dead.join("copy"), "never finished").unwrap();
         sweep(&fixture.cache, &fixture.database).unwrap();
         assert!(
             !named.exists(),

@@ -127,18 +127,18 @@ async fn verify(
     dir: &StoreDir,
     path: &StorePath,
 ) -> Result<String, HarnessError> {
-    let output = tokio::process::Command::new("nix")
-        .args([
-            "--extra-experimental-features",
-            "nix-command",
-            "store",
-            "verify",
-            "--no-trust",
-            "--store",
-            &cache.url(),
-            &dir.display(path),
-        ])
-        .output()
+    let mut verify = std::process::Command::new("nix");
+    verify.args([
+        "--extra-experimental-features",
+        "nix-command",
+        "store",
+        "verify",
+        "--no-trust",
+        "--store",
+        &cache.url(),
+        &dir.display(path),
+    ]);
+    let output = shikumi_parallel::process::output(verify)
         .await
         .map_err(|source| HarnessError::Usage(format!("can't run 'nix store verify': {source}")))?;
     if output.status.success() {

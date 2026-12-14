@@ -104,6 +104,8 @@ pub struct Breakdown {
     /// each stretch between two samples, with the command's CPU and the machine's busy time in
     /// it, which [`Breakdown::spans`] charges a trace's windows from.
     stretches: Vec<Stretch>,
+    /// the command's tree's programs, which each stretch's `programs` index.
+    program_names: Vec<String>,
     /// the recorder's own process, sampled.
     pub recorder: Usage,
     pub job: Exact<JobTotal>,
@@ -116,13 +118,16 @@ pub struct Breakdown {
     /// processes in neither the job's cgroup nor a daemon unit, and not running as a build user,
     /// sampled.
     pub other: Usage,
-    /// `machine` less everything beside it: what a process no sample saw used outside the job's
-    /// cgroup and the daemon's units, what one used before its first sample or after its last,
-    /// and, with schedstat's run time, the interrupts that land while a task runs, which its run
-    /// time counts and the task's own time doesn't. interrupts that land while a CPU is idle
-    /// aren't in schedstat's run time, so they're in no line at all. from /proc/stat's busy
-    /// instead, it can go negative, since the kernel's tick sampling can miss runs that the
-    /// processes' own times count.
+    /// the machine's interrupt time, one sum over every CPU of its irq and softirq ticks' growth
+    /// from /proc/stat, which the kernel samples at its timer tick; none in a record from before
+    /// samples said.
+    pub interrupts: Option<u64>,
+    /// `machine` less everything beside it, `interrupts` included: what a process no sample saw
+    /// used outside the job's cgroup and the daemon's units, what one used before its first sample
+    /// or after its last, and the error of the interrupts' tick sampling. schedstat's run time
+    /// counts an interrupt only where it lands while a task runs, so the tick-sampled interrupts
+    /// can pass it, and the remainder can go negative by them, as it can from /proc/stat's busy,
+    /// whose tick sampling can miss runs that the processes' own times count.
     pub remainder: i128,
     /// build activities that claimed no user: none appeared after them, or several did.
     pub unclaimed_builds: usize,
@@ -178,11 +183,17 @@ pub struct JobTotal {
     /// `ns` less the step cgroups' rows, and the command's tree's row, the recorder's and the
     /// cgroup's other processes', which count only processes listed outside the step cgroups:
     /// what processes too short-lived for a sample, and processes before their first sample, used
-    /// in the cgroup outside every step's. the cgroup is read around every read inside it, so
-    /// only a process's ticks being truncated where its run time isn't, under a tick each, or a
-    /// process whose CPU since its last listing is charged where it was listed after moving into
-    /// or out of a step's cgroup, can take it below zero.
+    /// in the cgroup outside every step's.
     pub remainder: i128,
+}
+
+/// the daemon's own work for the job during one innermost job step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonDuring {
+    pub step: String,
+    pub wall_ns: u64,
+    /// signed, as the remainder is, since a stretch's sampled builds can pass its exact reads.
+    pub ns: i128,
 }
 
 /// the Nix daemon's connection units' exact CPU over the run.
@@ -196,9 +207,15 @@ pub struct DaemonTotal {
     /// every other unit, those whose names don't parse among them, and their CPU, counted alike.
     pub other_units: usize,
     pub other_ns: u64,
-    /// `job_ns` less the builds' rows and `unattributed`: the daemon's own work for the job,
-    /// less the build processes of other connections the build users can't tell apart, so it's
-    /// signed.
+    /// the daemon's own work for the job, its units' CPU in each stretch between two samples less
+    /// what build users' processes used there, during each innermost job step, a stretch spread
+    /// evenly over its time and shared evenly among the steps over it, in the order they started.
+    pub during_steps: Vec<DaemonDuring>,
+    /// the same outside every job step.
+    pub outside_steps: i128,
+    /// `job_ns` less the builds' rows, `unattributed` and the two lines above: what a unit used
+    /// that its reads don't place in a stretch, and the build processes of other connections the
+    /// build users can't tell apart, so it's signed.
     pub remainder: i128,
     /// the job's units that closed between two reads, and the wall from each one's last read to
     /// the sample that found it gone, summed: what they used in that wall is in no line.
@@ -257,12 +274,27 @@ impl JobStep {
 }
 
 /// one stretch between two samples: when it was and the nanoseconds it held, for the job steps.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Stretch {
     from: u64,
     to: u64,
     command: u64,
     machine: u64,
+    /// what build users' processes used in it, sampled: the builds' rows and `unattributed`.
+    built: u64,
+    /// `command` by program.
+    programs: Vec<StretchProgram>,
+}
+
+/// one program's part of a stretch's `command`.
+#[derive(Debug, Clone, PartialEq)]
+struct StretchProgram {
+    /// its index in [`Breakdown::program_names`].
+    program: u32,
+    /// its own processes' nanoseconds.
+    own_ns: u64,
+    /// what it reaped from children no sample listed.
+    reaped_ns: u64,
 }
 
 /// one build activity, its stop paired with its start by id, and the user and live span it
@@ -311,6 +343,8 @@ struct Unit {
     /// the usage it counts from: its first read if it was live at the first sample, else zero.
     from_usec: u64,
     last_usec: u64,
+    /// each read, as (the sample's time, its usage), in time order.
+    reads: Vec<(u64, u64)>,
     live: bool,
     job: bool,
     client: Result<u32, String>,
@@ -367,6 +401,7 @@ pub fn breakdown(record: &Record, bucket_ns: NonZeroU64) -> Breakdown {
     let mut moved_out = Usage::default();
     let mut other = Usage::default();
     let (mut machine, mut tick_sampled) = (0u64, 0u64);
+    let mut interrupts: Option<u64> = None;
     let mut state: HashMap<ProcessKey, Tracked> = HashMap::new();
     let mut by_pid: HashMap<u32, ProcessKey> = HashMap::new();
     let mut units: HashMap<&str, Unit> = HashMap::new();
@@ -377,15 +412,18 @@ pub fn breakdown(record: &Record, bucket_ns: NonZeroU64) -> Breakdown {
     let mut reaped_deltas = Vec::new();
     let mut gone_children: HashMap<u32, u64> = HashMap::new();
     let mut gone_parents: Vec<(u32, u32)> = Vec::new();
-    let mut programs: HashMap<&str, (u64, u64)> = HashMap::new();
+    let mut program_index: HashMap<&str, u32> = HashMap::new();
+    let mut program_names: Vec<String> = Vec::new();
     let mut stretches = Vec::with_capacity(record.samples.len());
     let mut followed = Followed::of(record, steps.len());
     buckets.widen(followed.rows());
     let mut previous: Option<&Sample> = None;
     for sample in &record.samples {
-        // what each parent's sampled children that went since the last sample were last seen
-        // using, which its reaped ticks hold too, so only the rest is charged to it below.
-        gone_children.clear();
+        // what each parent's sampled children that went were last seen using, which its reaped
+        // ticks hold too, so only the rest of their growth is charged to it below. a child can be
+        // gone from a sample whose read of its parent came before the reap, so what the parent's
+        // growth hasn't yet taken carries to the samples after, until it has.
+        gone_children.retain(|_, held| *held > 0);
         gone_parents.clear();
         for gone in &sample.gone {
             if let Some(was) = state.remove(gone) {
@@ -426,9 +464,15 @@ pub fn breakdown(record: &Record, bucket_ns: NonZeroU64) -> Breakdown {
                 None => None,
             };
             let reaped = match (reaped_before, process.reaped_ticks) {
-                (Some(before), Some(now)) => now
-                    .saturating_sub(before)
-                    .saturating_sub(gone_children.get(&process.pid).copied().unwrap_or(0)),
+                (Some(before), Some(now)) => {
+                    let grown = now.saturating_sub(before);
+                    let held = gone_children.get_mut(&process.pid);
+                    let taken = held.as_deref().map_or(0, |held| (*held).min(grown));
+                    if let Some(held) = held {
+                        *held -= taken;
+                    }
+                    grown - taken
+                }
                 _ => 0,
             } * tick_ns;
             let own = match was {
@@ -468,6 +512,7 @@ pub fn breakdown(record: &Record, bucket_ns: NonZeroU64) -> Breakdown {
                         waiting.push(name);
                     }
                     unit.last_usec = read.usage_usec;
+                    unit.reads.push((sample.at_ns, read.usage_usec));
                     unit.live = true;
                 }
                 Entry::Vacant(entry) => {
@@ -478,6 +523,7 @@ pub fn breakdown(record: &Record, bucket_ns: NonZeroU64) -> Breakdown {
                             0
                         },
                         last_usec: read.usage_usec,
+                        reads: vec![(sample.at_ns, read.usage_usec)],
                         live: true,
                         job: false,
                         client: unit_client_pid(name),
@@ -503,6 +549,10 @@ pub fn breakdown(record: &Record, bucket_ns: NonZeroU64) -> Breakdown {
         };
         let (from, to) = (before.at_ns, sample.at_ns);
         let ticked = busy_between(&before.cpus, &sample.cpus) * tick_ns;
+        if sample.cpus.iter().any(|cpu| cpu.interrupt_ticks.is_some()) {
+            *interrupts.get_or_insert(0) +=
+                gained(&before.cpus, &sample.cpus, |cpu| cpu.interrupt_ticks) * tick_ns;
+        }
         let spent = match source {
             MachineSource::RunTime => run_between(&before.cpus, &sample.cpus),
             MachineSource::TickSampled(_) => ticked,
@@ -511,6 +561,8 @@ pub fn breakdown(record: &Record, bucket_ns: NonZeroU64) -> Breakdown {
         tick_sampled += ticked;
         buckets.machine(to, spent);
         let command_before = steps[0].usage.ns;
+        let mut built = 0;
+        let mut by_program: Vec<StretchProgram> = Vec::new();
         for ((process, &ns), &reaped) in sample.processes.iter().zip(&deltas).zip(&reaped_deltas) {
             if ns == 0 {
                 continue;
@@ -540,14 +592,31 @@ pub fn breakdown(record: &Record, bucket_ns: NonZeroU64) -> Breakdown {
             } else {
                 Owner::Other
             };
+            if matches!(owner, Owner::Step(1..) | Owner::Unattributed) {
+                built += ns;
+            }
             match owner {
                 Owner::Step(step) => {
                     steps[step].usage.charge(ns, from, to);
                     buckets.step(to, step, ns);
                     if step == 0 {
-                        let program = programs.entry(process.comm.as_str()).or_insert((0, 0));
-                        program.0 += ns - reaped;
-                        program.1 += reaped;
+                        let name = process.comm.as_str();
+                        let index = *program_index.entry(name).or_insert_with(|| {
+                            program_names.push(name.to_owned());
+                            u32::try_from(program_names.len() - 1)
+                                .expect("fewer programs than u32 holds")
+                        });
+                        match by_program.iter_mut().find(|part| part.program == index) {
+                            Some(part) => {
+                                part.own_ns += ns - reaped;
+                                part.reaped_ns += reaped;
+                            }
+                            None => by_program.push(StretchProgram {
+                                program: index,
+                                own_ns: ns - reaped,
+                                reaped_ns: reaped,
+                            }),
+                        }
                     }
                 }
                 Owner::Unattributed => unattributed.charge(ns, from, to),
@@ -563,6 +632,8 @@ pub fn breakdown(record: &Record, bucket_ns: NonZeroU64) -> Breakdown {
             to,
             command: steps[0].usage.ns - command_before,
             machine: spent,
+            built,
+            programs: by_program,
         });
     }
     let (cgroup_steps, early_steps) =
@@ -592,6 +663,8 @@ pub fn breakdown(record: &Record, bucket_ns: NonZeroU64) -> Breakdown {
                 job_ns: 0,
                 other_units: 0,
                 other_ns: 0,
+                during_steps: Vec::new(),
+                outside_steps: 0,
                 remainder: 0,
                 closed_unread,
                 unread_wall_ns,
@@ -599,11 +672,32 @@ pub fn breakdown(record: &Record, bucket_ns: NonZeroU64) -> Breakdown {
             };
             let mut named: Vec<(&&str, &Unit)> = units.iter().collect();
             named.sort_unstable_by_key(|(name, _)| **name);
+            // the job's units' CPU in each stretch, each read's growth since the one before spread
+            // over the stretches between them, and a unit opened during the run's first read over
+            // the stretch it ends.
+            let mut own = vec![0f64; stretches.len()];
             for (_, unit) in named {
                 let ns = unit.last_usec.saturating_sub(unit.from_usec) * 1000;
                 if unit.job {
                     total.job_units += 1;
                     total.job_ns += ns;
+                    let opened = unit.from_usec == 0;
+                    let mut before: Option<(u64, u64)> = None;
+                    for &(at, usec) in &unit.reads {
+                        let (was_at, was) = match before {
+                            Some(read) => read,
+                            None if opened => {
+                                let ends = stretches.iter().find(|stretch| stretch.to == at);
+                                (ends.map_or(at, |stretch| stretch.from), 0)
+                            }
+                            None => {
+                                before = Some((at, usec));
+                                continue;
+                            }
+                        };
+                        spread(&mut own, &stretches, (was_at, at), usec.saturating_sub(was));
+                        before = Some((at, usec));
+                    }
                 } else {
                     total.other_units += 1;
                     total.other_ns += ns;
@@ -612,7 +706,26 @@ pub fn breakdown(record: &Record, bucket_ns: NonZeroU64) -> Breakdown {
                     total.unparsed.push(why.clone());
                 }
             }
-            total.remainder = i128::from(total.job_ns) - i128::from(built);
+            for (own, stretch) in own.iter_mut().zip(&stretches) {
+                *own -= stretch.built as f64;
+            }
+            let (during, outside) = during_steps(&paired(record), &stretches, &own);
+            total.during_steps = during
+                .into_iter()
+                .map(|(step, wall_ns, ns)| DaemonDuring {
+                    step,
+                    wall_ns,
+                    ns: ns.round() as i128,
+                })
+                .collect();
+            total.outside_steps = outside.round() as i128;
+            let placed = total
+                .during_steps
+                .iter()
+                .map(|during| during.ns)
+                .sum::<i128>()
+                + total.outside_steps;
+            total.remainder = i128::from(total.job_ns) - i128::from(built) - placed;
             Exact::Read(total)
         }
         DaemonSource::Unavailable { why } => Exact::NotRecorded(why.to_string()),
@@ -626,14 +739,20 @@ pub fn breakdown(record: &Record, bucket_ns: NonZeroU64) -> Breakdown {
         Exact::NotRecorded(_) => built,
     };
     let beside = i128::from(job_side) + i128::from(daemon_side) + i128::from(moved_out.ns);
-    let mut programs: Vec<Program> = programs
-        .into_iter()
-        .map(|(name, (own_ns, reaped_ns))| Program {
-            name: name.to_owned(),
-            own_ns,
-            reaped_ns,
+    // each program's whole run, from what every stretch charged it.
+    let mut programs: Vec<Program> = program_names
+        .iter()
+        .map(|name| Program {
+            name: name.clone(),
+            own_ns: 0,
+            reaped_ns: 0,
         })
         .collect();
+    for part in stretches.iter().flat_map(|stretch| &stretch.programs) {
+        let program = &mut programs[part.program as usize];
+        program.own_ns += part.own_ns;
+        program.reaped_ns += part.reaped_ns;
+    }
     programs.sort_by(|a, b| {
         (b.own_ns + b.reaped_ns)
             .cmp(&(a.own_ns + a.reaped_ns))
@@ -653,7 +772,11 @@ pub fn breakdown(record: &Record, bucket_ns: NonZeroU64) -> Breakdown {
         unattributed,
         moved_out,
         other,
-        remainder: i128::from(machine) - beside - i128::from(other.ns),
+        remainder: i128::from(machine)
+            - beside
+            - i128::from(other.ns)
+            - i128::from(interrupts.unwrap_or(0)),
+        interrupts,
         unclaimed_builds: builds.iter().filter(|build| build.claim.is_none()).count(),
         bucket_ns,
         buckets: buckets.finish(),
@@ -661,6 +784,7 @@ pub fn breakdown(record: &Record, bucket_ns: NonZeroU64) -> Breakdown {
         run_wall_ns: record.end.at_ns.saturating_sub(header.started_at_ns),
         job_steps: job_steps(record, &stretches),
         stretches,
+        program_names,
         cgroup_steps,
         uncounted_steps: followed.uncounted,
         early_steps,
@@ -867,6 +991,101 @@ impl<'a> Followed<'a> {
     }
 }
 
+/// adds `usec` of CPU used from `from` to `to` to `own`, by stretch, spread evenly over that time;
+/// a growth with no time between its reads goes to the stretch that ends there.
+fn spread(own: &mut [f64], stretches: &[Stretch], (from, to): (u64, u64), usec: u64) {
+    let ns = (usec * 1000) as f64;
+    if to <= from {
+        let at = stretches.partition_point(|stretch| stretch.to < to);
+        if stretches.get(at).is_some_and(|stretch| stretch.to == to) {
+            own[at] += ns;
+        }
+        return;
+    }
+    let first = stretches.partition_point(|stretch| stretch.to <= from);
+    for (at, stretch) in stretches
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take_while(|(_, stretch)| stretch.from < to)
+    {
+        let covered = stretch.to.min(to) - stretch.from.max(from);
+        own[at] += ns * covered as f64 / (to - from) as f64;
+    }
+}
+
+/// `own`, a value per stretch, by the innermost job steps of `steps`: each step's share as (its
+/// name, its wall, the value), in the order the steps started, and what no step was open over. a
+/// stretch is spread evenly over its time, and an instant two steps share is shared evenly between
+/// them.
+fn during_steps(
+    steps: &[JobStep],
+    stretches: &[Stretch],
+    own: &[f64],
+) -> (Vec<(String, u64, f64)>, f64) {
+    // the innermost steps alone, so no instant counts for a step and for one inside it.
+    let counted: Vec<&JobStep> = steps
+        .iter()
+        .filter(|step| {
+            !steps.iter().any(|inner| {
+                inner.depth > step.depth
+                    && inner.from_ns >= step.from_ns
+                    && inner.to_ns <= step.to_ns
+            })
+        })
+        .collect();
+    let mut during: Vec<(String, u64, f64)> = counted
+        .iter()
+        .map(|step| (step.name.clone(), step.wall_ns(), 0.0))
+        .collect();
+    // the time the steps' edges cut, each piece with the steps open over all of it, in order:
+    // worked out once, so each stretch only walks the pieces it overlaps.
+    let mut points: Vec<u64> = counted
+        .iter()
+        .flat_map(|step| [step.from_ns, step.to_ns])
+        .collect();
+    points.sort_unstable();
+    points.dedup();
+    let pieces: Vec<(u64, u64, Vec<usize>)> = points
+        .windows(2)
+        .map(|pair| {
+            let (a, b) = (pair[0], pair[1]);
+            let over = counted
+                .iter()
+                .enumerate()
+                .filter(|(_, step)| step.from_ns <= a && b <= step.to_ns)
+                .map(|(at, _)| at)
+                .collect();
+            (a, b, over)
+        })
+        .collect();
+    let mut outside = 0.0;
+    for (stretch, &value) in stretches.iter().zip(own) {
+        let length = stretch.to - stretch.from;
+        if length == 0 {
+            outside += value;
+            continue;
+        }
+        let mut stepped = 0;
+        let first = pieces.partition_point(|&(_, b, _)| b <= stretch.from);
+        for (a, b, over) in pieces[first..]
+            .iter()
+            .take_while(|&&(a, _, _)| a < stretch.to)
+            .filter(|(_, _, over)| !over.is_empty())
+        {
+            let covered = (*b).min(stretch.to) - (*a).max(stretch.from);
+            stepped += covered;
+            let share = value * covered as f64 / length as f64;
+            for &at in over {
+                during[at].2 += share / over.len() as f64;
+            }
+        }
+        // the rest of the stretch, before, between or after the steps, is no step's.
+        outside += value * (length - stepped) as f64 / length as f64;
+    }
+    (during, outside)
+}
+
 /// the record's step marks paired into steps, each with the ticks of the stretches inside it.
 fn job_steps(record: &Record, stretches: &[Stretch]) -> Vec<JobStep> {
     let mut steps = paired(record);
@@ -878,13 +1097,7 @@ fn job_steps(record: &Record, stretches: &[Stretch]) -> Vec<JobStep> {
 /// evenly over its time, since a sample says no more of when inside it the CPU was spent.
 fn charge(steps: &mut [JobStep], stretches: &[Stretch]) {
     for step in steps {
-        let first = stretches.partition_point(|stretch| stretch.to <= step.from_ns);
-        for stretch in stretches[first..]
-            .iter()
-            .take_while(|stretch| stretch.from < step.to_ns)
-        {
-            let covered = stretch.to.min(step.to_ns) - stretch.from.max(step.from_ns);
-            let share = covered as f64 / (stretch.to - stretch.from).max(1) as f64;
+        for (stretch, share) in covering(stretches, step.from_ns, step.to_ns) {
             step.command_ns += stretch.command as f64 * share;
             step.machine_ns += stretch.machine as f64 * share;
         }
@@ -894,14 +1107,14 @@ fn charge(steps: &mut [JobStep], stretches: &[Stretch]) {
 /// a trace's build-wide spans, each a window named by its step on the machine's monotonic clock,
 /// in the order they started. a unit's spans are left out: they overlap, and the unit's process is
 /// the command's own.
-pub fn windows(lines: &[shikumi_trace::Line]) -> Vec<(String, u64, u64)> {
+pub fn windows(lines: &[shikumi_trace::Line]) -> Vec<(shikumi_trace::Step, u64, u64)> {
     let mut origin = 0;
     let mut windows = Vec::new();
     for line in lines {
         match line {
             shikumi_trace::Line::Header(header) => origin = header.started_at_monotonic_ns,
             shikumi_trace::Line::Span(span) if span.unit().is_none() => windows.push((
-                span.step().as_str().to_owned(),
+                span.step(),
                 origin + span.start_ns(),
                 origin + span.end_ns(),
             )),
@@ -912,40 +1125,475 @@ pub fn windows(lines: &[shikumi_trace::Line]) -> Vec<(String, u64, u64)> {
     windows
 }
 
-/// the trace's windows against the command's CPU, as [`Breakdown::spans`] reads them.
-pub fn render_spans(breakdown: &Breakdown, windows: &[(String, u64, u64)]) -> String {
-    let (steps, uncovered) = breakdown.spans(windows);
-    let mut text = String::from(
-        "\nthe trace's build-wide spans, each with the command's CPU inside it:\n    wall s        CPU s   cores  span\n",
-    );
-    for step in &steps {
-        let wall = step.to_ns - step.from_ns;
-        writeln!(
-            text,
-            "{:>10} {:>12} {:>7}  {}",
-            seconds(i128::from(wall)),
-            seconds(step.command_ns as i128),
-            cores_text(cores(step.command_ns, wall)),
-            step.name
-        )
-        .unwrap();
+/// each keyed-stage span's work by kind, by the span's start on the machine's monotonic clock, as
+/// [`windows`] places it.
+pub fn stagings(lines: &[shikumi_trace::Line]) -> Vec<(u64, shikumi_trace::Staging)> {
+    let mut origin = 0;
+    let mut stagings = Vec::new();
+    for line in lines {
+        match line {
+            shikumi_trace::Line::Header(header) => origin = header.started_at_monotonic_ns,
+            shikumi_trace::Line::Span(span) => {
+                if let Some(staging) = span.staging() {
+                    stagings.push((origin + span.start_ns(), staging));
+                }
+            }
+            _ => {}
+        }
     }
+    stagings
+}
+
+impl Parts {
+    /// these parts, each keyed-stage span's with its work by kind from `stagings`.
+    pub fn with_stagings(mut self, stagings: &[(u64, shikumi_trace::Staging)]) -> Self {
+        for part in &mut self.parts {
+            if part.span == Some(shikumi_trace::Step::KeyedStage) {
+                part.staging = stagings
+                    .iter()
+                    .find(|(from_ns, _)| *from_ns == part.from_ns)
+                    .map(|&(_, staging)| staging);
+            }
+        }
+        self
+    }
+}
+
+/// a stage's work by kind under its row, each its workers' time over every file, then their
+/// whole time, which the kinds add up to.
+fn staging_rows(text: &mut String, staging: &shikumi_trace::Staging) {
+    let mut whole = 0;
+    for (name, kind) in shikumi_trace::Staging::KINDS {
+        let ns = kind(staging);
+        whole += ns;
+        cpu_row(text, ns as f64, &format!("its workers {name}"));
+    }
+    cpu_row(
+        text,
+        whole as f64,
+        &format!(
+            "its {} workers' whole time, threads times the wall, over {} files and {} directory \
+             calls",
+            staging.threads, staging.files, staging.directory_calls
+        ),
+    );
+}
+
+/// one stretch of a trace's spans' extent: a span, or a stretch between spans that none covers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Part {
+    /// the span's step, or none for a stretch no span covers.
+    pub span: Option<shikumi_trace::Step>,
+    pub from_ns: u64,
+    pub to_ns: u64,
+    /// the command's tree's CPU inside it by program, most first; a stretch between two samples
+    /// is spread evenly over its time, since a sample says no more of when inside it the CPU was
+    /// spent.
+    pub programs: Vec<ProgramCpu>,
+    /// it holds no whole stretch between two samples, so its CPU is only its stretches' in
+    /// proportion to its time, not a measure of its own.
+    pub spread: bool,
+    /// a keyed-stage span's work by kind, as its trace recorded it.
+    pub staging: Option<shikumi_trace::Staging>,
+}
+
+impl Part {
+    pub fn command_ns(&self) -> f64 {
+        self.programs
+            .iter()
+            .map(|program| program.own_ns + program.reaped_ns)
+            .sum()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProgramCpu {
+    pub name: String,
+    pub own_ns: f64,
+    /// what it reaped from children no sample listed.
+    pub reaped_ns: f64,
+}
+
+/// a trace's spans read as parts of their extent, from the first span's start to the last
+/// span's end.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Parts {
+    /// the spans and the stretches between them that no span covers, in the order they start.
+    /// their walls add up to the extent's unless spans overlap, which a trace whose steps run one
+    /// after another, as a registry's do, never has.
+    pub parts: Vec<Part>,
+    /// the extent, and the command's CPU inside it, counted once however spans overlap.
+    pub extent: Option<(u64, u64)>,
+    pub extent_ns: f64,
+    /// the command's CPU before the first span or after the last.
+    pub outside_ns: f64,
+}
+
+/// one step's spans, or every stretch no span covers, summed over several runs' [`Parts`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Summed {
+    /// the spans' step, or none for the stretches no span covers.
+    pub span: Option<shikumi_trace::Step>,
+    pub count: usize,
+    pub wall_ns: u64,
+    /// by program, most first.
+    pub programs: Vec<ProgramCpu>,
+    /// keyed-stage spans' work by kind, added; none where no span of the step said it.
+    pub staging: Option<shikumi_trace::Staging>,
+}
+
+/// several runs' parts summed, each step's and the uncovered stretches' in the order they first
+/// appear, as a reading of every run together.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Together {
+    pub summed: Vec<Summed>,
+    pub runs: usize,
+    /// the runs' extents' walls and the command's CPU inside them, added.
+    pub extent_wall_ns: u64,
+    pub extent_ns: f64,
+    /// the command's CPU outside every run's extent, added.
+    pub outside_ns: f64,
+}
+
+impl Together {
+    pub fn of(runs: &[Parts]) -> Self {
+        let mut summed: Vec<Summed> = Vec::new();
+        for part in runs.iter().flat_map(|run| &run.parts) {
+            let at = match summed.iter().position(|sum| sum.span == part.span) {
+                Some(at) => at,
+                None => {
+                    summed.push(Summed {
+                        span: part.span,
+                        count: 0,
+                        wall_ns: 0,
+                        programs: Vec::new(),
+                        staging: None,
+                    });
+                    summed.len() - 1
+                }
+            };
+            let sum = &mut summed[at];
+            sum.count += 1;
+            sum.wall_ns += part.to_ns - part.from_ns;
+            add_programs(&mut sum.programs, &part.programs);
+            if let Some(staging) = part.staging {
+                sum.staging = Some(sum.staging.map_or(staging, |had| had + staging));
+            }
+        }
+        for sum in &mut summed {
+            sort_programs(&mut sum.programs);
+        }
+        Self {
+            summed,
+            runs: runs.len(),
+            extent_wall_ns: runs
+                .iter()
+                .filter_map(|run| run.extent.map(|(from, to)| to - from))
+                .sum(),
+            extent_ns: runs.iter().map(|run| run.extent_ns).sum(),
+            outside_ns: runs.iter().map(|run| run.outside_ns).sum(),
+        }
+    }
+}
+
+/// adds each of `from` to the program of its name in `into`, or puts it there.
+fn add_programs(into: &mut Vec<ProgramCpu>, from: &[ProgramCpu]) {
+    for program in from {
+        match into.iter_mut().find(|had| had.name == program.name) {
+            Some(had) => {
+                had.own_ns += program.own_ns;
+                had.reaped_ns += program.reaped_ns;
+            }
+            None => into.push(program.clone()),
+        }
+    }
+}
+
+fn sort_programs(programs: &mut [ProgramCpu]) {
+    programs.sort_by(|a, b| {
+        (b.own_ns + b.reaped_ns)
+            .total_cmp(&(a.own_ns + a.reaped_ns))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+const UNCOVERED: &str = "no span covers it";
+
+fn part_row(text: &mut String, wall: u64, cpu: f64, name: &str) {
     writeln!(
         text,
-        "{:>10} {:>12} {:>7}  remainder: the command's CPU no span covers",
-        "",
-        seconds(uncovered as i128),
-        ""
+        "{:>10} {:>12} {:>7}  {name}",
+        seconds(i128::from(wall)),
+        seconds(cpu as i128),
+        cores_text(cores(cpu, wall)),
     )
     .unwrap();
+}
+
+fn cpu_row(text: &mut String, cpu: f64, name: &str) {
+    writeln!(
+        text,
+        "{:>10} {:>12}           {name}",
+        "",
+        seconds(cpu as i128)
+    )
+    .unwrap();
+}
+
+/// what no row prints: a program's CPU in a part that would read as 0.000 s.
+const SHOWN_NS: f64 = 500_000.0;
+
+/// a stretch no span covers that's shorter than this is summed with the others like it into one
+/// row: a trace's back-to-back steps leave microseconds between them.
+const SHORT_NS: u64 = 1_000_000;
+
+/// a part's programs, each under it.
+fn program_rows(text: &mut String, programs: &[ProgramCpu]) {
+    for program in programs {
+        if program.own_ns >= SHOWN_NS {
+            cpu_row(
+                text,
+                program.own_ns,
+                &format!("{}: its own processes", program.name),
+            );
+        }
+        if program.reaped_ns >= SHOWN_NS {
+            cpu_row(
+                text,
+                program.reaped_ns,
+                &format!(
+                    "{}'s children no sample listed, from its reaped ticks",
+                    program.name
+                ),
+            );
+        }
+    }
+}
+
+/// a trace's spans and the stretches between them against the command's CPU by program, as
+/// [`Breakdown::parts`] reads them.
+pub fn render_spans(parts: &Parts) -> String {
+    let mut text = String::from(
+        "\nthe trace's spans in the order they ran, with each stretch between them that no span \
+         covers, each with the command's CPU by program, a program under 0.5 ms left out; a \
+         part marked * holds no whole stretch between two samples, so its CPU is its stretches' \
+         in proportion to its time:\n    wall s        CPU s   cores  part\n",
+    );
+    let mut short: Vec<&Part> = Vec::new();
+    for part in &parts.parts {
+        let wall = part.to_ns - part.from_ns;
+        if part.span.is_none() && wall < SHORT_NS {
+            short.push(part);
+            continue;
+        }
+        let name = part.span.map_or(UNCOVERED, shikumi_trace::Step::as_str);
+        let name = if part.spread {
+            format!("{name} *")
+        } else {
+            name.to_owned()
+        };
+        part_row(&mut text, wall, part.command_ns(), &name);
+        program_rows(&mut text, &part.programs);
+        if let Some(staging) = &part.staging {
+            staging_rows(&mut text, staging);
+        }
+    }
+    if !short.is_empty() {
+        let mut programs: Vec<ProgramCpu> = Vec::new();
+        for part in &short {
+            add_programs(&mut programs, &part.programs);
+        }
+        sort_programs(&mut programs);
+        let wall = short.iter().map(|part| part.to_ns - part.from_ns).sum();
+        let cpu = short.iter().map(|part| part.command_ns()).sum();
+        let unit = if short.len() == 1 {
+            "stretch"
+        } else {
+            "stretches"
+        };
+        part_row(
+            &mut text,
+            wall,
+            cpu,
+            &format!("{} {unit} no span covers, each under 1 ms", short.len()),
+        );
+        program_rows(&mut text, &programs);
+    }
+    if let Some((from, to)) = parts.extent {
+        part_row(
+            &mut text,
+            to - from,
+            parts.extent_ns,
+            "the parts above, from the first span's start to the last span's end",
+        );
+    }
+    cpu_row(
+        &mut text,
+        parts.outside_ns,
+        "remainder: the command's CPU before the first span or after the last",
+    );
     text
 }
 
+/// several runs' parts summed, as [`Together::of`] reads them.
+pub fn render_together(together: &Together) -> String {
+    let mut text = format!(
+        "\n{} runs' spans summed by step, and every stretch no span covers summed as one, each \
+         with the command's CPU by program:\n    wall s        CPU s   cores  part\n",
+        together.runs
+    );
+    for sum in &together.summed {
+        let (name, unit) = match &sum.span {
+            Some(step) => (step.as_str(), if sum.count == 1 { "span" } else { "spans" }),
+            None => (
+                UNCOVERED,
+                if sum.count == 1 {
+                    "stretch"
+                } else {
+                    "stretches"
+                },
+            ),
+        };
+        let cpu: f64 = sum
+            .programs
+            .iter()
+            .map(|program| program.own_ns + program.reaped_ns)
+            .sum();
+        part_row(
+            &mut text,
+            sum.wall_ns,
+            cpu,
+            &format!("{name}, {} {unit}", sum.count),
+        );
+        program_rows(&mut text, &sum.programs);
+        if let Some(staging) = &sum.staging {
+            staging_rows(&mut text, staging);
+        }
+    }
+    part_row(
+        &mut text,
+        together.extent_wall_ns,
+        together.extent_ns,
+        "the runs' extents, each from its first span's start to its last span's end: the parts \
+         above add up to it",
+    );
+    cpu_row(
+        &mut text,
+        together.outside_ns,
+        "remainder: the command's CPU before each run's first span or after its last",
+    );
+    text
+}
+
+/// each stretch `from_ns` to `to_ns` covers, with the share of its time it covers.
+fn covering(
+    stretches: &[Stretch],
+    from_ns: u64,
+    to_ns: u64,
+) -> impl Iterator<Item = (&Stretch, f64)> {
+    let first = stretches.partition_point(|stretch| stretch.to <= from_ns);
+    stretches[first..]
+        .iter()
+        .take_while(move |stretch| stretch.from < to_ns)
+        .map(move |stretch| {
+            let covered = stretch.to.min(to_ns) - stretch.from.max(from_ns);
+            (
+                stretch,
+                covered as f64 / (stretch.to - stretch.from).max(1) as f64,
+            )
+        })
+}
+
 impl Breakdown {
-    /// the build-wide spans of a trace the recorded command wrote, each a window of `name` from
+    /// a trace's spans, each a window of its step from `from_ns` to `to_ns` on the machine's
+    /// monotonic clock, as parts of their extent with the stretches between them, each part with
+    /// the command's tree's CPU inside it by program.
+    pub fn parts(&self, windows: &[(shikumi_trace::Step, u64, u64)]) -> Parts {
+        let by_program = |from_ns: u64, to_ns: u64| {
+            let mut sums = vec![(0.0, 0.0); self.program_names.len()];
+            for (stretch, share) in covering(&self.stretches, from_ns, to_ns) {
+                for part in &stretch.programs {
+                    let sum = &mut sums[part.program as usize];
+                    sum.0 += part.own_ns as f64 * share;
+                    sum.1 += part.reaped_ns as f64 * share;
+                }
+            }
+            let mut programs: Vec<ProgramCpu> = sums
+                .into_iter()
+                .zip(&self.program_names)
+                .filter(|((own, reaped), _)| own + reaped > 0.0)
+                .map(|((own_ns, reaped_ns), name)| ProgramCpu {
+                    name: name.clone(),
+                    own_ns,
+                    reaped_ns,
+                })
+                .collect();
+            sort_programs(&mut programs);
+            programs
+        };
+        let command_in = |from_ns: u64, to_ns: u64| -> f64 {
+            covering(&self.stretches, from_ns, to_ns)
+                .map(|(stretch, share)| stretch.command as f64 * share)
+                .sum()
+        };
+        let spread = |from_ns: u64, to_ns: u64| {
+            !covering(&self.stretches, from_ns, to_ns).any(|(_, share)| share >= 1.0)
+        };
+        let command: u64 = self.stretches.iter().map(|stretch| stretch.command).sum();
+        let mut sorted: Vec<&(shikumi_trace::Step, u64, u64)> = windows.iter().collect();
+        sorted.sort_by_key(|&&(_, from, _)| from);
+        let mut parts = Vec::with_capacity(sorted.len() * 2);
+        let (mut extent, mut extent_ns) = (None, 0.0);
+        let mut covered_to: Option<u64> = None;
+        for &(step, from_ns, to_ns) in sorted {
+            match covered_to {
+                Some(end) if from_ns > end => parts.push(Part {
+                    span: None,
+                    from_ns: end,
+                    to_ns: from_ns,
+                    programs: by_program(end, from_ns),
+                    spread: spread(end, from_ns),
+                    staging: None,
+                }),
+                _ => {}
+            }
+            // the CPU of the extent counts the time this span adds past what earlier ones
+            // covered, so overlapping spans count it once.
+            let new_from = covered_to.map_or(from_ns, |end| end.max(from_ns));
+            if to_ns > new_from {
+                extent_ns += command_in(new_from, to_ns);
+            }
+            parts.push(Part {
+                span: Some(step),
+                from_ns,
+                to_ns,
+                programs: by_program(from_ns, to_ns),
+                spread: spread(from_ns, to_ns),
+                staging: None,
+            });
+            covered_to = Some(covered_to.map_or(to_ns, |end| end.max(to_ns)));
+            extent = Some((
+                extent.map_or(from_ns, |(first, _)| first),
+                covered_to.unwrap(),
+            ));
+        }
+        let gaps_ns: f64 = parts
+            .iter()
+            .filter(|part| part.span.is_none())
+            .map(|part| command_in(part.from_ns, part.to_ns))
+            .sum();
+        extent_ns += gaps_ns;
+        Parts {
+            parts,
+            extent,
+            extent_ns,
+            outside_ns: command as f64 - extent_ns,
+        }
+    }
+
+    /// windows that don't overlap, such as a build's chain of units, each a window of `name` from
     /// `from_ns` to `to_ns` on the machine's monotonic clock, with the command's CPU and the
-    /// machine's busy time inside it, and the command's CPU no window covers. the windows don't
-    /// overlap, as a registry's steps run one after another.
+    /// machine's busy time inside it, and the command's CPU no window covers.
     pub fn spans(&self, windows: &[(String, u64, u64)]) -> (Vec<JobStep>, f64) {
         let mut steps: Vec<JobStep> = windows
             .iter()
@@ -1049,8 +1697,10 @@ fn builds(record: &Record) -> Vec<Build<'_>> {
 }
 
 /// for each user `excluded` passes over, the spans it had live processes in. Nix gives a build a
-/// build user of its own for as long as it runs and ends the user's processes with it, so a build
-/// user's span is one build's run, give or take a sample at each end.
+/// build user of its own for as long as it runs and ends its processes with it (CppNix 2.35.3,
+/// src/libstore/unix/build/derivation-builder.cc, `killSandbox`; Lix 2.95.4,
+/// lix/libstore/platform/linux.cc, `LinuxLocalDerivationGoal::killSandbox`), so a build user's
+/// span is one build's run, give or take a sample at each end.
 fn spans(record: &Record, excluded: impl Fn(u32) -> bool) -> BTreeMap<u32, Vec<Span>> {
     let mut live: HashMap<ProcessKey, u32> = HashMap::new();
     let mut count: HashMap<u32, usize> = HashMap::new();
@@ -1484,11 +2134,27 @@ pub fn render(breakdown: &Breakdown) -> String {
     }
     table.usage("", &breakdown.unattributed, inner, UNATTRIBUTED);
     if let Exact::Read(total) = &breakdown.daemon {
+        // a step the daemon did nothing for would only lengthen the table.
+        for during in total.during_steps.iter().filter(|during| during.ns != 0) {
+            table.row(
+                "",
+                &wall(during.wall_ns),
+                during.ns,
+                &cores_text(cores(during.ns as f64, during.wall_ns)),
+                1,
+                &format!("the daemon's own work during {}", during.step),
+            );
+        }
+        table.remainder(
+            total.outside_steps,
+            1,
+            "the daemon's own work outside every job step",
+        );
         table.remainder(
             total.remainder,
             1,
-            "remainder: the connections' CPU no sampled build accounts for, the daemon's own \
-             work less other connections' builds the build users can't tell apart, so signed",
+            "remainder: the connections' CPU no sampled build or stretch between reads accounts \
+             for, less other connections' builds the build users can't tell apart, so signed",
         );
         table.total(
             total.other_ns,
@@ -1524,6 +2190,12 @@ pub fn render(breakdown: &Breakdown) -> String {
         );
     }
     table.usage("", &breakdown.other, 0, OTHER);
+    if let Some(interrupts) = breakdown.interrupts {
+        table.total(
+            interrupts,
+            "interrupts: each CPU's irq and softirq time, tick-sampled from /proc/stat",
+        );
+    }
     table.remainder(breakdown.remainder, 0, REMAINDER);
     table.total(breakdown.machine, &machine_name(&breakdown.machine_source));
     if breakdown.machine_source == MachineSource::RunTime {
@@ -1894,30 +2566,257 @@ mod tests {
         assert_eq!(total(&breakdown), i128::from(breakdown.machine));
     }
 
-    // a trace's windows get the command's CPU of the stretches they cover, a stretch they cover
-    // part of in proportion, and what no window covers comes back as its own remainder: 2 ticks a
-    // stretch, a window over two whole stretches and one over half of one.
+    // a trace's spans and the stretch between them that no span covers each get the command's
+    // CPU of the stretches they cover by program, a stretch covered in part in proportion, and
+    // their walls add up to the spans' extent. the command's own program takes 2 ticks a stretch
+    // and a child of another name 1 from 100 ms; two spans with a gap of 200 ms between them.
     #[test]
-    fn a_trace_s_windows_get_the_command_s_cpu_inside_them() {
+    fn a_trace_s_spans_and_the_gaps_between_them_add_up_by_program() {
+        let mut plan = Plan::new(11);
+        plan.process(process(COMMAND, 1, ME, 0), 0, None, 0, |_| 2);
+        let child = Process {
+            comm: Comm::new(b"nix-store"),
+            ..process(150, COMMAND, ME, 0)
+        };
+        plan.process(child, 1, None, 0, |_| 1);
+        let breakdown = breakdown(&plan.record(), SECOND);
+        let windows = [
+            (shikumi_trace::Step::KeyedStage, 100 * MS, 300 * MS),
+            (shikumi_trace::Step::KeyedRegister, 500 * MS, 550 * MS),
+        ];
+        let text = render_spans(&breakdown.parts(&windows));
+        let rows: Vec<(Vec<&str>, String)> = text
+            .lines()
+            .skip_while(|line| !line.trim_start().starts_with("wall s"))
+            .skip(1)
+            .map(|line| {
+                let tokens: Vec<&str> = line.split_whitespace().collect();
+                let numbers = tokens
+                    .iter()
+                    .take_while(|token| token.parse::<f64>().is_ok() || **token == "-")
+                    .count();
+                (tokens[..numbers].to_vec(), tokens[numbers..].join(" "))
+            })
+            .collect();
+        let own = |program: &str| format!("{program}: its own processes");
+        let expected: Vec<(Vec<&str>, String)> = vec![
+            (vec!["0.200", "0.060", "0.30"], "keyed-stage".to_owned()),
+            (vec!["0.040"], own("planted")),
+            (vec!["0.020"], own("nix-store")),
+            (
+                vec!["0.200", "0.060", "0.30"],
+                "no span covers it".to_owned(),
+            ),
+            (vec!["0.040"], own("planted")),
+            (vec!["0.020"], own("nix-store")),
+            (
+                vec!["0.050", "0.015", "0.30"],
+                "keyed-register *".to_owned(),
+            ),
+            (vec!["0.010"], own("planted")),
+            (vec!["0.005"], own("nix-store")),
+            (
+                vec!["0.450", "0.135", "0.30"],
+                "the parts above, from the first span's start to the last span's end".to_owned(),
+            ),
+            (
+                vec!["0.155"],
+                "remainder: the command's CPU before the first span or after the last".to_owned(),
+            ),
+        ];
+        assert_eq!(rows, expected, "{text}");
+    }
+
+    // a stretch under a millisecond between two spans is summed with the others like it into one
+    // row rather than printed alone: spans at 100-300 ms and 300.2-400 ms leave one such
+    // stretch of 0.2 ms. the second span holds no whole 100 ms stretch, so it's marked.
+    #[test]
+    fn stretches_under_a_millisecond_no_span_covers_are_summed_into_one_row() {
         let mut plan = Plan::new(11);
         plan.process(process(COMMAND, 1, ME, 0), 0, None, 0, |_| 2);
         let breakdown = breakdown(&plan.record(), SECOND);
         let windows = [
-            ("keyed-stage".to_owned(), 100 * MS, 300 * MS),
-            ("keyed-register".to_owned(), 500 * MS, 550 * MS),
+            (shikumi_trace::Step::KeyedStage, 100 * MS, 300 * MS),
+            (
+                shikumi_trace::Step::KeyedPlace,
+                300 * MS + 200_000,
+                400 * MS,
+            ),
         ];
-        let (steps, uncovered) = breakdown.spans(&windows);
-        let ticks: Vec<u64> = steps
-            .iter()
-            .map(|step| (step.command_ns / TICK_NS as f64).round() as u64)
+        let text = render_spans(&breakdown.parts(&windows));
+        let labels: Vec<String> = text
+            .lines()
+            .skip_while(|line| !line.trim_start().starts_with("wall s"))
+            .skip(1)
+            .filter(|line| !line.starts_with("          "))
+            .map(|line| {
+                line.split_whitespace()
+                    .skip(3)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
             .collect();
-        assert_eq!(ticks, [4, 1]);
-        assert_eq!((uncovered / TICK_NS as f64).round() as u64, 20 - 4 - 1);
-        let text = render_spans(&breakdown, &windows);
-        assert!(
-            text.contains("keyed-stage") && text.contains("no span covers"),
+        assert_eq!(
+            labels,
+            [
+                "keyed-stage",
+                "keyed-place *",
+                "1 stretch no span covers, each under 1 ms",
+                "the parts above, from the first span's start to the last span's end",
+            ],
             "{text}"
         );
+    }
+
+    // a keyed-stage span's work by kind, attached to its part by the span's start, reads under
+    // it with its workers' whole time, threads times the wall; two runs together add it.
+    #[test]
+    fn a_keyed_stage_s_work_by_kind_reads_under_it_and_adds_up() {
+        let staging = shikumi_trace::Staging {
+            files: 4,
+            threads: 2,
+            directory_calls: 3,
+            directories_ns: 10 * MS,
+            reading_ns: 20 * MS,
+            creating_ns: 20 * MS,
+            writing_ns: 10 * MS,
+            hashing_ns: 5 * MS,
+            mode_ns: 5 * MS,
+            other_ns: 10 * MS,
+            idle_ns: 120 * MS,
+        };
+        let part = Part {
+            span: Some(shikumi_trace::Step::KeyedStage),
+            from_ns: 100 * MS,
+            to_ns: 200 * MS,
+            programs: Vec::new(),
+            spread: false,
+            staging: None,
+        };
+        let parts = Parts {
+            parts: vec![part],
+            extent: Some((100 * MS, 200 * MS)),
+            extent_ns: 0.0,
+            outside_ns: 0.0,
+        }
+        .with_stagings(&[(100 * MS, staging)]);
+        assert_eq!(parts.parts[0].staging, Some(staging));
+        let text = render_spans(&parts);
+        for row in [
+            "0.010           its workers making directories",
+            "0.020           its workers opening and reading sources",
+            "0.020           its workers creating copies",
+            "0.010           its workers writing and closing copies",
+            "0.005           its workers hashing",
+            "0.005           its workers setting modes",
+            "0.010           its workers on other work on a file",
+            "0.120           its workers with no file in hand",
+            "0.200           its 2 workers' whole time, threads times the wall, over 4 files and \
+             3 directory calls",
+        ] {
+            assert!(text.contains(row), "{row:?} in {text}");
+        }
+        let together = Together::of(&[parts.clone(), parts]);
+        let summed = together.summed[0].staging.unwrap();
+        assert_eq!((summed.files, summed.idle_ns), (8, 240 * MS));
+    }
+
+    // two runs' parts summed: each step's spans into one row with their count, every stretch no
+    // span covers into one, a program only one run had kept, and the extents and the CPU
+    // outside them added.
+    #[test]
+    fn runs_parts_sum_by_step_with_the_gaps_as_one() {
+        let program = |name: &str, own_ns: f64, reaped_ns: f64| ProgramCpu {
+            name: name.to_owned(),
+            own_ns,
+            reaped_ns,
+        };
+        let part = |span: Option<&str>, from_ns: u64, to_ns: u64, programs: Vec<ProgramCpu>| Part {
+            span: span.map(|name| shikumi_trace::Step::named(name).unwrap()),
+            from_ns,
+            to_ns,
+            programs,
+            spread: false,
+            staging: None,
+        };
+        let first = Parts {
+            parts: vec![
+                part(
+                    Some("keyed-stage"),
+                    0,
+                    100,
+                    vec![program("shikumi", 50.0, 0.0)],
+                ),
+                part(None, 100, 130, vec![program("shikumi", 10.0, 0.0)]),
+                part(
+                    Some("evaluation"),
+                    130,
+                    200,
+                    vec![program("shikumi", 5.0, 60.0)],
+                ),
+            ],
+            extent: Some((0, 200)),
+            extent_ns: 125.0,
+            outside_ns: 7.0,
+        };
+        let second = Parts {
+            parts: vec![
+                part(
+                    Some("keyed-stage"),
+                    1000,
+                    1200,
+                    vec![
+                        program("shikumi", 70.0, 0.0),
+                        program("nix-store", 20.0, 0.0),
+                    ],
+                ),
+                part(None, 1200, 1210, vec![]),
+            ],
+            extent: Some((1000, 1210)),
+            extent_ns: 90.0,
+            outside_ns: 3.0,
+        };
+        let together = Together::of(&[first, second]);
+        let rows: Vec<(Option<&str>, usize, u64, Vec<ProgramCpu>)> = together
+            .summed
+            .iter()
+            .map(|summed| {
+                (
+                    summed.span.map(shikumi_trace::Step::as_str),
+                    summed.count,
+                    summed.wall_ns,
+                    summed.programs.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (
+                    Some("keyed-stage"),
+                    2,
+                    300,
+                    vec![
+                        program("shikumi", 120.0, 0.0),
+                        program("nix-store", 20.0, 0.0)
+                    ]
+                ),
+                (None, 2, 40, vec![program("shikumi", 10.0, 0.0)]),
+                (
+                    Some("evaluation"),
+                    1,
+                    70,
+                    vec![program("shikumi", 5.0, 60.0)]
+                ),
+            ]
+        );
+        assert_eq!(together.runs, 2);
+        assert_eq!(together.extent_wall_ns, 410);
+        assert_eq!(together.extent_ns, 215.0);
+        assert_eq!(together.outside_ns, 10.0);
+        let text = render_together(&together);
+        assert!(text.contains("keyed-stage, 2 spans"), "{text}");
+        assert!(text.contains("no span covers it, 2 stretches"), "{text}");
     }
 
     // a listed child its parent reaps after the parent's last sample, both gone at once: the
@@ -1959,9 +2858,9 @@ mod tests {
         assert_eq!(total(&breakdown), i128::from(breakdown.machine));
     }
 
-    // the cause a real record showed: a task moving between CPUs in short runs ran for longer
-    // than the CPUs' tick-sampled busy counted, so the busy fields fell short of what the
-    // processes reported and the remainder went negative. the run time from /proc/schedstat
+    // a task moving between CPUs in short runs runs for longer
+    // than the CPUs' tick-sampled busy counts, so the busy fields fall short of what the
+    // processes report and the remainder would go negative. the run time from /proc/schedstat
     // counts every run, so the machine is the processes' 100 ticks and the 10 planted unsampled,
     // the 40 the busy fields missed included, and the remainder is the 10 unsampled alone.
     #[test]
@@ -2081,6 +2980,145 @@ mod tests {
         );
     }
 
+    // the job's one connection unit uses 2 ms to 100 ms, 1 ms to 200 ms and 3 ms to 300 ms, with
+    // no build process in the daemon, and a build step runs in a cgroup of its own from 100 to
+    // 200 ms: the daemon's own work is 1 ms during that step and 5 ms outside every job step,
+    // each named, and nothing is left as the connections' remainder.
+    #[test]
+    fn the_daemon_s_own_work_is_split_by_the_build_steps_it_ran_in() {
+        let name = "nix-daemon@1-2-150_3-1000.service";
+        let step = "round 0 build cold x";
+        let sample = |at_ms: u64, usec: u64| {
+            Line::Sample(Sample {
+                at_ns: at_ms * MS,
+                cpus: busy(0),
+                processes: vec![process(COMMAND, 1, ME, 0), process(150, COMMAND, ME, 0)],
+                units: vec![unit(name, usec)],
+                cgroup_usec: Some(0),
+                ..Sample::default()
+            })
+        };
+        let lines = vec![
+            Line::Header(with_job(with_daemon(header()))),
+            sample(0, 1000),
+            sample(100, 3000),
+            counted(100, Edge::Start, step, made("step-1")),
+            sample(200, 4000),
+            counted(200, Edge::End, step, final_read("step-1", 0)),
+            sample(300, 7000),
+            end_at(300),
+        ];
+        let breakdown = breakdown(&Record::from_lines(lines).unwrap(), SECOND);
+        let Exact::Read(daemon) = &breakdown.daemon else {
+            panic!("the daemon is recorded: {breakdown:?}");
+        };
+        assert_eq!(daemon.job_ns, 6 * MS, "{daemon:?}");
+        assert_eq!(daemon.remainder, 0, "{daemon:?}");
+        let text = render(&breakdown);
+        let line = |label: &str| {
+            text.lines()
+                .find(|line| line.ends_with(label))
+                .map(str::to_owned)
+        };
+        assert!(
+            line(&format!("the daemon's own work during {step}"))
+                .is_some_and(|l| l.contains("0.001"))
+                && line("the daemon's own work outside every job step")
+                    .is_some_and(|l| l.contains("0.005")),
+            "{text}"
+        );
+    }
+
+    // the machine's CPUs ran 30 ticks no process line holds, 20 of them interrupts by /proc/stat's
+    // irq and softirq: the interrupts are a line of their own, and the remainder only the rest.
+    #[test]
+    fn the_machine_s_interrupts_are_a_line_of_their_own() {
+        let sample = |at_ms: u64, busy: u64, interrupts: u64| -> Line {
+            serde_json::from_value(serde_json::json!({
+                "kind": "sample", "at_ns": at_ms * MS,
+                "cpus": [{"cpu": 0, "busy_ticks": busy, "run_ns": null,
+                          "interrupt_ticks": interrupts}],
+                "processes": [], "gone": [], "units": [], "units_gone": [], "steps": [],
+                "steps_gone": []
+            }))
+            .unwrap()
+        };
+        let lines = vec![
+            Line::Header(header()),
+            sample(0, 0, 0),
+            sample(100, 30, 20),
+            end_at(100),
+        ];
+        let breakdown = breakdown(&Record::from_lines(lines).unwrap(), SECOND);
+        assert_eq!(
+            breakdown.remainder,
+            i128::from(10 * TICK_NS),
+            "{breakdown:?}"
+        );
+        let text = render(&breakdown);
+        assert!(
+            text.lines()
+                .any(|line| line.contains("0.200") && line.contains("interrupts")),
+            "{text}"
+        );
+    }
+
+    // a child outside the job uses 100 ticks and is gone at the sample at 200 ms, but its parent's
+    // reaped ticks only grow by them at the sample after, as when the sampler read the parent
+    // before the child was reaped and listed the processes after: the child's ticks count once,
+    // and the machine's remainder isn't pushed below zero.
+    #[test]
+    fn a_child_reaped_a_sample_after_it_went_counts_once() {
+        let parent = |reaped: u64| Process {
+            reaped_ticks: Some(reaped),
+            ..process(500, 1, ME, 0)
+        };
+        let child = process(501, 500, ME, 100);
+        let sample = |at_ms: u64, busy_ticks: u64, processes: Vec<Process>, gone: Vec<Process>| {
+            Line::Sample(Sample {
+                at_ns: at_ms * MS,
+                cpus: busy(busy_ticks),
+                processes,
+                gone: gone.iter().map(Process::key).collect(),
+                ..Sample::default()
+            })
+        };
+        let lines = vec![
+            Line::Header(header()),
+            sample(
+                0,
+                0,
+                vec![
+                    process(COMMAND, 1, ME, 0),
+                    parent(0),
+                    process(501, 500, ME, 0),
+                ],
+                Vec::new(),
+            ),
+            sample(
+                100,
+                100,
+                vec![process(COMMAND, 1, ME, 0), parent(0), child],
+                Vec::new(),
+            ),
+            sample(
+                200,
+                100,
+                vec![process(COMMAND, 1, ME, 0), parent(0)],
+                vec![child],
+            ),
+            sample(
+                300,
+                100,
+                vec![process(COMMAND, 1, ME, 0), parent(100)],
+                Vec::new(),
+            ),
+            end_at(300),
+        ];
+        let breakdown = breakdown(&Record::from_lines(lines).unwrap(), SECOND);
+        assert_eq!(breakdown.other.ns, 100 * TICK_NS, "{breakdown:?}");
+        assert_eq!(breakdown.remainder, 0, "{breakdown:?}");
+    }
     // a unit of the job's that closes between two reads keeps its last read, and the reading
     // names the gap: one unit, from its last read at 100 ms to the sample at 200 ms.
     #[test]
@@ -2302,8 +3340,8 @@ mod tests {
         );
     }
 
-    // what a gate's reading showed: a step's cgroup grew 900 ticks while no process sampled in it
-    // showed any, every one of them too short-lived for a sample. its row holds the 900 and the
+    // a step's cgroup grows 900 ticks while no process sampled in it shows any, every one of them
+    // too short-lived for a sample. its row holds the 900 and the
     // job's cgroup's remainder is left at nothing.
     #[test]
     fn a_step_cgroup_s_900_ticks_no_sample_saw_are_its_row_not_the_remainder() {

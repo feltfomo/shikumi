@@ -1,14 +1,22 @@
 //! Shikumi's benchmark harness: fixture generators, the Cargo baseline runner and the result
 //! record every executor measures itself with.
 
+#[cfg(test)]
+mod trace_text;
+
+pub mod admission_waits;
 pub mod backend;
 pub mod bar;
 pub mod baseline;
+pub mod beside;
+pub mod beside_lead;
 pub mod built;
 pub mod cargo_path;
+pub mod checkpoints;
 pub mod compare;
 pub mod cores;
 pub mod counts;
+pub mod daemon_waits;
 pub mod downloads;
 pub mod faults;
 pub mod fixture;
@@ -20,15 +28,17 @@ pub mod measure;
 pub mod memory_fs;
 pub mod nix;
 pub mod overhead;
+pub mod owners;
 pub mod per_unit;
 pub mod perf_data;
 pub mod placement;
 pub mod progress;
-pub mod publishes;
 pub mod record;
 pub mod retired;
 pub mod rustc_runs;
+pub mod seed_waits;
 pub mod session_files;
+pub mod step_parts;
 pub mod steps;
 pub mod store;
 pub mod structure;
@@ -37,7 +47,13 @@ pub mod tail;
 pub mod trace_cost;
 pub mod traces;
 pub mod units;
+pub mod user_symbols;
 pub mod verdict;
+
+/// `bytes` in MiB, as every reading prints a size.
+pub(crate) fn mib(bytes: u64) -> f64 {
+    bytes as f64 / f64::from(1u32 << 20)
+}
 
 /// the benchmark contracts' schemas, by the path each is tracked under from the repository's
 /// root.
@@ -64,13 +80,92 @@ pub fn schemas() -> [(&'static str, schemars::Schema); 6] {
 /// every schema Shikumi publishes, the benchmark contracts' and the build trace's, which its own
 /// crate renders and checks.
 pub fn published() -> impl Iterator<Item = (&'static str, schemars::Schema)> {
-    schemas()
-        .into_iter()
-        .chain([(shikumi_trace::SCHEMA_PATH, shikumi_trace::line_schema())])
+    schemas().into_iter().chain([
+        (shikumi_trace::SCHEMA_PATH, shikumi_trace::line_schema()),
+        (
+            shikumi_trace::JOURNAL_SCHEMA_PATH,
+            shikumi_trace::journal_schema(),
+        ),
+    ])
 }
 
 #[cfg(test)]
 mod tests {
+    /// the version a contract's schema holds it to, `major.minor`: its `major` const and the
+    /// newest `minor` it reads, a const or, for a reader of older minors too, a maximum.
+    fn version_of(schema: &serde_json::Value) -> Option<String> {
+        if let Some(object) = schema.as_object() {
+            if let (Some(major), Some(minor)) = (
+                object.get("major").and_then(|major| major.get("const")),
+                object
+                    .get("minor")
+                    .and_then(|minor| minor.get("const").or_else(|| minor.get("maximum"))),
+            ) {
+                return Some(format!("{major}.{minor}"));
+            }
+            return object.values().find_map(version_of);
+        }
+        schema.as_array()?.iter().find_map(version_of)
+    }
+
+    /// each tracked schema's row as the README's table names it: its file and its version.
+    fn rows() -> Vec<String> {
+        super::schemas()
+            .into_iter()
+            .filter_map(|(path, schema)| {
+                let file = path.rsplit('/').next().expect("a path names a file");
+                let version = version_of(&serde_json::to_value(&schema).ok()?)?;
+                Some(format!("| `{file}` | {version} |"))
+            })
+            .collect()
+    }
+
+    /// the contracts `readme`'s table names at a version other than their schema's, each as
+    /// what it should say.
+    fn stale_rows(readme: &str) -> Vec<String> {
+        rows()
+            .into_iter()
+            .filter(|row| !readme.contains(row))
+            .collect()
+    }
+
+    // the bench's pages name each contract's version as its schema holds it: the README's table
+    // a row per tracked schema, and the record's and the cores record's pages their own.
+    #[test]
+    fn the_pages_name_each_contract_s_version_as_its_schema_holds_it() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/bench");
+        let read = |page: &str| std::fs::read_to_string(root.join(page)).unwrap();
+        assert_eq!(stale_rows(&read("README.md")), Vec::<String>::new());
+        let version = |schema: schemars::Schema| {
+            version_of(&serde_json::to_value(schema).unwrap()).expect("a contract has a version")
+        };
+        let record = format!("at version {}", version(super::record::record_schema()));
+        assert!(
+            read("fixtures.md").contains(&record),
+            "fixtures.md: {record}"
+        );
+        let cores = format!("at version {}", version(super::cores::cores_schema()));
+        assert!(
+            read("measurements.md").contains(&cores),
+            "measurements.md: {cores}"
+        );
+    }
+
+    // a table naming every contract at its schema's version names none, and one naming the
+    // record at a planted wrong version has that row named.
+    #[test]
+    fn a_planted_wrong_version_in_the_table_is_named() {
+        let table = rows().join("\n");
+        assert_eq!(stale_rows(&table), Vec::<String>::new());
+        let schema = serde_json::to_value(super::record::record_schema()).unwrap();
+        let row = format!(
+            "| `record.schema.json` | {} |",
+            version_of(&schema).unwrap()
+        );
+        let planted = table.replace(&row, "| `record.schema.json` | 0.1 |");
+        assert_eq!(stale_rows(&planted), [row]);
+    }
+
     use serde_json::{Value, json};
 
     // the keywords the walk passes over, because they annotate a schema or bound a value rather
@@ -345,6 +440,9 @@ mod tests {
                 holds: Vec::new(),
                 ran_out: None,
                 irreproducible: None,
+                height: None,
+                started: None,
+                lookups: Vec::new(),
             }),
         ];
         fn each<T: serde::Serialize>(values: &[T]) -> Vec<String> {
@@ -392,6 +490,18 @@ mod tests {
                 path: shikumi_trace::SCHEMA_PATH,
                 documents: each(&trace),
                 read: reads::<shikumi_trace::Line>,
+            },
+            Written {
+                path: shikumi_trace::JOURNAL_SCHEMA_PATH,
+                documents: each(&[
+                    shikumi_trace::JournalLine::Header {
+                        schema_version: shikumi_trace::JournalVersion,
+                    },
+                    shikumi_trace::JournalLine::Added {
+                        path: "/nix/store/00000000000000000000000000000000-a".into(),
+                    },
+                ]),
+                read: reads::<shikumi_trace::JournalLine<'static>>,
             },
         ]
     }

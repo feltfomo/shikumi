@@ -1,20 +1,27 @@
-//! the user's upkeep lane and what runs in it: an owner's snapshot publishes, as it starts, and as
-//! its last work the memory root and Shikumi's cache kept: what serves nothing is removed, the
-//! sessions builds left in memory are written back to their worktrees on disk, the cache's
-//! front-tier copies are landed in its disk tier, and the cache's least recently used outputs are
-//! let go; or the removal alone for a caller that deletes worktrees no owner follows. what of it
-//! holds the user's build lock, why the rest runs only while none of the user's builds does, and
-//! what's left when it stops, is in docs/architecture/memory-root.md and cache.md.
+//! the user's upkeep, an owner's last work: the memory root and Shikumi's cache kept, what serves
+//! nothing removed, the cache's front-tier copies landed in its disk tier, and the cache's least
+//! recently used outputs let go; or the removal alone for a caller that deletes worktrees no
+//! owner follows. what of it holds the user's build lock, why the rest runs only while none of
+//! the user's builds does, and what's left when it stops, is in docs/architecture/memory-root.md
+//! and cache.md.
 
 use std::io;
 use std::path::{Path, PathBuf};
 
-use shikumi_state::memory::{Live, Locks, Root, Upkeeping};
-use shikumi_state::{CacheDir, Database};
-
-use crate::slot_copy::{SlotCopy, Unwatched, Walk, Watch};
-use crate::warm;
 use shikumi_state::lane::{Halt, Lane, Quiet, Stop};
+use shikumi_state::memory::{Locks, Root, Upkeeping};
+use shikumi_state::{CacheDir, Database};
+use shikumi_trace::{Chain, Step, Trace};
+
+/// what a test sees of an upkeep's removals, one call before each.
+pub(crate) trait Watch {
+    fn removing(&self, _tree: &Path) {}
+}
+
+/// what every upkeep outside a test watches with: nothing.
+pub(crate) struct Unwatched;
+
+impl Watch for Unwatched {}
 
 /// how long the upkeep waits for a gap in the user's builds each time it needs the build lock
 /// whole, before it leaves its work to a later owner: each build holds the lock for its whole run,
@@ -26,31 +33,30 @@ const GAP: std::time::Duration = std::time::Duration::from_secs(1);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Part {
     Sweep,
-    WriteBack,
-    Sync,
     Land,
     SweepCache,
     Evict,
 }
 
 impl Part {
-    const ALL: [Self; 6] = [
-        Self::Sweep,
-        Self::WriteBack,
-        Self::Sync,
-        Self::Land,
-        Self::SweepCache,
-        Self::Evict,
-    ];
+    const ALL: [Self; 4] = [Self::Sweep, Self::Land, Self::SweepCache, Self::Evict];
 
     fn what(self) -> &'static str {
         match self {
             Self::Sweep => "removing what nothing uses from the memory root",
-            Self::WriteBack => "writing the sessions builds left in memory back to disk",
-            Self::Sync => "syncing the snapshots publishes left unsynced",
             Self::Land => "landing the cache's outputs in its disk tier",
             Self::SweepCache => "removing what nothing uses from the cache",
             Self::Evict => "letting the cache's least recently used outputs go",
+        }
+    }
+
+    /// the step its span in the owner's trace is.
+    fn step(self) -> Step {
+        match self {
+            Self::Sweep => Step::MemorySweep,
+            Self::Land => Step::Landing,
+            Self::SweepCache => Step::CacheSweep,
+            Self::Evict => Step::Eviction,
         }
     }
 }
@@ -103,11 +109,11 @@ impl Kept {
     }
 }
 
-/// keeps the user's memory root `root`, and lands and sweeps `caching`'s cache, for an owner. it
-/// blocks for [`GAP`] at most each time it needs the build lock whole. an upkeep another owner is
-/// running does the work instead.
-pub fn upkeep(root: Option<Root>, caching: Caching<'_>) -> Upkept {
-    let mut kept = keep_in(root, Whose::Owner(Some(caching)), &Unwatched);
+/// keeps the user's memory root `root`, and lands and sweeps `caching`'s cache, for an owner,
+/// each part a span of `trace`'s. it blocks for [`GAP`] at most each time it needs the build lock
+/// whole. an upkeep another owner is running does the work instead.
+pub fn upkeep(root: Option<Root>, caching: Caching<'_>, trace: &Trace) -> Upkept {
+    let mut kept = keep_in(root, Whose::Owner(Some(caching)), (&Unwatched, Some(trace)));
     let (landed_bytes, evicted) = (kept.landed_bytes, std::mem::take(&mut kept.evicted));
     Upkept {
         warnings: kept.lines(),
@@ -117,82 +123,16 @@ pub fn upkeep(root: Option<Root>, caching: Caching<'_>) -> Upkept {
 }
 
 /// keeps the user's memory root alone, as [`upkeep`] does without a cache, for an owner that only
-/// removes what builds set aside.
-pub fn upkeep_memory(root: Option<Root>) -> Vec<String> {
-    keep_in(root, Whose::Owner(None), &Unwatched).lines()
+/// removes what builds set aside, each part a span of `trace`'s where it writes one.
+pub fn upkeep_memory(root: Option<Root>, trace: Option<&Trace>) -> Vec<String> {
+    keep_in(root, Whose::Owner(None), (&Unwatched, trace)).lines()
 }
 
 /// removes from the user's memory root what serves nothing, as an owner's upkeep starts by
 /// doing, and returns what went wrong or was left: for whoever deleted worktrees or state
 /// directories and won't leave their memory to the next owner, such as a measured job's end.
 pub fn sweep_memory(root: Option<Root>) -> Vec<String> {
-    keep_in(root, Whose::Sweep, &Unwatched).lines()
-}
-
-/// what running work in the lane came to, item by item in the order given: its result, or none
-/// where the lane didn't start it.
-#[derive(Debug)]
-pub(crate) struct InLane<R> {
-    pub(crate) ran: Vec<Option<R>>,
-    /// why some didn't start, once: another owner's upkeep held the lane, or a build of the
-    /// user's was running.
-    pub(crate) skipped: Option<String>,
-}
-
-/// runs `work` on each of `items` as steps of the user's upkeep lane, the lane of `root` where
-/// there is one and of `cache` otherwise, as the owner's other upkeep runs: under the user's
-/// upkeep lock, so one user's owners never do this at once, and each started only once a look at
-/// the user's build lock finds no build running, so a build that starts stops the items not yet
-/// started. the items run side by side on the pool; the looks run one at a time, since a look
-/// takes the build lock's file for a moment. where another owner holds the lane, nothing starts.
-pub(crate) fn publish_in_lane<T: Send, R: Send>(
-    root: Option<&Root>,
-    cache: &CacheDir,
-    items: Vec<T>,
-    work: impl Fn(T) -> R + Sync,
-) -> InLane<R> {
-    use shikumi_parallel::rayon::prelude::*;
-    let none = |items: &Vec<T>, why: String| InLane {
-        ran: (0..items.len()).map(|_| None).collect(),
-        skipped: Some(why),
-    };
-    if items.is_empty() {
-        return InLane {
-            ran: Vec::new(),
-            skipped: None,
-        };
-    }
-    let locks = match root {
-        Some(root) => Locks::Root(root),
-        None => Locks::Cache(cache),
-    };
-    let held = match locks.upkeep() {
-        Ok(Some(held)) => held,
-        Ok(None) => return none(&items, "another owner's upkeep holds the lane".to_owned()),
-        Err(error) => return none(&items, format!("taking the user's upkeep lock: {error}")),
-    };
-    let lane = Lane::new(locks.building_turns());
-    let quiet = match lane.quiet() {
-        Ok(quiet) => quiet,
-        Err(error) => return none(&items, format!("opening the user's build lock: {error}")),
-    };
-    let looking = std::sync::Mutex::new(());
-    let ran: Vec<Option<R>> = items
-        .into_par_iter()
-        .map(|item| {
-            let looked = {
-                let _one = looking.lock().expect("no panic holds the lane's look");
-                quiet.step(|| Ok(()))
-            };
-            looked.ok().map(|()| work(item))
-        })
-        .collect();
-    drop(held);
-    let skipped = ran
-        .iter()
-        .any(Option::is_none)
-        .then(|| "a build of the user's was running".to_owned());
-    InLane { ran, skipped }
+    keep_in(root, Whose::Sweep, (&Unwatched, None)).lines()
 }
 
 /// whose upkeep it is: an owner's, which keeps the whole root, or a sweep alone.
@@ -203,11 +143,15 @@ enum Whose<'a> {
     Sweep,
 }
 
-/// [`upkeep`] or [`sweep_memory`] in the user's memory root, if there is one, given, its copy and
-/// removals seen by `watch`. with none, it lands, evicts and
-/// sweeps the cache alone, under the user's build lock and upkeep lock in the cache, as
-/// [`shikumi_state::memory::Locks`] places them.
-fn keep_in(root: Option<Root>, whose: Whose<'_>, watch: &dyn Watch) -> Kept {
+/// [`upkeep`] or [`sweep_memory`] in the user's memory root, if there is one, given, its removals
+/// seen by `watch` and each part it ran a span of `trace`'s where there is one. with no root, it
+/// lands, evicts and sweeps the cache alone, under the user's build lock and upkeep lock in the
+/// cache, as [`shikumi_state::memory::Locks`] places them.
+fn keep_in(
+    root: Option<Root>,
+    whose: Whose<'_>,
+    (watch, trace): (&dyn Watch, Option<&Trace>),
+) -> Kept {
     let mut kept = Kept::default();
     let caching = match whose {
         Whose::Owner(caching) => caching,
@@ -243,8 +187,14 @@ fn keep_in(root: Option<Root>, whose: Whose<'_>, watch: &dyn Watch) -> Kept {
         quiet: &quiet,
         watch,
     };
+    let mut chain = Chain::start();
     for part in Part::ALL {
-        match upkeep.run(part, whose, (&mut kept.landed_bytes, &mut kept.evicted)) {
+        let start = trace.map(Trace::now);
+        let ran = upkeep.run(part, whose, (&mut kept.landed_bytes, &mut kept.evicted));
+        if let (Some(trace), Some(start)) = (trace, start) {
+            trace.step(&mut chain, part.step(), None, start, trace.now());
+        }
+        match ran {
             Ok(()) => {}
             Err(Halt::Stopped(stop)) => {
                 kept.stopped = Some((part, stop));
@@ -268,8 +218,8 @@ struct Upkeep<'a> {
 }
 
 impl Upkeep<'_> {
-    /// runs `part` for `whose` upkeep: a sweep alone writes nothing back and keeps no cache. what
-    /// a landing landed is added to `landed`, and what eviction let go to `evicted`.
+    /// runs `part` for `whose` upkeep: a sweep alone keeps no cache. what a landing landed is
+    /// added to `landed`, and what eviction let go to `evicted`.
     fn run(
         &self,
         part: Part,
@@ -278,16 +228,12 @@ impl Upkeep<'_> {
     ) -> Result<(), Halt> {
         match (part, whose) {
             (Part::Sweep, _) => self.sweep(),
-            (Part::WriteBack, Whose::Owner(_)) => self.write_back(),
-            (Part::Sync, Whose::Owner(Some(caching))) => self.sync(caching),
             (Part::Land, Whose::Owner(Some(caching))) => self.land(caching, landed),
             (Part::SweepCache, Whose::Owner(Some(caching))) => self.sweep_cache(caching),
             (Part::Evict, Whose::Owner(Some(caching))) => self.evict(caching, evicted),
-            (Part::Sync | Part::Land | Part::SweepCache | Part::Evict, Whose::Owner(None))
-            | (
-                Part::WriteBack | Part::Sync | Part::Land | Part::SweepCache | Part::Evict,
-                Whose::Sweep,
-            ) => Ok(()),
+            (Part::Land | Part::SweepCache | Part::Evict, Whose::Owner(None) | Whose::Sweep) => {
+                Ok(())
+            }
         }
     }
 
@@ -325,35 +271,6 @@ impl Upkeep<'_> {
                     crate::cache::Landing::Changed | crate::cache::Landing::Nothing => {}
                 }
             }
-        }
-        Ok(())
-    }
-
-    /// syncs each snapshot a publish of this boot left unsynced, a batch a step, as
-    /// [`warm::sync_cached`] does, then confirms the batch synced. a row from a boot that's over
-    /// stays for its next seed to check against its hash: what that boot didn't write out a sync
-    /// now can't bring back. a boot that can't be read leaves every row as it is.
-    fn sync(&self, caching: Caching<'_>) -> Result<(), Halt> {
-        let Ok(boot) = caching.database.boot().id() else {
-            return Ok(());
-        };
-        let rows = self.quiet.step(|| {
-            caching
-                .database
-                .read(|read| read.unsynced_in(&boot))
-                .map_err(io::Error::other)
-        })?;
-        // a batch per step, as the landing's are, so a build that starts waits for no more than
-        // one batch's syncs.
-        for batch in rows.chunks(shikumi_parallel::threads()) {
-            self.quiet.step(|| {
-                warm::sync_cached(caching.dir, batch)?;
-                let synced = batch.to_vec();
-                caching
-                    .database
-                    .write(move |write| write.mark_unsynced(&synced, None))
-                    .map_err(io::Error::other)
-            })?;
         }
         Ok(())
     }
@@ -430,96 +347,6 @@ impl Upkeep<'_> {
         }
         Ok(())
     }
-
-    /// writes every slot builds left in each worktree's sessions directory in the root back to
-    /// the worktree's sessions directory on disk.
-    fn write_back(&self) -> Result<(), Halt> {
-        let Some(root) = self.root else {
-            return Ok(());
-        };
-        for live in self.quiet.step(|| root.live(self.held))? {
-            self.write_back_one(&live)?;
-        }
-        Ok(())
-    }
-
-    /// copies each slot of `live` to its worktree's sessions directory on disk, a file a step, and
-    /// puts the copy in place of the slot there under the key's lock, which a run that holds the
-    /// key leaves for a later owner. a slot a run took, kept or gave back while it was copied isn't
-    /// put in place, and its copy goes; so does one whose session no longer reads as kept, where
-    /// the slot on disk stays the key's.
-    fn write_back_one(&self, live: &Live) -> Result<(), Halt> {
-        let slots = self.quiet.step(|| slots_in(&live.dir))?;
-        let clock = self.quiet.step(|| warm::clock_in(&live.sessions))?;
-        for key in self.quiet.steps(slots.into_iter()) {
-            let key = key?;
-            let slot = live.dir.join(&key);
-            let coming = crate::slot_copy::coming(&live.sessions, &key);
-            let begun = self.quiet.step(|| {
-                if std::fs::symlink_metadata(&coming).is_ok() {
-                    shikumi_tree::remove_tree(&coming)?;
-                }
-                SlotCopy::begin(&slot, &coming)
-            })?;
-            let Some(mut copy) = begun else {
-                continue;
-            };
-            for found in self.quiet.steps(Walk::new(&copy.session)) {
-                let (path, entry) = found??;
-                if !copy.step(&path, &entry, self.watch)? {
-                    break;
-                }
-            }
-            let began = match self.quiet.step(|| copy.land(&clock))? {
-                Ok(began) => began,
-                Err(dropped) => {
-                    self.remove(&dropped)?;
-                    // a slot that no run holds and that no longer reads as kept seeds no run, so
-                    // it goes rather than holding memory; one a run took meanwhile is that run's.
-                    self.quiet.step(|| {
-                        if let Some(lock) = warm::try_key_lock(&live.sessions, &key)?
-                            && std::fs::symlink_metadata(slot.join(warm::SEED)).is_err()
-                        {
-                            crate::aside::set_aside(&live.dir, &slot)?;
-                            drop(lock);
-                        }
-                        Ok(())
-                    })?;
-                    continue;
-                }
-            };
-            let put = self
-                .quiet
-                .step(|| match warm::try_key_lock(&live.sessions, &key)? {
-                    Some(lock) => {
-                        let put = crate::slot_copy::write_back(&slot, &live.sessions, &key, began);
-                        drop(lock);
-                        put.map(Some)
-                    }
-                    None => Ok(None),
-                })?;
-            if put.is_none() {
-                self.remove(&coming)?;
-            }
-        }
-        // what the write-back set aside, the slots in memory it wrote back among it, goes now,
-        // so they take no memory once written back.
-        for parent in [&live.dir, &live.sessions] {
-            self.quiet
-                .step(|| crate::aside::remove_set_aside(parent).map(drop))?;
-        }
-        Ok(())
-    }
-}
-
-/// the names of the slots in the sessions directory `sessions`.
-fn slots_in(sessions: &Path) -> io::Result<Vec<String>> {
-    Ok(std::fs::read_dir(sessions)?
-        .filter_map(|entry| {
-            let name = entry.ok()?.file_name().into_string().ok()?;
-            warm::is_slot(&name).then_some(name)
-        })
-        .collect())
 }
 
 #[cfg(test)]
@@ -538,334 +365,57 @@ mod tests {
     /// memory.
     const MEMORY: u64 = 4 << 30;
 
-    /// a key's name, as a slot is named.
-    fn key(n: u8) -> String {
-        format!("{n:064x}")
-    }
-
-    /// makes the slot of `key` in `sessions` hold a session of `files` files of a KiB each, and
-    /// records its stats as a keep does.
-    fn slot(sessions: &Path, key: &str, files: usize) {
-        let slot = sessions.join(key);
-        let session = slot.join(warm::SESSION).join("crate").join("s-1");
-        std::fs::create_dir_all(&session).unwrap();
+    /// a root in the namespace's memory filesystem holding the run directories of a state
+    /// directory that's gone since, its engine directory a tree of `files` files: what the
+    /// sweep takes out and removes.
+    fn gone_state(files: usize) -> (tempfile::TempDir, Root) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = Root::find().expect("the namespace mounts a memory filesystem");
+        let state = StateDir::new(directory.path().join("state"));
+        std::fs::create_dir_all(state.root()).unwrap();
+        let placed = place((Some(&root), root.building().unwrap()), &state, |_| {}).unwrap();
+        let Work::InMemory { memory, .. } = &placed.work else {
+            panic!(
+                "a build didn't work in memory: the machine needs {} MiB available",
+                shikumi_state::memory::RESERVE >> 20
+            );
+        };
+        let run = memory.engine.join("run");
+        std::fs::create_dir_all(&run).unwrap();
         for n in 0..files {
-            std::fs::write(session.join(format!("f{n}")), [n as u8; 1024]).unwrap();
+            std::fs::write(run.join(format!("f{n}")), [n as u8; 1024]).unwrap();
         }
-        warm::record(&slot, &warm::clock_in(sessions).unwrap()).unwrap();
+        drop(placed);
+        shikumi_tree::remove_tree(state.root()).unwrap();
+        (directory, root)
     }
 
-    /// whether the slot of `key` in `sessions` holds what its stats say, as a seed checks it.
-    fn checks_out(sessions: &Path, key: &str) -> bool {
-        let slot = sessions.join(key);
-        let session = slot.join(warm::SESSION);
-        warm::files(&session)
-            .and_then(|listed| warm::stats(&slot).holds(&session, &listed))
-            .unwrap_or(false)
-    }
-
-    /// how many files the session in the slot of `key` in `sessions` holds.
-    fn files_in(sessions: &Path, key: &str) -> usize {
-        let session = sessions.join(key).join(warm::SESSION);
-        warm::files(&session).map_or(0, |files| files.len())
-    }
-
-    /// two worktrees whose builds in the namespace's memory root left slots there, `old` and then
-    /// `owner`, each with key 1's slot in memory of `files` files and key 2's of two, and an older
-    /// session of key 1, of one file, at rest on disk.
-    struct Two {
-        _directory: tempfile::TempDir,
-        root: Root,
-        old: PathBuf,
-        owner: PathBuf,
-    }
-
-    impl Two {
-        fn new(files: usize) -> Self {
-            let directory = tempfile::tempdir().unwrap();
-            let root = Root::find().expect("the namespace mounts a memory filesystem");
-            let state = StateDir::new(directory.path().join("state"));
-            // a state directory that's gone has its run directories swept.
-            std::fs::create_dir_all(state.root()).unwrap();
-            let worktree = |name: &str| directory.path().join(name).join(".shikumi/roots/sessions");
-            let (old, owner) = (worktree("old"), worktree("owner"));
-            for sessions in [&old, &owner] {
-                let building = root.building().unwrap();
-                let placed = place((Some(&root), building), &state, sessions, |_| {}).unwrap();
-                assert!(
-                    matches!(placed.work, Work::InMemory { .. }),
-                    "a build didn't work in memory: the machine needs {} MiB available",
-                    shikumi_state::memory::RESERVE >> 20
-                );
-                let live = root.live_of(sessions);
-                slot(&live, &key(1), files);
-                slot(&live, &key(2), 2);
-                slot(sessions, &key(1), 1);
-            }
-            Self {
-                _directory: directory,
-                root,
-                old,
-                owner,
-            }
-        }
-
-        /// the worktree's sessions directory in memory.
-        fn live(&self, sessions: &Path) -> PathBuf {
-            self.root.live_of(sessions)
-        }
-
-        /// whether `key`'s slot in memory of the worktree at `sessions`, of `files` files, is
-        /// written back: gone from memory, and at rest on disk with what it held there, checking
-        /// out.
-        fn written_back(&self, sessions: &Path, key: &str, files: usize) -> bool {
-            !self.live(sessions).join(key).exists()
-                && checks_out(sessions, key)
-                && files_in(sessions, key) == files
-        }
-    }
-
-    // the write-back puts each slot builds left in memory at rest on disk in place of the older
-    // one there, checking out, and frees the memory it took: nothing of it stays in the root,
-    // set aside or not, for every worktree whoever's owner runs it.
-    #[test]
-    fn the_write_back_puts_what_builds_left_in_memory_at_rest_on_disk() {
-        shikumi_testing::passes_with_memory(
-            "upkeep::tests::the_write_back_puts_what_builds_left_in_memory_at_rest_on_disk_inside",
-            MEMORY,
-        );
-    }
-
-    #[test]
-    #[ignore = "run in a namespace of its own by the_write_back_puts_what_builds_left_in_memory_at_rest_on_disk"]
-    fn the_write_back_puts_what_builds_left_in_memory_at_rest_on_disk_inside() {
-        shikumi_testing::in_memory_of_its_own();
-        let two = Two::new(3);
-        assert_eq!(upkeep_memory(Some(two.root.clone())), Vec::<String>::new());
-        for sessions in [&two.old, &two.owner] {
-            assert!(
-                two.written_back(sessions, &key(1), 3),
-                "{}",
-                sessions.display()
-            );
-            assert!(
-                two.written_back(sessions, &key(2), 2),
-                "{}",
-                sessions.display()
-            );
-            assert!(
-                !crate::aside::has_set_aside(&two.live(sessions)),
-                "what the write-back set aside in memory stayed"
-            );
-        }
-    }
-
-    // a slot whose key a run holds is that run's: the write-back leaves it in memory and the
-    // slot on disk as it was, and a later owner writes it back once the run has let it go.
-    #[test]
-    fn a_slot_whose_key_a_run_holds_is_written_back_by_a_later_owner() {
-        shikumi_testing::passes_with_memory(
-            "upkeep::tests::a_slot_whose_key_a_run_holds_is_written_back_by_a_later_owner_inside",
-            MEMORY,
-        );
-    }
-
-    #[test]
-    #[ignore = "run in a namespace of its own by a_slot_whose_key_a_run_holds_is_written_back_by_a_later_owner"]
-    fn a_slot_whose_key_a_run_holds_is_written_back_by_a_later_owner_inside() {
-        shikumi_testing::in_memory_of_its_own();
-        let two = Two::new(3);
-        let held = warm::try_key_lock(&two.old, &key(1)).unwrap().unwrap();
-        assert_eq!(upkeep_memory(Some(two.root.clone())), Vec::<String>::new());
-        assert!(
-            two.live(&two.old).join(key(1)).is_dir(),
-            "a held slot left memory"
-        );
-        assert_eq!(
-            files_in(&two.old, &key(1)),
-            1,
-            "a held key's slot on disk changed"
-        );
-        assert!(two.written_back(&two.old, &key(2), 2));
-        drop(held);
-        assert_eq!(upkeep_memory(Some(two.root.clone())), Vec::<String>::new());
-        assert!(two.written_back(&two.old, &key(1), 3));
-    }
-
-    // a deleted worktree's sessions in memory go with any owner's upkeep after it, whatever they
-    // held, and the worktree that's still there keeps its own.
-    #[test]
-    fn a_deleted_worktree_s_memory_goes_with_the_next_upkeep() {
-        shikumi_testing::passes_with_memory(
-            "upkeep::tests::a_deleted_worktree_s_memory_goes_with_the_next_upkeep_inside",
-            MEMORY,
-        );
-    }
-
-    #[test]
-    #[ignore = "run in a namespace of its own by a_deleted_worktree_s_memory_goes_with_the_next_upkeep"]
-    fn a_deleted_worktree_s_memory_goes_with_the_next_upkeep_inside() {
-        shikumi_testing::in_memory_of_its_own();
-        let two = Two::new(20);
-        let home = two.live(&two.old);
-        assert!(home.is_dir());
-        let worktree = two.old.ancestors().nth(3).unwrap().to_owned();
-        shikumi_tree::remove_tree(&worktree).unwrap();
-        assert_eq!(upkeep_memory(Some(two.root.clone())), Vec::<String>::new());
-        assert!(
-            !home.exists(),
-            "the deleted worktree's sessions stayed in memory"
-        );
-        let going = std::fs::read_dir(two.root.dir())
+    /// how many directories under `root` a sweep took out and hasn't removed.
+    fn going(root: &Root) -> usize {
+        std::fs::read_dir(root.dir())
             .unwrap()
             .filter(|entry| {
-                entry
-                    .as_ref()
-                    .unwrap()
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(GOING)
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with(GOING)
             })
-            .count();
-        assert_eq!(going, 0, "what the sweep took out stayed");
-        assert!(two.written_back(&two.owner, &key(1), 20));
+            .count()
     }
 
-    /// the write-back of two worktrees' slots of `files` files, by an owner's upkeep, with `watch`
-    /// seeing it: what the tests below drive.
-    fn write_back(files: usize, watch: &dyn Watch) -> Two {
-        let two = Two::new(files);
-        assert_eq!(
-            keep_in(Some(two.root.clone()), Whose::Owner(None), watch).lines(),
-            Vec::<String>::new()
-        );
-        two
-    }
-
-    // the write-back's copy never holds the user's build lock: no copy step runs while the
-    // upkeep holds it whole, so a build that asks during the copy waits for none of it.
+    // a removal step that stalls, as a removal can for as long as the filesystem takes, doesn't
+    // hold a build that starts meanwhile: the step holds until the test lets it go, which it does
+    // only once the build has the build lock. the removal then stops for the build, which holds
+    // on until the upkeep returns.
     #[test]
-    fn a_copy_step_never_holds_the_build_lock() {
+    fn a_stalled_removal_step_doesn_t_hold_a_starting_build() {
         shikumi_testing::passes_with_memory(
-            "upkeep::tests::a_copy_step_never_holds_the_build_lock_inside",
+            "upkeep::tests::a_stalled_removal_step_doesn_t_hold_a_starting_build_inside",
             MEMORY,
         );
     }
 
     #[test]
-    #[ignore = "run in a namespace of its own by a_copy_step_never_holds_the_build_lock"]
-    fn a_copy_step_never_holds_the_build_lock_inside() {
-        shikumi_testing::in_memory_of_its_own();
-        /// each copy step, by whether the build lock was held whole as it ran: a look at it that
-        /// waits for nothing finds it held.
-        struct CopySteps {
-            building: shikumi_state::turns::Turns,
-            under_lock: AtomicU64,
-            off_lock: AtomicU64,
-        }
-        impl Watch for CopySteps {
-            fn copying(&self, _source: &Path) {
-                let free = self
-                    .building
-                    .whole_within(Duration::ZERO)
-                    .unwrap()
-                    .is_some();
-                let count = if free {
-                    &self.off_lock
-                } else {
-                    &self.under_lock
-                };
-                count.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-        let steps = CopySteps {
-            building: Root::find().unwrap().building_turns(),
-            under_lock: AtomicU64::new(0),
-            off_lock: AtomicU64::new(0),
-        };
-        write_back(20, &steps);
-        assert_eq!(
-            steps.under_lock.load(Ordering::SeqCst),
-            0,
-            "copy steps ran with the build lock held"
-        );
-        assert!(
-            steps.off_lock.load(Ordering::SeqCst) > 0,
-            "nothing was copied"
-        );
-    }
-
-    // a slot in memory written to while it's copied, between the file's check and its copy, with
-    // no run holding its key, no longer reads as kept: it isn't written back, and goes, leaving
-    // the key's slot on disk as it was; the slot nothing wrote to is written back.
-    #[test]
-    fn a_slot_written_mid_copy_is_discarded() {
-        shikumi_testing::passes_with_memory(
-            "upkeep::tests::a_slot_written_mid_copy_is_discarded_inside",
-            MEMORY,
-        );
-    }
-
-    #[test]
-    #[ignore = "run in a namespace of its own by a_slot_written_mid_copy_is_discarded"]
-    fn a_slot_written_mid_copy_is_discarded_inside() {
-        shikumi_testing::in_memory_of_its_own();
-        #[derive(Debug, Default)]
-        struct Writes(std::sync::Mutex<Option<PathBuf>>);
-        impl Watch for Writes {
-            fn copying(&self, source: &Path) {
-                let mut written = self.0.lock().unwrap();
-                if written.is_none() && source.to_string_lossy().contains(&key(1)) {
-                    std::fs::OpenOptions::new()
-                        .append(true)
-                        .open(source)
-                        .and_then(|mut file| std::io::Write::write_all(&mut file, b"a build's"))
-                        .unwrap();
-                    *written = Some(source.to_owned());
-                }
-            }
-        }
-        let writes = Writes::default();
-        let two = write_back(3, &writes);
-        let written = writes
-            .0
-            .lock()
-            .unwrap()
-            .clone()
-            .expect("the test never wrote mid-copy");
-        let sessions = if written.starts_with(two.live(&two.old)) {
-            &two.old
-        } else {
-            &two.owner
-        };
-        assert_eq!(
-            files_in(sessions, &key(1)),
-            1,
-            "a slot written mid-copy took the place of the one on disk"
-        );
-        assert!(checks_out(sessions, &key(1)));
-        assert!(
-            !two.live(sessions).join(key(1)).exists(),
-            "a slot written mid-copy stayed in memory"
-        );
-        assert!(two.written_back(sessions, &key(2), 2));
-    }
-
-    // a copy step that stalls, as a write can for as long as the filesystem takes, doesn't hold
-    // a build that starts meanwhile: the step holds until the test lets it go, which it does only
-    // once the build has the build lock. the copy then stops for the build, which holds on until
-    // the upkeep returns.
-    #[test]
-    fn a_stalled_copy_step_doesn_t_hold_a_starting_build() {
-        shikumi_testing::passes_with_memory(
-            "upkeep::tests::a_stalled_copy_step_doesn_t_hold_a_starting_build_inside",
-            MEMORY,
-        );
-    }
-
-    #[test]
-    #[ignore = "run in a namespace of its own by a_stalled_copy_step_doesn_t_hold_a_starting_build"]
-    fn a_stalled_copy_step_doesn_t_hold_a_starting_build_inside() {
+    #[ignore = "run in a namespace of its own by a_stalled_removal_step_doesn_t_hold_a_starting_build"]
+    fn a_stalled_removal_step_doesn_t_hold_a_starting_build_inside() {
         shikumi_testing::in_memory_of_its_own();
         use std::sync::atomic::AtomicBool;
         #[derive(Debug, Default)]
@@ -874,28 +424,28 @@ mod tests {
             released: AtomicBool,
         }
         impl Watch for Stalls {
-            fn copying(&self, _source: &Path) {
+            fn removing(&self, _tree: &Path) {
                 if !self.stalling.swap(true, Ordering::SeqCst) {
                     let released = || self.released.load(Ordering::SeqCst);
                     assert!(
                         shikumi_testing::within(WAIT, released),
-                        "the test never let the stalled copy step go"
+                        "the test never let the stalled removal step go"
                     );
                 }
             }
         }
         let stalls = Stalls::default();
         let got_in = AtomicBool::new(false);
-        let two = Two::new(3);
+        let (_directory, root) = gone_state(3);
         std::thread::scope(|scope| {
             let running =
-                scope.spawn(|| keep_in(Some(two.root.clone()), Whose::Owner(None), &stalls));
+                scope.spawn(|| keep_in(Some(root.clone()), Whose::Owner(None), (&stalls, None)));
             assert!(
                 shikumi_testing::within(WAIT, || stalls.stalling.load(Ordering::SeqCst)),
-                "the copy never reached a file"
+                "the removal never reached a tree"
             );
             let building = scope.spawn(|| {
-                let building = two.root.building().unwrap();
+                let building = root.building().unwrap();
                 got_in.store(true, Ordering::SeqCst);
                 building
             });
@@ -906,19 +456,15 @@ mod tests {
             drop(build);
             assert!(
                 in_time,
-                "a starting build waited for a stalled copy step to end"
+                "a starting build waited for a stalled removal step to end"
             );
-            assert_eq!(
-                kept.stopped,
-                Some((Part::WriteBack, Stop::Shared)),
-                "{kept:?}"
-            );
+            assert_eq!(kept.stopped, Some((Part::Sweep, Stop::Shared)), "{kept:?}");
         });
     }
 
     // an upkeep doesn't block behind builds that hold the build lock back to back, which leave a
     // blocking upkeep no gap: with a build holding it throughout, the upkeep returns, saying it
-    // found no gap, and writes nothing back.
+    // found no gap, and takes nothing out of use.
     #[test]
     fn an_upkeep_returns_while_a_build_holds_on_throughout() {
         shikumi_testing::passes_with_memory(
@@ -931,11 +477,11 @@ mod tests {
     #[ignore = "run in a namespace of its own by an_upkeep_returns_while_a_build_holds_on_throughout"]
     fn an_upkeep_returns_while_a_build_holds_on_throughout_inside() {
         shikumi_testing::in_memory_of_its_own();
-        let two = Two::new(3);
-        let building = two.root.building().unwrap();
+        let (_directory, root) = gone_state(3);
+        let building = root.building().unwrap();
         std::thread::scope(|scope| {
             let running =
-                scope.spawn(|| keep_in(Some(two.root.clone()), Whose::Owner(None), &Unwatched));
+                scope.spawn(|| keep_in(Some(root.clone()), Whose::Owner(None), (&Unwatched, None)));
             let returned = shikumi_testing::within(WAIT, || running.is_finished());
             // let a blocked upkeep go, so the test ends either way.
             drop(building);
@@ -943,49 +489,29 @@ mod tests {
             assert!(returned, "the upkeep blocked behind a build that held on");
             assert_eq!(kept.stopped, Some((Part::Sweep, Stop::NoGap)), "{kept:?}");
         });
-        assert!(
-            two.live(&two.old).join(key(1)).is_dir(),
-            "the upkeep wrote a slot back without the lock"
+        assert_eq!(
+            going(&root),
+            0,
+            "the upkeep took a directory out without the lock"
         );
     }
 
-    /// which of the upkeep's steps a test's build starts at.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum At {
-        Copying,
-        Removing,
-    }
-
-    /// a build of the user's that starts during the first step of one kind the upkeep takes, and
-    /// holds on until the test lets it go, with every step of that kind counted from the one it
-    /// started during.
+    /// a build of the user's that starts during the upkeep's first removal step, and holds on
+    /// until the test lets it go, with every removal step counted from the one it started during.
     #[derive(Debug)]
     struct StartsABuild {
         root: Root,
-        at: At,
         build: std::sync::Mutex<Option<shikumi_state::memory::Building>>,
         beside_build: AtomicU64,
     }
 
     impl StartsABuild {
-        fn new(at: At) -> Self {
+        fn new() -> Self {
             Self {
                 root: Root::find().unwrap(),
-                at,
                 build: std::sync::Mutex::new(None),
                 beside_build: AtomicU64::new(0),
             }
-        }
-
-        fn stepping(&self, at: At) {
-            if at != self.at {
-                return;
-            }
-            let mut build = self.build.lock().unwrap();
-            if build.is_none() {
-                *build = Some(self.root.building().unwrap());
-            }
-            self.beside_build.fetch_add(1, Ordering::SeqCst);
         }
 
         /// the steps counted, the build let go.
@@ -996,65 +522,18 @@ mod tests {
     }
 
     impl Watch for StartsABuild {
-        fn copying(&self, _source: &Path) {
-            self.stepping(At::Copying);
-        }
-
         fn removing(&self, _tree: &Path) {
-            self.stepping(At::Removing);
-        }
-    }
-
-    // the write-back's copy stops at the first file after a build of the user's starts, so one
-    // copy step at most runs beside its compilers: the one it started during. the slot is left in
-    // memory for a later owner, which writes it back once no build runs.
-    #[test]
-    fn a_copy_stops_once_a_build_starts() {
-        shikumi_testing::passes_with_memory(
-            "upkeep::tests::a_copy_stops_once_a_build_starts_inside",
-            MEMORY,
-        );
-    }
-
-    #[test]
-    #[ignore = "run in a namespace of its own by a_copy_stops_once_a_build_starts"]
-    fn a_copy_stops_once_a_build_starts_inside() {
-        shikumi_testing::in_memory_of_its_own();
-        let two = Two::new(20);
-        let starts = StartsABuild::new(At::Copying);
-        let kept = keep_in(Some(two.root.clone()), Whose::Owner(None), &starts);
-        let beside_build = starts.end();
-        assert!(beside_build > 0, "nothing was copied: {kept:?}");
-        assert!(
-            beside_build <= 1,
-            "{beside_build} copy steps ran while a build of the user's was running"
-        );
-        let left_in_memory = [&two.old, &two.owner]
-            .iter()
-            .filter(|sessions| two.live(sessions).join(key(1)).is_dir())
-            .count();
-        assert!(
-            left_in_memory > 0,
-            "every slot was written back though the copy stopped for a build"
-        );
-        assert_eq!(
-            kept.stopped,
-            Some((Part::WriteBack, Stop::Shared)),
-            "{kept:?}"
-        );
-        assert_eq!(kept.failed, Vec::<String>::new());
-        assert_eq!(upkeep_memory(Some(two.root.clone())), Vec::<String>::new());
-        for sessions in [&two.old, &two.owner] {
-            assert!(
-                two.written_back(sessions, &key(1), 20) && two.written_back(sessions, &key(2), 2),
-                "a later owner didn't write {} back once no build ran",
-                sessions.display()
-            );
+            let mut build = self.build.lock().unwrap();
+            if build.is_none() {
+                *build = Some(self.root.building().unwrap());
+            }
+            self.beside_build.fetch_add(1, Ordering::SeqCst);
         }
     }
 
     // a removal stops at the step after a build of the user's starts, so one removal step at most
-    // runs beside its compilers; what's left of the tree goes with a later owner's upkeep.
+    // runs beside its compilers; what's left of the trees goes with a later owner's upkeep, which
+    // spans each part it ran in its trace.
     #[test]
     fn a_removal_stops_once_a_build_starts() {
         shikumi_testing::passes_with_memory(
@@ -1067,21 +546,10 @@ mod tests {
     #[ignore = "run in a namespace of its own by a_removal_stops_once_a_build_starts"]
     fn a_removal_stops_once_a_build_starts_inside() {
         shikumi_testing::in_memory_of_its_own();
-        let two = Two::new(20);
-        let worktree = two.old.ancestors().nth(3).unwrap().to_owned();
-        shikumi_tree::remove_tree(&worktree).unwrap();
-        let going = || {
-            std::fs::read_dir(two.root.dir())
-                .unwrap()
-                .filter(|entry| {
-                    let name = entry.as_ref().unwrap().file_name();
-                    name.to_string_lossy().starts_with(GOING)
-                })
-                .count()
-        };
-        let starts = StartsABuild::new(At::Removing);
-        let kept = keep_in(Some(two.root.clone()), Whose::Owner(None), &starts);
-        let left = going();
+        let (_directory, root) = gone_state(20);
+        let starts = StartsABuild::new();
+        let kept = keep_in(Some(root.clone()), Whose::Owner(None), (&starts, None));
+        let left = going(&root);
         let beside_build = starts.end();
         assert!(beside_build > 0, "nothing was removed");
         assert!(
@@ -1089,36 +557,26 @@ mod tests {
             "{beside_build} removal steps ran while a build of the user's was running"
         );
         assert_eq!(
-            left, 1,
+            left, 2,
             "the removal didn't stop for the build, or lost what it was removing"
         );
         assert_eq!(kept.stopped, Some((Part::Sweep, Stop::Shared)), "{kept:?}");
         assert_eq!(kept.failed, Vec::<String>::new());
-        assert_eq!(upkeep_memory(Some(two.root.clone())), Vec::<String>::new());
-        assert_eq!(going(), 0, "a later owner didn't remove what was left");
-    }
-
-    // a copy a stopped write-back left on disk beside a slot goes with the next write-back, which
-    // writes the slot back all the same.
-    #[test]
-    fn what_a_stopped_write_back_left_goes_with_the_next() {
-        shikumi_testing::passes_with_memory(
-            "upkeep::tests::what_a_stopped_write_back_left_goes_with_the_next_inside",
-            MEMORY,
+        let trace = Trace::start();
+        assert_eq!(
+            upkeep_memory(Some(root.clone()), Some(&trace)),
+            Vec::<String>::new()
         );
-    }
-
-    #[test]
-    #[ignore = "run in a namespace of its own by what_a_stopped_write_back_left_goes_with_the_next"]
-    fn what_a_stopped_write_back_left_goes_with_the_next_inside() {
-        shikumi_testing::in_memory_of_its_own();
-        let two = Two::new(3);
-        let coming = crate::slot_copy::coming(&two.old, &key(1));
-        std::fs::create_dir_all(coming.join(warm::SESSION)).unwrap();
-        std::fs::write(coming.join(warm::SESSION).join("half"), "x").unwrap();
-        assert_eq!(upkeep_memory(Some(two.root.clone())), Vec::<String>::new());
-        assert!(!coming.exists(), "a stopped write-back's copy stayed");
-        assert!(two.written_back(&two.old, &key(1), 3));
+        assert_eq!(going(&root), 0, "a later owner didn't remove what was left");
+        let steps: Vec<Step> = trace
+            .finish()
+            .unwrap()
+            .spans
+            .iter()
+            .map(shikumi_trace::Span::step)
+            .collect();
+        let parts: Vec<Step> = Part::ALL.iter().map(|part| part.step()).collect();
+        assert_eq!(steps, parts, "the upkeep's parts weren't each a span");
     }
 
     /// a cache in `at` with one output a build handed over: a copy in a build's directory under
@@ -1145,7 +603,6 @@ mod tests {
                     "0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-out",
                 )
                 .unwrap(),
-                kind: shikumi_state::CachedKind::Output,
                 nar_hash: hashing.finish().0,
                 bytes: 8,
                 references: Vec::new(),
@@ -1181,7 +638,7 @@ mod tests {
                     handed: std::slice::from_ref(&self.handed),
                     evicting,
                 })),
-                &Unwatched,
+                (&Unwatched, None),
             )
         }
 
@@ -1215,64 +672,6 @@ mod tests {
                 .expect("the output keeps its row")
                 .front
         }
-    }
-
-    // the upkeep syncs and confirms what publishes of this boot left unsynced, and leaves a row of
-    // a boot that's over for its seed to check. with a build of the user's running it syncs
-    // nothing and stops there, so what's unsynced never holds a build.
-    #[test]
-    fn the_upkeep_syncs_this_boot_s_unsynced_rows_and_yields_to_a_build() {
-        let directory = tempfile::tempdir().unwrap();
-        let boot = directory.path().join("boot_id");
-        std::fs::write(&boot, "boot-a\n").unwrap();
-        let mut handed = Handed::new(directory.path());
-        handed.database = handed
-            .database
-            .clone()
-            .with_boot(shikumi_state::Boot::at(&boot));
-        let older = shikumi_state::Cached {
-            path: shikumi_derivation::StorePath::from_base_name(
-                "1mdqa9w1p6cmli6976v4wi0sw9r4p5pr-older",
-            )
-            .unwrap(),
-            front: None,
-            ..handed.row.clone()
-        };
-        let (this, that) = (handed.row.path.clone(), older.path.clone());
-        handed
-            .database
-            .write({
-                let (older, this, that) = (older.clone(), this.clone(), that.clone());
-                move |write| {
-                    write.record_cached(std::slice::from_ref(&older))?;
-                    write.mark_unsynced(&[this], Some("boot-a"))?;
-                    write.mark_unsynced(&[that], Some("boot-z"))
-                }
-            })
-            .unwrap();
-        let boot_of = |path: &shikumi_derivation::StorePath| {
-            handed
-                .database
-                .read(|read| read.unsynced_boot(path))
-                .unwrap()
-        };
-        let building = Locks::Cache(&handed.cache).building().unwrap();
-        let kept = handed.keep();
-        drop(building);
-        assert_eq!(kept.stopped, Some((Part::Sync, Stop::Shared)), "{kept:?}");
-        assert_eq!(
-            boot_of(&this).as_deref(),
-            Some("boot-a"),
-            "the upkeep synced beside a build"
-        );
-        let kept = handed.keep();
-        assert_eq!(kept.failed, Vec::<String>::new());
-        assert_eq!(boot_of(&this), None, "this boot's row wasn't confirmed");
-        assert_eq!(
-            boot_of(&that).as_deref(),
-            Some("boot-z"),
-            "a row of a boot that's over was confirmed by a sync"
-        );
     }
 
     // with no memory root an owner still lands what a build handed over in the disk tier, under
@@ -1315,33 +714,6 @@ mod tests {
         assert!(
             !handed.cache.named(&handed.row.path).exists(),
             "the evicted output's copy stayed"
-        );
-    }
-
-    // the lane's publishes run side by side: two that each wait for the other to start both see
-    // it, where one after another the first would wait out its deadline.
-    #[test]
-    fn the_lane_s_publishes_run_side_by_side() {
-        let directory = tempfile::tempdir().unwrap();
-        let cache = CacheDir::new(directory.path().join("cache"));
-        let arrived = (std::sync::Mutex::new(0_usize), std::sync::Condvar::new());
-        let in_lane = publish_in_lane(None, &cache, vec![0, 1], |_| {
-            let (count, started) = &arrived;
-            let mut count = count.lock().unwrap();
-            *count += 1;
-            started.notify_all();
-            let (count, waited) = started
-                .wait_timeout_while(count, std::time::Duration::from_secs(10), |count| {
-                    *count < 2
-                })
-                .unwrap();
-            drop(count);
-            !waited.timed_out()
-        });
-        assert_eq!(
-            in_lane.ran,
-            vec![Some(true), Some(true)],
-            "the lane's publishes ran one after another"
         );
     }
 
@@ -1434,9 +806,8 @@ mod tests {
     }
 
     // a build that dies leaves its run directories in its engine's directory in the root, beside
-    // a state directory that's still there, and only an engine claiming that work directory again
-    // swept it: a killed capture's 8 GB stayed in memory with no later build in its worktree. any
-    // sweep of the root takes an ended engine's directory, and leaves a running one's.
+    // a state directory that's still there: any sweep of the root takes an ended engine's
+    // directory, and leaves a running one's.
     #[test]
     fn a_dead_build_s_run_directories_go_at_the_next_sweep() {
         shikumi_testing::passes_with_memory(
@@ -1463,14 +834,7 @@ mod tests {
         .expect("the namespace mounts a memory filesystem");
         let state = StateDir::new(directory.path().join("state"));
         std::fs::create_dir_all(state.root()).unwrap();
-        let sessions = directory.path().join("worktree/.shikumi/roots/sessions");
-        let placed = place(
-            (Some(&root), root.building().unwrap()),
-            &state,
-            &sessions,
-            |_| {},
-        )
-        .unwrap();
+        let placed = place((Some(&root), root.building().unwrap()), &state, |_| {}).unwrap();
         let Work::InMemory { memory, .. } = &placed.work else {
             panic!("the build wasn't placed in memory: {:?}", placed.work);
         };

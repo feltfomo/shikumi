@@ -1,4 +1,4 @@
-//! one build's runtime thread as a system-wide capture's switch records give it: each stretch on
+//! one of a build's workers as a system-wide capture's switch records give it: each stretch on
 //! or off its CPU, and what woke it from one off it.
 
 use std::collections::BTreeMap;
@@ -7,16 +7,20 @@ use super::script::Switch;
 use super::wakes::{Wakes, Woken};
 use crate::perf_data::Losses;
 
-/// what the runtime thread was doing between two of its switch records.
+/// what the worker was doing between two of its switch records.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum State {
     /// on its CPU, until a switch-out.
     On,
-    /// off its CPU, from a switch-out with this kernel chain.
-    Off { kernel: Vec<String> },
+    /// off its CPU, from a switch-out with this kernel chain and these user frames, the latter
+    /// empty in a capture of kernel chains alone.
+    Off {
+        kernel: Vec<String>,
+        user: Vec<String>,
+    },
 }
 
-/// the runtime thread's switch records over a build, in the trace's time: each stretch it was on
+/// a worker's switch records over a build, in the trace's time: each stretch it was on
 /// its CPU or off it, where a record says both ends.
 #[derive(Debug, Clone, Default)]
 pub struct Thread {
@@ -103,6 +107,7 @@ impl Thread {
                     local(*next_on),
                     State::Off {
                         kernel: switch.kernel.clone(),
+                        user: switch.user.clone(),
                     },
                 ));
             }
@@ -190,7 +195,6 @@ mod tests {
             thread: Some(thread_of(&switches, 7, 0)),
             without: Unobserved::OutsideCapture,
             locks: Vec::new(),
-            counts: false,
         };
         let broken = &break_down(&[late(10, 80)], &observed)[0];
         let parts: Vec<(Part, u64)> = broken.parts.clone().into_iter().collect();
@@ -219,7 +223,6 @@ mod tests {
             )),
             without: Unobserved::OutsideCapture,
             locks: Vec::new(),
-            counts: false,
         };
         let broken = &break_down(&[late(10, 70)], &observed)[0];
         let parts: Vec<(Part, u64)> = broken.parts.clone().into_iter().collect();
@@ -250,7 +253,6 @@ mod tests {
             )),
             without: Unobserved::OutsideCapture,
             locks: Vec::new(),
-            counts: false,
         };
         let broken = &break_down(&[late(10, 50)], &observed)[0];
         let parts: Vec<(Part, u64)> = broken.parts.clone().into_iter().collect();

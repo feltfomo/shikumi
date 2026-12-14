@@ -23,7 +23,7 @@ enum LockCommand {
         about = "Pin a toolchain source to the tarball at a URL, by the hash of its unpacked tree"
     )]
     Pin {
-        #[arg(value_parser = ToolchainSource::named, help = "The toolchain source to pin")]
+        #[arg(value_parser = ToolchainSource::pinned, help = "The toolchain source to pin")]
         source: ToolchainSource,
         #[arg(
             value_parser = |text: &str| Url::new(text),

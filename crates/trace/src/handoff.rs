@@ -16,7 +16,8 @@ pub enum Written {
     /// says, or for a trace without one, the sandbox read the builder's line that it's released.
     /// what the trace can't see is the time between rustc writing the notice and the read.
     MetadataRead,
-    /// the step that released the dependent ended, for a unit whose program said nothing of its tool.
+    /// the step that released the dependent ended, for a unit whose program said nothing of its
+    /// tool.
     StepEnd,
 }
 
@@ -143,10 +144,158 @@ pub fn handoffs(spans: &[Span], units: &[UnitLine], waits: &[WaitLine]) -> Vec<H
     handoffs
 }
 
+/// the critical path's time inside one unit, from the first of its spans the path reaches to where
+/// the path leaves its last: its steps' time on the path, its queues' waits after its first span,
+/// and what neither covers, so the three add up to the stretch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inside {
+    pub unit: Text,
+    pub from_ns: u64,
+    pub to_ns: u64,
+    /// each step's time on the path, in the order the path first reaches it.
+    pub steps: Vec<(Step, u64)>,
+    /// each resource's waits between the unit's spans on the path.
+    pub queued: Vec<(Resource, u64)>,
+    pub remainder_ns: u64,
+}
+
+/// the critical path of `spans` inside each unit it runs through, from its start to its end. a
+/// handoff covers the path between two units; this covers what each unit's own steps and queues
+/// hold of it, which a handoff into the unit's first span doesn't see.
+pub fn insides(spans: &[Span]) -> Vec<Inside> {
+    let mut legs = path(spans);
+    legs.reverse();
+    let mut insides: Vec<Inside> = Vec::new();
+    // whether the last leg was the same unit's, so this one goes on its stretch.
+    let mut going_on = false;
+    for leg in &legs {
+        let span = &spans[leg.span];
+        let Some(unit) = span.unit() else {
+            going_on = false;
+            continue;
+        };
+        if !(going_on && insides.last().is_some_and(|inside| &inside.unit == unit)) {
+            insides.push(Inside {
+                unit: unit.clone(),
+                from_ns: span.start_ns(),
+                to_ns: span.start_ns(),
+                steps: Vec::new(),
+                queued: Vec::new(),
+                remainder_ns: 0,
+            });
+        } else if let Some(inside) = insides.last_mut() {
+            // a wait before the unit's first span on the path is the handoff's, not the unit's.
+            for wait in &leg.waits {
+                add(
+                    &mut inside.queued,
+                    wait.resource,
+                    wait.to.saturating_sub(wait.from),
+                );
+            }
+        }
+        going_on = true;
+        if let Some(inside) = insides.last_mut() {
+            add(
+                &mut inside.steps,
+                span.step(),
+                leg.until_ns.saturating_sub(span.start_ns()),
+            );
+            inside.to_ns = leg.until_ns;
+        }
+    }
+    for inside in &mut insides {
+        let covered: u64 = inside.steps.iter().map(|(_, ns)| ns).sum::<u64>()
+            + inside.queued.iter().map(|(_, ns)| ns).sum::<u64>();
+        inside.remainder_ns = inside
+            .to_ns
+            .saturating_sub(inside.from_ns)
+            .saturating_sub(covered);
+    }
+    insides
+}
+
+/// adds `ns` to `key`'s sum in `sums`, keeping the order keys first came in.
+fn add<K: PartialEq>(sums: &mut Vec<(K, u64)>, key: K, ns: u64) {
+    match sums.iter_mut().find(|(seen, _)| *seen == key) {
+        Some((_, sum)) => *sum += ns,
+        None => sums.push((key, ns)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Interval, Outcome, SpanId};
+
+    // b's synthesis runs at once after a, then its state step waits 39 ms for admission and its
+    // compile 8 ms for a build slot, 1 ms after its slot unasked: the path inside b names both
+    // queues, its steps' time and the 1 ms, and adds up to b's stretch on the path.
+    #[test]
+    fn the_path_inside_a_unit_names_its_queues_after_its_first_span() {
+        let queued = |resource, asked: u64, granted: u64| Release::Queued {
+            resource,
+            asked_ns: asked * MS,
+            granted_ns: granted * MS,
+            asked_runtime_thread: None,
+            granted_runtime_thread: None,
+        };
+        let spans = [
+            span(Step::Compile, "a", (0, 10), vec![Release::Start]),
+            span(
+                Step::DrvSynthesis,
+                "b",
+                (10, 11),
+                vec![Release::After { span: SpanId(0) }],
+            ),
+            span(
+                Step::IncrementalState,
+                "b",
+                (50, 52),
+                vec![
+                    Release::After { span: SpanId(1) },
+                    queued(Resource::Admission, 11, 50),
+                ],
+            ),
+            span(
+                Step::Compile,
+                "b",
+                (61, 70),
+                vec![
+                    Release::After { span: SpanId(2) },
+                    queued(Resource::BuildSlot, 52, 60),
+                ],
+            ),
+        ];
+        let inside = insides(&spans);
+        assert_eq!(
+            inside,
+            [
+                Inside {
+                    unit: Text::new("a").unwrap(),
+                    from_ns: 0,
+                    to_ns: 10 * MS,
+                    steps: vec![(Step::Compile, 10 * MS)],
+                    queued: Vec::new(),
+                    remainder_ns: 0,
+                },
+                Inside {
+                    unit: Text::new("b").unwrap(),
+                    from_ns: 10 * MS,
+                    to_ns: 70 * MS,
+                    steps: vec![
+                        (Step::DrvSynthesis, MS),
+                        (Step::IncrementalState, 2 * MS),
+                        (Step::Compile, 9 * MS),
+                    ],
+                    queued: vec![
+                        (Resource::Admission, 39 * MS),
+                        (Resource::BuildSlot, 8 * MS)
+                    ],
+                    remainder_ns: MS,
+                },
+            ]
+        );
+    }
 
     const MS: u64 = 1_000_000;
 
@@ -173,6 +322,9 @@ mod tests {
             holds: Vec::new(),
             ran_out: None,
             irreproducible: None,
+            height: None,
+            started: None,
+            lookups: Vec::new(),
         }
     }
 

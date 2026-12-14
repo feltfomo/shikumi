@@ -43,7 +43,10 @@ pub use memory::{MemoryHold, MemoryStore, Operation, Pause, Unheard};
 pub use nar::{ProducersNow, produced, producers_now};
 pub use options::{ClientOptions, Told};
 pub use shikumi_contract::Trust;
-pub use worker::{AddsNow, Endpoint, LOCAL_SOCKET, Watching, WorkerHold, WorkerStore};
+pub use worker::{
+    AddsNow, Connections, Endpoint, LOCAL_SOCKET, OpenedConnection, Served, UnreadProcess,
+    Watching, WorkerHold, WorkerStore,
+};
 
 /// some outputs of a derivation already in the store.
 #[derive(Debug, Clone, PartialEq, Eq)]

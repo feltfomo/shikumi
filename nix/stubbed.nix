@@ -1,7 +1,9 @@
-# a Cargo workspace as Cargo reads it before it builds a package, as crane's `mkDummySrc` makes one:
-# the root's manifest and lock, every member's manifest, and the members `own` names whole. every
-# other member's targets are stubs, made in the build: what Cargo would find of it, its library,
-# its binaries and its build script, so an edit to a member's source leaves the source as it was.
+# a Cargo workspace as Cargo reads it before it builds a package: the root's manifest, lock and
+# Cargo config, every member's manifest, and the members `own` names whole with every workspace
+# member they depend on. the config's flags are the workspace's, so a dependency built without them
+# would be built again by the build that starts from it. every other member's targets are stubs,
+# made in the build: what Cargo would find of it, its library, its binaries and its build script,
+# so an edit to a member's source leaves the source as it was.
 {
   lib,
   # the workspace's root directory.
@@ -10,9 +12,68 @@
   own ? [ ],
 }:
 let
-  members = (lib.importTOML (lib.path.append root "Cargo.toml")).workspace.members;
-  others = lib.subtractLists own members;
+  inherit (lib.importTOML (lib.path.append root "Cargo.toml")) workspace;
+  inherit (workspace) members;
   manifestOf = member: lib.path.append root "${member}/Cargo.toml";
+
+  # `path` with its `.` and `..` parts taken out, as `members` names a directory.
+  normal =
+    path:
+    lib.concatStringsSep "/" (
+      lib.foldl' (
+        kept: part:
+        if part == "" || part == "." then
+          kept
+        else if part == ".." then
+          lib.init kept
+        else
+          kept ++ [ part ]
+      ) [ ] (lib.splitString "/" path)
+    );
+
+  # the workspace members `member` builds against: its dependencies and build dependencies, on any
+  # target, each a path of its own or the workspace's dependency table's. dev dependencies only
+  # build its tests, which a stubbed workspace's build doesn't.
+  dependsOn =
+    member:
+    let
+      manifest = lib.importTOML (manifestOf member);
+      tables = [
+        (manifest.dependencies or { })
+        (manifest.build-dependencies or { })
+      ]
+      ++ lib.concatMap (target: [
+        (target.dependencies or { })
+        (target.build-dependencies or { })
+      ]) (lib.attrValues (manifest.target or { }));
+      pathOf =
+        name: spec:
+        if !lib.isAttrs spec then
+          null
+        else if spec.workspace or false then
+          let
+            shared = workspace.dependencies.${name} or null;
+          in
+          if lib.isAttrs shared && shared ? path then normal shared.path else null
+        else if spec ? path then
+          normal "${member}/${spec.path}"
+        else
+          null;
+    in
+    lib.filter (path: path != null && lib.elem path members) (
+      lib.concatMap (table: lib.mapAttrsToList pathOf table) tables
+    );
+
+  # `own` and every member it depends on, however deep, so a kept member never builds against a
+  # stub: no caller keeps a list of what its members depend on.
+  kept = map (item: item.key) (
+    builtins.genericClosure {
+      startSet = map (member: { key = member; }) own;
+      operator = item: map (member: { key = member; }) (dependsOn item.key);
+    }
+  );
+  others = lib.subtractLists kept members;
+  config = lib.path.append root ".cargo/config.toml";
   has = member: file: builtins.pathExists (lib.path.append root "${member}/${file}");
 
   # the member's targets Cargo finds, each a file under the member: its manifest's own and the ones
@@ -61,7 +122,8 @@ in
         (lib.path.append root "Cargo.toml")
         (lib.path.append root "Cargo.lock")
       ]
-      ++ map (lib.path.append root) own
+      ++ lib.optional (builtins.pathExists config) config
+      ++ map (lib.path.append root) kept
       ++ map manifestOf others
     );
   };

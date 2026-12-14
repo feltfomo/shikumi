@@ -93,12 +93,17 @@ for the current system:
   the process was started with. The harnesses, the Rust builder and tests are passed over, each
   for the reason `tools/repo-check` gives.
 - `lint-blocking`: no tracked Rust file outside `crates/parallel/src/` names Tokio's
-  `spawn_blocking` or `tokio::fs`, so every job the blocking pool runs is started through
-  shikumi-parallel, which records the call that started it for the trace's wake lines.
+  `spawn_blocking`, `tokio::fs` or `tokio::process`, so every job the blocking pool runs is started
+  through shikumi-parallel, which records the call that started it for the trace's wake lines, and
+  no program is spawned on a runtime worker, which would wait there for the program's exec.
 - `lint-sleeps`: no product Rust file outside `crates/parallel/src/` names std's `thread::sleep`
   or Tokio's `time::sleep`, so every wait Shikumi makes on purpose goes through
   `shikumi_parallel::sleep` or `pause`, which tell the build's trace where and how long. The
   harnesses and tests are passed over, each for the reason `tools/repo-check` gives.
+- `lint-threads`: no Rust file outside `crates/parallel/src/` names std's `thread::spawn`,
+  `thread::scope` or `thread::Builder`, or Rayon's `ThreadPoolBuilder`, so every thread a Shikumi
+  process starts outside its pools goes through `shikumi_parallel::thread`, which names it, counts
+  it and leaves it to its owner to join. Tests are passed over.
 - `lint-manifests`: every crate manifest carries `[lints] workspace = true`, since one without it
   drops the workspace's Clippy denials silently.
 - `conformance-cppnix-2-35`, `conformance-determinate-3-24`, `conformance-lix-2-95` and
@@ -171,14 +176,16 @@ for the current system:
   any other entry does.
 - `dependency-source`: nix-unit cases in `nix/stubbed-tests/tests.nix` that check the workspace
   `nix/stubbed.nix` stubs and the dependency builds `nix/dependency-builds.nix` makes from it. Its
-  source is the manifests and the lock alone, an edit to a member's source leaves it as it was, and
+  source is the manifests, the lock and the Cargo config alone, an edit to a member's source leaves
+  it as it was, and
   an edit to the lock moves it. Each dependency build stays as it was across an edit to a member's
   source, nextest's with repo-check among its check's tools and the toolchain in its environment.
 
 `clippy`, `nextest` and the binaries the other checks run each start from a dependency build of
 their own: the same command over the workspace with every member stubbed, built once for each
 `Cargo.lock` and reused by every tree after, so a tree's edit compiles only the workspace's own
-crates. The gate's entry is built from the same stubbed workspace, with its own two crates whole.
+crates. The gate's entry is built from the same stubbed workspace, with its own two crates,
+shikumi-parallel and every workspace crate they depend on whole.
 A dependency build runs with only the tools its own command needs, never the check's environment or
 a tool built from the workspace, or every edit would move it.
 
@@ -192,8 +199,8 @@ lock's set go and prints each path; `nix run .#gate released` lists what's been 
 that let it go frees it with the store-delete tool, in the same call as its own paths. `nix run
 .#gate release` lets every kept set go and lists every path, so freeing them all is
 `nix run .#gate release | <store-delete> -`, where `<store-delete>` is the tool the standing
-instructions name. Each run, red or green, writes every derivation Nix built for it, each output
-they name, and every derivation under the checks that needs one of them but wasn't built, such as a
+instructions name. Each run, red or green, writes the gate's own entry and its derivation, every
+derivation Nix built for it, each output they name, and every derivation under the checks that needs one of them but wasn't built, such as a
 check a failed build stopped, to `.runtime/gate/added` in the checkout it ran in, which a run that
 frees its own store paths gives the standing instructions' recorder as its list of what it added.
 
@@ -201,7 +208,7 @@ The checks, and the gate's entry, see only what Git tracks, so a new file needs
 `git add --intent-to-add` before the gate sees it. For quick passes while working, run the same tools
 inside `nix develop`: `cargo nextest run`, `cargo clippy --all-targets`, and
 `git ls-files -z | cargo run -q -p repo-check -- links` (or `names`, `history`, `length`, `attributes`, `pipes`,
-`errexit`, `removal`, `spawns`, `blocking`, `sleeps` or `manifests`), and `cargo run -q -p repo-check --
+`errexit`, `removal`, `spawns`, `blocking`, `sleeps`, `threads` or `manifests`), and `cargo run -q -p repo-check --
 writes --scratch .runtime/scratch-home --watch . --watch /dev/shm --skip ./target --skip ./.runtime --
 cargo nextest run`
 for the test run's writes. Outside the gate's sandbox, `/dev/shm` is the machine's, so that form

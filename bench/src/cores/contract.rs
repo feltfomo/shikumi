@@ -17,7 +17,7 @@ contract_version!(
     /// a record's version.
     CoresVersion,
     2,
-    9,
+    10,
     reads_minors_from = 0
 );
 
@@ -151,6 +151,11 @@ pub struct Sample {
     /// keeps no pressure, and in a record before 2.5, which is why it's additive.
     #[serde(default)]
     pub io_pressure: Option<crate::record::Stall>,
+    /// the machine's stall on CPU since boot, from /proc/pressure/cpu: how long its runnable
+    /// tasks waited for a CPU. null where the kernel keeps no pressure, and in a record before
+    /// 2.10, which is why it's additive.
+    #[serde(default)]
+    pub cpu_pressure: Option<crate::record::Stall>,
     /// the machine's memory, so a build's pages can be followed through its time. null where
     /// /proc/meminfo lacks a line it reads, and in a record before 2.7, which is why it's
     /// additive. boxed, so a record line stays the size of its other kinds.
@@ -227,11 +232,10 @@ pub struct MachineMemory {
 }
 
 /// what one process did for its storage and its calls from its start, from /proc/<pid>/io.
-/// `read_bytes`, `write_bytes` and `cancelled_write_bytes` are what it had the block layer do,
-/// the last what it truncated away before writeback. a write is charged to the task that dirtied
-/// the page, whichever thread writes it back: `task_io_account_write` charges `current` (Linux
-/// v7.3, include/linux/task_io_accounting_ops.h), and mm/page-writeback.c calls it beside the
-/// page's dirtied counters (read on the kernel's default branch).
+/// `read_bytes` is what it had the block layer read, `write_bytes` what it dirtied for writeback,
+/// and `cancelled_write_bytes` what it truncated away before writeback. a write is charged to
+/// the task that dirtied the page, whichever thread writes it back (Linux v7.3.1,
+/// mm/page-writeback.c, `folio_account_dirtied`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessIo {
@@ -376,6 +380,11 @@ pub struct CpuBusy {
     /// header's run time is unavailable.
     #[serde(default)]
     pub run_ns: Option<u64>,
+    /// the irq and softirq ticks of `busy_ticks`, which the kernel samples at its timer tick;
+    /// null in a record from before samples said.
+    #[serde(default)]
+    #[schemars(extend("default" = null))]
+    pub interrupt_ticks: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -914,11 +923,12 @@ mod tests {
     // 2.2, whose flush marks carry no writeback, at 2.3, which keeps no stderr, at 2.4, whose
     // processes and samples carry no I/O, at 2.5, whose processes carry no reaped ticks, at 2.6,
     // whose samples carry no machine memory, at 2.7, whose samples carry no swap and whose step
-    // cgroups carry no stall, at 2.8, whose samples carry no block devices, or at 2.9 reads, and
+    // cgroups carry no stall, at 2.8, whose samples carry no block devices, at 2.9, whose samples
+    // carry no CPU pressure, or at 2.10 reads, and
     // one at 1.x, whose processes carry reaped ticks and no cgroup, or at a later minor is
     // refused, naming the version.
     #[test]
-    fn only_records_at_2_0_to_2_9_read() {
+    fn only_records_at_2_0_to_2_10_read() {
         let lines = [
             Line::Header(header()),
             Line::End(End {
@@ -935,50 +945,51 @@ mod tests {
             header["schema_version"] = serde_json::json!({ "major": major, "minor": minor });
             read(&format!("{header}\n{}", text(&lines[1..])))
         };
-        assert!(at(2, 0).unwrap().steps.is_empty());
-        assert!(at(2, 1).unwrap().steps.is_empty());
-        assert!(at(2, 2).unwrap().steps.is_empty());
-        assert!(at(2, 3).unwrap().steps.is_empty());
-        assert!(at(2, 4).unwrap().stderr.is_empty());
-        assert!(at(2, 5).unwrap().samples.is_empty());
-        assert!(at(2, 6).unwrap().samples.is_empty());
-        assert!(at(2, 7).unwrap().samples.is_empty());
-        assert!(at(2, 8).unwrap().samples.is_empty());
-        assert!(at(2, 9).unwrap().samples.is_empty());
-        // a 2.8 sample has no block devices, and reads as none.
-        let mut header = serde_json::to_value(&lines[0]).unwrap();
-        header["schema_version"] = serde_json::json!({ "major": 2, "minor": 8 });
-        let sample = r#"{"kind":"sample","at_ns":1,"cpus":[],"processes":[],"gone":[],"units":[],"units_gone":[]}"#;
-        let read_back = read(&format!("{header}\n{sample}\n{}", text(&lines[1..]))).unwrap();
-        assert_eq!(read_back.samples[0].devices, None);
+        for minor in 0..=10 {
+            assert!(at(2, minor).is_ok(), "2.{minor} reads");
+        }
+        // a record at `minor` whose one sample is `sample`, its header changed by `edit`.
+        let sampled = |minor: u32, edit: fn(&mut serde_json::Value), sample: &str| {
+            let mut header = serde_json::to_value(&lines[0]).unwrap();
+            header["schema_version"] = serde_json::json!({ "major": 2, "minor": minor });
+            edit(&mut header);
+            read(&format!("{header}\n{sample}\n{}", text(&lines[1..])))
+        };
+        const BARE: &str = r#"{"kind":"sample","at_ns":1,"cpus":[],"processes":[],"gone":[],"units":[],"units_gone":[]}"#;
+        // each minor's sample lacks what the next minor added, and reads it as none: CPU pressure
+        // at 2.9, block devices at 2.8, machine memory at 2.6; a 2.0 sample has neither step
+        // cgroups nor, without a job cgroup, its usage.
+        type Lacks = fn(&Sample) -> bool;
+        let lacking: [(u32, Lacks); 4] = [
+            (9, |sample| sample.cpu_pressure.is_none()),
+            (8, |sample| sample.devices.is_none()),
+            (6, |sample| sample.memory.is_none()),
+            (0, |sample| sample.steps.is_empty()),
+        ];
+        for (minor, lacks) in lacking {
+            let read_back = sampled(minor, |_| {}, BARE).unwrap();
+            assert!(lacks(&read_back.samples[0]), "2.{minor}: {read_back:?}");
+        }
         // a 2.7 sample has no swap, and its step cgroups no stall, and each reads as none.
-        let mut header = serde_json::to_value(&lines[0]).unwrap();
-        header["schema_version"] = serde_json::json!({ "major": 2, "minor": 7 });
-        header["job_cgroup"] = serde_json::json!({ "source": "cpu-stat", "path": "/job" });
-        header.as_object_mut().unwrap().remove("delay_accounting");
-        let sample = r#"{"kind":"sample","at_ns":1,"cpus":[],"cgroup_usec":5,"processes":[],"gone":[],"units":[],"units_gone":[],"steps":[{"dir":"shikumi-step-1-1-a","usage_usec":5}]}"#;
-        let read_back = read(&format!("{header}\n{sample}\n{}", text(&lines[1..]))).unwrap();
+        let read_back = sampled(
+            7,
+            |header| {
+                header["job_cgroup"] = serde_json::json!({ "source": "cpu-stat", "path": "/job" });
+                header.as_object_mut().unwrap().remove("delay_accounting");
+            },
+            r#"{"kind":"sample","at_ns":1,"cpus":[],"cgroup_usec":5,"processes":[],"gone":[],"units":[],"units_gone":[],"steps":[{"dir":"shikumi-step-1-1-a","usage_usec":5}]}"#,
+        )
+        .unwrap();
         assert_eq!(read_back.samples[0].swap, None);
         assert_eq!(read_back.samples[0].steps[0].io_pressure, None);
         assert_eq!(read_back.header.delay_accounting, None);
-        // a 2.6 sample has no machine memory, and reads as none.
-        let mut header = serde_json::to_value(&lines[0]).unwrap();
-        header["schema_version"] = serde_json::json!({ "major": 2, "minor": 6 });
-        let sample = r#"{"kind":"sample","at_ns":1,"cpus":[],"processes":[],"gone":[],"units":[],"units_gone":[]}"#;
-        let read_back = read(&format!("{header}\n{sample}\n{}", text(&lines[1..]))).unwrap();
-        assert_eq!(read_back.samples[0].memory, None);
-        // a 2.0 sample has neither step cgroups nor, without a job cgroup, its usage.
-        let mut header = serde_json::to_value(&lines[0]).unwrap();
-        header["schema_version"] = serde_json::json!({ "major": 2, "minor": 0 });
-        let sample = r#"{"kind":"sample","at_ns":1,"cpus":[],"processes":[],"gone":[],"units":[],"units_gone":[]}"#;
-        assert!(read(&format!("{header}\n{sample}\n{}", text(&lines[1..]))).is_ok());
         for minor in 0..=3 {
             assert!(
                 at(1, minor).is_err_and(|e| e.contains(&format!("1.{minor}"))),
                 "1.{minor} is refused"
             );
         }
-        assert!(at(2, 10).is_err_and(|e| e.contains("2.10")));
+        assert!(at(2, 11).is_err_and(|e| e.contains("2.11")));
         assert!(at(3, 0).is_err());
     }
 
@@ -1001,6 +1012,7 @@ mod tests {
                     cpu: 0,
                     busy_ticks: 9,
                     run_ns: Some(90 * MS),
+                    interrupt_ticks: None,
                 }],
                 processes: vec![Process {
                     comm: Comm::new(b"a (b) c"),

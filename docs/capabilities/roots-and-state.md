@@ -54,4 +54,4 @@ migrating it, and an older one refuses a newer database.
 | A commit of | After a power cut |
 | --- | --- |
 | a provenance record, a record carried or confirmed, an eviction, or where the cache holds a path | on disk before it's reported committed |
-| anything else, such as the action index, source reads, snapshots, last-used times or the worktree registry | can be lost, costing a miss; the database stays whole |
+| anything else, such as the action index, source reads, kept sessions' records, last-used times or the worktree registry | can be lost, costing a miss; the database stays whole |

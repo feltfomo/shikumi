@@ -5,9 +5,6 @@
 //! idle pooled connection and deletes the `.drv` right after it's added, and does the same to the
 //! output right after it's built. a build that only had the adding or building connection's
 //! temporary root on either path loses it, and fails.
-//!
-//! a failed path-info query is what retires a pooled connection: the worker transport closes a
-//! connection after any failed operation, as it would after a real one.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -73,11 +70,9 @@ impl<T: StoreTransport + Send + Sync + 'static> Collecting<T> {
         for path in paths {
             // a live path's delete is refused, in each implementation's own words; what counts is
             // what it left.
-            let _ = tokio::process::Command::new("nix-store")
-                .arg("--delete")
-                .arg(self.dir.display(path))
-                .output()
-                .await;
+            let mut delete = std::process::Command::new("nix-store");
+            delete.arg("--delete").arg(self.dir.display(path));
+            let _ = shikumi_parallel::process::output(delete).await;
         }
         let valid = self.inner.query_valid(paths).await.unwrap_or_default();
         let survived = paths.iter().all(|path| valid.contains(path));

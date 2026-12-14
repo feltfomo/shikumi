@@ -168,6 +168,7 @@ pub fn member_sources(
         .enable_all()
         .build()
         .map_err(|e| format!("starting a runtime: {e}"))?;
+    let caller = shikumi_rust::Caller::current().map_err(|e| e.to_string())?;
     let plan = runtime
         .block_on(shikumi_rust::plan(
             &dir,
@@ -175,6 +176,7 @@ pub fn member_sources(
             manifest,
             selection,
             Choice::Edit,
+            &caller,
             &Trace::start(),
         ))
         .map_err(|e| format!("planning {}: {e}", manifest.display()))?;
@@ -337,11 +339,8 @@ mod tests {
     }
 
     fn span(step: &str, unit: Option<&str>) -> Line {
-        serde_json::from_value(serde_json::json!({
-            "kind": "span", "step": step, "unit": unit, "start_ns": 0, "end_ns": 1,
-            "released": [{"kind": "start"}], "runtime_thread": null, "stopped": false
-        }))
-        .unwrap()
+        let step = shikumi_trace::Step::named(step).expect("a step the trace names");
+        crate::trace_text::started(step, unit, (0, 1))
     }
 
     // a cold row compares cold builds, not cold networks: a Shikumi trace with a fetch's build,

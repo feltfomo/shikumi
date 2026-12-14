@@ -23,13 +23,14 @@ cold c round 0, start: state
 
 ### What a stretch is placed on
 
-A step takes the busy polls of every task, since they held the thread every task runs on, and every
-other wait only of its own task, the one the trace numbered it with. An instant two lines cover goes
-to the first in this table, so a job's time is split by what it did.
+A step takes the busy and held polls of every task, since they held the thread every task runs on, and
+every other wait only of its own task. An instant two lines cover goes to the first in this table.
 
 | Part | Comes from |
 | --- | --- |
-| busy | a poll of one of the build's tasks that held the runtime's thread past `BUSY`, 100 µs, named by where the task was watched |
+| busy | the own work of a poll of one of the build's tasks that held its worker past `BUSY`, 100 µs, as much as its readings show it ran on its CPU, named by where the task was watched |
+| held | a poll of any task on the build's runtime that held its worker past the late bound, named by where the task was spawned, held or unsure as [no wait without a reason](../architecture/scheduling.md#no-wait-without-a-reason) says |
+| polled | the rest of a busy poll, which ran or was off its CPU, named as its busy part is |
 | database | the state database's busy handler retrying a statement another connection held up |
 | lock | a lock file's take, from the ask to the hold, whether another holder had it or not |
 | sleep | a wait made on purpose through `shikumi_parallel::sleep` or `pause`, named by its call |
@@ -68,23 +69,28 @@ times to the tenth of a millisecond or the hundredth of a second.
    output released the dependent, where the dependent was ready and where it started, each stretch
    with what held it. A fused pair's handoff starts where Shikumi read rustc's metadata line; the time
    from rustc writing the line to the read isn't in the trace.
-8. Each build's trace lines, and its wait lines by kind, which the recording's cost is counted by.
-9. On stderr, how long its reads took. A read that runs past a second also says, each second while
+8. The critical path inside its units, after the handoff into each: every unit that queued 1 ms or
+   more on it, and its last unit, each with its queues, its steps and the remainder neither covers.
+9. Each build's trace lines, and its wait lines by kind, which the recording's cost is counted by,
+   its blocking pool's threads as it began and as it ended, and the threads it started outside its
+   pools and those still running as it ended, where its build line says.
+10. On stderr, how long its reads took. A read that runs past a second also says, each second while
    it runs, that it's still reading, so a long read never looks like a hang. The report on stdout is
    the same whether or not that shows.
 
 ## A late step's kernel side
 
 With a system-wide capture of context switches with kernel chains, `--switches`, on the monotonic
-clock, `bar late` also splits every step past the late bound by what the build's runtime thread was
-doing over it, after the timeline. This is what a late row is run again alone for. Each part comes
+clock, `bar late` also splits every step past the late bound by what the thread that started it was
+doing over it, after the timeline: a runtime worker, or the thread the trace says a step started
+off the workers on. This is what a late row is run again alone for. Each part comes
 from a record that covers it, and what no record covers is the remainder, on its own line and never
 in a part.
 
 | The thread was | Named by |
 | --- | --- |
 | running | on its CPU; what it ran is the timeline's busy and job parts |
-| off its CPU | that switch-out's kernel chain |
+| off its CPU | that switch-out's kernel chain past the scheduler's frames, to where the thread entered the kernel |
 | parked, in epoll's wait or between a park and an unpark line of the trace | the wake that ended it and, for a pool's job, the file and line that started it |
 | not observed | the record that wasn't there |
 
@@ -94,9 +100,29 @@ site. A park ended by a wake from a blocking-pool job or a thread, that no wake 
 kernel chain names, is a remainder of its own, on a line of its own.
 
 The bench reads the capture itself, on every core. It reads within the late steps' windows, and
-further around any step whose runtime thread's switches don't reach its start or end, up to the ends
+further around any step whose worker's switches don't reach its start or end, up to the ends
 of the step's build. Its kernel frames are named from this boot's `/proc/kallsyms`, so a capture from
 another boot is refused.
+
+A capture that also records user chains, `-g` without `--kernel-callchains`, names an off-CPU
+stretch by the code it was called from as well: its innermost user frames, each named from the symbol
+table of the file its process had mapped there, demangled, without debug information. The file is
+read where the capture's mapping record says, and a file whose inode isn't the one mapped names no
+frame. The device isn't compared, since the one the kernel records for a mapping needn't be the one
+`stat` gives the file, as on btrfs. A frame-pointer walk gives frames only as far as the code keeps
+its frame pointers.
+
+A stretch whose worker was parked when its step became ready names that park from the trace's wake
+lines: when it began and ended and what ended it, and which of the build's other workers weren't
+parked then and could have taken the step. Which worker Tokio notified for the step's task, and when
+the kernel woke the parked one, aren't in any record, and the line says so.
+
+With user chains, a stretch spent waiting in a futex also names who held the lock. The code that took
+it is the first frame of the wait's user chain past the C library's call and the standard library's
+lock. A thread of the build switched out inside that same code, and not waiting itself, while the
+stretch ran, or as long again before it, is named as holding it, with where its kernel chain says it
+was. A holder that held the lock on its CPU throughout never switches out, so the line says no holder
+switched out inside that code.
 
 ### Wakeups
 
@@ -109,28 +135,33 @@ directory, `/sys/kernel/tracing`.
 ### What the thread ran
 
 With `--cpu`, a system-wide capture of `cpu-clock` at a fixed period with kernel chains, on the
-monotonic clock, `bar late` names what each late step's runtime thread ran, which a switch capture
-can't. Record it with `perf record -a -e cpu-clock -c <ns> -g --kernel-callchains -k
+monotonic clock, `bar late` names what each late step's worker ran, which a switch capture
+can't, and what each held poll's worker ran over its hold, under the step its task held under or
+between its task's steps. Record it with `perf record -a -e cpu-clock -c <ns> -g --kernel-callchains -k
 CLOCK_MONOTONIC --no-buildid`. A capture sampled at a frequency is refused by name, since its samples
 stand for different times.
 
 Every capture the bench reads is recorded with `--no-buildid`. Without it, perf ends a recording with
-a pass over every event it wrote to collect build IDs, on one core, which on a large capture holds
-the run long after its last build. The bench names kernel frames from `/proc/kallsyms` and files from the capture's MMAP
-records, so it reads no build ID.
+a pass over every event it wrote to collect build IDs, on one core (perf 7.3.1,
+tools/perf/builtin-record.c, `record__finish_output` and `process_buildids`), which on a large
+capture holds the run long after its last build. The bench names kernel frames from
+`/proc/kallsyms` and files from the capture's MMAP records, so it reads no build ID.
 
-Each sample inside the step is in the kernel, named by its innermost kernel frames,
-or in the program, and each stands for one period. The rest of the step, off its CPU or between two
-samples, is the remainder. The runtime thread is the `shikumi` main thread that took that name last
-before the build's trace began, so an owner started after it isn't read as the build.
+Each sample inside the step is in the kernel, named by its kernel chain to where the thread entered
+the kernel, or in the program, and each stands for one period. The rest of the step, off its CPU or between two
+samples, is the remainder. A step's worker is the thread its counters name. In a trace from before
+workers, it's the `shikumi` main thread that took that name last before the build's trace began, so
+an owner started after it isn't read as the build.
 
 ### What the kernel side prints
 
 1. One table, by row and candidate and then by kind of step.
-2. Every step past the bound with its parts, and its split by the runtime thread's scheduler counters
+2. Every step past the bound with its parts, and its split by its worker's scheduler counters
    into on its CPU, waiting for a CPU and parked, with a remainder line, or why it isn't split.
 3. Per build, each wait for admission on its critical path, with the time a build slot sat free over
    it and the longest such stretch.
+
+What each of those waits waited behind is [a reading of its own](admission.md).
 
 ## What a build met of the machine's memory
 
@@ -154,13 +185,13 @@ capture's MMAP records. Each file has a place, from its mapping's device in the 
 | unknown device | not in the table, such as a mount only a build's sandbox had | not named |
 | no device recorded | none: the mapping's record carried the file's build ID in its place | not named |
 
-perf puts a file's build ID where the device goes whenever it can read one, unless it's told
-`--no-buildid-mmap`, which the fault capture is recorded with for that reason. A bind mount keeps its
-source's device, so a session bound at `/build/incremental` has the place of the directory it's bound
-from.
+perf puts a file's build ID where the device goes whenever it can read one (Linux v7.3.1,
+kernel/events/core.c, `perf_event_mmap_output`), unless it's told `--no-buildid-mmap`, which the
+fault capture is recorded with for that reason. A bind mount keeps its source's device, so a session
+bound at `/build/incremental` has the place of the directory it's bound from.
 
 The same figures follow for the build's first 50 ms, and for each step of a Shikumi build that
-started late, over its stretch from when it could start to when it did, on the build's runtime thread
+started late, over its stretch from when it could start to when it did, on the worker that started it
 alone.
 
 A fault's stretch runs from its thread's switch-out to its return on the fault's CPU, which the last
@@ -217,9 +248,8 @@ record says.
 
 It prints each check's builds held, broken and not observed, names every broken one, and fails when
 one is. Beside the checks it prints, for each build untimed builds came before, whether an owner was
-at work as it started. It also prints each build's owners' landing: the snapshot bytes and output
-bytes their line says they copied, and the snapshot publishes from their spans, over their window
-from the first's start to the last's end and summed.
+at work as it started. It also prints each build's owners' keeps from their spans, over their window
+from the first's start to the last's end and summed, and the output bytes their line says they copied.
 
 ## Tool time by how units ran
 
@@ -252,15 +282,6 @@ files in its slot, by its name with rustc's session component taken out.
 For each build it prints the new sessions and their slots, then each kind of file's bytes, count and
 share in each class: dep graph, query cache, work products, objects and the rest, and each class's
 share of all of them. The manifest is a published schema at version 1.0.
-
-## What a build published of its sessions
-
-`shikumi-bench bar publishes` reads each timed Shikumi build's kept trace with its owners' traces
-beside it. For each build it prints its snapshots by who wrote them, the build or an owner, and by
-the seed their runs started from, with their bytes and their writes' seconds. Beside them it prints
-each publisher's landings: their batches, snapshots and commits. An owner's publishes run side by
-side, so their sums are its lane's work, not its wall; the upkeep syncs them later, which no trace
-times.
 
 ## Each unit's compiler against Cargo's
 
@@ -350,8 +371,8 @@ drained or had a run stopped.
 
 ## What the timeline costs
 
-`shikumi-bench trace-cost` times the recording path alone, on one thread, the way a build's runtime
-thread pays it, with the machine's load before and after. A build's share is these costs times its
+`shikumi-bench trace-cost` times the recording path alone, on one thread, the way each of a build's
+workers pays it, with the machine's load before and after. A build's share is these costs times its
 counts, which `bar late` prints per build.
 
 | Cost | ns, over 200,000 repetitions |
@@ -365,6 +386,11 @@ The load was 2.48, 14.11 and 16.42, just after a jj v0.47.1 cold round. That rou
 sleeps, 660 busy polls and 2 lock takes. Its wait lines cost about 1.8 ms, seven millionths of its
 wall and less than one of its CPU time. Nothing counts a build's polls, so the poll cost's share
 isn't read.
+
+The additions journal is measured beside them, in a directory on the filesystem a build's trace
+goes to: one write to its file for each addition. It cost 2636.1 ns an addition over 200,000, on
+btrfs, the load 10.55, 9.93 and 9.10. A cold build of the generated workspace adds 241 paths, so its
+journal costs about 0.64 ms.
 
 ## A capture's records counted
 

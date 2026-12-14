@@ -1,5 +1,5 @@
 //! the workspace's packages as `cargo metadata --format-version 1` gives them
-//! (Cargo 0.100.0 `src/ops/cargo_metadata.rs`): what each package is, where it is and what it
+//! (Cargo 1.99.0 `src/ops/cargo_metadata.rs`): what each package is, where it is and what it
 //! declares. which units build, and with which features, is the unit graph's, in `unit_graph`.
 
 use std::collections::BTreeMap;
@@ -82,7 +82,7 @@ pub(crate) async fn run(
         .args(["metadata", "--format-version", "1", "--locked"])
         .arg("--manifest-path")
         .arg(manifest);
-    let output = crate::ask::output(command)
+    let output = shikumi_parallel::process::output(command)
         .await
         .map_err(|source| RustError::Tool {
             tool: format!("{} metadata", cargo.display()),

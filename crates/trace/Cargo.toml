@@ -18,7 +18,10 @@ shikumi-parallel.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+mimalloc.workspace = true
+rustix = { workspace = true, features = ["thread"] }
 shikumi-testing.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util", "time"] }
 
 [lints]

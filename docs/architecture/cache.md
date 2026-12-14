@@ -1,7 +1,8 @@
 # Shikumi's cache
 
-The outputs the owned sandbox makes, and the session snapshots its runs publish, live in a cache of
-Shikumi's own, one per user, which a build reads and writes without the daemon. The store keeps what
+The outputs the owned sandbox makes live in a cache of Shikumi's own, one per user, which a build
+reads and writes without the daemon, and every worktree's warm sessions rest beside them, as
+[Rust below the crate](rust-incremental.md#lifecycle) says. The store keeps what
 Nix builds and what something asks the store for. Every cached output is still addressed as a store
 path, so a cached output and its store copy, when it has one, are the same bytes under the same name.
 
@@ -23,18 +24,19 @@ graph LR
 | Part | Where | What it holds |
 | --- | --- | --- |
 | Front tier | the state directory's `handed/`, in the memory root when the run was | each build's run directories, moved whole at its hand-over, until the owner lands them |
-| Disk tier | `$XDG_CACHE_HOME/shikumi/outputs-v1/named/` | one entry per path, at its stable name: a landed copy, a snapshot's NAR file, or a link to the front tier's copy |
+| Disk tier | `$XDG_CACHE_HOME/shikumi/outputs-v1/named/` | one entry per path, at its stable name: a landed copy, or a link to the front tier's copy |
+| Sessions | `outputs-v1/sessions/` | a directory per worktree, named for its roots directory, with a slot per key; each kept session's record is a row of the state database's `sessions` table |
 | Leases | `outputs-v1/leases/` | one locked file per reader, listing what it reads |
 | Locks | `outputs-v1/locks/` | one lock per path, held to land it or make its name |
 | Landing | `outputs-v1/landing/` | copies and names being made, under temporary names |
-| Rows | the state database's `cached` table | per path: its kind, NAR hash and size, references, the stats of its copy, and its front-tier copy until it lands |
+| Rows | the state database's `cached` table | per path: its NAR hash and size, references, the stats of its copy, and its front-tier copy until it lands |
 
 ## One home per output
 
 An output's provenance record names its home, the cache or the store, and a build looks in that one
 place. One read of the state database resolves it for every reader, the walk and the warm manifest's
 refresh alike. It's the record's home where there's a record, and otherwise the cache where the path
-has a row, as a node or a snapshot does, and the store where it doesn't.
+has a row, as a node does, and the store where it doesn't.
 
 The hand-over writes the cache, and the derivation executor, a confirmation among its builds, writes
 the store. The state database's migration gives the store as home to every record that has none,
@@ -68,8 +70,6 @@ A copy is checked before anything rests on it.
   times to the nanosecond, inode, device and mode, and any write moves its ctime, so a copy written
   since its row fails and its unit runs again.
 - A landing hashes the copy as it makes it, against the hash the output was addressed with.
-- A seed hashes a snapshot's file as it unpacks it, against the hash in its row, and a mismatch forgets
-  the snapshot and the unit goes on unseeded.
 
 "The cache never lies" holds: a local output is asserted, stays on the machine, and nothing
 local is shared.
@@ -77,8 +77,8 @@ local is shared.
 ## Leases
 
 Each reader of the cache holds one lease, which grows as it reads. A build's walk and every lookup its
-units make add to the build's, which it holds until its units are done, and a publish or a seed holds
-one of its own while it reads. A hand-over leases its own directory in the front tier until its rows
+units make add to the build's, which it holds until its units are done, and a publish holds one of
+its own while it reads. A hand-over leases its own directory in the front tier until its rows
 are in.
 
 A lease is one file for its holder, listing what it holds, locked before it's renamed into `leases/`.
@@ -118,30 +118,13 @@ before the rename leaves a temporary name no row points at, and one between the 
 leaves a stable name no row points at. The cache's sweep removes both, so no crash leaves a row
 without its bytes.
 
-Every copy reaches its stable name the same way, a snapshot's file and a name's link included, and
-only once what a row will name is synced. A copy whose stats or hash don't hold is forgotten, and its
+Every copy reaches its stable name the same way, a name's link included, and only once what a row
+will name is synced. A copy whose stats or hash don't hold is forgotten, and its
 unit runs again where a build wants it. A disk tier that fills leaves the rest in the front tier, names
 the filesystem, and fails nothing; a later owner tries again.
 
 Under builds that run back to back the landing doesn't happen, so the front tier holds more for
 longer. A restart in that stretch loses what hadn't landed, which costs those units a run.
-
-## Snapshots
-
-Snapshots are files in the disk tier. A run's session is written as a NAR under a temporary name,
-hashed as it's written, then renamed to its stable name, and its row goes in before its snapshot
-record, so a recorded snapshot always has its file. An owner publishing a batch writes each snapshot
-side by side, then names the batch and records it in one transaction. A seed reads a snapshot straight
-from there, with no daemon request.
-
-Nothing on a publish's path syncs: each row is recorded unsynced, with the boot it was written in,
-read from the kernel's `/proc/sys/kernel/random/boot_id` through `shikumi-state`'s `Boot`, and the
-owner's upkeep syncs this boot's unsynced snapshots and their names a batch a step, then confirms them,
-while no build runs. A row from a boot that's over stays unsynced: what that boot didn't write out, a
-sync now can't bring back. Its next seed holds the copy to its row's hash, as every seed from the
-cache does, confirms it where it holds and forgets it where it doesn't, so a restart costs a torn
-snapshot's key one unseeded run and nothing else. Where the boot can't be read, nothing could tell its
-boot was over, so a landing syncs its batch before recording it.
 
 ## Eviction
 
@@ -185,8 +168,7 @@ The owner removes what no row needs: what a writer that's gone left in `landing/
 names, and each build's directory in the front tier that holds no copy a row names and that no
 hand-over's lease holds.
 
-Writers work outside the lane, another worktree's owner publishing a snapshot and a build making a
-name or a lease among them. So the sweep passes over a writer's directory whose lock is held, and
+Writers work outside the lane, a build making a name or a lease among them. So the sweep passes over a writer's directory whose lock is held, and
 judges a stable name only under its path's lock, taken without waiting, reading its row again there: a
 name being put and recorded is under that lock. It lists the directories first, then reads the leases,
 then the rows, so a directory a build is handing over is either leased still or named by its rows.

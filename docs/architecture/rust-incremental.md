@@ -2,24 +2,23 @@
 
 Dev builds reuse work inside a crate through seeded incremental state, on plain stable rustc, Linux
 first. Each crate builds with Cargo's codegen-unit count and links with lld, and there's no codegen
-driver. A worktree keeps its own latest session per crate, and a snapshot in Shikumi's cache is the
-fallback when it has none.
+driver. A worktree keeps its own latest session per crate, and a worktree without one seeds from the
+newest session another worktree kept.
 
 What it gives you: [Rust below the crate](../capabilities/rust-incremental.md).
 
 **Current:** seeding, in `crates/engine/src/warm.rs` for the engine's side and the Rust backend's
 `SessionKey` for the key. The builder leaves a compile's sessions as rustc left them, with the
-environment the compile read beside them. A worktree's sessions are in `.shikumi/roots/sessions/`
-beside its root generations. The snapshots are the state database's `snapshots` table, each a file in
-the cache's disk tier or a store path, and a build keeps its units' last ones in its generation.
+environment the compile read beside them. Every worktree's sessions are in
+[Shikumi's cache](cache.md), a directory per worktree named for its roots directory, and each kept
+session's record is a row of [the state database](roots-and-state.md#one-owner-for-shared-state).
 
 ## Warm state is trusted input
 
 A unit starts from a session of an earlier compile, which changes how fast it builds. rustc doesn't
 verify its incremental cache, so a wrong session can change what it produces. Only Shikumi produces
-sessions, and a snapshot is shareable only when a sandboxed build produced it from an empty start; one
-a seeded build wrote is local. Warm state never crosses into a unit's declared inputs, so it never
-changes a unit's identity.
+sessions, and only on this machine: no session leaves it. Warm state never crosses into a unit's
+declared inputs, so it never changes a unit's identity.
 
 ## Output families
 
@@ -28,8 +27,8 @@ compared by bytes. Both executors give the same bytes for the same action from t
 unseeded owned run and a derivation agree byte for byte, and the conformance checks compare those.
 
 A seeded run doesn't start from the same place. After an edit, rustc reuses objects and metadata from
-the session, so the seeded output is deterministic for its snapshot but usually differs from what a
-build from an empty start gives. Reused objects keep the previous source's line-table checksums, and
+the session, so the seeded output is deterministic for its seed but usually differs from what a build
+from an empty start gives. Reused objects keep the previous source's line-table checksums, and
 metadata can order records differently, as Cargo's own incremental output does. A seeded output
 therefore stays asserted and local.
 
@@ -60,32 +59,44 @@ says nothing.
 
 ## Lifecycle
 
-A build never writes into a snapshot. A worktree keeps its own latest session per key, in a slot of
-the key's own in its sessions directory beside its root generations, with a lock per key, on disk.
-A build in [the memory root](memory-root.md) works on its runs' sessions in a slot of the same shape
-in the worktree's sessions directory there, copied in from disk as a run seeds, and the worktree's
-owner writes them back after the build.
+A session works and rests in one place: its key's slot in its worktree's sessions directory, with a
+lock per key beside it. A run takes the key's lock and works in the slot until its session is kept
+there or given back, so no session moves through a directory other keys share. A run whose key
+another run holds, a copy's, and a build without a worktree work in a directory of their own, seeded
+from a copy where there's a session to copy, and keep nothing.
 
-A build seeds from the worktree's own session first. A run takes the key's lock and works in the slot
-until its session is kept there or given back, so no session moves through a directory other keys
-share. A run whose key another run holds, a copy's, and a build without a worktree work in a
-directory of their own, seeded from a copy where there's a session to copy, and keep nothing.
+A build seeds from the worktree's own session first. Where the worktree has none for the key, or its
+own doesn't check out, it seeds from the newest session of the key another worktree kept, as the
+database's rows order them, under that slot's lock, taken without waiting so no two runs wait on each
+other:
 
-A snapshot is the fallback when the worktree has none: a first build, or a build whose own session
-didn't check out. Every session a run leaves is published as a snapshot in
-[Shikumi's cache](cache.md): a NAR in a file, written under a temporary name and renamed into place,
-with no sync on the way, which the upkeep makes later. It's recorded in
-[the state database](roots-and-state.md#one-owner-for-shared-state), off the units' waiting path, by
-the worktree's ingest owner after the build, in its upkeep lane: shareable where its run started
-empty, local where it started from a seed. A build with no owner publishes on its own path only what
-didn't start from the worktree's own session. Two concurrent builds of one crate each publish a
-complete snapshot or nothing; whichever records last is the one other worktrees fall back to.
+- A live worktree's slot is linked: its files are hard-linked into this worktree's slot, so the two
+  share every file rustc will never write again. The links move the donor's ctimes, so its record is
+  taken again under its lock, from the digests it had, and it still seeds its own worktree's next
+  build.
+- A gone worktree's slot, one whose roots directory is gone, is adopted: renamed into this worktree's
+  slot whole, with its record, so nothing is copied and the gone worktree keeps nothing of it.
 
-A worktree's generations keep, beside its outputs, the snapshot each unit published last, until the
-unit publishes another or leaves the plan. A snapshot no generation keeps goes with the cache's
-eviction. A build of the user's that starts before the lane gets to a publish pre-empts it: the
-session stays kept in its slot, the snapshot stays the one before, and the owner counts it as
-unpublished.
+A keep records the session as it ends, in the same step as the keep, by the build or by the owner the
+build hands the keep to. So every session a run leaves is another worktree's seed once it's kept, with
+no step after it that a build could pre-empt or a crash could skip. A keep starts the writeback of the
+files it hashed, with `sync_file_range` and `SYNC_FILE_RANGE_WRITE`, and doesn't wait for it: it's a
+hint that has the kernel flush what rustc wrote while the machine has time, and nothing waits on it or
+reads its result. Nothing is synced.
+
+The owner keeps every session a build handed it at once: it walks and hashes them all beside each other
+on the data-parallel pool, and writes them to the state database in the order they're hashed, then
+lets each one's key go and starts its writeback. The writing thread does that itself, never through
+the pool, where it would wait behind every hash still queued. A transaction writes keeps until the
+scheduling bound has passed since it began, one at least, since a build may wait on any one key and a
+transaction lets its keys go only once all of them are written. A row's cost is known only once it's
+written, so a dear one ends its transaction rather than one sized by what earlier rows cost.
+
+So a key goes soon after its own hash, whatever the rest of the build's keeps still have to hash or
+write; the keeps cost the owner about a pass over their bytes spread on every core; and each part of
+a keep, its walk, hash, record and writeback, is a span of the owner's trace. The record is split as the state
+database's committer timed its write: the queue, the transaction's wait for SQLite's write lock, the
+other writes grouped with it, its rows and the commit, each a span of its own.
 
 ## Where a run works
 
@@ -115,6 +126,12 @@ left. So a removed session's links into the kept one, whose ctime the removal mo
 change since the keep. The kept session is whatever rustc left, two sessions of a crate at most, as
 under Cargo.
 
+rustc never writes into a file it inherited, which is what lets a slot share files with its seed and
+with another worktree's slot. In rustc 1.99.0's `compiler/rustc_incremental/src/persist/`, `save_in`
+in `file_format.rs` removes a file before it writes one of the same name, the dep graph is written to
+a staging file renamed into place (`save.rs`, `load.rs`), and work products are hard-linked
+(`work_product.rs`).
+
 ## What a keep leaves to remove
 
 A keep records the session where it is and removes nothing. These are renamed whole into the
@@ -143,56 +160,86 @@ finished, and the next compile passes over a working session it finds.
 
 So a run that fails, a run a sibling's failure or a dropped build stopped, and a run whose process was
 killed all give the session they took back to the worktree as they left it. The reads file the
-builder removed as the run started is put back from a link the run kept, and its stats are recorded as
-it goes back: at once, when the build ends, or at the next build. One in which rustc finished a session
-of its own isn't the seed any more, and goes instead.
+builder removed as the run started is put back from a record the run kept, and the session's record
+is taken again as it goes back: at once, when the build ends, or at the next build. One in which rustc
+finished a session of its own holds that session, not the seed, and goes instead.
 
 Each run owns its slot through its key's lock, held until the session is kept or given back, which the
 kernel releases when its process ends. A killed run's slot is given back by the next run that takes
 the key's lock, whatever pid namespace either process was in. A slot another run holds is passed over,
 by a seed and by the bound alike.
 
+A slot whose keep the build handed its worktree's owner is held until that keep is made. As each run
+ends, while it still holds its key, it also takes the key's keeping lock, exclusively, a second lock
+only a keep or a give-back ever holds, and the keep lets it go after the key's lock, a `keep-mark`
+step on the run's chain. So the build's end hands its keeps over already marked, waiting on none of
+them however many it made. A keeping lock that can't be taken is a warning naming it, and its keep
+goes unmarked.
+
+A slot a build lets go before its run is kept, a failed build's or a dropped one's, is given back
+under the same lock. It's taken as the slot is let go, or a marked run's own mark is kept, and let go
+after the key's lock once the slot is back. So a build started again at once waits for that
+give-back as for a keep, and seeds from the session it hands back.
+
+A run that finds its key held looks at the keeping lock by taking it shared, without waiting: had, the holder is a run, and it goes
+on unseeded at once; refused, a keep or a give-back holds it, and the run waits for that one key,
+shared, a `seed-wait` step in its trace, then seeds from the session it hands back. A look only ever holds the
+lock shared for an instant, so it can delay a keep marking itself but never stop it. No run waits on
+another run, and a keeping lock's file left from a keep that died says nothing, since its holder's
+lock died with it.
+
 A build joins its warm work before it returns, failed or not. Warm state is a cache: anything that
 goes wrong with it, a slot that doesn't check out included, is a warning, and the unit runs unseeded.
 
 ## Bounds
 
-A worktree's sessions go with its root directory, and only the latest per key is kept. That holds what
-rustc left: a crate's newest session and the one before it, two sessions of disk a crate, whose files
-share the work products the newer reused.
+Only the latest session per key is kept in each worktree's slot. That holds what rustc left: a crate's
+newest session and the one before it, two sessions of disk a crate, whose files share the work
+products the newer reused, and which a linked slot in another worktree shares too.
 
-After each build that ran a unit, a slot nothing took, copied or kept in seven days goes, unless a run
-holds it, and past 8192 slots the ones used longest ago go too. No one build's size sets the bound, so
-selections of different sizes keep each other's sessions. A build that ran nothing kept no slot, so it
-leaves the bound, and its stat of every slot, to the next build that runs one.
+After each build that ran a unit, a slot nothing took, copied, linked from or kept in seven days goes,
+unless a run holds it, and past 8192 slots the ones used longest ago go too. A slot's use is its row's.
+No one build's size sets the bound, so selections of different sizes keep each other's sessions. A
+build that ran nothing kept no slot, so it leaves the bound, and its look at every slot, to the next
+build that runs one.
+
+A gone worktree's slots stay to be adopted until the same age takes them: each build that runs a unit
+bounds every gone worktree's sessions directory by it too, setting its slots aside in its own
+worktree's set-aside, and removes the directory once it's empty. A sessions directory found beside a
+worktree's roots, which no build writes, is set aside there for its remover.
 
 ## Integrity
 
-A snapshot is addressed as a store path, and the seed that restores it hashes its file as it unpacks
-it, against the hash in its row. So one that changed is forgotten and its unit runs unseeded;
-substitution from a cache verifies its hash.
+A kept session's record holds every file's stat and digest, and the boot it was taken in, as
+shikumi-stat's `Kept` writes it. A keep hashes each file rustc wrote; a file the seed held keeps the
+seed's digest, known by its inode, size and modification time, so a session that reused most of its
+seed hashes only what's new. Each file is stat'ed once, by the walk that lists it, and a keep's record
+is timed by one clock file the build holds open, so no stat is recorded in the tick its file changed
+in.
 
-A worktree's own session has no store path, so the stats of its files are recorded when it's kept,
-through shikumi-stat's stat cache, and checked before it's seeded. A file written, added or removed
-after the session was kept is a miss. Each file is stat'ed once, by the walk that lists it. A keep's
-stats are timed by one clock file the build holds open, stamped and read for each keep, and a check
-reads the stats alone.
+One rule decides whether a slot checks out, the stat cache's:
 
-A session kept in another boot is a miss, as the stat cache's rule for a boot says, since an unclean
-end can tear its files and keep their stats. A file changed in the same clock tick its stat was
-recorded in could keep every stat field. So the stat cache's rule for that tick holds such a file to
-its bytes, and a symlink to its target, never what it points at. That catches any write to a kept
-session.
+- A file whose stat is the one recorded, in the boot that recorded it, holds by its stat.
+- Otherwise its digest decides: the file is hashed, and holds only with the bytes it was kept with.
+  A link made to it or removed from it moves its ctime and lands here, as does every file after a
+  reboot, since an unclean end can leave a file torn with the stat it had.
+- A file added, removed, or without a digest is a miss.
 
-It doesn't catch the disk's own corruption, which a snapshot's hash doesn't guard against either once
-it's restored, and nor does Cargo's target directory. rustc itself doesn't verify the session it's
-given, so these checks are the only integrity there is.
+A slot that held only by its bytes is recorded again from the digests it had, so after a reboot each
+slot is hashed once and checked by its stats after. A torn file fails its digest, and its slot is a
+miss. The boot reaches Shikumi through one input, the stat crate's `Boot`, which the state database,
+the stat cache and the kept source trees all read it through, and which a test names a file of its
+own for.
+
+It doesn't catch the disk's own corruption between a check and the compile that reads the session,
+and nor does Cargo's target directory. rustc itself doesn't verify the session it's given, so these
+checks are the only integrity there is.
 
 ## A stopped compile
 
 A metadata unit run alone stops rustc at its `.rmeta`, which leaves its session unfinished, so the
 next run seeds from the last finished one. It's seeded from a copy of its worktree's session, never by
-taking it, and keeps and publishes nothing.
+taking it, and keeps nothing.
 
 ## macOS
 
@@ -201,9 +248,9 @@ for one, so it builds Rust per crate without incremental state and reports seedi
 
 ## Cutoff by fingerprint
 
-Byte-identical outputs aren't the only cutoff signal. The JVM backend can key downstream compiles on an
-ABI jar's hash, and upstream rustc's planned public-API hash keys dependents on the interface. The core
-keeps one memo table for these.
+This section is designed and not built. Byte-identical outputs aren't the only cutoff signal: a JVM
+backend could key downstream compiles on an ABI jar's hash, and a public-API hash could key
+dependents on a crate's interface. The core would keep one memo table for these.
 
 Its entries are owned by the backend that defines the fingerprint, and each carries the backend's
 **load-compatibility condition**: when a reused output is still accepted by whatever consumes it.

@@ -20,7 +20,19 @@ shikumi_contract::closed_set! {
 pub fn stage(span: &Span, quiet_ns: Option<u64>) -> Stage {
     let after_quiet = quiet_ns.is_some_and(|quiet| span.start_ns() >= quiet);
     match span.step() {
-        Step::IncrementalState => Stage::Sessions,
+        Step::IncrementalState
+        | Step::SeedWait
+        | Step::KeepWalk
+        | Step::KeepHash
+        | Step::KeepQueue
+        | Step::KeepLock
+        | Step::KeepGroup
+        | Step::KeepRecord
+        | Step::KeepCommit
+        | Step::KeepCheckpoint
+        | Step::KeepSync
+        | Step::KeepWriteback
+        | Step::KeepMark => Stage::Sessions,
         Step::ProcessStart
         | Step::SandboxSetup
         | Step::Compile
@@ -39,7 +51,10 @@ pub fn stage(span: &Span, quiet_ns: Option<u64>) -> Stage {
         | Step::Substitution
         | Step::KeyedStage
         | Step::KeyedPlace
-        | Step::KeyedRegister => Stage::Inputs,
+        | Step::KeyedRegister
+        | Step::EvaluationStore
+        | Step::RealLocation
+        | Step::TwinMirror => Stage::Inputs,
         Step::State | Step::Hold if after_quiet => Stage::End,
         Step::State
         | Step::Hold
@@ -51,15 +66,22 @@ pub fn stage(span: &Span, quiet_ns: Option<u64>) -> Stage {
         | Step::DrvSynthesis
         | Step::RunSetup => Stage::Start,
         Step::Results
+        | Step::OwnerStart
+        | Step::DaemonRead
         | Step::Rooting
         | Step::RootingFiles
         | Step::SetAside
+        | Step::Checkpoint
         | Step::ProjectModel
         | Step::CallerVariables
         | Step::Naming
         | Step::Install
         | Step::GarbageCollection
-        | Step::CacheUpkeep => Stage::End,
+        | Step::CacheUpkeep
+        | Step::MemorySweep
+        | Step::Landing
+        | Step::CacheSweep
+        | Step::Eviction => Stage::End,
     }
 }
 

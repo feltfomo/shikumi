@@ -3,19 +3,7 @@
 //! tree it built and, for each edit, the file it rewrote, a digest of the new contents and how
 //! many packages it rebuilt; `validate` checks the digests against the repository.
 //!
-//! each round of a measurement builds the commit afresh. a round whose sources and outputs the
-//! store already holds measures a warm store, which a record refuses, so each round has a salt: a
-//! `#[used]` static every package's crate root ends with. a comment wouldn't do: it changes a
-//! library's metadata but not a linked binary, while a used static stays in every output that
-//! links the crate. it adds no dependency edge, so what each edit rebuilds is the same in every
-//! round. which files are crate roots is decided from the tree alone, so a record's digest
-//! regenerates from the repository and the salt, without Cargo.
-//!
-//! a checkout fixture's directory holds `repository`, a Git repository with the commit, and, for
-//! every edit as [`Edit`] names it, `edits/<edit>/path`, the file it rewrites from the repository's
-//! root, and `edits/<edit>/contents`, the file's whole contents after it. a round applies the
-//! edits in the order the scenarios run them, so an edit of a file an earlier edit rewrote holds
-//! that edit's change too, as a developer's next edit to the same file does.
+//! each round of a measurement builds the commit afresh, salted as [`Snapshot::salted`] says.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -50,7 +38,11 @@ impl fmt::Display for CheckoutError {
 
 impl std::error::Error for CheckoutError {}
 
-/// a checkout fixture's directory.
+/// a checkout fixture's directory: `repository`, a Git repository with the commit, and, for every
+/// edit as [`Edit`] names it, `edits/<edit>/path`, the file it rewrites from the repository's root,
+/// and `edits/<edit>/contents`, the file's whole contents after it. a round applies the edits in
+/// the order the scenarios run them, so an edit of a file an earlier edit rewrote holds that edit's
+/// change too, as a developer's next edit to the same file does.
 #[derive(Debug, Clone)]
 pub struct Checkout {
     dir: PathBuf,
@@ -82,7 +74,7 @@ impl Checkout {
         let entries = std::fs::read_dir(&dir).map_err(io_error(&dir))?;
         for entry in entries {
             let name = entry.map_err(io_error(&dir))?.file_name();
-            if !Edit::ALL.iter().any(|edit| name == edit.as_str()) {
+            if name.to_str().and_then(Edit::named).is_none() {
                 return Err(CheckoutError::new(format!(
                     "{} holds {name:?}, which isn't an edit; the edits are {}",
                     dir.display(),
@@ -273,7 +265,13 @@ impl Snapshot {
         matches!(self.entries.get(path), Some(Entry::File { .. }))
     }
 
-    /// `bytes`, the contents of `path`, as a round salted with `salt` writes them.
+    /// `bytes`, the contents of `path`, as a round salted with `salt` writes them. a round whose
+    /// sources and outputs the store already holds measures a warm store, which a record refuses,
+    /// so each round's salt is a `#[used]` static every package's crate root ends with. a comment
+    /// wouldn't do: it changes a library's metadata but not a linked binary, while a used static
+    /// stays in every output that links the crate. it adds no dependency edge, so what each edit
+    /// rebuilds is the same in every round. which files are crate roots is decided from the tree
+    /// alone, so a record's digest regenerates from the repository and the salt, without Cargo.
     pub fn salted<'a>(&self, path: &str, bytes: &'a [u8], salt: u64) -> Cow<'a, [u8]> {
         if self.is_root(path) {
             let mut salted = bytes.to_vec();
@@ -513,16 +511,18 @@ fn cat_blobs<'a>(
         .map_err(failed)?;
     let mut stdin = child.stdin.take().expect("stdin was piped");
     let mut stdout = BufReader::new(child.stdout.take().expect("stdout was piped"));
-    let read = std::thread::scope(|scope| {
-        let writer = scope.spawn(move || -> io::Result<usize> {
-            let mut count = 0;
-            for oid in oids {
-                stdin.write_all(oid.as_bytes())?;
-                stdin.write_all(b"\n")?;
-                count += 1;
-            }
-            Ok(count)
-        });
+    let read = shikumi_parallel::thread::beside(|scope| {
+        let writer = scope
+            .start("cat-file-writer", move || -> io::Result<usize> {
+                let mut count = 0;
+                for oid in oids {
+                    stdin.write_all(oid.as_bytes())?;
+                    stdin.write_all(b"\n")?;
+                    count += 1;
+                }
+                Ok(count)
+            })
+            .map_err(failed)?;
         let mut blobs = Vec::new();
         let mut header = String::new();
         loop {

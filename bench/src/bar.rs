@@ -1,22 +1,6 @@
-//! `shikumi-bench bar`, the user's bar, whose rounds docs/bench/bar.md describes. a
-//! round's workspace has a third copy beside the two the candidates
-//! build in place, for the reference builds, which [`Rows`] runs once the round's timed builds are
-//! done: a build roots its outputs in the worktree it built, so one in Shikumi's copy would change
-//! what Shikumi's next build roots. a bar can time two
-//! Shikumi builds beside one Cargo, each in a copy and a state of its own, so they're compared
-//! under the same load within each round. builds that share a toolchain give the same output for
-//! the same source, so each Shikumi build's copy, and its own reference copy, carries a salt of its
-//! own at every crate root, and the second build in a round never finds the first's outputs in the
-//! store; a round whose Shikumi builds recorded a shared output is refused. which candidate goes
-//! first rotates with the round and the scenario, so none always runs on another's warm page
-//! cache.
-//!
-//! a checkout's graph comes from `cargo metadata` on the first round's copy, before any timer,
-//! and holds for every round: a salt changes no dependency edge.
-//!
-//! every part of a bar's wall is marked as a job step on stderr, so a run recorded with
-//! `shikumi-bench cores` names where its time went: the bar's own setup and close, each round's
-//! steps, and each timed build's parts inside its step.
+//! `shikumi-bench bar`, the user's bar, whose rounds docs/bench/bar.md describes: up to two
+//! Shikumi builds beside one Cargo, each in a copy and a state of its own, compared under the same
+//! load within each round.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -111,8 +95,7 @@ pub struct Bar {
     pub rows: Vec<Scenario>,
     /// the disk no round may fill to, if there is one.
     pub disk_stop: Option<DiskStop>,
-    /// the memory filesystem the builds' memory root is on, which the bar reads their sessions'
-    /// records from and each round's end sweeps.
+    /// the memory filesystem the builds' memory root is on, which each round's end sweeps.
     pub memory: PathBuf,
 }
 
@@ -276,7 +259,7 @@ pub fn rows_chosen(chosen: &[Scenario]) -> Result<Vec<Scenario>, String> {
     // a short-memory row is sized from its control, a row of the round's own copy.
     if let Some(short) = chosen.iter().find(|row| row.short_memory().is_some()) {
         return Err(format!(
-            "{} is sized from its control's edited sessions, so it runs only with every row",
+            "{} is sized from its control's edited sessions, so it runs only when no row is named",
             short.name()
         ));
     }
@@ -618,6 +601,23 @@ pub fn measured(name: &str) -> Option<crate::cores::Measured> {
         .measured()
 }
 
+/// the row, round and candidate of a timed build's job step, as [`step_part`] and [`part_name`]
+/// name it, `round <n> build <row> <candidate>: timed build`; none for every other step.
+pub fn timed_build(name: &str) -> Option<(String, u32, String)> {
+    let (step, part) = name.rsplit_once(": ")?;
+    if part != Part::Timed.name() {
+        return None;
+    }
+    let rest = step.strip_prefix("round ")?;
+    let mut words = rest.splitn(4, ' ');
+    let (Some(round), Some("build"), Some(row), Some(candidate)) =
+        (words.next(), words.next(), words.next(), words.next())
+    else {
+        return None;
+    };
+    Some((row.to_owned(), round.parse().ok()?, candidate.to_owned()))
+}
+
 /// what `part` of the build step named `step` is named as a job step.
 fn part_name(step: &Text, part: Part) -> Text {
     Text::new(format!("{step}: {}", part.name())).expect("a part's name isn't blank")
@@ -922,7 +922,7 @@ pub async fn measure(
         }
     }
     drop(closing);
-    let deleted = gathered.delete().await;
+    let deleted = gathered.end().await;
     if let Ok(paths) = &deleted {
         say(format_args!(
             "bar: deleted the {paths} store paths its rounds added, each confirmed gone"
@@ -1129,7 +1129,7 @@ async fn plan(
     let dir = tree.join(workspace);
     let target = tree.with_extension("plan-target");
     let run = |args: &[&str]| {
-        let mut command = tokio::process::Command::new(cargo);
+        let mut command = std::process::Command::new(cargo);
         command
             .args(args)
             .current_dir(&dir)
@@ -1140,9 +1140,8 @@ async fn plan(
         command
     };
     let dir = &dir;
-    let read = |mut command: tokio::process::Command, what: &'static str| async move {
-        let output = command
-            .output()
+    let read = |command: std::process::Command, what: &'static str| async move {
+        let output = shikumi_parallel::process::output(command)
             .await
             .map_err(|e| format!("running {}: {e}", cargo.display()))?;
         if output.status.success() {
@@ -1334,7 +1333,7 @@ async fn measure_round(
     let mut referenced: Vec<Option<Scenario>> = vec![None; shikumi.len()];
     // each row in a copy of its own's copies, once written.
     let mut own_rows: Vec<(Scenario, OwnRow)> = Vec::new();
-    // what each Shikumi build's sessions took in memory after the round's cold build.
+    // what each Shikumi build's sessions took on disk after the round's cold build.
     let mut edited_sessions: Vec<Option<u64>> = vec![None; shikumi.len()];
     for step in round_steps(number, shikumi.len(), &bar.rows) {
         let candidate = |side: Side| match side {
@@ -1422,14 +1421,13 @@ async fn measure_round(
                 );
                 return Ok(());
             }
+            let mut leads = Vec::new();
             // a back-to-back row's first build follows an edit of this candidate's copy, and its
             // timed build follows another at once. each adds an item to the edit's file the
             // workspace never had, so neither is of a state an earlier build made, which Shikumi
-            // would reuse.
-            // a back-to-back row's edited file, with its digest after each edit: an edit the file
-            // doesn't show, or a write between the timed edit and its build, stops the job, which
-            // keeps the round.
-            let mut leads = Vec::new();
+            // would reuse. the file's digest is kept after each edit: an edit the file doesn't
+            // show, or a write between the timed edit and its build, stops the job, which keeps
+            // the round.
             if let Some(edit) = scenario.back_to_back() {
                 let (path, _) = round.source.patch(edit, applied);
                 let tree = match side {
@@ -1543,12 +1541,13 @@ async fn measure_round(
                     let (pending, counted_by, expected) =
                         time_shikumi(&timing, scenario, target, &mut parts, ran).await?;
                     // a short-memory row's filesystem is sized from what its control's edited
-                    // sessions took, which a build in memory works on there.
+                    // sessions took.
                     if OWN_COPY
                         .iter()
                         .any(|row| row.short_memory().is_some() && row.control() == Some(scenario))
                     {
-                        edited_sessions[at] = sessions_bytes(&bar.memory, &shikumi_roots[at]).await;
+                        edited_sessions[at] =
+                            sessions_bytes(&trees.state[at], &shikumi_roots[at]).await;
                     }
                     let [_, trace] =
                         backend::row_traces(&trees.dir.join(format!("trace-{at}-{name}.jsonl")));
@@ -1585,28 +1584,28 @@ async fn measure_round(
         if let (Some(to), Side::Shikumi(at), false) = (&bar.session_manifests, side, counted)
             && SEQUENCE.contains(&scenario)
         {
-            let name = candidate(side);
-            manifest(to, &shikumi_roots[at], (number, scenario, &name)).await?;
+            let left_by = crate::session_files::LeftBy {
+                round: number,
+                scenario,
+                candidate: candidate(side),
+            };
+            let sessions = crate::backend::sessions_dir(&trees.state[at], &shikumi_roots[at])?;
+            manifest(to, sessions, left_by).await?;
         }
     }
     Ok((rows, counts, paths))
 }
 
-/// appends to `to` the manifest of the sessions of the worktree at `root`, as round `round`'s
-/// build `candidate` of `scenario` left them.
+/// appends to `to` the manifest of the worktree's sessions at `sessions`, as the build `left_by`
+/// left them.
 async fn manifest(
     to: &Path,
-    root: &Path,
-    (round, scenario, candidate): (u32, Scenario, &str),
+    sessions: PathBuf,
+    left_by: crate::session_files::LeftBy,
 ) -> Result<(), String> {
-    let (to, sessions, candidate) = (
-        to.to_owned(),
-        shikumi_rust::sessions_dir(root),
-        candidate.to_owned(),
-    );
+    let to = to.to_owned();
     shikumi_parallel::blocking(move || {
-        let manifest =
-            crate::session_files::take(&sessions, (round, scenario, &candidate))?.to_json_line();
+        let manifest = crate::session_files::take(&sessions, left_by)?.to_json_line();
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -1618,13 +1617,13 @@ async fn manifest(
     .await
 }
 
-/// what the worktree at `root`'s sessions take, at rest on disk and in the user's memory root on
-/// `memory`, at each file once; none where they can't be read.
-async fn sessions_bytes(memory: &Path, root: &Path) -> Option<u64> {
-    let (memory, sessions) = (memory.to_owned(), shikumi_rust::sessions_dir(root));
+/// what the sessions of the worktree at `root`, whose builds' state is `state`, take on disk, at
+/// each file once; none where they can't be read.
+async fn sessions_bytes(state: &Path, root: &Path) -> Option<u64> {
+    let sessions = crate::backend::sessions_dir(state, root).ok()?;
     shikumi_parallel::blocking(move || {
-        let reading = crate::memory_fs::sessions_reading(&memory, &sessions).ok()?;
-        Some(reading.in_memory_bytes + reading.blocks_per_file_bytes)
+        let reading = crate::memory_fs::sessions_reading(&sessions).ok()?;
+        Some(reading.blocks_per_file_bytes)
     })
     .await
 }
@@ -1813,7 +1812,7 @@ async fn time_shikumi(
         let text = shikumi_parallel::blocking(move || std::fs::read_to_string(path))
             .await
             .map_err(|e| format!("reading {}: {e}", target.trace.display()))?;
-        let (_, lines) = crate::traces::read(&text)?;
+        let lines = crate::traces::read(&text)?.lines;
         if crate::downloads::fetched(&lines) {
             return Err(kept(
                 ran,
@@ -2192,15 +2191,16 @@ impl OwnRow {
 /// adds a Git worktree of the repository at `repository` at `to`, at its commit, with the
 /// user's and the system's Git configuration left out, as [`repository`] makes it.
 async fn worktree_add(repository: &Path, to: &Path) -> Result<(), String> {
-    let output = tokio::process::Command::new("git")
+    let mut adding = std::process::Command::new("git");
+    adding
         .arg("-C")
         .arg(repository)
         .args(["worktree", "add", "--quiet", "--detach"])
         .arg(to)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .stdin(std::process::Stdio::null())
-        .output()
+        .stdin(std::process::Stdio::null());
+    let output = shikumi_parallel::process::output(adding)
         .await
         .map_err(|e| format!("running git in {}: {e}", repository.display()))?;
     match output.status.success() {
@@ -2283,9 +2283,11 @@ fn sharing(
 
 /// a round's rows in the order they were timed, each Shikumi row's record waiting on the reference
 /// build of the state its build was of. the round builds them with [`Rows::build`] once its timed
-/// builds are done, so none runs beside one. a Shikumi build's reference copy moves on with the
-/// round's edits, so the state a reference is planned of is copied before an edit changes it, and
-/// the reference builds the copy: what its timed build saw, whenever it runs.
+/// builds are done, so none runs beside one, in a third copy of its own: a build roots its outputs
+/// in the worktree it built, so one in Shikumi's copy would change what Shikumi's next build
+/// roots. a Shikumi build's reference copy moves on with the round's edits, so the state a
+/// reference is planned of is copied before an edit changes it, and the reference builds the
+/// copy: what its timed build saw, whenever it runs.
 struct Rows {
     /// the workspace's root, from each reference copy's.
     workspace: PathBuf,
@@ -2643,14 +2645,14 @@ pub(crate) async fn repository(tree: &Path) -> Result<(), String> {
             "the round's fixture",
         ][..],
     ] {
-        let output = tokio::process::Command::new("git")
-            .arg("-C")
+        let mut git = std::process::Command::new("git");
+        git.arg("-C")
             .arg(tree)
             .args(args)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .stdin(std::process::Stdio::null())
-            .output()
+            .stdin(std::process::Stdio::null());
+        let output = shikumi_parallel::process::output(git)
             .await
             .map_err(|e| format!("running git in {}: {e}", tree.display()))?;
         if !output.status.success() {
@@ -2732,7 +2734,11 @@ impl Trees {
     }
 
     /// appends each Shikumi build's salt to every one of `roots` in its copy and its reference
-    /// copy, on the blocking pool. Cargo's copy stays as the fixture renders it.
+    /// copy, on the blocking pool. Cargo's copy stays as the fixture renders it. builds that share
+    /// a toolchain give the same output for the same source, so without its own salt the second
+    /// Shikumi build in a round would find the first's outputs in the store; a round whose Shikumi
+    /// builds recorded a shared output is refused. a salt changes no dependency edge, so the
+    /// graph read once from the first round's copy holds for every round.
     async fn salt(&self, roots: &[String]) -> Result<(), String> {
         let (trees, roots) = (self.clone(), roots.to_vec());
         shikumi_parallel::blocking(move || {
@@ -3196,7 +3202,16 @@ mod tests {
                 Scenario::NoOpAfterCold
             ]
         );
-        assert!(rows_chosen(&[Scenario::PublicSignatureShortMemory]).is_err());
+        // a short-memory row is refused whenever it's named, even with every row beside it, so
+        // the refusal says it runs only when no row is named.
+        let every: Vec<Scenario> = ROWS.to_vec();
+        for chosen in [&[Scenario::PublicSignatureShortMemory][..], &every[..]] {
+            let refused = rows_chosen(chosen).unwrap_err();
+            assert!(
+                refused.contains("runs only when no row is named"),
+                "{refused}"
+            );
+        }
         assert_eq!(rows_chosen(&[Scenario::Cold]).unwrap(), [Scenario::Cold]);
         let refused = rows_chosen(&[Scenario::OneFunctionEdit]).unwrap_err();
         assert!(
@@ -3858,8 +3873,8 @@ mod tests {
         }
     }
 
-    /// when a planted round builds its references: after each row, as a round did when each
-    /// reference built inside its row's step, or once its timed builds are done, as the bar does.
+    /// when a planted round builds its references: after each row, inside the row's step, the
+    /// control, or once its timed builds are done, as the bar does.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Order {
         EachRow,
@@ -4043,7 +4058,7 @@ mod tests {
 
     // the round's reference builds wait for its timed builds, however slow they are: a reference
     // planted slow starts only once every timed build is done, rather than holding up the next
-    // one as a reference built in its row's step did, and they run side by side.
+    // one as the control's reference, built in its row's step, does, and they run side by side.
     #[test]
     fn slow_reference_builds_don_t_hold_up_the_round_s_timed_builds() {
         let slow = Planting {
@@ -4068,8 +4083,8 @@ mod tests {
             at_start.len(),
             "the round's references didn't all run at once"
         );
-        // the order a reference built inside its row's step ran in: a reference started before
-        // the round's later timed builds, which waited for it.
+        // the control, a reference built inside its row's step: it starts before the round's
+        // later timed builds, which wait for it.
         let (_, seen) = run_planted(Order::EachRow, slow);
         assert!(
             seen.at_start
@@ -4098,8 +4113,9 @@ mod tests {
     }
 
     // a reference built once the round's timed builds are done gives every record what one built
-    // in its row's step gave: the same fields, its digest included, which is its timed build's own,
-    // since each reference builds the state its timed build saw, copied before an edit changed it.
+    // in its row's step gives: the same fields, its digest included, which is its timed build's
+    // own, since each reference builds the state its timed build saw, copied before an edit
+    // changed it.
     #[test]
     fn records_held_to_references_built_after_the_timed_builds_equal_those_built_after_each_row() {
         let (each_row, _) = run_planted(Order::EachRow, planting());

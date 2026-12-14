@@ -139,8 +139,8 @@ enum Command {
     },
     #[command(
         about = concat!(
-            "Name every step of a build's trace that started later than its recorded reasons ",
-            "allow, failing when there's one"
+            "Print how a build's trace started its units, as `bar late`'s starts line, then name ",
+            "every step that started later than its recorded reasons allow, failing when there's one"
         )
     )]
     Waits {
@@ -159,8 +159,10 @@ enum Command {
     },
     #[command(
         about = concat!(
-            "Measure what the build trace's wait recording costs: a wait line's record and write, ",
-            "and what watching adds to a poll, in nanoseconds, with the machine's load beside them"
+            "Measure what the build trace's recording costs: a wait line's record and write, ",
+            "what watching adds to a poll, what the runtime's poll hooks add to a task poll, and ",
+            "what the additions journal adds to an addition, in nanoseconds, with the machine's ",
+            "load beside them"
         )
     )]
     TraceCost {
@@ -170,6 +172,11 @@ enum Command {
             default_value_t = 200_000
         )]
         count: u32,
+        #[arg(
+            help = "The directory the measured journal is written in and removed from, on the filesystem a build's trace goes to",
+            long
+        )]
+        journal_dir: PathBuf,
     },
     #[command(
         about = concat!(
@@ -185,6 +192,27 @@ enum Command {
     Schema {
         #[arg(help = "The repository root to write the schemas under", long)]
         write: Option<PathBuf>,
+    },
+    #[command(
+        about = "The store paths a build's additions journal names, one a line, as the store recorder takes an --added list; a journal left behind is a build ended before it wrote its trace"
+    )]
+    Journal {
+        #[arg(help = "The journal, the build's trace path with .added after it")]
+        path: PathBuf,
+    },
+    #[command(
+        about = concat!(
+            "Make a repository's registry document once through the registry's library, as ",
+            "`shikumi registry document --trace` does, its keyed-copy stage's work by kind ",
+            "recorded or not, so a profile reads what recording that work costs; the layer and ",
+            "the evaluator come from the environment the installed `shikumi` sets"
+        )
+    )]
+    RegistryStage {
+        #[arg(help = "The repository's root", long)]
+        root: PathBuf,
+        #[arg(help = "Where the run's trace is written", long)]
+        trace: PathBuf,
     },
 }
 
@@ -251,7 +279,7 @@ enum CoresCommand {
         )]
         bucket_ms: NonZeroU64,
         #[arg(
-            help = "A trace the recorded command wrote, whose build-wide spans are read against its CPU",
+            help = "A trace the recorded command wrote, whose spans and the stretches between them are read against its CPU by program",
             long
         )]
         trace: Option<PathBuf>,
@@ -274,6 +302,26 @@ enum CoresCommand {
     },
     #[command(
         about = concat!(
+            "Read several runs' traces against their records' CPU by program, as `cores read ",
+            "--trace` reads one, each run's parts and then every run's summed by step"
+        )
+    )]
+    Parts {
+        #[arg(
+            help = "A record `cores record` wrote, paired by order with a --trace",
+            long = "record",
+            required = true
+        )]
+        records: Vec<PathBuf>,
+        #[arg(
+            help = "The trace the command of the --record at the same place wrote",
+            long = "trace",
+            required = true
+        )]
+        traces: Vec<PathBuf>,
+    },
+    #[command(
+        about = concat!(
             "Print a record's time rule, the job's wall as its timed builds, its owner waits, its ",
             "lead builds and everything else, as `cores read` prints it first, and fail when ",
             "everything else is more than the timed builds, owner waits and lead builds"
@@ -282,6 +330,41 @@ enum CoresCommand {
     Check {
         #[arg(help = "A record `cores record` wrote")]
         record: PathBuf,
+    },
+    #[command(
+        about = concat!(
+            "Print a program's time on a CPU inside each system call, and how often it switched ",
+            "out inside each, over each of a record's job steps, from system-wide captures with ",
+            "kernel chains on the monotonic clock, which need no tracefs"
+        )
+    )]
+    Syscalls {
+        #[arg(help = "A record `cores record` wrote")]
+        record: PathBuf,
+        #[arg(
+            help = concat!(
+                "A `perf record -a -e cpu-clock -c <ns> -g --kernel-callchains -k CLOCK_MONOTONIC ",
+                "--no-buildid` capture taken over the record's command"
+            ),
+            long
+        )]
+        cpu: PathBuf,
+        #[arg(
+            help = concat!(
+                "A `perf record -a -e context-switches -c 1 -g --kernel-callchains -k ",
+                "CLOCK_MONOTONIC --no-buildid` capture taken over the same command"
+            ),
+            long
+        )]
+        switches: Option<PathBuf>,
+        #[arg(
+            help = "The program whose calls are read, by its main thread's name",
+            long,
+            default_value = "rustc"
+        )]
+        program: String,
+        #[command(flatten)]
+        symbols: KernelSymbols,
     },
     #[command(
         about = concat!(
@@ -393,6 +476,18 @@ enum StoreCommand {
         #[arg(help = "The files `store frames` wrote", required = true)]
         files: Vec<PathBuf>,
     },
+}
+
+/// where the readers of a capture's kernel chains name its frames from: the one place the host's
+/// symbols reach them, which a reading of another boot's capture or a test points elsewhere.
+#[derive(Debug, Args)]
+struct KernelSymbols {
+    #[arg(
+        help = "The kernel's symbols for the boot the captures were taken in, as /proc/kallsyms lists them",
+        long,
+        default_value = "/proc/kallsyms"
+    )]
+    kallsyms: PathBuf,
 }
 
 /// what every record of a run carries about the run: the code it measured with and its place in
@@ -617,28 +712,25 @@ enum BarCommand {
         )
     )]
     Late {
-        #[arg(help = "The job's records file, as the bar wrote it", long)]
-        records: PathBuf,
-        #[arg(
-            help = "The directory the job kept its builds' traces in, its --traces",
-            long
-        )]
-        traces: PathBuf,
+        #[command(flatten)]
+        job: JobArgs,
         #[arg(
             help = "A system-wide perf capture of context switches with kernel chains, on the monotonic clock",
             long
         )]
         switches: Option<PathBuf>,
         #[arg(
-            help = "A system-wide perf capture of sched:sched_waking with kernel chains, on the monotonic clock, naming what woke a runtime thread off its CPU and when it was runnable again",
+            help = "A system-wide perf capture of sched:sched_waking with kernel chains, on the monotonic clock, naming what woke a worker off its CPU and when it was runnable again",
             long
         )]
         wakes: Option<PathBuf>,
         #[arg(
-            help = "A system-wide perf capture of cpu-clock at a fixed period (-c) with kernel chains, on the monotonic clock, naming what each late step's runtime thread ran: in the kernel by its innermost frames, or in the program",
+            help = "A system-wide perf capture of cpu-clock at a fixed period (-c) with kernel chains, on the monotonic clock, naming what each late step's worker ran: in the kernel by its innermost frames, or in the program",
             long
         )]
         cpu: Option<PathBuf>,
+        #[command(flatten)]
+        symbols: KernelSymbols,
     },
     #[command(
         about = concat!(
@@ -649,18 +741,13 @@ enum BarCommand {
         )
     )]
     Faults {
-        #[arg(help = "The job's records file, as the bar wrote it", long)]
-        records: PathBuf,
+        #[command(flatten)]
+        job: JobArgs,
         #[arg(
             help = "The job's `cores record`, whose samples give each process's parent",
             long
         )]
         cores: PathBuf,
-        #[arg(
-            help = "The directory the job kept its builds' traces in, its --traces",
-            long
-        )]
-        traces: PathBuf,
         #[arg(
             help = "A copy of /proc/self/mountinfo taken while the captures ran, which says what filesystem each mapped file's device is",
             long
@@ -727,13 +814,8 @@ enum BarCommand {
         )
     )]
     Units {
-        #[arg(help = "The job's records file, as the bar wrote it", long)]
-        records: PathBuf,
-        #[arg(
-            help = "The directory the job kept its builds' traces in, its --traces",
-            long
-        )]
-        traces: PathBuf,
+        #[command(flatten)]
+        job: JobArgs,
     },
     #[command(
         about = concat!(
@@ -765,13 +847,8 @@ enum BarCommand {
         )
     )]
     Built {
-        #[arg(help = "The job's records file, as the bar wrote it", long)]
-        records: PathBuf,
-        #[arg(
-            help = "The directory the job kept its builds' traces in, its --traces",
-            long
-        )]
-        traces: PathBuf,
+        #[command(flatten)]
+        job: JobArgs,
     },
     #[command(
         about = concat!(
@@ -781,13 +858,8 @@ enum BarCommand {
         )
     )]
     Tail {
-        #[arg(help = "The job's records file, as the bar wrote it", long)]
-        records: PathBuf,
-        #[arg(
-            help = "The directory the job kept its builds' traces in, its --traces",
-            long
-        )]
-        traces: PathBuf,
+        #[command(flatten)]
+        job: JobArgs,
     },
     #[command(
         about = concat!(
@@ -797,13 +869,31 @@ enum BarCommand {
         )
     )]
     Structure {
-        #[arg(help = "The job's records file, as the bar wrote it", long)]
-        records: PathBuf,
+        #[command(flatten)]
+        job: JobArgs,
+    },
+    #[command(
+        about = concat!(
+            "Break each timed Shikumi build's hold of its store paths down by the Nix daemon: its ",
+            "time on its CPU and its switches off it, by kernel stack, from a job's kept traces and ",
+            "system-wide captures, with the rest of the hold a remainder"
+        )
+    )]
+    Hold {
+        #[command(flatten)]
+        job: JobArgs,
         #[arg(
-            help = "The directory the job kept its builds' traces in, its --traces",
+            help = "A system-wide perf capture of cpu-clock at a fixed period (-c) with kernel chains, on the monotonic clock",
             long
         )]
-        traces: PathBuf,
+        cpu: PathBuf,
+        #[arg(
+            help = "A system-wide perf capture of context switches with kernel chains, on the monotonic clock",
+            long
+        )]
+        switches: PathBuf,
+        #[command(flatten)]
+        symbols: KernelSymbols,
     },
     #[command(
         about = concat!(
@@ -822,14 +912,8 @@ enum BarCommand {
             long
         )]
         switches: PathBuf,
-    },
-    #[command(
-        hide = true,
-        about = "Print, as JSON, a worktree's sessions as this command sees them: a short-memory row runs it in its namespace"
-    )]
-    Sessions {
-        #[arg(help = "The worktree's sessions directory")]
-        sessions: PathBuf,
+        #[command(flatten)]
+        symbols: KernelSymbols,
     },
     #[command(
         about = "What each Shikumi build's new sessions held of the sessions before them, by inode, by bytes and by name, from a bar's --session-manifests"
@@ -839,17 +923,98 @@ enum BarCommand {
         manifests: PathBuf,
     },
     #[command(
-        about = "What each timed Shikumi build and its owners published of their sessions, by publisher and seed, with each write, sync and landing, from a job's kept traces"
+        about = "Each timed Shikumi build's waits for its worktree's keep in flight, beside the keep of the same unit its lead builds' owners made: its length, its end against the wait, its walk, hash, record and writeback, its stretch from hash to record split by its writer's other records, waits and earlier transactions' writebacks, and its record's transaction, from a job's kept traces"
     )]
-    Publishes {
-        #[arg(help = "The job's records file, as the bar wrote it", long)]
-        records: PathBuf,
+    SeedWaits {
+        #[command(flatten)]
+        job: JobArgs,
         #[arg(
-            help = "The directory the job kept its builds' traces in, its --traces",
+            help = "The job's cores record, for the machine's stall over each waited keep's record",
             long
         )]
-        traces: PathBuf,
+        cores: Option<PathBuf>,
     },
+    #[command(
+        about = "Each timed Shikumi build's connect and hold steps split along the last daemon connection each opened: before it began opening, its socket, its greeting and from its greeting to the step's end, with a remainder, and beside them the process that served it and the worker that started the step, from a job's kept traces"
+    )]
+    DaemonWaits {
+        #[command(flatten)]
+        job: JobArgs,
+    },
+    #[command(
+        about = "Each second-worktree row's timed Shikumi build set beside its lead's, unit by unit: whether both made the unit into the same derivation, what the second's lookup found, and whether the lead's records had committed before the second looked, with the gap, from a job's kept traces"
+    )]
+    BesideLead {
+        #[command(flatten)]
+        job: JobArgs,
+    },
+    #[command(
+        about = "Each timed Shikumi build's checkpoints of the state database's WAL, and its owner's: when each ran, how long, the WAL's pages and the pages it copied, from a job's kept traces"
+    )]
+    Checkpoints {
+        #[command(flatten)]
+        job: JobArgs,
+    },
+    #[command(
+        about = "Each timed Shikumi build's spans of one of the build's own steps, each run placed on what the trace says it waited on meanwhile, beside whether the build held anything, from a job's kept traces"
+    )]
+    StepParts {
+        #[command(flatten)]
+        job: JobArgs,
+        #[arg(help = "The step, as a trace names it, such as state", long, value_parser = step_named)]
+        step: shikumi_trace::Step,
+    },
+    #[command(
+        about = "Each timed Shikumi build's steps on its critical path over a threshold, each beside every span of the round's other Shikumi processes over it, the time none covers, the build's lock waits in it on the holds that cover them, and the machine's stall on storage I/O over it; then every checkpoint of the rounds' traces with the timed builds it ran beside, from a job's kept traces"
+    )]
+    Beside {
+        #[command(flatten)]
+        job: JobArgs,
+        #[arg(
+            help = "The shortest stretch of a step on the critical path to read, in milliseconds",
+            long
+        )]
+        over_ms: u64,
+        #[arg(
+            help = "The job's cores record, for the machine's stall over each long step",
+            long
+        )]
+        cores: Option<PathBuf>,
+    },
+    #[command(
+        about = "Each timed Shikumi build's waits for admission on its critical path, of 1 ms or more: who held the admissions over each, with their heights against the waiter's and how long each still waited for its place, the admissions granted to others meanwhile, each admission given back with the slot that let it go and the grant it went to, and the machine's stall over the wait, then each row's total with every shorter holder's setup counted once, from a job's kept traces and cores record"
+    )]
+    Admission {
+        #[command(flatten)]
+        job: JobArgs,
+        #[arg(help = "The job's cores record, as `cores record` wrote it", long)]
+        cores: PathBuf,
+    },
+    #[command(
+        about = "What the owners of each timed Shikumi build did after it returned: the sessions they kept and each part of their upkeep, from a job's kept traces"
+    )]
+    OwnerWork {
+        #[command(flatten)]
+        job: JobArgs,
+    },
+}
+
+/// what a breakdown reads of a job: the records the bar wrote and the traces it kept.
+#[derive(Debug, Args)]
+struct JobArgs {
+    #[arg(help = "The job's records file, as the bar wrote it", long)]
+    records: PathBuf,
+    #[arg(
+        help = "The directory the job kept its builds' traces in, its --traces",
+        long
+    )]
+    traces: PathBuf,
+}
+
+impl JobArgs {
+    fn records(&self) -> Result<Vec<Record>, String> {
+        read_records(&self.records)
+    }
 }
 
 #[derive(Debug, Args)]
@@ -1084,6 +1249,11 @@ impl SecondArgs {
     }
 }
 
+/// a step by the name a trace gives it.
+fn step_named(text: &str) -> Result<shikumi_trace::Step, String> {
+    shikumi_trace::Step::named(text).ok_or_else(|| format!("no step is named {text}"))
+}
+
 /// a disk stop, `<path>=<bytes>`: the filesystem `path` is on, and the bytes in use there no
 /// round may reach.
 fn stopping(text: &str) -> Result<shikumi_bench::bar::DiskStop, String> {
@@ -1241,8 +1411,10 @@ struct WorkspaceArgs {
     large: Option<LargeArgs>,
 }
 
-/// all three or none. each option is optional on its own, so leaving the group out gives `None`;
-/// naming any one of them makes the group present, and the group then requires the other two.
+/// the large crate's options, all three or none. each is optional on its own, so leaving the
+/// group out gives `None`; naming any one of them makes the group present, and the group then
+/// requires the other two (clap_derive 4.6.7, src/derives/args.rs, `gen_constructor`;
+/// clap_builder 4.6.7, src/parser/validator.rs, `Validator::gather_requires`).
 #[derive(Debug, Args)]
 #[group(multiple = true, requires_all = ["large_modules", "large_functions_per_module", "large_dependencies"])]
 struct LargeArgs {
@@ -1362,7 +1534,7 @@ fn run(command: Command) -> Result<ExitCode, String> {
         Command::CompareRustc(args) => compare_rustc(args),
         Command::Waits { trace } => waits(&trace),
         Command::PerfStats { files } => perf_stats(&files),
-        Command::TraceCost { count } => trace_cost(count),
+        Command::TraceCost { count, journal_dir } => trace_cost(count, &journal_dir),
         Command::Verdict {
             records,
             baseline,
@@ -1370,8 +1542,35 @@ fn run(command: Command) -> Result<ExitCode, String> {
         } => verdict(&records, &baseline, &counts),
         Command::Cores(command) => return cores(command),
         Command::Schema { write } => schema(write),
+        Command::Journal { path } => journal(&path),
+        Command::RegistryStage { root, trace } => registry_stage(&root, &trace),
     };
     ran.map(|()| ExitCode::SUCCESS)
+}
+
+fn journal(path: &Path) -> Result<(), String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let paths =
+        shikumi_trace::read_journal(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    for added in paths {
+        println!("{added}");
+    }
+    Ok(())
+}
+
+/// one registry document through the library, its trace written however the run went, as the
+/// `shikumi` command writes one.
+fn registry_stage(root: &Path, trace: &Path) -> Result<(), String> {
+    let tracing = std::sync::Arc::new(shikumi_trace::Trace::start());
+    let produced = shikumi_registry::produce::Producer::from_environment()
+        .map_err(|e| e.to_string())?
+        .with_trace(tracing.clone())
+        .document(root, None);
+    let finished = tracing.finish().map_err(|e| e.to_string())?;
+    let mut lines = Vec::new();
+    finished.write(&mut lines).map_err(|e| e.to_string())?;
+    fs::write(trace, lines).map_err(|e| format!("writing {}: {e}", trace.display()))?;
+    produced.map(drop).map_err(|e| e.to_string())
 }
 
 fn cores(command: CoresCommand) -> Result<ExitCode, String> {
@@ -1407,12 +1606,17 @@ fn cores(command: CoresCommand) -> Result<ExitCode, String> {
             let bucket_ns = bucket_ms
                 .checked_mul(NonZeroU64::new(1_000_000).expect("a million isn't zero"))
                 .ok_or("--bucket-ms is too long")?;
-            println!("{}\n", cores::TimeSplit::of(&parsed));
+            println!("{}", cores::TimeSplit::of(&parsed));
+            println!("{}", cores::RestSplit::of(&parsed));
             let broken = cores::breakdown(&parsed, bucket_ns);
             print!("{}", cores::render(&broken));
             print!(
                 "{}",
                 cores::render_compaction(&cores::compaction(&parsed, &broken.job_steps))
+            );
+            print!(
+                "{}",
+                cores::render_kernel(&cores::kernel(&parsed, &broken.job_steps))
             );
             print!(
                 "{}",
@@ -1455,9 +1659,13 @@ fn cores(command: CoresCommand) -> Result<ExitCode, String> {
             if let Some(trace) = trace {
                 let text = fs::read_to_string(&trace)
                     .map_err(|e| format!("reading {}: {e}", trace.display()))?;
-                let (_, lines) = shikumi_bench::traces::read(&text)
-                    .map_err(|e| format!("{}: {e}", trace.display()))?;
-                print!("{}", cores::render_spans(&broken, &cores::windows(&lines)));
+                let lines = shikumi_bench::traces::read(&text)
+                    .map_err(|e| format!("{}: {e}", trace.display()))?
+                    .lines;
+                let parts = broken
+                    .parts(&cores::windows(&lines))
+                    .with_stagings(&cores::stagings(&lines));
+                print!("{}", cores::render_spans(&parts));
             }
             if let (Some(report), Some(step)) = (timings, timings_from) {
                 let text = fs::read_to_string(&report)
@@ -1469,6 +1677,63 @@ fn cores(command: CoresCommand) -> Result<ExitCode, String> {
                     cores::render_chain(&broken, &windows, parsed.header.cpus)
                 );
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        CoresCommand::Syscalls {
+            record,
+            cpu,
+            switches,
+            program,
+            symbols,
+        } => {
+            let parsed = read_record(&record)?;
+            let broken = cores::breakdown(
+                &parsed,
+                NonZeroU64::new(1_000_000).expect("a million isn't zero"),
+            );
+            let steps = cores::syscalls(
+                &broken.job_steps,
+                &cpu,
+                switches.as_deref(),
+                &symbols.kallsyms,
+                &program,
+            )?;
+            print!("{}", cores::render_syscalls(&program, &steps));
+            Ok(ExitCode::SUCCESS)
+        }
+        CoresCommand::Parts { records, traces } => {
+            if records.len() != traces.len() {
+                return Err(format!(
+                    "{} records and {} traces: each --record needs the --trace its command wrote",
+                    records.len(),
+                    traces.len()
+                ));
+            }
+            let mut runs = Vec::with_capacity(records.len());
+            let mut memories = Vec::with_capacity(records.len());
+            for (record, trace) in records.iter().zip(&traces) {
+                let parsed = read_record(record)?;
+                let broken = cores::breakdown(&parsed, NonZeroU64::new(1_000_000_000).unwrap());
+                let text = fs::read_to_string(trace)
+                    .map_err(|e| format!("reading {}: {e}", trace.display()))?;
+                let lines = shikumi_bench::traces::read(&text)
+                    .map_err(|e| format!("{}: {e}", trace.display()))?
+                    .lines;
+                let parts = broken
+                    .parts(&cores::windows(&lines))
+                    .with_stagings(&cores::stagings(&lines));
+                println!("\n{} with {}", record.display(), trace.display());
+                print!("{}", cores::render_spans(&parts));
+                let memory = cores::memory(&parsed, &[]);
+                print!("{}", cores::render_memory(&memory));
+                runs.push(parts);
+                memories.extend(memory);
+            }
+            print!("{}", cores::render_together(&cores::Together::of(&runs)));
+            print!(
+                "{}",
+                cores::render_memory(&cores::together(&memories).into_iter().collect::<Vec<_>>())
+            );
             Ok(ExitCode::SUCCESS)
         }
         CoresCommand::Check { record } => {
@@ -1573,15 +1838,15 @@ fn read_records(records: &Path) -> Result<Vec<Record>, String> {
 }
 
 fn late(
-    records: &Path,
-    traces: &Path,
+    job: &JobArgs,
     files: Option<shikumi_bench::late::CaptureFiles>,
     cpu: Option<&Path>,
+    kallsyms: &Path,
 ) -> Result<(), String> {
-    let records = read_records(records)?;
+    let (records, traces) = (job.records()?, job.traces.as_path());
     let started = std::time::Instant::now();
     let (builds, capture) = shikumi_bench::progress::reading("bar late", || {
-        shikumi_bench::late::read_job(&records, traces, files.as_ref(), cpu)
+        shikumi_bench::late::read_job(&records, traces, files.as_ref(), cpu, kallsyms)
     })?;
     // on stderr, so the breakdown on stdout stays the same for the same job however long it took.
     eprintln!(
@@ -1605,13 +1870,8 @@ fn late(
         .map(shikumi_bench::late::Build::named)
         .collect();
     print!("{}", shikumi_bench::late::render_timeline(&named));
-    // the kernel's side of a late step, from a capture of the whole machine, is what a late row
-    // is run again alone for: the timeline above covers Shikumi's own threads from its trace.
-    if capture.is_some() {
-        print!(
-            "\n{}",
-            shikumi_bench::late::render(&builds, capture.as_ref())
-        );
+    if let Some(breakdown) = shikumi_bench::late::breakdown(&builds, capture.as_ref()) {
+        print!("\n{breakdown}");
     }
     if cpu.is_some() {
         print!("{}", shikumi_bench::late::render_on_cpu(&builds));
@@ -1619,16 +1879,159 @@ fn late(
     Ok(())
 }
 
-fn trace_cost(count: u32) -> Result<(), String> {
+fn trace_cost(count: u32, journal_dir: &Path) -> Result<(), String> {
     let before = shikumi_bench::frames::load(Path::new(shikumi_bench::frames::LOADAVG))?;
-    let costs = shikumi_bench::trace_cost::measure(count)?;
+    let costs = shikumi_bench::trace_cost::measure(count, journal_dir)?;
     let after = shikumi_bench::frames::load(Path::new(shikumi_bench::frames::LOADAVG))?;
     println!(
-        "over {} repetitions each: a wait line's record {:.1} ns, its write {:.1} ns; watching a \
-         poll {:.1} ns; load before {before}, after {after}",
-        costs.count, costs.record_ns, costs.write_ns, costs.poll_ns
+        "over {} repetitions each: a wait line's record {:.1} ns, of which making the line, {} \
+         bytes, {:.1} ns and the rest, its append among it, {:.1} ns; the trace's finish a wait \
+         {}; on a trace of the same waits, the finish's wait log take, merging the parts and \
+         building each line, {}, the whole finish short of it by {:.1} ns; its write {:.1} ns; \
+         watching a poll {:.1} ns; the runtime's poll hooks {:.1} ns a task poll; journaling an \
+         addition {:.1} ns; load before {before}, after {after}",
+        costs.count,
+        costs.record_ns,
+        costs.line_bytes,
+        costs.line_ns,
+        costs.record_ns - costs.line_ns,
+        spent_step(costs.finish),
+        spent_step(costs.finish_take),
+        costs.finish.wall.ns - costs.finish_take.wall.ns,
+        costs.write_ns,
+        costs.poll_ns,
+        costs.hook_ns,
+        costs.journal_ns
     );
+    let cores = std::thread::available_parallelism()
+        .map_err(|e| format!("reading the cores this process may use: {e}"))?;
+    for threads in [std::num::NonZeroUsize::MIN, cores] {
+        let before = shikumi_bench::frames::load(Path::new(shikumi_bench::frames::LOADAVG))?;
+        let records = shikumi_trace::cost::records(count, threads)
+            .map_err(|e| format!("timing the record's parts: {e}"))?;
+        let after = shikumi_bench::frames::load(Path::new(shikumi_bench::frames::LOADAVG))?;
+        println!(
+            "the record's parts inside each record, in the trace's own code, {} thread(s) \
+             recording into one trace at once, {} records each, one in {} marked among the rest, \
+             each part less one clock read of {:.1} ns; load before {before}, after {after}:",
+            records.threads.len(),
+            records.each,
+            shikumi_trace::cost::mark_every(threads),
+            records.read_ns
+        );
+        let finish = records.finish;
+        println!(
+            "  the trace's finish after them, over the {} waits its log gave back, a wait: its \
+             wait log take, merging the parts and building each line, {}; the rest of it {}; the \
+             two together {:.1} ns on the clock and {} of the process's CPU",
+            finish.waits,
+            spent_step(finish.take),
+            spent_step(records.finish_rest),
+            finish.take.wall.ns + records.finish_rest.wall.ns,
+            [finish.take, records.finish_rest]
+                .iter()
+                .map(|step| step.cpu_ns)
+                .sum::<Option<f64>>()
+                .map_or_else(|| "none counted".to_owned(), |ns| format!("{ns:.1} ns")),
+        );
+        for (thread, each) in records.threads.iter().enumerate() {
+            let parts: Vec<String> = shikumi_trace::cost::PARTS
+                .iter()
+                .zip(each.marked.parts)
+                .map(|(name, ns)| format!("{name} {ns:.1} ns"))
+                .collect();
+            let sum: f64 = each.marked.parts.iter().sum();
+            println!(
+                "  thread {thread}: {}, over {} marked records kept and {} set apart as switched \
+                 out; the parts sum to {sum:.1} ns; the records with no mark read {}, the parts' \
+                 sum short of it by {:.1} ns; the line made alone by the record's own code {}; the \
+                 loop the marked records ran in {}",
+                parts.join(", "),
+                each.marked.kept,
+                each.marked.switched,
+                kept_step(each.plain),
+                each.plain.ns - sum,
+                kept_step(each.line),
+                timed_step(each.marked.mixed, records.each),
+            );
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let read_ns = shikumi_trace::cost::read_ns(count);
+        let touch = shikumi_trace::cost::touch(count.min(65_536), read_ns)
+            .map_err(|e| format!("timing a page's first write: {e}"))?;
+        let pushes = shikumi_trace::cost::chunk_pushes(count, read_ns)
+            .map_err(|e| format!("timing the chunk's pushes: {e}"))?;
+        println!(
+            "a page's first write, less a clock read of {read_ns:.1} ns: on a page just mapped \
+             {}; on one written before {}",
+            kept_step(touch.fresh),
+            kept_step(touch.touched),
+        );
+        println!(
+            "the log's chunk pushes, {} of a chunk's {} starting a page, each of those read alone \
+             less its clock reads and the rest read as the run around them less every read in it: \
+             in a fresh chunk {:.1} ns a push starting a page and {:.1} ns within one, {}, {} \
+             chunks set apart as switched out; in a touched chunk {:.1} ns and {:.1} ns, {} set \
+             apart",
+            pushes.page_starts,
+            pushes.per_chunk,
+            pushes.fresh_page,
+            pushes.fresh_within,
+            usage_of(pushes.fresh_usage, pushes.pushes),
+            pushes.fresh_switched,
+            pushes.touched_page,
+            pushes.touched_within,
+            pushes.touched_switched,
+        );
+    }
     Ok(())
+}
+
+/// one step's time a repetition, and the thread's faults and switches a repetition across it.
+fn timed_step(timed: shikumi_trace::cost::Timed, each: u32) -> String {
+    format!("{:.1} ns, {}", timed.ns, usage_of(timed.usage, each))
+}
+
+/// a step done once over many waits: its wall time a wait as [`kept_step`] gives it, and the
+/// process's CPU time a wait across it.
+fn spent_step(spent: shikumi_trace::cost::Spent) -> String {
+    let cpu = spent
+        .cpu_ns
+        .map_or_else(|| "none counted".to_owned(), |ns| format!("{ns:.1} ns"));
+    format!(
+        "{}, and of the process's CPU {cpu} a wait",
+        kept_step(spent.wall)
+    )
+}
+
+/// a step read a repetition at a time: its kept repetitions' mean, how many were kept and set
+/// apart, and the thread's faults and switches a repetition across all of them.
+fn kept_step(kept: shikumi_trace::cost::Kept) -> String {
+    format!(
+        "{:.1} ns over {} kept and {} set apart as switched out, {}",
+        kept.ns,
+        kept.kept,
+        kept.switched,
+        usage_of(kept.usage, kept.kept + kept.switched)
+    )
+}
+
+/// the thread's faults and switches a repetition, over `each` repetitions.
+fn usage_of(usage: Option<shikumi_trace::Usage>, each: u32) -> String {
+    let per = |count: u64| count as f64 / f64::from(each.max(1));
+    match usage {
+        Some(usage) => format!(
+            "{:.4} minor and {:.4} major faults, {:.4} voluntary and {:.4} involuntary switches \
+             a repetition",
+            per(usage.minor_faults),
+            per(usage.major_faults),
+            per(usage.voluntary_switches),
+            per(usage.involuntary_switches)
+        ),
+        None => "its thread's faults and switches not counted".to_owned(),
+    }
 }
 
 fn perf_stats(files: &[PathBuf]) -> Result<(), String> {
@@ -1658,8 +2061,10 @@ fn perf_stats(files: &[PathBuf]) -> Result<(), String> {
 fn waits(trace: &Path) -> Result<(), String> {
     let text =
         fs::read_to_string(trace).map_err(|e| format!("reading {}: {e}", trace.display()))?;
-    let (_, lines) =
-        shikumi_bench::traces::read(&text).map_err(|e| format!("{}: {e}", trace.display()))?;
+    let lines = shikumi_bench::traces::read(&text)
+        .map_err(|e| format!("{}: {e}", trace.display()))?
+        .lines;
+    print!("{}", shikumi_bench::late::starts_line(&lines));
     let late = shikumi_bench::steps::late(&lines);
     for step in &late {
         println!("{step}");
@@ -1821,146 +2226,11 @@ fn memory() -> PathBuf {
     PathBuf::from(shikumi_state::memory::MOUNT)
 }
 
-fn bar(command: BarCommand) -> Result<(), String> {
-    // a breakdown reads what a job kept, and measures nothing, so it needs none of a measured run's
-    // conditions.
-    if let BarCommand::Sessions { sessions } = command {
-        let reading = shikumi_bench::memory_fs::sessions_reading(&memory(), &sessions)?;
-        println!(
-            "{}",
-            serde_json::to_string(&reading).expect("a reading always serializes")
-        );
-        return Ok(());
-    }
-    if let BarCommand::Publishes { records, traces } = command {
-        let records = read_records(&records)?;
-        let builds = shikumi_bench::publishes::read_job(&records, &traces)?;
-        print!("{}", shikumi_bench::publishes::render(&builds));
-        return Ok(());
-    }
-    if let BarCommand::SessionChanges { manifests } = command {
-        let text = fs::read_to_string(&manifests)
-            .map_err(|e| format!("reading {}: {e}", manifests.display()))?;
-        let read = shikumi_bench::session_files::read(&text)
-            .map_err(|e| format!("{}: {e}", manifests.display()))?;
-        print!(
-            "{}",
-            shikumi_bench::session_files::render(&shikumi_bench::session_files::changes(&read))
-        );
-        return Ok(());
-    }
-    if let BarCommand::Owner { extra, switches } = command {
-        let text =
-            fs::read_to_string(&extra).map_err(|e| format!("reading {}: {e}", extra.display()))?;
-        let waits = shikumi_bench::late::owner_waits(&text)?;
-        let counted =
-            shikumi_bench::late::daemon_switches(&switches, &waits, Path::new("/proc/kallsyms"))?;
-        print!("{}", shikumi_bench::late::render_owner(&counted));
-        return Ok(());
-    }
-    if let BarCommand::Structure { records, traces } = command {
-        let records = read_records(&records)?;
-        let builds = shikumi_bench::structure::read_job(&records, &traces)?;
-        print!("{}", shikumi_bench::structure::render(&builds));
-        return if shikumi_bench::structure::held(&builds) {
-            Ok(())
-        } else {
-            Err("a structural check is broken; the builds that broke it are named above".to_owned())
-        };
-    }
-    if let BarCommand::Units { records, traces } = command {
-        let records = read_records(&records)?;
-        let builds = shikumi_bench::units::read_job(&records, &traces)?;
-        print!("{}", shikumi_bench::units::render(&builds));
-        return Ok(());
-    }
-    if let BarCommand::Compared {
-        records,
-        traces,
-        candidate,
-    } = command
-    {
-        let records = read_records(&records)?;
-        let walls = shikumi_bench::per_unit::walls_in(&records, &candidate);
-        let rounds = shikumi_bench::progress::reading("bar compared", || {
-            shikumi_bench::per_unit::rounds_in(&traces, &candidate)
-        })?;
-        print!(
-            "{}",
-            shikumi_bench::per_unit::render(&shikumi_bench::per_unit::compare(&rounds), &walls)
-        );
-        return Ok(());
-    }
-    if let BarCommand::Built { records, traces } = command {
-        let records = read_records(&records)?;
-        let builds = shikumi_bench::built::read_job(&records, &traces)?;
-        print!("{}", shikumi_bench::built::render(&builds));
-        return Ok(());
-    }
-    if let BarCommand::Tail { records, traces } = command {
-        let records = read_records(&records)?;
-        let builds = shikumi_bench::tail::read_job(&records, &traces)?;
-        print!("{}", shikumi_bench::tail::render(&builds));
-        return Ok(());
-    }
-    if let BarCommand::Faults {
-        records,
-        cores,
-        traces,
-        mounts,
-        faults,
-        switches,
-    } = command
-    {
-        let records = read_records(&records)?;
-        let cores = read_record(&cores)?;
-        let mounts = std::fs::read_to_string(&mounts)
-            .map_err(|error| format!("{}: {error}", mounts.display()))?;
-        let builds = shikumi_bench::faults::read(&shikumi_bench::faults::Inputs {
-            records: &records,
-            cores: &cores,
-            traces: &traces,
-            faults: &faults,
-            switches: &switches,
-            places: &shikumi_bench::faults::Places::of(&mounts),
-        })?;
-        print!("{}", shikumi_bench::faults::render(&builds));
-        return Ok(());
-    }
-    if let BarCommand::Late {
-        records,
-        traces,
-        switches,
-        wakes,
-        cpu,
-    } = command
-    {
-        let given = switches.is_some() || wakes.is_some();
-        let files = given.then_some(shikumi_bench::late::CaptureFiles { switches, wakes });
-        return late(&records, &traces, files, cpu.as_deref());
-    }
-    if let BarCommand::Thread {
-        capture,
-        tid,
-        from_ns,
-        to_ns,
-        frames,
-        perf,
-    } = command
-    {
-        let bounds = shikumi_bench::late::Bounds {
-            tids: tid,
-            from_ns,
-            to_ns,
-            frames,
-        };
-        let windows = shikumi_bench::late::read_windows(&perf, &capture, bounds)?;
-        print!("{}", shikumi_bench::late::render_windows(&windows));
-        return Ok(());
-    }
+/// the bar's setup part, started once a measured run is known to be measurable: the bar judges
+/// each build by the job's CPU, so one whose job can't be read is refused before it measures
+/// anything, never recorded without it.
+fn measurable() -> Result<shikumi_bench::cores::Marked, String> {
     let setup = shikumi_bench::bar::BarPart::Setup.mark();
-    // the bar judges each build by the job's CPU, so one whose job can't be read is refused before
-    // it measures anything, never recorded without it.
     if measure::CpuReading::now()
         .map_err(|e| format!("reading the machine's CPU: {e}"))?
         .job
@@ -1973,16 +2243,24 @@ fn bar(command: BarCommand) -> Result<(), String> {
                 .to_owned(),
         );
     }
-    let (args, fixture) = match command {
+    Ok(setup)
+}
+
+fn bar(command: BarCommand) -> Result<(), String> {
+    // a breakdown reads what a job kept, and measures nothing, so it needs none of a measured run's
+    // conditions.
+    let (args, fixture, setup) = match command {
         BarCommand::RustWorkspace { bar, workspace } => {
+            let setup = measurable()?;
             let workspace = workspace.generate()?;
             let fixture = BarFixture::RustWorkspace {
                 seed: workspace.seed(),
                 params: workspace.params().clone(),
             };
-            (bar, fixture)
+            (bar, fixture, setup)
         }
         BarCommand::Checkout { bar, checkout } => {
+            let setup = measurable()?;
             let fixture = BarFixture::Checkout {
                 checkout: Checkout::new(checkout.fixture),
                 label: Identifier::new(checkout.label).map_err(|e| format!("--label: {e}"))?,
@@ -1991,21 +2269,217 @@ fn bar(command: BarCommand) -> Result<(), String> {
                 salt: checkout.salt,
                 cargo_home: checkout.cargo_home,
             };
-            (bar, fixture)
+            (bar, fixture, setup)
         }
-        BarCommand::Late { .. }
-        | BarCommand::Faults { .. }
-        | BarCommand::Thread { .. }
-        | BarCommand::Sessions { .. }
-        | BarCommand::SessionChanges { .. }
-        | BarCommand::Publishes { .. }
-        | BarCommand::Owner { .. }
-        | BarCommand::Structure { .. }
-        | BarCommand::Units { .. }
-        | BarCommand::Compared { .. }
-        | BarCommand::Built { .. }
-        | BarCommand::Tail { .. } => {
-            unreachable!("a breakdown returns before the measured path")
+        BarCommand::SeedWaits { job, cores } => {
+            let records = job.records()?;
+            let cores = cores.as_deref().map(read_record).transpose()?;
+            let samples = cores.as_ref().map(|cores| cores.samples.as_slice());
+            let waits = shikumi_bench::seed_waits::read_job(&records, &job.traces, samples)?;
+            print!("{}", shikumi_bench::seed_waits::render(&waits));
+            return Ok(());
+        }
+        BarCommand::DaemonWaits { job } => {
+            let waits = shikumi_bench::daemon_waits::read_job(&job.records()?, &job.traces)?;
+            print!("{}", shikumi_bench::daemon_waits::render(&waits));
+            return Ok(());
+        }
+        BarCommand::BesideLead { job } => {
+            let builds = shikumi_bench::beside_lead::read_job(&job.records()?, &job.traces)?;
+            print!("{}", shikumi_bench::beside_lead::render(&builds));
+            return Ok(());
+        }
+        BarCommand::Checkpoints { job } => {
+            let checkpoints = shikumi_bench::checkpoints::read_job(&job.records()?, &job.traces)?;
+            print!("{}", shikumi_bench::checkpoints::render(&checkpoints));
+            return Ok(());
+        }
+        BarCommand::StepParts { job, step } => {
+            let runs = shikumi_bench::step_parts::read_job(&job.records()?, &job.traces, step)?;
+            print!("{}", shikumi_bench::step_parts::render(&runs, step));
+            return Ok(());
+        }
+        BarCommand::Beside {
+            job,
+            over_ms,
+            cores,
+        } => {
+            let over_ns = over_ms
+                .checked_mul(1_000_000)
+                .ok_or_else(|| format!("--over-ms {over_ms} is past what nanoseconds hold"))?;
+            let beside = shikumi_bench::beside::read_job(
+                &job.records()?,
+                &job.traces,
+                over_ns,
+                cores.as_deref(),
+            )?;
+            print!("{}", shikumi_bench::beside::render(&beside));
+            return Ok(());
+        }
+        BarCommand::Admission { job, cores } => {
+            let cores = read_record(&cores)?;
+            let job = shikumi_bench::admission_waits::read_job(
+                &job.records()?,
+                &job.traces,
+                &cores.samples,
+            )?;
+            print!("{}", shikumi_bench::admission_waits::render(&job.waits));
+            let totals = shikumi_bench::admission_waits::totals(&job.waits);
+            print!("{}", shikumi_bench::admission_waits::render_totals(&totals));
+            print!(
+                "{}",
+                shikumi_bench::admission_waits::render_set_up_again(&job.builds)
+            );
+            return Ok(());
+        }
+        BarCommand::OwnerWork { job } => {
+            let builds = shikumi_bench::owners::read_job(&job.records()?, &job.traces)?;
+            print!("{}", shikumi_bench::owners::render(&builds));
+            return Ok(());
+        }
+        BarCommand::SessionChanges { manifests } => {
+            let text = fs::read_to_string(&manifests)
+                .map_err(|e| format!("reading {}: {e}", manifests.display()))?;
+            let read = shikumi_bench::session_files::read(&text)
+                .map_err(|e| format!("{}: {e}", manifests.display()))?;
+            print!(
+                "{}",
+                shikumi_bench::session_files::render(&shikumi_bench::session_files::changes(&read))
+            );
+            return Ok(());
+        }
+        BarCommand::Hold {
+            job,
+            cpu,
+            switches,
+            symbols,
+        } => {
+            let holds = shikumi_bench::late::holds(&job.records()?, &job.traces)?;
+            let windows: Vec<(usize, u64, u64)> = holds
+                .iter()
+                .enumerate()
+                .map(|(k, hold)| (k, hold.from_ns, hold.to_ns))
+                .collect();
+            let kallsyms = &symbols.kallsyms;
+            let period_ns = shikumi_bench::perf_data::sample_period(&cpu)?;
+            let on_cpu = shikumi_bench::late::daemon_samples(&cpu, &windows, kallsyms)?;
+            let switched = shikumi_bench::late::daemon_samples(&switches, &windows, kallsyms)?;
+            print!(
+                "{}",
+                shikumi_bench::late::render_holds(&holds, &on_cpu, period_ns, &switched)
+            );
+            return Ok(());
+        }
+        BarCommand::Owner {
+            extra,
+            switches,
+            symbols,
+        } => {
+            let text = fs::read_to_string(&extra)
+                .map_err(|e| format!("reading {}: {e}", extra.display()))?;
+            let waits: Vec<(Option<u32>, u64, u64)> = shikumi_bench::late::owner_waits(&text)?
+                .into_iter()
+                .map(|wait| (wait.round, wait.from_ns, wait.to_ns))
+                .collect();
+            let counted =
+                shikumi_bench::late::daemon_samples(&switches, &waits, &symbols.kallsyms)?;
+            print!("{}", shikumi_bench::late::render_owner(&counted));
+            return Ok(());
+        }
+        BarCommand::Structure { job } => {
+            let builds = shikumi_bench::structure::read_job(&job.records()?, &job.traces)?;
+            print!("{}", shikumi_bench::structure::render(&builds));
+            return if shikumi_bench::structure::held(&builds) {
+                Ok(())
+            } else {
+                Err(
+                    "a structural check is broken; the builds that broke it are named above"
+                        .to_owned(),
+                )
+            };
+        }
+        BarCommand::Units { job } => {
+            let builds = shikumi_bench::units::read_job(&job.records()?, &job.traces)?;
+            print!("{}", shikumi_bench::units::render(&builds));
+            return Ok(());
+        }
+        BarCommand::Compared {
+            records,
+            traces,
+            candidate,
+        } => {
+            let records = read_records(&records)?;
+            let walls = shikumi_bench::per_unit::walls_in(&records, &candidate);
+            let rounds = shikumi_bench::progress::reading("bar compared", || {
+                shikumi_bench::per_unit::rounds_in(&traces, &candidate)
+            })?;
+            print!(
+                "{}",
+                shikumi_bench::per_unit::render(&shikumi_bench::per_unit::compare(&rounds), &walls)
+            );
+            return Ok(());
+        }
+        BarCommand::Built { job } => {
+            let builds = shikumi_bench::built::read_job(&job.records()?, &job.traces)?;
+            print!("{}", shikumi_bench::built::render(&builds));
+            return Ok(());
+        }
+        BarCommand::Tail { job } => {
+            let builds = shikumi_bench::tail::read_job(&job.records()?, &job.traces)?;
+            print!("{}", shikumi_bench::tail::render(&builds));
+            return Ok(());
+        }
+        BarCommand::Faults {
+            job,
+            cores,
+            mounts,
+            faults,
+            switches,
+        } => {
+            let records = job.records()?;
+            let traces = job.traces;
+            let cores = read_record(&cores)?;
+            let mounts = std::fs::read_to_string(&mounts)
+                .map_err(|error| format!("{}: {error}", mounts.display()))?;
+            let builds = shikumi_bench::faults::read(&shikumi_bench::faults::Inputs {
+                records: &records,
+                cores: &cores,
+                traces: &traces,
+                faults: &faults,
+                switches: &switches,
+                places: &shikumi_bench::faults::Places::of(&mounts),
+            })?;
+            print!("{}", shikumi_bench::faults::render(&builds));
+            return Ok(());
+        }
+        BarCommand::Late {
+            job,
+            switches,
+            wakes,
+            cpu,
+            symbols,
+        } => {
+            let given = switches.is_some() || wakes.is_some();
+            let files = given.then_some(shikumi_bench::late::CaptureFiles { switches, wakes });
+            return late(&job, files, cpu.as_deref(), &symbols.kallsyms);
+        }
+        BarCommand::Thread {
+            capture,
+            tid,
+            from_ns,
+            to_ns,
+            frames,
+            perf,
+        } => {
+            let bounds = shikumi_bench::late::Bounds {
+                tids: tid,
+                from_ns,
+                to_ns,
+                frames,
+            };
+            let windows = shikumi_bench::late::read_windows(&perf, &capture, bounds)?;
+            print!("{}", shikumi_bench::late::render_windows(&windows));
+            return Ok(());
         }
     };
     let toolchain = if args.comparison {

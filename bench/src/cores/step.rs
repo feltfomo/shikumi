@@ -52,12 +52,17 @@ pub fn step(name: String, command: &[String]) -> Result<Exit, String> {
         Some(job) => {
             let marked = Marked::counted(name, &job);
             if let Some(reason) = marked.uncounted() {
-                eprintln!("cores step: {} runs uncounted: {reason}", marked.name);
+                say(format_args!(
+                    "cores step: {} runs uncounted: {reason}",
+                    marked.name
+                ));
             }
             Some(marked)
         }
         None => {
-            eprintln!("cores step: not under `cores record`, so {name} runs uncounted");
+            say(format_args!(
+                "cores step: not under `cores record`, so {name} runs uncounted"
+            ));
             None
         }
     };

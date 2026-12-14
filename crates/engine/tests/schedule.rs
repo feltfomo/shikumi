@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -17,8 +17,14 @@ use shikumi_trace::{Chain, Release, Resource, Step, Trace, monotonic_ns};
 use shikumi_transport::MemoryStore;
 
 mod common;
+#[path = "common/config.rs"]
+mod config;
+#[path = "common/locks.rs"]
+mod locks;
 #[path = "common/programs.rs"]
 mod programs;
+
+use config::config;
 
 use common::Store;
 
@@ -213,21 +219,16 @@ impl World {
             self.store.shared(),
             self.database.clone(),
             Config {
-                dir: self.store.dir().clone(),
-                work_dir: shikumi_engine::WorkPlace::on_disk(self.directory.path().join("work")),
-                slots: NonZeroUsize::new(2).unwrap(),
-                choice: Choice::Edit,
-                cache: shikumi_engine::Cache {
-                    dir: shikumi_state::CacheDir::new(self.directory.path().join("cache")),
-                    handed: shikumi_engine::WorkPlace::on_disk(
-                        self.directory.path().join("handed"),
-                    ),
-                },
-                sessions: sessions.then(|| {
-                    shikumi_engine::Sessions::on_disk(self.directory.path().join("sessions"))
+                sessions: sessions.then(|| shikumi_engine::Sessions {
+                    dir: self.directory.path().join("sessions"),
+                    worktree: self.directory.path().join("roots"),
                 }),
-                machine: None,
-                cores: NonZeroUsize::new(4).unwrap(),
+                ..config(
+                    self.store.dir().clone(),
+                    self.directory.path(),
+                    NonZeroUsize::new(2).unwrap(),
+                    Choice::Edit,
+                )
             },
         )
         .await
@@ -249,17 +250,6 @@ impl World {
             interrupt: None,
         }
     }
-}
-
-/// whether a taker is blocked on the lock at `path`, as the kernel's lock table lists one, so a
-/// planted holder lets go only once the build waits for it, whatever the machine's load.
-fn waited_on(path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let inode = format!(":{} ", std::fs::metadata(path).unwrap().ino());
-    std::fs::read_to_string("/proc/locks")
-        .unwrap()
-        .lines()
-        .any(|line| line.contains("->") && line.contains(&inode))
 }
 
 // a build whose generation write waits for the worktree's ingest lock, which another build's
@@ -293,7 +283,7 @@ fn a_hand_over_held_up_by_another_s_ingest_lock_names_the_wait() {
                 .unwrap();
             holder.lock().unwrap();
             programs::let_go(token);
-            let waited = within(Duration::from_secs(60), || waited_on(&lock));
+            let waited = within(Duration::from_secs(60), || locks::state(&lock).waited_on);
             let let_go_ns = monotonic_ns();
             drop(holder);
             assert!(
@@ -528,9 +518,10 @@ fn a_build_s_runtime_thread_steps_carry_its_counters() {
         engine.build(plan, &trace, Chain::start()).await.unwrap();
     });
     let spans = Arc::into_inner(trace).unwrap().finish().unwrap().spans;
-    // made on the data-parallel pool, or read by the sandbox's own processes, so no step of these
-    // is the runtime thread's: a unit's derivation, key and lookup, and its process's start, run
-    // and the setup its sandbox times itself.
+    // made on the data-parallel pool or the blocking pool, or read by the sandbox's own processes,
+    // so no step of these is the runtime thread's: a unit's derivation, key and lookup, its
+    // process's start, run and the setup its sandbox times itself, and the build's checkpoint,
+    // timed by its job on the blocking pool.
     let elsewhere = [
         (Step::DrvSynthesis, true),
         (Step::ReadsKey, true),
@@ -538,6 +529,7 @@ fn a_build_s_runtime_thread_steps_carry_its_counters() {
         (Step::ProcessStart, true),
         (Step::Compile, true),
         (Step::SandboxSetup, true),
+        (Step::Checkpoint, false),
     ];
     let uncounted: Vec<(Step, bool)> = spans
         .iter()
@@ -615,5 +607,43 @@ fn a_build_s_queues_on_its_runtime_thread_carry_its_counters() {
         unread,
         Vec::<&(Step, Resource, bool, bool)>::new(),
         "queues the runtime thread asked for or was granted carry none of its counters"
+    );
+}
+
+// a build starts its runtime's blocking pool ahead for as many jobs as its units can have in
+// flight at once before its units run, so none of its units' jobs finds no thread idle and makes
+// one, which Tokio does holding the lock every job's start takes (tokio 1.54.1,
+// runtime/blocking/pool.rs, `Spawner::spawn_task`): the trace says the pool had as many threads
+// as the units' runs ended as they began, at least the engine's bound on its units' jobs in
+// flight, six for each of the world's two slots. a runtime that starts no threads of its own, as
+// the test's, would otherwise make them as the units' jobs come.
+#[test]
+fn a_build_s_blocking_pool_is_started_ahead_for_its_units_and_makes_no_thread_during_them() {
+    let world = World::new();
+    let scripts = [
+        "{bb} mkdir $out; echo a > $out/a",
+        "{bb} mkdir $out; {bb} cat {input}/a > $out/b",
+        "{bb} mkdir $out; {bb} cat {input}/b > $out/c",
+        "{bb} mkdir $out; {bb} cat {input}/c > $out/d",
+    ];
+    let plan = Arc::new(world.chained(&scripts));
+    let trace = Arc::new(Trace::start());
+    runtime().block_on(async {
+        let engine = world.engine(false).await;
+        engine.build(plan, &trace, Chain::start()).await.unwrap();
+    });
+    trace.build(shikumi_trace::BuildLine::default());
+    let finished = Arc::into_inner(trace).unwrap().finish().unwrap();
+    let pool = match finished.end {
+        Some(shikumi_trace::End::Built(line)) => line.blocking_pool,
+        other => panic!("the build ended {other:?}"),
+    };
+    // the world's engine has two slots: four places for unit work, four admissions, and two
+    // jobs in flight for each slot.
+    let in_flight = 4 + 4 + 2 * 2;
+    assert!(
+        pool.is_some_and(|pool| pool.threads_at_start == pool.threads_at_end
+            && pool.threads_at_start as usize >= in_flight),
+        "the pool, {pool:?}, wasn't started ahead for {in_flight} jobs in flight"
     );
 }

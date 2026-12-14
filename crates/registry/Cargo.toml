@@ -20,6 +20,7 @@ sha2.workspace = true
 shikumi-derivation.workspace = true
 shikumi-descriptors.workspace = true
 shikumi-lock.workspace = true
+shikumi-parallel.workspace = true
 shikumi-stat.workspace = true
 shikumi-state.workspace = true
 shikumi-trace.workspace = true

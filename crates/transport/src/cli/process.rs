@@ -6,8 +6,8 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::task::{Context, Poll};
 
+use shikumi_parallel::process::{Child, ChildStdout, OnDrop};
 use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
-use tokio::process::{Child, ChildStdout, Command};
 
 use crate::TransportError;
 
@@ -21,7 +21,8 @@ pub(crate) async fn run(
     args: &[String],
     stdin: Option<Vec<u8>>,
 ) -> Result<Vec<u8>, TransportError> {
-    let mut child = Command::from(shikumi_descriptors::command(program))
+    let mut command = shikumi_descriptors::command(program);
+    command
         .args(args)
         .stdin(if stdin.is_some() {
             Stdio::piped()
@@ -29,9 +30,9 @@ pub(crate) async fn run(
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
+        .stderr(Stdio::piped());
+    let mut child = shikumi_parallel::process::spawn(command, OnDrop::Kill)
+        .await
         .map_err(|source| TransportError::Spawn {
             program: program.to_owned(),
             source,
@@ -67,14 +68,14 @@ pub(crate) async fn run(
 /// starts a command whose stdout is read as it's produced. the process is killed if the reader is
 /// dropped before it ends, and its stderr goes to this process's, so a failure's own message
 /// reaches whoever runs it.
-pub(crate) fn stream(program: &str, args: &[String]) -> io::Result<Streamed> {
-    let mut child = Command::from(shikumi_descriptors::command(program))
+pub(crate) async fn stream(program: &str, args: &[String]) -> io::Result<Streamed> {
+    let mut command = shikumi_descriptors::command(program);
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()?;
+        .stderr(Stdio::inherit());
+    let mut child = shikumi_parallel::process::spawn(command, OnDrop::Kill).await?;
     let stdout = child.stdout.take().expect("stdout is piped");
     Ok(Streamed {
         _child: child,

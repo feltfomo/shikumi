@@ -191,10 +191,11 @@ fn stalled(step: &str, operation: &str, number: u64) {
         let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
             continue;
         };
-        let Some((name, mut rest)) = stat_fields(&stat) else {
+        let Some((name, mut rest)) = shikumi_parallel::sched::stat_fields(stat.as_bytes()) else {
             continue;
         };
-        let (state, parent) = (rest.next().unwrap_or("?"), rest.next().unwrap_or("?"));
+        let (state, parent) = (said(rest.next()), said(rest.next()));
+        let name = String::from_utf8_lossy(name);
         let wchan = std::fs::read_to_string(format!("/proc/{pid}/wchan")).unwrap_or_default();
         eprintln!("conformance: process {pid} parent {parent} {state} {name} waits in {wchan}");
     }
@@ -233,10 +234,10 @@ fn stalled(step: &str, operation: &str, number: u64) {
     for task in tasks.flatten() {
         let at = task.path();
         let stat = std::fs::read_to_string(at.join("stat")).unwrap_or_default();
-        let Some((name, mut rest)) = stat_fields(&stat) else {
+        let Some((name, mut rest)) = shikumi_parallel::sched::stat_fields(stat.as_bytes()) else {
             continue;
         };
-        let state = rest.next().unwrap_or("?");
+        let (state, name) = (said(rest.next()), String::from_utf8_lossy(name));
         let wchan = std::fs::read_to_string(at.join("wchan")).unwrap_or_default();
         let syscall = std::fs::read_to_string(at.join("syscall")).unwrap_or_default();
         eprintln!(
@@ -247,12 +248,9 @@ fn stalled(step: &str, operation: &str, number: u64) {
     }
 }
 
-/// a process's or thread's name from its /proc `stat`, and the fields after it, state first. the
-/// name is in parentheses and may hold spaces and parentheses itself, so it ends at the last `)`.
-fn stat_fields(stat: &str) -> Option<(&str, std::str::SplitAsciiWhitespace<'_>)> {
-    let (before, after) = stat.rsplit_once(')')?;
-    let (_, name) = before.split_once('(')?;
-    Some((name, after.split_ascii_whitespace()))
+/// a `stat` field as the watch prints it, `?` where the line ran out.
+fn said(field: Option<&[u8]>) -> std::borrow::Cow<'_, str> {
+    field.map_or(std::borrow::Cow::Borrowed("?"), String::from_utf8_lossy)
 }
 
 /// a store whose every operation is watched as [`watched`] says.
@@ -381,13 +379,5 @@ mod tests {
                 "the failure doesn't name its step and operation: {said}"
             );
         });
-    }
-
-    // a name holding a space and a `)` stays whole, and the state is the field after it.
-    #[test]
-    fn a_stat_s_name_ends_at_its_last_parenthesis() {
-        let (name, mut rest) = stat_fields("12 (a ) b) S 1 12").unwrap();
-        assert_eq!(name, "a ) b");
-        assert_eq!((rest.next(), rest.next()), (Some("S"), Some("1")));
     }
 }

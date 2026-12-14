@@ -338,6 +338,38 @@
           ]
         },
         {
+          "description": "between what released a step and its start, past [`SCHEDULING_BOUND_NS`], where a wait line\nof the step's task, or of a task that awaited it, covers it: the wait the line names.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "waited"
+            },
+            "on": {
+              "$ref": "#/$defs/WaitKind"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "on"
+          ]
+        },
+        {
+          "description": "between what released a step and its start, past [`SCHEDULING_BOUND_NS`], where a busy\npoll's line covers it past what its readings show its own work ran: its worker ran it or\nwas off its CPU, and the trace can't say which, so it's never the poll's own work.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "polled"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
           "description": "between what released a step and its start, past [`SCHEDULING_BOUND_NS`]: a wait its trace\ndoesn't say.",
           "type": "object",
           "properties": {
@@ -639,7 +671,7 @@
       "description": "a bounded resource a step can queue for once the data it needs exists. these and data\nare the only reasons a step may wait.",
       "oneOf": [
         {
-          "description": "a thread of the data-parallel pool or the runtime's blocking pool.",
+          "description": "a thread of the data-parallel pool or the runtime's blocking pool, or the jobserver's\ntokens a unit's program runs on.",
           "type": "string",
           "const": "core"
         },
@@ -664,9 +696,14 @@
           "const": "unit-work"
         },
         {
-          "description": "the engine's bound on outputs started and not yet past their processes, which a unit\ntakes before its unit-work place: one for a run's or a node's output, two for a fused\npair's.",
+          "description": "the engine's bound on units set up, or setting up, and not yet in a build slot, which a\nunit that runs a process takes before its unit-work place and gives back as its slot\nis granted.",
           "type": "string",
           "const": "admission"
+        },
+        {
+          "description": "an admission held on one of the lead places, which go only to a unit more urgent than\nthe least urgent holder of an open place; a step queues for it as for an admission,\nand a hold says which kind of place it was.",
+          "type": "string",
+          "const": "lead-admission"
         },
         {
           "description": "the build's quiet: while any of its units' processes runs, Shikumi does no file work of\nits own that can wait, so such work queues for the last one to end.",
@@ -684,7 +721,7 @@
           "const": "ingest"
         },
         {
-          "description": "the user's memory root's upkeep, which a build waits for one chunk of before it places its\nwork.",
+          "description": "the user's memory root's upkeep, which a build waits for one chunk of before it places\nits work.",
           "type": "string",
           "const": "memory-upkeep"
         }
@@ -887,7 +924,7 @@
           "const": "second-worktree-cold"
         },
         {
-          "description": "in a copy of its own, on a memory filesystem of its own, a build after a public\nsignature changed, which starts with less free there than the reserve while the copy's\nsessions are there: the sessions stay in memory and the runs' outputs go to disk.",
+          "description": "in a copy of its own, on a memory filesystem of its own, a build after a public\nsignature changed, which starts with less free there than the reserve: the runs and their\noutputs go to disk, and the copy's sessions rest in its cache as every build's do.",
           "type": "string",
           "const": "public-signature-short-memory"
         },
@@ -995,7 +1032,7 @@
           "const": "evaluation"
         },
         {
-          "description": "asking a language backend's own tools what to build, or checking the plan they gave last\ntime still holds: for Rust, Cargo's metadata and unit graph and rustc's host and cfg, each\na process of its own, or the plan cache's key.",
+          "description": "asking a language backend's own tools what to build, or checking the plan they gave\nlast time still holds: for Rust, Cargo's metadata and unit graph and rustc's host and\ncfg, each a process of its own, or the plan cache's key.",
           "type": "string",
           "const": "planning"
         },
@@ -1030,7 +1067,22 @@
           "const": "keyed-register"
         },
         {
-          "description": "holding paths from garbage collection and asking which are valid, where the answer decides\nwhat's reused, named or rooted.",
+          "description": "making the scratch store an evaluation reads through, with the copies it reads\nregistered in that store's database.",
+          "type": "string",
+          "const": "evaluation-store"
+        },
+        {
+          "description": "asking the evaluator whether it reads a store at its real location, which a run asks\nonce and keeps.",
+          "type": "string",
+          "const": "real-location"
+        },
+        {
+          "description": "linking the copies an evaluation reads into the twin store, for an evaluator that\nreads a store at its real location.",
+          "type": "string",
+          "const": "twin-mirror"
+        },
+        {
+          "description": "holding paths from garbage collection and asking which are valid, where the answer\ndecides what's reused, named or rooted.",
           "type": "string",
           "const": "hold"
         },
@@ -1105,9 +1157,74 @@
           "const": "unpack"
         },
         {
-          "description": "a unit's warm incremental state outside the compile: seeding the session it starts from\nand checking it, then keeping or publishing the one it leaves.",
+          "description": "a unit's warm incremental state outside the compile: seeding the session it starts from\nand checking it, then keeping the one it leaves.",
           "type": "string",
           "const": "incremental-state"
+        },
+        {
+          "description": "a run waiting for its worktree's owner to finish keeping the session the run seeds from,\nthat one key's keep and no other.",
+          "type": "string",
+          "const": "seed-wait"
+        },
+        {
+          "description": "a keep's walk of its session, statting each file.",
+          "type": "string",
+          "const": "keep-walk"
+        },
+        {
+          "description": "a keep hashing the files its run wrote.",
+          "type": "string",
+          "const": "keep-hash"
+        },
+        {
+          "description": "a keep's row waiting in the state database's committer queue until the transaction it\ngoes in begins.",
+          "type": "string",
+          "const": "keep-queue"
+        },
+        {
+          "description": "that transaction waiting for SQLite's write lock, which another command may hold.",
+          "type": "string",
+          "const": "keep-lock"
+        },
+        {
+          "description": "the other writes grouped in that transaction, run before and after the keep's rows.",
+          "type": "string",
+          "const": "keep-group"
+        },
+        {
+          "description": "a keep writing its session's row to the state database, beside the rows written in the\nsame transaction.",
+          "type": "string",
+          "const": "keep-record"
+        },
+        {
+          "description": "SQLite committing that transaction, writing its frames to the WAL.",
+          "type": "string",
+          "const": "keep-commit"
+        },
+        {
+          "description": "SQLite checkpointing the WAL into the database inside that commit, at its hook. the\ncommitter never checkpoints, so no writer makes this step; a reader takes it from the\ntraces of minors before 15.7, which split the commit around it.",
+          "type": "string",
+          "const": "keep-checkpoint"
+        },
+        {
+          "description": "syncing the database's WAL to the disk after that commit, where a write in it asked\nfor one.",
+          "type": "string",
+          "const": "keep-sync"
+        },
+        {
+          "description": "the state database's checkpointer copying the WAL into the database file with a\npassive checkpoint, in a worktree's owner after its upkeep, apart from every commit and\nevery build.",
+          "type": "string",
+          "const": "checkpoint"
+        },
+        {
+          "description": "a keep starting the writeback of the files it hashed.",
+          "type": "string",
+          "const": "keep-writeback"
+        },
+        {
+          "description": "a run marking its keep in flight as the run ends, which a look at its key waits on.",
+          "type": "string",
+          "const": "keep-mark"
         },
         {
           "description": "setting a build's run directories aside once its units are done, off every unit's path,\nfor the worktree's ingest owner to remove.",
@@ -1118,6 +1235,16 @@
           "description": "the build's own work on what it made, with nothing to wait for.",
           "type": "string",
           "const": "results"
+        },
+        {
+          "description": "starting the worktree's ingest owner detached, from opening its log to its exec, which\nthe build returns after.",
+          "type": "string",
+          "const": "owner-start"
+        },
+        {
+          "description": "reading the daemon processes that served the build's connections from /proc, for its\ntrace's build line, which only a build or an owner that keeps a trace makes.",
+          "type": "string",
+          "const": "daemon-read"
         },
         {
           "description": "writing the project model an editor reads, where the build was asked for one.",
@@ -1153,6 +1280,26 @@
           "description": "one step of keeping a cache in bounds beside its collection: evicting entries,\nsweeping what no run uses, pruning.",
           "type": "string",
           "const": "cache-upkeep"
+        },
+        {
+          "description": "an owner's upkeep removing what nothing uses from the user's memory root.",
+          "type": "string",
+          "const": "memory-sweep"
+        },
+        {
+          "description": "an owner's upkeep landing the cache's front-tier outputs in its disk tier.",
+          "type": "string",
+          "const": "landing"
+        },
+        {
+          "description": "an owner's upkeep removing what nothing uses from Shikumi's cache.",
+          "type": "string",
+          "const": "cache-sweep"
+        },
+        {
+          "description": "an owner's upkeep letting the cache's least recently used outputs go.",
+          "type": "string",
+          "const": "eviction"
         }
       ]
     },
@@ -1181,6 +1328,18 @@
       "description": "non-blank text",
       "type": "string",
       "pattern": "\\S"
+    },
+    "WaitKind": {
+      "description": "what a wait line waited on.",
+      "type": "string",
+      "enum": [
+        "job",
+        "lock",
+        "database",
+        "sleep",
+        "busy",
+        "held"
+      ]
     }
   }
 }

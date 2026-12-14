@@ -14,11 +14,13 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+mimalloc.workspace = true
 shikumi-lock.workspace = true
 shikumi-registry.workspace = true
 shikumi-rust.workspace = true
 
 [dev-dependencies]
+libc.workspace = true
 shikumi-testing.workspace = true
 tempfile.workspace = true
 

@@ -94,16 +94,17 @@ mod tests {
     #[test]
     fn a_crate_that_opts_in_or_a_workspace_passes() {
         let package = "[package]\nname = \"a\"\n";
+        let none: [usize; 0] = [];
         assert_eq!(
             found(&format!("{package}\n[lints]\nworkspace = true\n")),
-            []
+            none
         );
         assert_eq!(
             found(&format!("{package}\n[ lints ]\nworkspace = true # held\n")),
-            []
+            none
         );
-        assert_eq!(found(&format!("lints.workspace = true\n{package}")), []);
-        assert_eq!(found("[workspace]\nmembers = [\"a\"]\n"), []);
+        assert_eq!(found(&format!("lints.workspace = true\n{package}")), none);
+        assert_eq!(found("[workspace]\nmembers = [\"a\"]\n"), none);
     }
 
     #[test]

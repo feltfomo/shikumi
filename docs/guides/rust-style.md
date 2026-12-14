@@ -119,9 +119,9 @@ doesn't, and the gate's `lint-removal` check fails a `remove_dir_all` anywhere e
 
 ## Concurrency
 
-Independent work runs on every core, as `repo-check` does. Scoped threads from `std::thread::scope`,
-sized by `std::thread::available_parallelism`, keep every thread's lifetime inside the call that
-started it. Where output is a contract, it stays in input order whatever order the threads finish in.
+Independent work runs on every core, on `shikumi-parallel`'s data-parallel pool, as `repo-check`
+does, sized from `available_parallelism` at run time. Where output is a contract, it stays in input
+order whatever order the work finishes in.
 
 A measurement is the exception: it runs alone, so it doesn't measure its neighbours. The Cargo
 baseline measures from one thread, because its CPU time comes from `RUSAGE_CHILDREN`, which another
@@ -132,20 +132,30 @@ says. The store transport's operations are async, and the conformance harness dr
 current-thread runtime. Independent CLI invocations and daemon requests run as tasks in a `JoinSet`
 with a bounded number in flight, owned by the call that started them. A child process is killed, and
 a daemon connection closed, when the future that holds it is dropped; a connection goes back to its
-pool only after an operation finished cleanly. Blocking work in async code goes to the blocking pool
-through [shikumi-parallel](../../crates/parallel/src/lib.rs), which names the call that started each
-job in the trace's wake lines, and the gate's `lint-blocking` check fails a `spawn_blocking` or a
-`tokio::fs` call anywhere else, since Tokio runs those on the same pool without a site.
+pool only after an operation finished cleanly.
 
-A wait made on purpose goes through `shikumi_parallel::sleep` on the runtime or `pause` on a blocking thread,
-which tell the build's trace where it was made and how long it took, and `lint-sleeps` fails a bare
-std or Tokio sleep in product code.
+Blocking work in async code goes to the blocking pool through
+[shikumi-parallel](../../crates/parallel/src/lib.rs), which names the call that started each job in
+the trace's wake lines, and the gate's `lint-blocking` check fails a `spawn_blocking` or a `tokio::fs`
+call anywhere else, since Tokio runs those on the same pool without a site. A program is started
+through `shikumi_parallel::process`, whose spawn runs on that pool too: Tokio's own spawns on the
+calling thread and waits there for the program's exec, so the same check fails `tokio::process`.
+
+A wait made on purpose goes through `shikumi_parallel::sleep` on the runtime or `pause` on a
+blocking thread, which tell the build's trace where it was made and how long it took, and
+`lint-sleeps` fails a bare std or Tokio sleep in product code.
+
+A thread with a reason not to be on a pool, one that waits on a pipe, a child or a peer, is started
+through `shikumi_parallel::thread`: `dedicated` for one its owner joins, `beside` for a scope whose
+threads end with it. Each is named, counted for the readers and joined by its owner, and a drop on a
+runtime worker hands the join to the blocking pool. `lint-threads` fails std's spawn, scope or
+builder, or a Rayon pool of its own, anywhere else.
 
 ## Algorithms
 
 When [contributing](contributing.md#dependencies) says to write an algorithm yourself rather than
-take a crate, say why in the item's doc comment, as `bench/src/rng.rs` does. Measure before doing
-anything unusual for speed.
+take a crate, say why in the item's doc comment, as `crates/fixtures/src/rng.rs` does. Measure
+before doing anything unusual for speed.
 
 ## Tests
 

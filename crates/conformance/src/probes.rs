@@ -96,9 +96,9 @@ async fn is_valid<T: StoreTransport>(
 }
 
 async fn nix_store(args: &[String]) -> Result<String, HarnessError> {
-    let output = tokio::process::Command::new("nix-store")
-        .args(args)
-        .output()
+    let mut command = std::process::Command::new("nix-store");
+    command.args(args);
+    let output = shikumi_parallel::process::output(command)
         .await
         .map_err(|source| HarnessError::Usage(format!("can't run nix-store: {source}")))?;
     if output.status.success() {
@@ -308,14 +308,14 @@ pub(crate) async fn all_valid(
 ) -> Result<(), HarnessError> {
     let listed: std::collections::BTreeSet<_> =
         store.query_all_valid().await?.into_iter().collect();
-    let output = tokio::process::Command::new("nix")
-        .args([
-            "--extra-experimental-features",
-            "nix-command",
-            "path-info",
-            "--all",
-        ])
-        .output()
+    let mut listing = std::process::Command::new("nix");
+    listing.args([
+        "--extra-experimental-features",
+        "nix-command",
+        "path-info",
+        "--all",
+    ]);
+    let output = shikumi_parallel::process::output(listing)
         .await
         .map_err(|source| {
             HarnessError::Usage(format!("can't run 'nix path-info --all': {source}"))

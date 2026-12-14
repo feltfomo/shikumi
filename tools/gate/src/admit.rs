@@ -4,15 +4,13 @@
 //! running, and while the memory available now covers it, which sees what the undeclared checks'
 //! build actually holds. every other check, and every derivation a declared check needs before
 //! its own, runs in one build from the start. a check above all the gate may use is refused by
-//! name; one above the room but within that waits until nothing else of the gate's runs. every
-//! build names derivations the listing evaluated once, so none evaluates the flake again.
+//! name; one above the room but within that waits until nothing else of the gate's runs.
 
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, ExitStatus};
 use std::sync::mpsc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::memory::{Machine, mib};
@@ -261,13 +259,13 @@ pub(crate) fn run(
         Room::Read(machine) => machine.total,
         Room::Unread => u64::MAX,
     };
-    thread::scope(|scope| {
-        let evaluated = start(runner, &Job::Evaluate, &tx, started)?;
+    shikumi_parallel::thread::beside(|scope| {
+        let evaluated = start(scope, runner, &Job::Evaluate, &tx, started)?;
         open += 1;
         // the listing evaluates every check's derivation, as the evaluation does, so beside it its
         // time hides in the evaluation's rather than holding every core idle at the gate's start.
         // nothing is built before the evaluation ends, so that's when its result is needed.
-        let mut listing = Some(scope.spawn(listing));
+        let mut listing = Some(scope.start("gate-listing", listing)?);
         let mut running = vec![(evaluated, 0u64)];
         let mut evaluation = Some(Instant::now());
         let mut refused: Vec<Declared> = Vec::new();
@@ -302,7 +300,7 @@ pub(crate) fn run(
                         .filter(|derivations| !derivations.is_empty());
                 }
                 if let Some(names) = undeclared.take() {
-                    let child = start(runner, &Job::Undeclared(names), &tx, started)?;
+                    let child = start(scope, runner, &Job::Undeclared(names), &tx, started)?;
                     open += 1;
                     running.push((child, 0));
                 }
@@ -317,7 +315,8 @@ pub(crate) fn run(
                     ) {
                         None => {
                             let check = queue.pop_front().expect("the front was just read");
-                            let child = start(runner, &Job::Declared(check.clone()), &tx, started)?;
+                            let child =
+                                start(scope, runner, &Job::Declared(check.clone()), &tx, started)?;
                             open += 1;
                             running.push((child, check.memory));
                             last_wait = None;
@@ -379,8 +378,10 @@ fn listing_failed(error: &str) -> io::Error {
     io::Error::other(format!("listing the flake's checks: {error}"))
 }
 
-/// starts `job`, relaying its stderr and its exit to the loop; gives its pid.
+/// starts `job`, relaying its stderr and its exit to the loop on two threads of `scope`, which
+/// waits for both, so a job's relays end with the gate's run; gives its pid.
 fn start(
+    scope: shikumi_parallel::thread::Scope<'_, '_>,
     runner: &impl Runner,
     job: &Job,
     tx: &mpsc::Sender<Heard>,
@@ -393,7 +394,7 @@ fn start(
     crate::signals::started(pid);
     let stderr = child.stderr.take().expect("a job's stderr is piped");
     let lines = tx.clone();
-    thread::spawn(move || {
+    scope.start("gate-stderr", move || {
         let mut reader = BufReader::new(stderr);
         let mut line = Vec::new();
         loop {
@@ -411,11 +412,11 @@ fn start(
             }
         }
         let _ = lines.send(Heard::Closed);
-    });
+    })?;
     let exits = tx.clone();
-    thread::spawn(move || {
+    scope.start("gate-exit", move || {
         let _ = exits.send(Heard::Exited(pid, child.wait()));
-    });
+    })?;
     Ok(pid)
 }
 
@@ -662,7 +663,7 @@ mod tests {
     }
 
     // a machine whose memory can't be read runs its declared checks one at a time, each saying
-    // why it waits: admitting them all at once is how four VM tests outran the machine.
+    // why it waits, since admitting them all at once could outrun the machine with their VMs.
     #[test]
     fn an_unread_machine_runs_the_declared_checks_one_at_a_time() {
         let dir = tempfile::tempdir().unwrap();
@@ -690,8 +691,7 @@ mod tests {
     }
 
     // a failing check doesn't stop the gate starting the others, so a red gate names every check
-    // that fails, as `--keep-going` does inside one Nix: a gate that stopped admitting at its first
-    // failure left two conformance checks unbuilt and unnamed.
+    // that fails, as `--keep-going` does inside one Nix, and leaves none unbuilt and unnamed.
     #[test]
     fn a_failing_check_leaves_the_rest_to_run_and_the_gate_red() {
         let dir = tempfile::tempdir().unwrap();
@@ -812,8 +812,8 @@ mod tests {
     }
 
     // the listing runs beside the evaluation, not before it: both evaluate every check, and a
-    // listing the evaluation waits on held every core idle at the gate's start. the listing here
-    // waits a moment, then finds the evaluation started and not yet ended.
+    // listing the evaluation waited on would hold every core idle at the gate's start. the
+    // listing here waits a moment, then finds the evaluation started and not yet ended.
     #[test]
     fn the_listing_runs_while_the_evaluation_does() {
         let dir = tempfile::tempdir().unwrap();

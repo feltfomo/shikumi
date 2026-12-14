@@ -1,11 +1,12 @@
-//! the machine's memory over each job step, from the samples inside it and the ones around it:
-//! the least `MemAvailable`, the most `Shmem`, `AnonPages` and memory-filesystem use, and the
-//! growth of the stall on memory, so a step's own pages can be told from what else held the
-//! machine.
+//! the machine's memory over the whole run and over each job step, read from the samples inside
+//! each and the ones around it, so a step's own pages can be told from what else held the machine.
 
 use std::fmt::Write as _;
 
 use super::*;
+
+/// the row read over the whole run, from its first sample with memory to its last.
+pub const WHOLE_RUN: &str = "the whole run";
 
 /// the machine's memory over one job step.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,45 +27,93 @@ pub struct StepMemory {
     pub stall: Option<crate::record::Stall>,
 }
 
-/// each of `steps`, as the breakdown paired them, with the machine's memory over it; a step no
-/// sample with the machine's memory surrounds, as in a record before 2.7, has none.
+/// the machine's memory over the whole run, then over each of `steps` as the breakdown paired
+/// them, so a command that marks no step still has its run's; a step no sample with the
+/// machine's memory surrounds, as in a record before 2.7, has none, and nor has the run then.
 pub fn memory(record: &Record, steps: &[JobStep]) -> Vec<StepMemory> {
     let points: Vec<(u64, MachineMemory)> = record
         .samples
         .iter()
         .filter_map(|sample| Some((sample.at_ns, *sample.memory.as_deref()?)))
         .collect();
-    steps
-        .iter()
-        .filter_map(|step| {
-            let first = points
-                .partition_point(|(at, _)| *at <= step.from_ns)
-                .checked_sub(1)?;
-            let last = points.partition_point(|(at, _)| *at < step.to_ns);
-            let over = points.get(first..=last)?;
-            let (_, before) = over.first()?;
-            let (_, after) = over.last()?;
-            Some(StepMemory {
-                name: step.name.clone(),
-                depth: step.depth,
-                wall_ns: step.wall_ns(),
-                samples: over.len(),
-                least_available: over.iter().map(|(_, m)| m.available).min()?,
-                most_shmem: over.iter().map(|(_, m)| m.shmem).max()?,
-                most_anon: over.iter().map(|(_, m)| m.anon).max()?,
-                most_filesystem_used: over.iter().filter_map(|(_, m)| m.filesystem_used).max(),
-                stall: before.pressure.zip(after.pressure).map(|(a, b)| b.since(a)),
-            })
-        })
+    let whole = points
+        .first()
+        .zip(points.last())
+        .and_then(|(first, last)| over(&points, WHOLE_RUN, 0, first.0, last.0, last.0 - first.0));
+    whole
+        .into_iter()
+        .chain(steps.iter().filter_map(|step| {
+            over(
+                &points,
+                &step.name,
+                step.depth,
+                step.from_ns,
+                step.to_ns,
+                step.wall_ns(),
+            )
+        }))
         .collect()
+}
+
+/// the row several runs' whole-run memory reads as together.
+pub const TOGETHER: &str = "the runs together";
+
+/// several runs' memory as one row: walls and samples added, the least available of any, the
+/// most of each use, and the stalls added, unread if any run's is.
+pub fn together(runs: &[StepMemory]) -> Option<StepMemory> {
+    Some(StepMemory {
+        name: TOGETHER.to_owned(),
+        depth: 0,
+        wall_ns: runs.iter().map(|run| run.wall_ns).sum(),
+        samples: runs.iter().map(|run| run.samples).sum(),
+        least_available: runs.iter().map(|run| run.least_available).min()?,
+        most_shmem: runs.iter().map(|run| run.most_shmem).max()?,
+        most_anon: runs.iter().map(|run| run.most_anon).max()?,
+        most_filesystem_used: runs.iter().filter_map(|run| run.most_filesystem_used).max(),
+        stall: runs
+            .iter()
+            .map(|run| run.stall)
+            .collect::<Option<Vec<_>>>()
+            .map(|stalls| crate::record::Stall {
+                some_us: stalls.iter().map(|stall| stall.some_us).sum(),
+                full_us: stalls.iter().map(|stall| stall.full_us).sum(),
+            }),
+    })
+}
+
+/// the memory over the samples from the last at or before `from_ns` to the first at or after
+/// `to_ns`.
+fn over(
+    points: &[(u64, MachineMemory)],
+    name: &str,
+    depth: usize,
+    from_ns: u64,
+    to_ns: u64,
+    wall_ns: u64,
+) -> Option<StepMemory> {
+    let (first, last) = super::around(points, |&(at, _)| at, (from_ns, to_ns))?;
+    let over = &points[first..=last];
+    let (_, before) = over.first()?;
+    let (_, after) = over.last()?;
+    Some(StepMemory {
+        name: name.to_owned(),
+        depth,
+        wall_ns,
+        samples: over.len(),
+        least_available: over.iter().map(|(_, m)| m.available).min()?,
+        most_shmem: over.iter().map(|(_, m)| m.shmem).max()?,
+        most_anon: over.iter().map(|(_, m)| m.anon).max()?,
+        most_filesystem_used: over.iter().filter_map(|(_, m)| m.filesystem_used).max(),
+        stall: before.pressure.zip(after.pressure).map(|(a, b)| b.since(a)),
+    })
 }
 
 /// `steps` as a table in GiB and milliseconds, indented by how many steps enclose each.
 pub fn render_memory(steps: &[StepMemory]) -> String {
     let gib = |bytes: u64| bytes as f64 / f64::from(1u32 << 30);
     let mut out = String::from(
-        "\nthe machine's memory by job step, over the samples inside it and the ones around it \
-         (GiB; the stall on memory in ms, some and full):\n",
+        "\nthe machine's memory over the whole run and by job step, over the samples inside each and \
+         the ones around it (GiB; the stall on memory in ms, some and full):\n",
     );
     writeln!(
         out,
@@ -73,7 +122,7 @@ pub fn render_memory(steps: &[StepMemory]) -> String {
     )
     .unwrap();
     if steps.is_empty() {
-        out.push_str("no step has samples with the machine's memory around it\n");
+        out.push_str("no sample carries the machine's memory\n");
     }
     for step in steps {
         let fs = step
@@ -153,10 +202,11 @@ mod tests {
         let read = memory(&record, &steps);
         assert_eq!(
             read.len(),
-            1,
-            "the no-op step has no sample after it: {read:?}"
+            2,
+            "the whole run, then the cold step; the no-op step has no sample after it: {read:?}"
         );
-        let cold = &read[0];
+        assert_eq!(read[0].name, WHOLE_RUN);
+        let cold = &read[1];
         assert_eq!(cold.samples, 4);
         assert_eq!(cold.least_available, 12 * GIB);
         assert_eq!(cold.most_shmem, 9 * GIB);
@@ -171,5 +221,96 @@ mod tests {
         let table = render_memory(&read);
         assert!(table.contains("round 0 build cold c"), "{table}");
         assert!(table.contains("12.00"), "{table}");
+    }
+
+    // a record whose command marks no job step, as a registry run's doesn't, still has the
+    // machine's memory over the whole run, from its first sample with memory to its last.
+    #[test]
+    fn a_record_without_job_steps_has_its_memory_over_the_whole_run() {
+        let sample = |ms: u64, available: u64, stall: u64| {
+            Line::Sample(Sample {
+                at_ns: ms * MS,
+                cpus: busy(ms),
+                memory: Some(Box::new(MachineMemory {
+                    available: available * GIB,
+                    shmem: GIB,
+                    anon: 2 * GIB,
+                    filesystem_used: None,
+                    pressure: Some(crate::record::Stall {
+                        some_us: stall,
+                        full_us: stall / 4,
+                    }),
+                    dirty: None,
+                    writeback: None,
+                    cached: None,
+                })),
+                ..Sample::default()
+            })
+        };
+        let lines = vec![
+            Line::Header(header()),
+            sample(0, 20, 1_000),
+            sample(100, 14, 3_000),
+            sample(200, 18, 9_000),
+            end_at(200),
+        ];
+        let record = Record::from_lines(lines).unwrap();
+        let steps = breakdown(&record, std::num::NonZeroU64::new(MS).unwrap()).job_steps;
+        assert!(steps.is_empty(), "{steps:?}");
+        let read = memory(&record, &steps);
+        assert_eq!(
+            read,
+            [StepMemory {
+                name: WHOLE_RUN.to_owned(),
+                depth: 0,
+                wall_ns: 200 * MS,
+                samples: 3,
+                least_available: 14 * GIB,
+                most_shmem: GIB,
+                most_anon: 2 * GIB,
+                most_filesystem_used: None,
+                stall: Some(crate::record::Stall {
+                    some_us: 8_000,
+                    full_us: 2_000
+                }),
+            }]
+        );
+        assert!(render_memory(&read).contains(WHOLE_RUN));
+    }
+
+    // several runs' whole-run memory read together: their walls and samples added, the least
+    // available of any, the most of each use, and their stalls added; a run without a stall
+    // leaves the sum unread rather than short.
+    #[test]
+    fn runs_memory_together_takes_the_least_and_most_and_adds_the_stalls() {
+        let run = |available: u64, anon: u64, stall: Option<u64>| StepMemory {
+            name: WHOLE_RUN.to_owned(),
+            depth: 0,
+            wall_ns: 100 * MS,
+            samples: 2,
+            least_available: available * GIB,
+            most_shmem: GIB,
+            most_anon: anon * GIB,
+            most_filesystem_used: None,
+            stall: stall.map(|us| crate::record::Stall {
+                some_us: us,
+                full_us: us / 2,
+            }),
+        };
+        let both = together(&[run(20, 2, Some(4_000)), run(16, 3, Some(6_000))]).unwrap();
+        assert_eq!(both.name, TOGETHER);
+        assert_eq!((both.wall_ns, both.samples), (200 * MS, 4));
+        assert_eq!(both.least_available, 16 * GIB);
+        assert_eq!(both.most_anon, 3 * GIB);
+        assert_eq!(
+            both.stall,
+            Some(crate::record::Stall {
+                some_us: 10_000,
+                full_us: 5_000
+            })
+        );
+        let unread = together(&[run(20, 2, Some(4_000)), run(16, 3, None)]).unwrap();
+        assert_eq!(unread.stall, None);
+        assert_eq!(together(&[]), None);
     }
 }

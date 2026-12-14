@@ -18,7 +18,6 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read};
 use std::process::ExitCode;
-use std::thread;
 
 /// how every check reads Markdown, so the links check and the history check see the same document.
 const MARKDOWN: pulldown_cmark::Options = pulldown_cmark::Options::ENABLE_TABLES
@@ -49,6 +48,8 @@ enum Command {
     Blocking,
     /// sleeps made outside shikumi-parallel's traced ones.
     Sleeps,
+    /// threads started outside shikumi-parallel.
+    Threads,
     /// crate manifests that don't take the workspace's lints.
     Manifests,
     /// prints the digest line for a name to add to the private-name list.
@@ -85,7 +86,7 @@ impl Command {
     /// every command, in the order the help lists them. the help and the parsing both read this, so
     /// a command can't be parsed without being listed, and a variant left out of it is never
     /// constructed, which the gate's Clippy refuses.
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::Links,
         Self::Names,
         Self::History,
@@ -97,6 +98,7 @@ impl Command {
         Self::Spawns,
         Self::Blocking,
         Self::Sleeps,
+        Self::Threads,
         Self::Manifests,
         Self::Digest,
         Self::Writes,
@@ -115,6 +117,7 @@ impl Command {
             Self::Spawns => "spawns",
             Self::Blocking => "blocking",
             Self::Sleeps => "sleeps",
+            Self::Threads => "threads",
             Self::Manifests => "manifests",
             Self::Digest => "digest",
             Self::Writes => "writes",
@@ -134,6 +137,7 @@ impl Command {
             | Self::Spawns
             | Self::Blocking
             | Self::Sleeps
+            | Self::Threads
             | Self::Manifests => Input::TrackedPaths,
             Self::Digest => Input::Name,
             Self::Writes => Input::Command,
@@ -281,6 +285,7 @@ fn main() -> ExitCode {
         Command::Spawns => tracked_paths().and_then(|paths| confine(&paths, confined::SPAWNS)),
         Command::Blocking => tracked_paths().and_then(|paths| confine(&paths, confined::BLOCKING)),
         Command::Sleeps => tracked_paths().and_then(|paths| confine(&paths, confined::SLEEPS)),
+        Command::Threads => tracked_paths().and_then(|paths| confine(&paths, confined::THREADS)),
         Command::Manifests => tracked_paths()
             .and_then(|paths| check_each(&paths, manifests::applies, manifests::check)),
         Command::Pipes => {
@@ -455,23 +460,11 @@ fn flatten(per_file: Vec<io::Result<Vec<Finding>>>) -> io::Result<Vec<Finding>> 
     Ok(findings)
 }
 
-/// maps `f` over `items` on every core, keeping the input order so the output is deterministic.
+/// maps `f` over `items` on the data-parallel pool, keeping the input order so the output is
+/// deterministic.
 fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let workers = thread::available_parallelism().map_or(1, |n| n.get());
-    let chunk = items.len().div_ceil(workers).max(1);
-    thread::scope(|scope| {
-        let handles: Vec<_> = items
-            .chunks(chunk)
-            .map(|part| scope.spawn(|| part.iter().map(&f).collect::<Vec<_>>()))
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| {
-                h.join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            })
-            .collect()
-    })
+    use shikumi_parallel::rayon::prelude::*;
+    items.par_iter().map(&f).collect()
 }
 
 #[cfg(test)]
@@ -505,6 +498,7 @@ mod tests {
         assert_eq!(parse(&["spawns"]), Some((Command::Spawns, 0)));
         assert_eq!(parse(&["blocking"]), Some((Command::Blocking, 0)));
         assert_eq!(parse(&["sleeps"]), Some((Command::Sleeps, 0)));
+        assert_eq!(parse(&["threads"]), Some((Command::Threads, 0)));
         assert_eq!(parse(&["manifests"]), Some((Command::Manifests, 0)));
         assert_eq!(parse(&["link"]), None);
         assert_eq!(parse(&[]), None);
@@ -523,7 +517,7 @@ mod tests {
         let help = usage();
         assert_eq!(
             help,
-            "usage: repo-check <links|names|history|length|attributes|pipes|errexit|removal|spawns|blocking|sleeps|manifests> \
+            "usage: repo-check <links|names|history|length|attributes|pipes|errexit|removal|spawns|blocking|sleeps|threads|manifests> \
              < NUL-separated tracked paths\n       \
              repo-check digest < name\n       \
              repo-check writes --scratch <dir> --watch <dir>... [--skip <dir>...] -- <command>..."

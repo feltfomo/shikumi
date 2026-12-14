@@ -4,16 +4,16 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use shikumi_trace::{Late, WokenBy};
+use shikumi_trace::{HeldStretch, Late, WokenBy};
 
-use super::cpu::{Cpu, split};
+use super::cpu::{Cpu, Unsplit, split};
 use super::parks::Parks;
 use super::thread::{State, Thread, Wakeup};
 
 /// why no record covers a stretch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Unobserved {
-    /// the build's trace writes no wake lines, and no switch records of its runtime thread were
+    /// the build's trace writes no wake lines, and no switch records of its workers were
     /// given.
     NoRecord,
     /// the trace's wake lines say the thread wasn't parked, and no switch records say where it was.
@@ -66,9 +66,23 @@ impl fmt::Display for Part {
     }
 }
 
-/// a kernel chain as a part names it: past the scheduler's own frames, its next three.
+/// a kernel chain as a part names it: past the scheduler's own frames, every frame to where the
+/// thread entered the kernel, since that entry, a syscall or a fault, says what it blocked in.
 fn chain(kernel: &[String]) -> String {
-    chain_to(kernel, 3)
+    chain_to(kernel, usize::MAX)
+}
+
+/// how many of a switch-out's innermost user frames name where it was called from: a lock's own
+/// frames in the standard library come first, so enough to reach the code that took it.
+const USER_FRAMES: usize = 8;
+
+/// a switch-out's user frames as a part names them, innermost first.
+pub(super) fn called_from(user: &[String]) -> String {
+    user.iter()
+        .take(USER_FRAMES)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" <- ")
 }
 
 /// a kernel chain past the scheduler's own frames, to at most `depth` frames.
@@ -101,7 +115,7 @@ fn in_epoll(kernel: &[String]) -> bool {
         .any(|frame| frame.starts_with("ep_poll") || frame.starts_with("do_epoll_wait"))
 }
 
-/// what's known of one build's runtime thread: its parks, its switch records, or why there are
+/// what's known of one build's workers: their parks, its switch records, or why there are
 /// none.
 #[derive(Debug, Clone)]
 pub struct Observed {
@@ -111,8 +125,6 @@ pub struct Observed {
     pub without: Unobserved,
     /// the trace's lock waits: from, to, and the lock's path, in no order.
     pub locks: Vec<(u64, u64, String)>,
-    /// whether the trace's version records the runtime thread's scheduler counters.
-    pub counts: bool,
 }
 
 impl Observed {
@@ -133,7 +145,7 @@ impl Observed {
     /// park says, else `fallback`, and the locks waited for over it; or [`At::Unnamed`] for a park
     /// a wake from a blocking-pool job or a thread ended with neither a site nor a lock wait to
     /// name it. a parked
-    /// stretch is one the runtime thread spent in epoll's wait or no switch records cover, so no
+    /// stretch is one the worker spent in epoll's wait or no switch records cover, so no
     /// kernel chain names it either.
     fn parked(&self, ns: u64, fallback: &str) -> At {
         let park = self.parks.as_ref().and_then(|parks| parks.closed_at(ns));
@@ -156,17 +168,88 @@ impl Observed {
     }
 }
 
-/// one late step, its lateness split by what covered it, and what nothing did.
+/// a stretch of one worker's time a breakdown reads: a late step's, from when its reasons allowed
+/// it to when it started or asked, or a held poll's hold.
+pub trait Stretch: Clone + fmt::Display {
+    /// its ends, in nanoseconds after its build's trace started.
+    fn ends(&self) -> (u64, u64);
+    /// the thread of the worker it's read on; none for the one runtime thread of a trace from
+    /// before workers.
+    fn worker(&self) -> Option<u32>;
+    /// what was going on over it, as a line of its worker's samples names it.
+    fn doing(&self) -> String;
+    /// whether it's still past the bound once the worker's wait for a CPU is taken off.
+    fn is_late(&self) -> bool;
+    /// the stretch split by its worker's scheduler counters.
+    fn cpu(&self) -> Cpu;
+}
+
+impl Stretch for Late {
+    fn ends(&self) -> (u64, u64) {
+        (self.allowed_ns, self.at_ns.max(self.allowed_ns))
+    }
+
+    fn worker(&self) -> Option<u32> {
+        self.worker
+    }
+
+    fn doing(&self) -> String {
+        match &self.unit {
+            Some(unit) => format!("{} of {unit}", self.step),
+            None => self.step.to_string(),
+        }
+    }
+
+    fn is_late(&self) -> bool {
+        Late::is_late(self)
+    }
+
+    fn cpu(&self) -> Cpu {
+        split(self)
+    }
+}
+
+impl Stretch for HeldStretch {
+    fn ends(&self) -> (u64, u64) {
+        (self.began_ns, self.ended_ns)
+    }
+
+    fn worker(&self) -> Option<u32> {
+        Some(self.worker)
+    }
+
+    fn doing(&self) -> String {
+        HeldStretch::doing(self)
+    }
+
+    // a stretch is made only of a line [`shikumi_trace::held`] judges past the bound, surely or
+    // unsure.
+    fn is_late(&self) -> bool {
+        true
+    }
+
+    fn cpu(&self) -> Cpu {
+        Cpu::NotRecorded(Unsplit::Held)
+    }
+}
+
+/// one stretch, a late step's by default, its length split by what covered it, and what nothing
+/// did.
 #[derive(Debug, Clone)]
-pub struct Broken {
-    pub late: Late,
+pub struct Broken<S = Late> {
+    pub late: S,
     pub parts: BTreeMap<Part, u64>,
     pub remainder_ns: u64,
     /// time parked until a wake from a blocking-pool job or a thread that nothing names, kept apart
     /// from every part and from the remainder: a part would give it the wake's kind alone.
     pub unnamed_ns: u64,
-    /// the lateness split by the runtime thread's scheduler counters, beside the parts.
+    /// the lateness split by the step's worker's scheduler counters, beside the parts.
     pub cpu: Cpu,
+    /// the threads that held a lock the stretch's thread waited on, where a switch capture with
+    /// user chains shows them, and the locks looked for.
+    pub holders: super::holders::Holders,
+    /// its worker as its step became ready, where the trace's wake lines name the worker.
+    pub park_wait: Option<super::waking::ParkWait>,
 }
 
 /// how [`Broken::unnamed_ns`] is named wherever a breakdown prints it.
@@ -180,19 +263,20 @@ enum At {
     Unnamed,
 }
 
-impl Broken {
+impl<S: Stretch> Broken<S> {
     pub fn lateness_ns(&self) -> u64 {
-        self.late.at_ns.saturating_sub(self.late.allowed_ns)
+        let (lo, hi) = self.late.ends();
+        hi - lo
     }
 }
 
-/// each of `late` split over what `observed` says. a late step's stretch is cut at every record's
-/// edge, and each piece goes to the one part its record says; a piece no record covers is the
-/// remainder, lateness minus every part.
-pub fn break_down(late: &[Late], observed: &Observed) -> Vec<Broken> {
+/// each of `late` split over what `observed` says. a stretch is cut at every record's edge, and
+/// each piece goes to the one part its record says; a piece no record covers is the remainder,
+/// the stretch minus every part.
+pub fn break_down<S: Stretch>(late: &[S], observed: &Observed) -> Vec<Broken<S>> {
     late.iter()
         .map(|step| {
-            let (lo, hi) = (step.allowed_ns, step.at_ns.max(step.allowed_ns));
+            let (lo, hi) = step.ends();
             let mut edges = vec![lo, hi];
             if let Some(thread) = &observed.thread {
                 edges.extend([thread.from, thread.to]);
@@ -222,7 +306,9 @@ pub fn break_down(late: &[Late], observed: &Observed) -> Vec<Broken> {
                 remainder_ns: (hi - lo).saturating_sub(measured + unnamed_ns),
                 unnamed_ns,
                 parts,
-                cpu: split(step, observed.counts),
+                cpu: step.cpu(),
+                holders: super::holders::Holders::default(),
+                park_wait: None,
             }
         })
         .collect()
@@ -238,11 +324,14 @@ fn part_at(ns: u64, observed: &Observed) -> Option<At> {
             }
             match thread.at(ns)? {
                 (_, _, State::On) => Part::Running,
-                (_, _, State::Off { kernel }) if in_epoll(kernel) => {
+                (_, _, State::Off { kernel, .. }) if in_epoll(kernel) => {
                     return Some(parked("in epoll's wait, no wake line names what ended it"));
                 }
-                (from, to, State::Off { kernel }) => {
-                    let off = chain(kernel);
+                (from, to, State::Off { kernel, user }) => {
+                    let off = match user.is_empty() {
+                        true => chain(kernel),
+                        false => format!("{}, called from {}", chain(kernel), called_from(user)),
+                    };
                     match thread.wakeup(from, to) {
                         Wakeup::NotRecorded => Part::Off(off),
                         Wakeup::None => Part::Off(format!("{off}, no wakeup of it recorded")),
@@ -296,11 +385,10 @@ mod tests {
             wake(100, WakeSource::GathererArrival),
         ];
         let observed = Observed {
-            parks: Parks::of(&lines, 200 * MS),
+            parks: Parks::of(&lines, 200 * MS, None),
             thread: Some(thread_of(&switches, 7, 0)),
             without: Unobserved::OutsideCapture,
             locks: Vec::new(),
-            counts: false,
         };
         let broken = &break_down(&[late(0, 100)], &observed)[0];
         let parts: Vec<(Part, u64)> = broken.parts.clone().into_iter().collect();
@@ -318,17 +406,73 @@ mod tests {
         assert_eq!(broken.remainder_ns, 0);
     }
 
-    // a planted step whose runtime thread's counters at its release's end and its own start grew
+    // a stretch off its CPU is named by its whole kernel chain past the scheduler's frames, to
+    // where the thread entered the kernel, so a part says which call or fault it blocked in: here
+    // a futex wait called through the futex syscall, and an interrupt that preempted a page fault
+    // inside direct compaction, the frames past the interrupt being what it interrupted.
+    #[test]
+    fn a_stretch_off_its_cpu_is_named_to_where_its_thread_entered_the_kernel() {
+        let syscall = [
+            "__schedule",
+            "schedule",
+            "futex_wait",
+            "__futex_wait",
+            "__x64_sys_futex",
+            "do_syscall_64",
+            "entry_SYSCALL_64_after_hwframe",
+        ];
+        let fault = [
+            "preempt_schedule_irq",
+            "irqentry_exit",
+            "asm_sysvec_apic_timer_interrupt",
+            "compact_zone",
+            "try_to_compact_pages",
+            "__alloc_pages_direct_compact",
+            "do_huge_pmd_anonymous_page",
+            "handle_mm_fault",
+            "exc_page_fault",
+            "asm_exc_page_fault",
+        ];
+        let switches = [
+            switch(9, 0, 0, &[]),
+            switch(7, 0, 10, &syscall),
+            switch(9, 0, 30, &[]),
+            switch(7, 0, 40, &fault),
+            switch(9, 0, 60, &[]),
+            switch(7, 0, 100, &[]),
+        ];
+        let observed = Observed {
+            parks: None,
+            thread: Some(thread_of(&switches, 7, 0)),
+            without: Unobserved::OutsideCapture,
+            locks: Vec::new(),
+        };
+        let broken = &break_down(&[late(10, 60)], &observed)[0];
+        let named = |frames: &[&str]| frames.join(" <- ");
+        let parts: Vec<(Part, u64)> = broken.parts.clone().into_iter().collect();
+        assert_eq!(
+            parts,
+            [
+                (Part::Running, 10 * MS),
+                (Part::Off(named(&syscall[2..])), 20 * MS),
+                (Part::Off(named(&fault)), 20 * MS),
+            ]
+        );
+    }
+
+    // a planted step whose worker's counters at its release's end and its own start grew
     // by a known time on its CPU and a known run delay splits into exactly those, and the rest
-    // of its lateness parked, with nothing over; today's parts come out beside it as before.
+    // of its lateness parked, with nothing over, and the other parts come out beside it.
     #[test]
     fn a_planted_step_s_run_delay_is_its_cpu_wait_and_the_rest_is_parked() {
         let at = |on_cpu_ms: u64, run_delay_ms: u64| Schedstat {
             on_cpu_ns: on_cpu_ms * MS,
             run_delay_ns: run_delay_ms * MS,
+            thread: None,
         };
         let planted = Late {
             counters: Counted::Read {
+                start_ns: 0,
                 start: at(100, 10),
                 end: at(103, 22),
             },
@@ -339,7 +483,6 @@ mod tests {
             thread: None,
             without: Unobserved::NoRecord,
             locks: Vec::new(),
-            counts: true,
         };
         let broken = &break_down(std::slice::from_ref(&planted), &observed)[0];
         assert_eq!(
@@ -364,6 +507,9 @@ mod tests {
                 admission: crate::late::Admission::default(),
                 timeline: crate::late::Timeline::of(&[], &[]),
                 on_cpu: None,
+                held: Vec::new(),
+                held_on_cpu: None,
+                starts: crate::late::Starts::default(),
             }],
             None,
         );
@@ -379,22 +525,14 @@ mod tests {
         ] {
             assert!(rendered.contains(line), "no {line:?} in {rendered}");
         }
-        // the release read elsewhere, or a trace that records no counters, splits nothing.
+        // a worker with no reading from before the stretch splits nothing.
         let elsewhere = Late {
-            counters: Counted::Unread(Unread::ReleaseElsewhere),
-            ..planted.clone()
+            counters: Counted::Unread(Unread::NoReading),
+            ..planted
         };
         assert_eq!(
             break_down(&[elsewhere], &observed)[0].cpu,
-            Cpu::NotRecorded(Unsplit::Unread(Unread::ReleaseElsewhere))
-        );
-        let unrecorded = Observed {
-            counts: false,
-            ..observed
-        };
-        assert_eq!(
-            break_down(&[planted], &unrecorded)[0].cpu,
-            Cpu::NotRecorded(Unsplit::Version)
+            Cpu::NotRecorded(Unsplit::Unread(Unread::NoReading))
         );
     }
 
@@ -407,7 +545,6 @@ mod tests {
             thread: None,
             without: Unobserved::NoRecord,
             locks: Vec::new(),
-            counts: false,
         };
         let broken = &break_down(&[late(5, 25)], &observed)[0];
         assert_eq!(

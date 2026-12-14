@@ -1,4 +1,4 @@
-//! a late step's lateness split by its runtime thread's scheduler counters: the growth of its time
+//! a late step's lateness split by its worker's scheduler counters: the growth of its time
 //! on a CPU and of its run delay from the reading where the lateness began, its release's end or
 //! a grant after it, to the one where it ended, its own start or its ask.
 
@@ -30,30 +30,21 @@ pub struct Split {
 /// why a late step's lateness has no split.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Unsplit {
-    /// the trace's version records no counters.
-    Version,
     /// the trace's own reason its stretch has none.
     Unread(Unread),
+    /// a held poll, whose worker's readings bound its wait for a CPU rather than split its hold.
+    Held,
 }
 
 impl fmt::Display for Unsplit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Version => "its trace's version records no scheduler counters",
-            Self::Unread(Unread::NoSpan) => {
-                "its lateness began at a release part way through a step or the command's start, \
-                 which carry no reading"
+            Self::Held => "a held poll's wait for a CPU is a range, given with the poll",
+            Self::Unread(Unread::NoReading) => {
+                "the worker that started it has no reading from before its lateness began"
             }
-            Self::Unread(Unread::ReleaseElsewhere) => {
-                "the span it waited for wasn't timed on the runtime thread"
-            }
-            Self::Unread(Unread::GrantElsewhere) => {
-                "the grant it waited for carries no reading of the runtime thread"
-            }
-            Self::Unread(Unread::StartElsewhere) => "its start wasn't read on the runtime thread",
-            Self::Unread(Unread::AskElsewhere) => {
-                "its ask carries no reading of the runtime thread"
-            }
+            Self::Unread(Unread::StartElsewhere) => "its start wasn't read on a runtime worker",
+            Self::Unread(Unread::AskElsewhere) => "its ask carries no reading of a runtime worker",
             Self::Unread(Unread::Fell) => {
                 "its counters fall from where its lateness began to its end"
             }
@@ -61,17 +52,14 @@ impl fmt::Display for Unsplit {
     }
 }
 
-/// `late` split by its counters, in a trace whose version records them where `counts` says so.
-pub(super) fn split(late: &Late, counts: bool) -> Cpu {
-    if !counts {
-        return Cpu::NotRecorded(Unsplit::Version);
-    }
+/// `late` split by its counters: every trace version the bench reads records them.
+pub(super) fn split(late: &Late) -> Cpu {
     let (start, end) = match late.counters {
-        Counted::Read { start, end } => (start, end),
+        Counted::Read { start, end, .. } => (start, end),
         Counted::Unread(why) => return Cpu::NotRecorded(Unsplit::Unread(why)),
     };
     let on_cpu_ns = end.on_cpu_ns - start.on_cpu_ns;
-    let waiting_ns = late.cpu_wait_ns().unwrap_or(0);
+    let waiting_ns = end.run_delay_ns - start.run_delay_ns;
     let lateness = late.past_ns();
     let counted = on_cpu_ns + waiting_ns;
     Cpu::Split(Split {

@@ -57,27 +57,46 @@ first, and within each of the two the critical chain goes first, as it does for 
 
 ## Admission
 
-Admission bounds the units starting and running, a run's, a node's and both units of a fused pair
-alike. A unit takes it before its place for unit work, in the same order, and gives it back as its
-process exits. A unit that runs no process of its own, a node or a fused pair's metadata unit, gives
-it back once its output is written, or named and addressed. A run that has to go again, as one that
-ran out of room in memory does on disk, takes it again before its place, in that order.
+Admission bounds the units set up, or setting up, and not yet in a slot: what a unit sets up before
+its process, its run directory, its sandbox's view and its warm session, stays held until the
+process starts. A unit that will run a process takes admission before its place for unit work, in
+the same order, and gives it back as its build slot is granted, so nothing it holds while it runs
+counts. A unit that runs no process of its own, a node or a fused pair's metadata unit, sets nothing
+up and takes none. A derivation's build sets nothing up on this machine, so it gives its admission
+back before it asks for a slot. A run that has to go again, as one that ran out of room in memory does
+on disk, takes it again before its place, in that order.
 
-Admission is four times the slots, so the units started and not past their process, those set up and
-waiting for a slot and those compiling among them, are at most twice what unit work's places alone
-are. A fused pair's codegen unit takes two in one grant, its own and its metadata unit's, which goes
-to the metadata unit with the files it releases: pairs that each held one while they waited for a
-second to start could hold every admission.
+Admission is twice the slots, as many as unit work's places, so a slot that comes free finds a unit
+set up while the next sets up. Half are open places and half lead places, under one lock. An open
+place goes to the most urgent waiter. A lead place goes to the most urgent waiter only when it's
+strictly more urgent than the line: the least urgent unit holding an open place, compared by its
+build, the earlier first, and its height, its place in its plan left out. Waiters are ordered by
+that same key first, so only the most urgent one is ever compared with the line.
+
+So a taller unit made ready while the open places are held by shorter units sets up at once on a
+lead place, beside them, and a unit no more urgent than the line waits for an open place. Nothing
+takes an admission back: every unit keeps its place, open or lead, until its slot, so nothing a unit
+sets up is ever undone for another, and no unit sets up twice for want of an admission.
+
+That leaves a measured cost on a mixed workload. Leaves set up early keep the open places until
+their slots, so the line sits at a leaf's height, and taller units that wait do so with every lead
+place held, by codegen units above the line, some shorter than the waiter. On the benchmark's
+240-crate rows the critical path's waits for admission spend time behind holders set up and shorter
+than the waiter: the lead places don't take that share to zero. The last leaf on a row's critical
+path waits in admission, not for a slot, while every build slot is held by a unit at least as tall:
+a leaf at the line may not take a free lead place. [`bar admission`](../bench/admission.md) reads
+both, and judges each wait against the queue's rules.
 
 ## Shared across an engine's builds
 
 Admission and the room for unit work are the engine's, shared by every build it runs. The order across
-builds is the asking build's start: an earlier build's waiter is granted before a later one's, but
-nothing a build already holds is taken back for another. Within one build, the unit with the most work
-still depending on it goes first, so the critical chain is never queued behind work off it.
+builds is the asking build's start: an earlier build's waiter is granted before a later one's, and
+nothing a build holds is taken back for another. Within one build, the unit with the most work still
+depending on it goes first, so the critical chain is never queued behind work off it.
 
 Waiting for a slot, for the room for unit work and for admission are each their own reason in the
-trace: `build-slot`, `unit-work` and `admission`.
+trace: `build-slot`, `unit-work` and `admission`. A hold of a lead place says so, as
+`lead-admission`.
 
 ## No wait without a reason
 
@@ -98,21 +117,45 @@ build reads its options, opens its state, adds the sources the store lacks and h
 unit's session, tidies the sessions and roots its outputs, each beside whatever doesn't need it. The
 rooting's work is handed to the pool before the tidy's job starts.
 
+Steps run as tasks on the runtime's workers, one per core the build is given, which steal ready tasks
+from each other. A task queued behind a worker that's held, by a task's poll or by the machine
+stalling it, waits at most for that hold, unless another worker finds it first: Tokio wakes another
+worker for queued work only through workers that come back to their queues. So no task's poll may
+hold its worker, and work that grows with the build goes to the pools.
+
+Every task poll on the build's runtime is timed, whatever spawned the task. A poll that holds its
+worker past the scheduling bound is a held wait line in the trace naming where the task was spawned, unless
+the worker's readings either side of it show it waited long enough for a CPU to bring it under. The
+poll hooks read the kernel's counters only after a poll already past the bound, and take the reading
+before it from the latest one the worker took, so a poll costs no read. The benchmark harness fails
+the measured build for a held poll as it does for a late step, and names one its readings can't tell
+from a wait for a CPU as unsure.
+
+The `shikumi` binary allocates through mimalloc, which takes its memory with `mmap` and never from the
+program break. glibc's malloc serves a thread from its main arena when it has no other arena for it,
+and the main arena grows the break with `brk`. A test in the gate allocates 256 MiB, in blocks glibc's
+main arena would take from the break, with glibc told to keep that one arena for every thread, and
+finds the break where it was.
+
 Every step in the build's trace records what released it, from that closed set. So a wait nobody wrote
-down shows as a step that started later than its reasons allow by more than the bound, once the time
-its runtime thread spent waiting for a CPU across that stretch is taken off, since that wait is the
-machine's, not the build's. A stretch whose trace read no counters at both ends is judged whole.
+down shows as a step that started later than its reasons allow by more than the scheduling bound,
+5 ms (`SCHEDULING_BOUND_NS` in the trace crate), once the time
+the worker that started it spent waiting for a CPU across that stretch is taken off, since that wait
+is the machine's, not the build's. That wait runs from the worker's last reading of its counters by
+the time the stretch began, at a step, a queue or a park, to the step's start. A stretch with no
+reading at either end is judged whole.
 
-The benchmark harness fails a measured build for such a step, and an engine test in the gate plants
-one, as work holding the runtime's thread while a step could start, and finds it named. A wait inside
-a step, such as a hold waiting for a pooled connection, is that step's cost.
+The benchmark harness fails a measured build for such a step. An engine test in the gate plants one,
+holding every worker from its next unpark while a step could start, and finds it named; another
+holds one worker inside a task's poll while a fan of steps is ready, and finds none late, which on
+one worker every step would be. A wait inside a step, such as a hold waiting for a pooled
+connection, is that step's cost.
 
-## What the runtime's thread never frees
+## What a worker never frees
 
-Nothing a build is done reading is freed on the runtime's thread. What the walk made of each unit and
-the plan's graph go back to the build's caller, and however the caller lets go of them, the
-data-parallel pool frees them. `shikumi build`, which exits once it has reported, leaves them to the
-process's end.
+Nothing a build is done reading is freed on a worker. What the walk made of each unit and the plan's
+graph go back to the build's caller, and however the caller lets go of them, the data-parallel pool
+frees them. `shikumi build`, which exits once it has reported, leaves them to the process's end.
 
 What's left of each run's warm directory once the build has handed its keep to the worktree's owner,
 which grows with the unit's session, the pool frees beside the hand-over. The build gives back its
@@ -121,7 +164,7 @@ touches what the hand-over reads, so both run beside it, and both have ended bef
 apart, so every one is gone while the build lives.
 
 What a build's rooting names grows with its outputs and what the worktree held, so it's worked out on
-the data-parallel pool, never on the runtime's thread. It asks the store nothing, so the trace counts
+the data-parallel pool, never on a worker. It asks the store nothing, so the trace counts
 it as the build's `results` work: only a generation written through the store is a `rooting` step.
 
 ## Open descriptors
@@ -158,8 +201,8 @@ starts a thread. The data-parallel pool starts its threads as soon as its size i
 comes first, then the pool, then the async runtime.
 
 Linux grows a table that threads share only after an RCU grace period, and every other thread opening
-a descriptor waits for that growth. So a table that grows under load stalls the runtime's thread for a
-grace period, and every task it drives with it. A table grown while the process is alone waits for
+a descriptor waits for that growth. So a table that grows under load stalls every worker that opens a
+descriptor for a grace period, and the tasks it drives with it. A table grown while the process is alone waits for
 none, and the kernel never shrinks it.
 
 Its size is one bound, not a model of the build. What a build holds open grows with its workspace's
@@ -189,7 +232,6 @@ A wait on the path for a full resource counts as what the resource's holders wer
 unit's line records every resource it held, from grant to release:
 
 - its build slot, room for unit work and admission, as their permits are given back;
-- a fused pair's metadata admission, on its codegen unit's line until it's handed over;
 - a jobserver token or a thread of the data-parallel pool, for as long as it ran on one;
 - the build's quiet, for as long as its task ran, since the quiet waits for every unit to be done.
 

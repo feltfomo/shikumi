@@ -8,24 +8,42 @@ use std::sync::Arc;
 
 use shikumi_action::{Action, Family, Program, Work, Writes};
 use shikumi_derivation::{StoreDir, StoreName, StorePath};
-use shikumi_engine::{Choice, Config, Engine, Executor, Plan, Unit, WorkPlace};
+use shikumi_engine::{Choice, Config, Engine, Executor, Plan, Unit};
 use shikumi_state::Database;
 use shikumi_testing::runtime;
 use shikumi_trace::{Step, Trace};
 use shikumi_transport::{MemoryStore, Operation, Told};
 
+#[path = "common/config.rs"]
+mod config;
+
+use config::{CORES, config};
+
 const PROGRAM: &str = "0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-program";
 
-/// the cores every engine here is given, whatever the machine has.
-const CORES: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+/// a store holding the program every unit here runs.
+fn holding_program() -> Arc<MemoryStore> {
+    with_program(MemoryStore::default())
+}
 
-/// a chain of units, each taking the one before it, run by a program the store holds.
-struct Chain {
+/// `store`, holding the program every unit here runs too.
+fn with_program(store: MemoryStore) -> Arc<MemoryStore> {
+    store.insert(
+        StorePath::from_base_name(PROGRAM).unwrap(),
+        BTreeSet::new(),
+        b"program".to_vec(),
+    );
+    Arc::new(store)
+}
+
+/// units run by a program the store holds, in a chain or a fan.
+struct Graph {
     units: Vec<Unit>,
 }
 
-impl Chain {
-    fn new(length: usize) -> Self {
+impl Graph {
+    /// `length` units, each taking the one before it.
+    fn chain(length: usize) -> Self {
         Self {
             units: (0..length)
                 .map(|i| Unit {
@@ -35,9 +53,33 @@ impl Chain {
                 .collect(),
         }
     }
+
+    /// `width` units that take nothing, all ready as the build starts.
+    fn wave(width: usize) -> Self {
+        Self {
+            units: (0..width)
+                .map(|i| Unit {
+                    name: format!("u{i}"),
+                    inputs: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    /// a unit, then `width` units that each take it alone, all ready once it's done.
+    fn fan(width: usize) -> Self {
+        Self {
+            units: (0..=width)
+                .map(|i| Unit {
+                    name: format!("u{i}"),
+                    inputs: if i == 0 { Vec::new() } else { vec![0] },
+                })
+                .collect(),
+        }
+    }
 }
 
-impl Plan for Chain {
+impl Plan for Graph {
     fn units(&self) -> &[Unit] {
         &self.units
     }
@@ -74,14 +116,13 @@ fn the_cores_a_build_is_given_are_what_its_units_share() {
             store,
             database,
             Config {
-                dir: StoreDir::default(),
-                work_dir: WorkPlace::on_disk(directory.path().join("work")),
-                slots: NonZeroUsize::new(2).unwrap(),
-                choice: Choice::Derivations,
-                cache: cache_beside(directory.path()),
-                sessions: None,
-                machine: None,
                 cores: NonZeroUsize::new(2026).unwrap(),
+                ..config(
+                    StoreDir::default(),
+                    directory.path(),
+                    NonZeroUsize::new(2).unwrap(),
+                    Choice::Derivations,
+                )
             },
         )
         .await
@@ -98,26 +139,17 @@ fn the_cores_a_build_is_given_are_what_its_units_share() {
 fn cost(length: usize) -> (u64, usize) {
     let directory = tempfile::tempdir().unwrap();
     let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
-    let store = Arc::new(MemoryStore::default());
-    store.insert(
-        StorePath::from_base_name(PROGRAM).unwrap(),
-        BTreeSet::new(),
-        b"program".to_vec(),
-    );
+    let store = holding_program();
     runtime().block_on(async {
         let (engine, fallback) = Engine::new(
             store.clone(),
             database.clone(),
-            Config {
-                dir: StoreDir::default(),
-                work_dir: WorkPlace::on_disk(directory.path().join("work")),
-                slots: NonZeroUsize::new(4).unwrap(),
-                choice: Choice::Derivations,
-                cache: cache_beside(directory.path()),
-                sessions: None,
-                machine: None,
-                cores: CORES,
-            },
+            config(
+                StoreDir::default(),
+                directory.path(),
+                NonZeroUsize::new(4).unwrap(),
+                Choice::Derivations,
+            ),
         )
         .await
         .unwrap();
@@ -126,7 +158,7 @@ fn cost(length: usize) -> (u64, usize) {
         let trace = Arc::new(Trace::start());
         let built = engine
             .build(
-                Arc::new(Chain::new(length)),
+                Arc::new(Graph::chain(length)),
                 &trace,
                 shikumi_trace::Chain::start(),
             )
@@ -138,9 +170,8 @@ fn cost(length: usize) -> (u64, usize) {
 }
 
 // each unit's build is followed by what records it: its output's provenance, its address's and its
-// action's entry. each was a transaction of its own, with the output's path info asked for twice,
-// and every one of those commits waits for the disk, so a wide build waited on three fsyncs a unit
-// in turn behind one lock. a unit takes one of each now, whatever the build around it costs.
+// action's entry. every commit waits for the disk behind one lock, so a unit takes one write and
+// one path-info query, whatever the build around it costs.
 #[test]
 fn a_derivation_unit_writes_its_state_once_and_asks_for_its_path_info_once() {
     let (short_writes, short_queries) = cost(1);
@@ -154,108 +185,556 @@ fn a_derivation_unit_writes_its_state_once_and_asks_for_its_path_info_once() {
     );
 }
 
-/// a chain whose unit `at` tells `told` once its synthesis has begun, then holds that synthesis,
-/// off the runtime, until whatever `told` wakes says on `holding` that it's under way, so the step
-/// after synthesis is ready while it runs, however late that work starts.
+/// a fan whose units after the first tell `told` once the first of their syntheses has begun,
+/// then each hold that synthesis, off the runtime, until whatever `told` wakes says through
+/// `began` that its hold is under way, so every one of their next steps is ready while it runs.
 struct Telling {
-    chain: Chain,
-    at: usize,
-    told: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-    holding: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    graph: Graph,
+    told: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    began: Began,
+}
+
+/// set once a hold is under way, for syntheses on the pool to wait on.
+#[derive(Default)]
+struct Began {
+    under_way: std::sync::Mutex<bool>,
+    said: std::sync::Condvar,
+}
+
+impl Began {
+    fn say(&self) {
+        *self.under_way.lock().unwrap() = true;
+        self.said.notify_all();
+    }
+
+    fn wait(&self) -> Result<(), String> {
+        let (under_way, waited) = self
+            .said
+            .wait_timeout_while(
+                self.under_way.lock().unwrap(),
+                std::time::Duration::from_secs(30),
+                |under_way| !*under_way,
+            )
+            .unwrap();
+        drop(under_way);
+        match waited.timed_out() {
+            true => Err("what synthesis told never said its hold was under way".to_owned()),
+            false => Ok(()),
+        }
+    }
 }
 
 impl Plan for Telling {
     fn units(&self) -> &[Unit] {
-        self.chain.units()
+        self.graph.units()
     }
 
     fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {
-        if unit == self.at
-            && let Some(told) = self.told.lock().unwrap().take()
-        {
-            let _ = told.send(());
-            self.holding
-                .lock()
-                .unwrap()
-                .recv_timeout(std::time::Duration::from_secs(30))
-                .map_err(|_| "what synthesis told never said it was under way".to_owned())?;
+        if unit > 0 {
+            if let Some(told) = self.told.lock().unwrap().take() {
+                let _ = told.send(());
+            }
+            self.began.wait()?;
         }
-        self.chain.action(unit, inputs)
+        self.graph.action(unit, inputs)
     }
 }
 
-/// the late steps of a chain's build in the derivation executor. with `blocked`, a task beside the
-/// build holds the runtime's one thread for that long once unit 1's synthesis has begun, as work
-/// the engine runs there and records no step for would, such as freeing what it no longer reads.
-/// the task starts 50 ms after it's told, as a loaded machine can start it, and synthesis waits for
-/// it either way.
-fn late_steps(blocked: Option<std::time::Duration>) -> Vec<shikumi_trace::Late> {
+/// the workers of every runtime a test here builds as a build's, whatever the machine has.
+const WORKERS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+
+/// how many units after the first a fan here has, each ready at once.
+const WIDTH: usize = 6;
+
+/// the runtime's workers as its park and unpark hooks see them, for holding every one at once. a
+/// parked worker runs no task until its unpark hook returns, so a worker held there is held
+/// without any task having to be scheduled onto it, and nothing it queues can be stranded.
+#[derive(Default)]
+struct Holding {
+    state: std::sync::Mutex<Held>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct Held {
+    /// the workers parked now: their park hook ran and their unpark hook hasn't since.
+    parked: std::collections::HashSet<std::thread::ThreadId>,
+    /// the workers waiting in their unpark hook for the hold to begin.
+    waiting: std::collections::HashSet<std::thread::ThreadId>,
+    /// set once the hold is asked for: every unpark from then waits for it to begin.
+    armed: bool,
+    /// when the hold ends, set as it begins: every unpark before then lasts until then.
+    until: Option<std::time::Instant>,
+}
+
+impl Holding {
+    fn parked(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.parked.insert(std::thread::current().id());
+        self.changed.notify_all();
+    }
+
+    fn unparked(&self) {
+        let here = std::thread::current().id();
+        let mut state = self.state.lock().unwrap();
+        state.parked.remove(&here);
+        if state.armed && state.until.is_none() {
+            state.waiting.insert(here);
+            self.changed.notify_all();
+            state = self
+                .changed
+                .wait_while(state, |state| state.until.is_none())
+                .unwrap();
+            state.waiting.remove(&here);
+        }
+        let until = state.until;
+        drop(state);
+        if let Some(wait) =
+            until.and_then(|until| until.checked_duration_since(std::time::Instant::now()))
+        {
+            std::thread::sleep(wait);
+        }
+    }
+
+    /// arms the hold, waits until each of the runtime's `workers` is parked or waiting in its
+    /// unpark hook, so none can run a task before its hook returns, then holds them all for
+    /// `held` from now.
+    fn hold(&self, workers: usize, held: std::time::Duration) {
+        let mut state = self.state.lock().unwrap();
+        state.armed = true;
+        state = self
+            .changed
+            .wait_while(state, |state| {
+                state.parked.len() + state.waiting.len() < workers
+            })
+            .unwrap();
+        state.until = Some(std::time::Instant::now() + held);
+        self.changed.notify_all();
+    }
+}
+
+/// which of a runtime's workers a test holds.
+#[derive(Clone, Copy)]
+enum Hold {
+    /// every worker, from its next unpark, as the machine stalling them all would.
+    Every,
+    /// the one that polls a task spawned for it, inside that poll, as a poll the engine made
+    /// without a step would. the task is spawned from off the runtime, so nothing queues behind
+    /// the worker that takes it.
+    One,
+}
+
+/// the late steps of a fan's build in the derivation executor, on a runtime built as a build's
+/// with `workers` workers, with `hold`'s workers held for `held` once the fan's units' syntheses
+/// have begun. the syntheses go on once the hold has begun, so each of their next steps is ready
+/// while it lasts. beside them, for a failure to name: which worker [`Hold::One`] held and from
+/// when, and each late step's worker's wake and held lines over its stretch.
+fn late_steps(
+    workers: NonZeroUsize,
+    hold: Hold,
+    held: std::time::Duration,
+) -> (Vec<shikumi_trace::Late>, String) {
+    let held_on: Arc<std::sync::Mutex<HeldOn>> = Arc::default();
     let directory = tempfile::tempdir().unwrap();
     let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
-    let store = Arc::new(MemoryStore::default());
-    store.insert(
-        StorePath::from_base_name(PROGRAM).unwrap(),
-        BTreeSet::new(),
-        b"program".to_vec(),
-    );
-    let (told, telling) = tokio::sync::oneshot::channel();
-    let (under_way, holding) = std::sync::mpsc::channel();
+    let store = holding_program();
+    let (told, telling) = std::sync::mpsc::channel();
     let plan = Arc::new(Telling {
-        chain: Chain::new(3),
-        at: 1,
+        graph: Graph::fan(WIDTH),
         told: std::sync::Mutex::new(Some(told)),
-        holding: std::sync::Mutex::new(holding),
+        began: Began::default(),
     });
-    let trace = runtime().block_on(async {
+    let holding = Arc::new(Holding::default());
+    let (parking, unparking) = (Arc::clone(&holding), Arc::clone(&holding));
+    let runtime = shikumi_parallel::runtime(workers, move |builder| {
+        shikumi_trace::watch_wakes_then(
+            builder,
+            move || parking.parked(),
+            move || unparking.unparked(),
+        )
+    })
+    .unwrap();
+    // the hold is made off the runtime, so nothing that makes it waits for a worker.
+    let holder = std::thread::spawn({
+        let (plan, handle) = (Arc::clone(&plan), runtime.handle().clone());
+        let (held_on, building) = (Arc::clone(&held_on), Arc::clone(&store));
+        move || {
+            if telling.recv().is_err() {
+                return;
+            }
+            match hold {
+                Hold::Every => {
+                    holding.hold(workers.get(), held);
+                    plan.began.say();
+                }
+                // the one worker is held until every unit of the fan has asked the store to build
+                // it, so a unit's step queued behind it would never be asked for, and the test
+                // would hang to its deadline rather than pass.
+                Hold::One => drop(handle.spawn(async move {
+                    *held_on.lock().unwrap() = Some((
+                        shikumi_parallel::sched::thread_id(),
+                        shikumi_trace::monotonic_ns(),
+                    ));
+                    plan.began.say();
+                    while building.calls(Operation::Build) < WIDTH + 1 {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                })),
+            }
+        }
+    });
+    let built = runtime.spawn(async move {
         let (engine, _) = Engine::new(
             store.clone(),
             database,
-            Config {
-                dir: StoreDir::default(),
-                work_dir: WorkPlace::on_disk(directory.path().join("work")),
-                slots: NonZeroUsize::new(4).unwrap(),
-                choice: Choice::Derivations,
-                cache: cache_beside(directory.path()),
-                sessions: None,
-                machine: None,
-                cores: CORES,
-            },
+            config(
+                StoreDir::default(),
+                directory.path(),
+                NonZeroUsize::new(WIDTH).unwrap(),
+                Choice::Derivations,
+            ),
         )
         .await
         .unwrap();
-        let blocking = tokio::spawn(async move {
-            if telling.await.is_ok() {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                let _ = under_way.send(());
-                if let Some(blocked) = blocked {
-                    std::thread::sleep(blocked);
-                }
-            }
-        });
+        // the trace starts as the build does, so the engine's own start isn't a step's wait.
         let trace = Arc::new(Trace::start());
+        let waking = trace.waking();
         engine
             .build(plan, &trace, shikumi_trace::Chain::start())
             .await
             .unwrap();
-        blocking.await.unwrap();
+        (trace, waking)
+    });
+    let (trace, waking) = runtime.block_on(built).unwrap();
+    waking.settle();
+    holder.join().unwrap();
+    let finished = alone(trace, &runtime).finish().unwrap();
+    let late = shikumi_trace::late(&finished.spans, &finished.wakes);
+    let record = record(&finished, &late, *held_on.lock().unwrap());
+    (late, record)
+}
+
+/// `trace`, once nothing but this holds it, which is so once its build has returned and its waking
+/// guard is settled. a holder left past that is work outliving its owner, the build's or the
+/// guard's hooks: the failure says how many hold it, what was still running on the runtime and its
+/// pools, and when the last of them let go.
+fn alone(trace: Arc<Trace>, runtime: &tokio::runtime::Runtime) -> Trace {
+    let trace = match Arc::try_unwrap(trace) {
+        Ok(trace) => return trace,
+        Err(trace) => trace,
+    };
+    let holders = Arc::strong_count(&trace);
+    let metrics = runtime.metrics();
+    let running = format!(
+        "{} tasks alive, {} of {} blocking threads busy, threads {:?}",
+        metrics.num_alive_tasks(),
+        metrics
+            .num_blocking_threads()
+            .saturating_sub(metrics.num_idle_blocking_threads()),
+        metrics.num_blocking_threads(),
+        shikumi_parallel::thread::counts(),
+    );
+    let from = std::time::Instant::now();
+    let let_go = loop {
+        if Arc::strong_count(&trace) == 1 {
+            break Some(from.elapsed());
+        }
+        if from.elapsed() > std::time::Duration::from_secs(2) {
+            break None;
+        }
+        std::thread::yield_now();
+    };
+    panic!(
+        "the build's trace was held {} times after the build returned; {running}; the last \
+         other holder let go after {let_go:?}",
+        holders - 1
+    );
+}
+
+/// the worker [`Hold::One`] held, as the trace's counters name a thread, and when its hold began
+/// on the monotonic clock; none until it begins.
+type HeldOn = Option<(Option<u32>, u64)>;
+
+/// what names a failure of a run whose hold, if one worker's, began at `held_on` on its worker.
+/// it gives the hold, then each late step with its worker's wakes and every worker's held polls
+/// over its stretch, so it says whether the step waited behind the held worker or somewhere
+/// else. each step also comes with the reasons that set when it was allowed and its own task's
+/// spans over the stretch, so it says what the step waited on.
+fn record(
+    finished: &shikumi_trace::Finished,
+    late: &[shikumi_trace::Late],
+    held_on: HeldOn,
+) -> String {
+    let ms = |ns: u64| ns as f64 / 1e6;
+    let start = finished.header.started_at_monotonic_ns;
+    let mut out = match held_on {
+        Some((worker, at)) => format!(
+            "the hold was on worker {worker:?}, from {:.3} ms",
+            ms(at.saturating_sub(start))
+        ),
+        None => "no one worker was held".to_owned(),
+    };
+    for late in late {
+        let over = |at: u64| late.allowed_ns <= at && at <= late.at_ns;
+        let wakes: Vec<String> = finished
+            .wakes
+            .iter()
+            .filter(|wake| wake.counters.and_then(|counters| counters.thread) == late.worker)
+            .filter(|wake| over(wake.at_ns))
+            .map(|wake| {
+                format!(
+                    "{:.3} ms {:?} by {:?}",
+                    ms(wake.at_ns),
+                    wake.source,
+                    wake.by
+                )
+            })
+            .collect();
+        let held: Vec<String> = finished
+            .waits
+            .iter()
+            .filter(|wait| wait.kind() == shikumi_trace::WaitKind::Held)
+            .filter(|wait| wait.began_ns() <= late.at_ns && late.allowed_ns <= wait.ended_ns())
+            .map(|wait| {
+                format!(
+                    "{:.3}-{:.3} ms on worker {:?} from {:?}",
+                    ms(wait.began_ns()),
+                    ms(wait.ended_ns()),
+                    wait.thread(),
+                    wait.site()
+                )
+            })
+            .collect();
+        let span = &finished.spans[late.span.index()];
+        let said = |other: &shikumi_trace::Span| {
+            format!(
+                "{} of {:?} {:.3}-{:.3} ms, task {:?}, thread {:?}",
+                other.step().as_str(),
+                other.unit().map(|unit| unit.as_str()),
+                ms(other.start_ns()),
+                ms(other.end_ns()),
+                other.task(),
+                other.thread()
+            )
+        };
+        let reasons: Vec<String> = span
+            .released()
+            .iter()
+            .map(|release| match release {
+                shikumi_trace::Release::After { span } => {
+                    format!("after {}", said(&finished.spans[span.index()]))
+                }
+                other => format!("{other:?}"),
+            })
+            .collect();
+        // what the step's own task recorded over the stretch: none means it awaited something
+        // the trace doesn't name.
+        let task_spans: Vec<String> = finished
+            .spans
+            .iter()
+            .filter(|other| span.task().is_some() && other.task() == span.task())
+            .filter(|other| over(other.end_ns()) || over(other.start_ns()))
+            .map(said)
+            .collect();
+        out.push_str(&format!(
+            "\n{} of {:?} on worker {:?}, allowed {:.3} ms, at {:.3} ms; its worker's wakes over \
+             it: {wakes:?}; every worker's held polls over it: {held:?}; its reasons: {reasons:?}; its task {:?}'s \
+             spans over it: {task_spans:?}",
+            late.step.as_str(),
+            late.unit.as_ref().map(|unit| unit.as_str()),
+            late.worker,
+            ms(late.allowed_ns),
+            ms(late.at_ns),
+            span.task()
+        ));
+    }
+    out
+}
+
+// a build's steps run on several workers, so while one worker is held, every ready step not
+// queued behind it starts on the others: with every unit of a fan ready while one worker is held
+// until each unit has asked the store to build it, the build finishes. on one worker, or with a
+// step stranded behind the held one, the hold would never end.
+#[test]
+fn work_holding_one_worker_keeps_no_ready_step_waiting() {
+    let (_, record) = late_steps(WORKERS, Hold::One, std::time::Duration::ZERO);
+    assert!(
+        record.starts_with("the hold was on worker"),
+        "no worker was held: {record}"
+    );
+}
+
+// the wait rule is held where the gate runs: every worker held while a step's data is ready shows
+// as that step starting late, named, in a real build's trace. the bound the test asks for is far
+// above any scheduling noise, so it doesn't flake on a loaded machine.
+#[test]
+fn work_holding_every_worker_while_a_step_could_start_is_named_late() {
+    let held = std::time::Duration::from_millis(100);
+    let far = 50_000_000;
+    let (late, _) = late_steps(WORKERS, Hold::Every, held);
+    assert!(
+        late.iter().any(|late| late.at_ns - late.allowed_ns >= far),
+        "a build whose {WORKERS} workers were all held for {held:?} named no step late: {late:?}"
+    );
+}
+
+// a build's blocking threads for its units' jobs are started inside its set-up, and set-up's end
+// is what lets its first unit start, so a slow start of those threads is set-up's time, never a
+// unit's lateness that nothing names. here every thread the pool starts once the build is under
+// way takes a while to come up: the threads set-up starts come up inside set-up, and every unit's
+// build starts after set-up ends, whatever either takes.
+#[test]
+fn a_slow_start_of_the_blocking_pool_makes_no_unit_start_late() {
+    let slow = std::time::Duration::from_millis(100);
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let came_up = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (starting, coming_up) = (Arc::clone(&armed), Arc::clone(&came_up));
+    let runtime = shikumi_parallel::runtime(WORKERS, move |builder| {
+        builder.on_thread_start(move || {
+            if starting.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(slow);
+                coming_up
+                    .lock()
+                    .unwrap()
+                    .push(shikumi_parallel::monotonic_ns());
+            }
+        })
+    })
+    .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+    let store = holding_program();
+    let trace = runtime.block_on(async {
+        let (engine, _) = Engine::new(
+            store.clone(),
+            database,
+            config(
+                StoreDir::default(),
+                directory.path(),
+                NonZeroUsize::MIN,
+                Choice::Derivations,
+            ),
+        )
+        .await
+        .unwrap();
+        let trace = Arc::new(Trace::start());
+        armed.store(true, std::sync::atomic::Ordering::Relaxed);
+        engine
+            .build(
+                Arc::new(Graph::chain(1)),
+                &trace,
+                shikumi_trace::Chain::start(),
+            )
+            .await
+            .unwrap();
         trace
     });
     let finished = Arc::into_inner(trace).unwrap().finish().unwrap();
-    shikumi_trace::late(&finished.spans)
+    let at = |ns: u64| finished.header.started_at_monotonic_ns + ns;
+    let first_up = came_up.lock().unwrap().iter().copied().min();
+    let set_up: Vec<&shikumi_trace::Span> = finished
+        .spans
+        .iter()
+        .filter(|span| span.step() == shikumi_trace::Step::RunSetup)
+        .collect();
+    let [set_up] = set_up[..] else {
+        panic!("the build didn't set its run up once: {set_up:?}");
+    };
+    assert!(
+        first_up.is_some_and(|up| at(set_up.start_ns()) <= up && up <= at(set_up.end_ns())),
+        "set-up ran from {} to {}, and the pool's first slow thread came up at {first_up:?}, \
+         outside it",
+        at(set_up.start_ns()),
+        at(set_up.end_ns())
+    );
+    let early: Vec<&shikumi_trace::Span> = finished
+        .spans
+        .iter()
+        .filter(|span| {
+            span.step() == shikumi_trace::Step::Build && span.start_ns() < set_up.end_ns()
+        })
+        .collect();
+    assert!(
+        early.is_empty(),
+        "a unit's build started before set-up ended, while the pool's threads came up: {early:?}"
+    );
 }
 
-// the wait rule is held where the gate runs: work that holds the runtime's thread while a step's
-// data is ready shows as that step starting late, named, in a real build's trace. the hold is
-// twice the bound the test asks for, which load only adds to; whether a build with nothing
-// holding its runtime names no step late is a claim about the machine's load, so it isn't asked.
+// a wave of thousands of units whose first act is admission, all ready as the build starts, is
+// asked for by the run itself: each unit's ask is made in the run's poll that found it ready,
+// after its gathering and before its task is spawned, so no ask waits for a task to be made. each
+// unit is of that kind: the walk made its action and found nothing for it, and it has no partner
+// to wait on.
 #[test]
-fn work_holding_the_runtime_while_a_step_could_start_is_named_late() {
-    let blocked = std::time::Duration::from_millis(100);
-    let far = 50_000_000;
-    let late = late_steps(Some(blocked));
+fn a_wave_s_units_are_asked_for_by_the_run_before_their_tasks() {
+    const WIDTH: usize = 3000;
+    let directory = tempfile::tempdir().unwrap();
+    let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+    let store = holding_program();
+    let runtime = shikumi_parallel::runtime(CORES, shikumi_trace::watch_wakes).unwrap();
+    let built = runtime.spawn(async move {
+        let (engine, _) = Engine::new(
+            store.clone(),
+            database,
+            config(
+                StoreDir::default(),
+                directory.path(),
+                CORES,
+                Choice::Derivations,
+            ),
+        )
+        .await
+        .unwrap();
+        let trace = Arc::new(Trace::start());
+        let waking = trace.waking();
+        // watched as the command's build is, so the run's polls are numbered on its units' lines.
+        trace
+            .watched(engine.build(
+                Arc::new(Graph::wave(WIDTH)),
+                &trace,
+                shikumi_trace::Chain::start(),
+            ))
+            .await
+            .unwrap();
+        (trace, waking)
+    });
+    let (trace, waking) = runtime.block_on(built).unwrap();
+    waking.settle();
+    let finished = alone(trace, &runtime).finish().unwrap();
+    // each unit's admission ask, as the span it released says it queued.
+    let asks: std::collections::HashMap<&str, u64> = finished
+        .spans
+        .iter()
+        .filter_map(|span| {
+            let asked = span.released().iter().find_map(|release| match *release {
+                shikumi_trace::Release::Queued {
+                    resource: shikumi_trace::Resource::Admission,
+                    asked_ns,
+                    ..
+                } => Some(asked_ns),
+                _ => None,
+            })?;
+            Some((span.unit()?.as_str(), asked))
+        })
+        .collect();
+    let misplaced: Vec<String> = finished
+        .units
+        .iter()
+        .filter_map(|line| {
+            let started = line.started?;
+            let asked = asks.get(line.unit.as_str()).copied();
+            let in_its_run = asked.is_some_and(|asked| {
+                started.gathering.end_ns <= asked && asked <= started.spawning.start_ns
+            });
+            (!in_its_run).then(|| format!("{}: asked {asked:?}, started {started:?}", line.unit))
+        })
+        .collect();
     assert!(
-        late.iter().any(|late| late.at_ns - late.allowed_ns >= far),
-        "a build whose runtime was held for {blocked:?} named no step late: {late:?}"
+        misplaced.is_empty(),
+        "{} of {WIDTH} units' asks weren't made by the run between their gathering and their \
+         task's spawn, the first: {:?}",
+        misplaced.len(),
+        misplaced.first()
     );
 }
 
@@ -268,26 +747,17 @@ fn work_holding_the_runtime_while_a_step_could_start_is_named_late() {
 fn a_collection_between_a_unit_s_steps_takes_nothing_the_unit_needs() {
     let directory = tempfile::tempdir().unwrap();
     let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
-    let store = Arc::new(MemoryStore::default());
-    store.insert(
-        StorePath::from_base_name(PROGRAM).unwrap(),
-        BTreeSet::new(),
-        b"program".to_vec(),
-    );
+    let store = holding_program();
     let built = runtime().block_on(async {
         let (engine, _) = Engine::new(
             store.clone(),
             database,
-            Config {
-                dir: StoreDir::default(),
-                work_dir: WorkPlace::on_disk(directory.path().join("work")),
-                slots: NonZeroUsize::new(1).unwrap(),
-                choice: Choice::Derivations,
-                cache: cache_beside(directory.path()),
-                sessions: None,
-                machine: None,
-                cores: CORES,
-            },
+            config(
+                StoreDir::default(),
+                directory.path(),
+                NonZeroUsize::MIN,
+                Choice::Derivations,
+            ),
         )
         .await
         .unwrap();
@@ -306,7 +776,7 @@ fn a_collection_between_a_unit_s_steps_takes_nothing_the_unit_needs() {
         let trace = Arc::new(Trace::start());
         let built = engine
             .build(
-                Arc::new(Chain::new(1)),
+                Arc::new(Graph::chain(1)),
                 &trace,
                 shikumi_trace::Chain::start(),
             )
@@ -327,32 +797,23 @@ fn a_collection_between_a_unit_s_steps_takes_nothing_the_unit_needs() {
 fn built_with(slots: usize, store: MemoryStore) -> (BTreeSet<StorePath>, BTreeSet<Option<Told>>) {
     let directory = tempfile::tempdir().unwrap();
     let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
-    let store = Arc::new(store);
-    store.insert(
-        StorePath::from_base_name(PROGRAM).unwrap(),
-        BTreeSet::new(),
-        b"program".to_vec(),
-    );
+    let store = with_program(store);
     runtime().block_on(async {
         let (engine, _) = Engine::new(
             store.clone(),
             database,
-            Config {
-                dir: StoreDir::default(),
-                work_dir: WorkPlace::on_disk(directory.path().join("work")),
-                slots: NonZeroUsize::new(slots).unwrap(),
-                choice: Choice::Derivations,
-                cache: cache_beside(directory.path()),
-                sessions: None,
-                machine: None,
-                cores: CORES,
-            },
+            config(
+                StoreDir::default(),
+                directory.path(),
+                NonZeroUsize::new(slots).unwrap(),
+                Choice::Derivations,
+            ),
         )
         .await
         .unwrap();
         engine
             .build(
-                Arc::new(Chain::new(3)),
+                Arc::new(Graph::chain(3)),
                 &Arc::new(Trace::start()),
                 shikumi_trace::Chain::start(),
             )
@@ -402,27 +863,18 @@ fn the_cores_a_build_is_told_never_reach_a_derivation_s_hash() {
 fn a_second_build_on_one_engine_reads_no_span_of_the_first_s_trace() {
     let directory = tempfile::tempdir().unwrap();
     let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
-    let store = Arc::new(MemoryStore::default());
-    store.insert(
-        StorePath::from_base_name(PROGRAM).unwrap(),
-        BTreeSet::new(),
-        b"program".to_vec(),
-    );
+    let store = holding_program();
     let (first, second) = (Arc::new(Trace::start()), Arc::new(Trace::start()));
     runtime().block_on(async {
         let (engine, _) = Engine::new(
             store.clone(),
             database,
-            Config {
-                dir: StoreDir::default(),
-                work_dir: WorkPlace::on_disk(directory.path().join("work")),
-                slots: NonZeroUsize::MIN,
-                choice: Choice::Derivations,
-                cache: cache_beside(directory.path()),
-                sessions: None,
-                machine: None,
-                cores: CORES,
-            },
+            config(
+                StoreDir::default(),
+                directory.path(),
+                NonZeroUsize::MIN,
+                Choice::Derivations,
+            ),
         )
         .await
         .unwrap();
@@ -443,7 +895,7 @@ fn a_second_build_on_one_engine_reads_no_span_of_the_first_s_trace() {
         for (length, trace) in [(1, &first), (2, &second)] {
             engine
                 .build(
-                    Arc::new(Chain::new(length)),
+                    Arc::new(Graph::chain(length)),
                     trace,
                     shikumi_trace::Chain::start(),
                 )
@@ -474,6 +926,107 @@ fn a_build_on_another_machine_is_told_nothing() {
     assert_eq!(told, BTreeSet::from([None]));
 }
 
+/// a plan whose unit `gated` is synthesized only once `open` is said, so it's made ready while the
+/// rest of the build is under way.
+struct Gated {
+    graph: Graph,
+    gated: usize,
+    open: Began,
+}
+
+impl Plan for Gated {
+    fn units(&self) -> &[Unit] {
+        self.graph.units()
+    }
+
+    fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {
+        if unit == self.gated {
+            self.open.wait()?;
+        }
+        self.graph.action(unit, inputs)
+    }
+}
+
+// a unit made ready while the slots are taken and shorter units wait for one gets the next slot
+// freed: nothing a unit holds while it waits for a slot keeps a taller one from asking. one slot;
+// once a first unit is built, four short units and a chain of four are ready, and the chain's
+// first is synthesized only after a short unit is building, paused, and the others wait for the
+// slot. the build is let go once the chain's first has had time to ask, and it's built next.
+#[test]
+fn a_taller_unit_made_ready_while_shorter_ones_wait_gets_the_next_freed_slot() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+    let store = holding_program();
+    let units = std::iter::once(Unit {
+        name: "g".to_owned(),
+        inputs: Vec::new(),
+    })
+    .chain((1..=4).map(|i| Unit {
+        name: format!("t{}", i - 1),
+        inputs: vec![if i == 1 { 0 } else { i - 1 }],
+    }))
+    .chain((0..4).map(|i| Unit {
+        name: format!("s{i}"),
+        inputs: vec![0],
+    }))
+    .collect();
+    let plan = Arc::new(Gated {
+        graph: Graph { units },
+        gated: 1,
+        open: Began::default(),
+    });
+    let trace = runtime().block_on(async {
+        let (engine, _) = Engine::new(
+            store.clone(),
+            database,
+            config(
+                StoreDir::default(),
+                directory.path(),
+                NonZeroUsize::MIN,
+                Choice::Derivations,
+            ),
+        )
+        .await
+        .unwrap();
+        let first = store.pause(Operation::Build);
+        let trace = Arc::new(Trace::start());
+        let watching = async {
+            first.entered.notified().await;
+            // a pause holds the next build only, so this one holds the first short unit's.
+            let building = store.pause(Operation::Build);
+            first.release.notify_one();
+            building.entered.notified().await;
+            // long enough for the other short units to ask for the slot and wait for it.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            plan.open.say();
+            // long enough for the chain's first to be synthesized and ask for the slot.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            building.release.notify_one();
+        };
+        let (built, ()) = tokio::join!(
+            engine.build(plan.clone(), &trace, shikumi_trace::Chain::start()),
+            watching
+        );
+        built.unwrap();
+        trace
+    });
+    let finished = Arc::into_inner(trace).unwrap().finish().unwrap();
+    let mut builds: Vec<(u64, String)> = finished
+        .spans
+        .iter()
+        .filter(|span| span.step() == Step::Build)
+        .filter_map(|span| Some((span.start_ns(), span.unit()?.as_str().to_owned())))
+        .collect();
+    builds.sort();
+    let order: Vec<String> = builds.into_iter().map(|(_, unit)| unit).collect();
+    assert!(
+        order.first().map(String::as_str) == Some("g")
+            && order.get(1).is_some_and(|unit| unit.starts_with('s'))
+            && order.get(2).map(String::as_str) == Some("t0"),
+        "the units took the slot in the order {order:?}"
+    );
+}
+
 // a confirmation is a derivation build like a unit's, told the same share of the machine's cores,
 // so it takes a build slot as a unit does: on one slot, a second confirmation waits while the
 // first builds, rather than building beside it on cores nothing counted.
@@ -481,27 +1034,18 @@ fn a_build_on_another_machine_is_told_nothing() {
 fn confirmations_side_by_side_take_a_build_slot_each() {
     let directory = tempfile::tempdir().unwrap();
     let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
-    let store = Arc::new(MemoryStore::default());
-    store.insert(
-        StorePath::from_base_name(PROGRAM).unwrap(),
-        BTreeSet::new(),
-        b"program".to_vec(),
-    );
-    let plan = Arc::new(Chain::new(1));
+    let store = holding_program();
+    let plan = Arc::new(Graph::chain(1));
     let beside = runtime().block_on(async {
         let (engine, _) = Engine::new(
             store.clone(),
             database,
-            Config {
-                dir: StoreDir::default(),
-                work_dir: WorkPlace::on_disk(directory.path().join("work")),
-                slots: NonZeroUsize::MIN,
-                choice: Choice::Derivations,
-                cache: cache_beside(directory.path()),
-                sessions: None,
-                machine: None,
-                cores: CORES,
-            },
+            config(
+                StoreDir::default(),
+                directory.path(),
+                NonZeroUsize::MIN,
+                Choice::Derivations,
+            ),
         )
         .await
         .unwrap();
@@ -547,40 +1091,25 @@ fn added_by(store: &Arc<MemoryStore>) -> Vec<String> {
         let (engine, _) = Engine::new(
             store.clone(),
             database,
-            Config {
-                dir: StoreDir::default(),
-                work_dir: WorkPlace::on_disk(directory.path().join("work")),
-                slots: NonZeroUsize::new(2).unwrap(),
-                choice: Choice::Derivations,
-                cache: cache_beside(directory.path()),
-                sessions: None,
-                machine: None,
-                cores: CORES,
-            },
+            config(
+                StoreDir::default(),
+                directory.path(),
+                NonZeroUsize::new(2).unwrap(),
+                Choice::Derivations,
+            ),
         )
         .await
         .unwrap();
         let trace = Arc::new(Trace::start());
         engine
             .build(
-                Arc::new(Chain::new(3)),
+                Arc::new(Graph::chain(3)),
                 &trace,
                 shikumi_trace::Chain::start(),
             )
             .await
             .unwrap();
-        trace.build(shikumi_trace::BuildLine {
-            memory: None,
-            source_bytes_sent: 0,
-            output_bytes_sent: 0,
-            reused: None,
-            added: Vec::new(),
-            handed: None,
-            copied: None,
-            installed: None,
-            held: Vec::new(),
-            rooted: Vec::new(),
-        });
+        trace.build(shikumi_trace::BuildLine::default());
         Arc::into_inner(trace)
             .unwrap()
             .finish()
@@ -597,18 +1126,12 @@ fn added_by(store: &Arc<MemoryStore>) -> Vec<String> {
 // every unit again, but its derivations, outputs and their content-addressed copies are there.
 #[test]
 fn a_path_the_store_already_held_isnt_named_as_added() {
-    let store = Arc::new(MemoryStore::default());
-    store.insert(
-        StorePath::from_base_name(PROGRAM).unwrap(),
-        BTreeSet::new(),
-        b"program".to_vec(),
-    );
+    let store = holding_program();
     let first = added_by(&store);
     assert!(!first.is_empty(), "the first build added nothing");
     assert_eq!(added_by(&store), Vec::<String>::new());
 }
 
-/// a cache for an engine whose work directory is under `base`, beside it.
 // a derivation whose two builds give different bytes, its first output collected in between, is
 // marked by the second, and that build's trace says on the unit's line why it got no cutoff, as the
 // build's result does. the unit after it rebuilds, since what it reads changed.
@@ -616,13 +1139,8 @@ fn a_path_the_store_already_held_isnt_named_as_added() {
 fn a_unit_whose_rebuild_gave_other_bytes_says_why_it_got_no_cutoff() {
     let directory = tempfile::tempdir().unwrap();
     let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
-    let store = Arc::new(MemoryStore::default());
-    store.insert(
-        StorePath::from_base_name(PROGRAM).unwrap(),
-        BTreeSet::new(),
-        b"program".to_vec(),
-    );
-    let plan = Arc::new(Chain::new(2));
+    let store = holding_program();
+    let plan = Arc::new(Graph::chain(2));
     let synthesized = plan
         .action(0, &[])
         .unwrap()
@@ -633,16 +1151,12 @@ fn a_unit_whose_rebuild_gave_other_bytes_says_why_it_got_no_cutoff() {
         let (engine, _) = Engine::new(
             store.clone(),
             database.clone(),
-            Config {
-                dir: StoreDir::default(),
-                work_dir: WorkPlace::on_disk(directory.path().join("work")),
-                slots: NonZeroUsize::new(4).unwrap(),
-                choice: Choice::Derivations,
-                cache: cache_beside(directory.path()),
-                sessions: None,
-                machine: None,
-                cores: CORES,
-            },
+            config(
+                StoreDir::default(),
+                directory.path(),
+                NonZeroUsize::new(4).unwrap(),
+                Choice::Derivations,
+            ),
         )
         .await
         .unwrap();
@@ -685,11 +1199,4 @@ fn a_unit_whose_rebuild_gave_other_bytes_says_why_it_got_no_cutoff() {
         lines.len() == 1 && lines[0].contains(r#""irreproducible":"rebuilt""#),
         "u0's line doesn't say its output differs from an earlier build's: {lines:?}"
     );
-}
-
-fn cache_beside(base: &std::path::Path) -> shikumi_engine::Cache {
-    shikumi_engine::Cache {
-        dir: shikumi_state::CacheDir::new(base.join("cache")),
-        handed: shikumi_engine::WorkPlace::on_disk(base.join("handed")),
-    }
 }

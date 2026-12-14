@@ -102,17 +102,6 @@ impl Private {
         }
     }
 
-    /// the command that reads the worktree's sessions at `sessions` inside the namespace, as
-    /// [`sessions_reading`] does, through `bench`, this harness's own program, run with `bar
-    /// sessions`; [`read_sessions`] reads what it printed.
-    pub fn sessions_command(&self, bench: &Path, sessions: &Path) -> Result<Command, String> {
-        let mut command = Command::new(bench);
-        command.args(["bar", "sessions"]).arg(sessions);
-        self.join(&mut command)
-            .map_err(|e| format!("joining the row's namespace: {e}"))?;
-        Ok(command)
-    }
-
     /// has `command` join the namespace before it execs, as its root, who is the user outside.
     /// the hook owns copies of the namespace's descriptors, so they're open in the child however
     /// long `command` outlives this borrow.
@@ -135,23 +124,12 @@ impl Private {
     }
 }
 
-/// the worktree's sessions at `sessions` as the command reading them sees them: the blocks they
-/// take at rest on disk, at each path and at each file once, and the blocks the worktree's
-/// sessions directory in the user's memory root on `memory` takes, at each file once. a command
-/// in a row's namespace calls this, so the root it finds is the one the row's builds and their
-/// owners used.
-pub fn sessions_reading(
-    memory: &Path,
-    sessions: &Path,
-) -> Result<crate::record::SessionsAfter, String> {
-    let machine = shikumi_state::memory::Machine::host();
-    let in_memory = match shikumi_state::memory::Root::find_at(memory, machine) {
-        Some(root) => blocks_under(&root.live_of(sessions))?.1,
-        None => 0,
-    };
+/// the blocks the worktree's sessions at `sessions` take on disk, at each path and at each file
+/// once.
+pub fn sessions_reading(sessions: &Path) -> Result<crate::record::SessionsAfter, String> {
     let (per_path, per_file) = blocks_under(sessions)?;
     Ok(crate::record::SessionsAfter {
-        in_memory_bytes: in_memory,
+        in_memory_bytes: 0,
         blocks_per_path_bytes: per_path,
         blocks_per_file_bytes: per_file,
     })
@@ -184,22 +162,6 @@ fn blocks_under(top: &Path) -> Result<(u64, u64), String> {
         }
     }
     Ok((per_path, per_file))
-}
-
-/// what a [`Private::sessions_command`] that ended as `output` read.
-pub fn read_sessions(
-    output: std::io::Result<std::process::Output>,
-) -> Result<crate::record::SessionsAfter, String> {
-    let output = output.map_err(|e| format!("reading the row's sessions in its namespace: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "reading the row's sessions in its namespace: {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    serde_json::from_slice(&output.stdout)
-        .map_err(|e| format!("reading the row's sessions in its namespace: {e}"))
 }
 
 /// the namespace's files, read from outside it through its holder's root, which shows the

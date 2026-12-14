@@ -11,8 +11,8 @@ How it works: [Shikumi's cache](../architecture/cache.md).
 | Shikumi's cache: a front tier in memory, a disk tier, stable names and eviction | Current, Linux; verified on NixOS only |
 
 The front tier holds each build's outputs where its runs left them, in the memory root when they ran
-there. The disk tier, under `$XDG_CACHE_HOME/shikumi`, holds copies the owner lands there, and the
-sessions' snapshots as files.
+there. The disk tier, under `$XDG_CACHE_HOME/shikumi`, holds copies the owner lands there, and every
+worktree's incremental sessions rest beside it.
 
 ## Stable names
 

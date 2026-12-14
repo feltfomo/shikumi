@@ -1,9 +1,9 @@
-//! the Rust backend: a Cargo workspace becomes the engine's units. `cargo metadata` gives the
-//! crate graph and resolved features, `Cargo.lock` the registry checksums; registry crates are
-//! fetched as fixed-output derivations and unpacked as units, and the workspace's own packages are
-//! added to the store by content. each library crate is a metadata unit and a codegen unit,
-//! which the owned sandbox runs as one process; build scripts, proc macros, binaries and tests
-//! are units of their own. how the units fit together is in
+//! the Rust backend: a Cargo workspace becomes the engine's units. Cargo's unit graph gives the
+//! units and their features, `cargo metadata` the packages, `Cargo.lock` the registry checksums;
+//! registry crates are fetched as fixed-output derivations and unpacked as units, and the
+//! workspace's own packages are added to the store by content. each library crate is a metadata
+//! unit and a codegen unit, which the owned sandbox runs as one process; build scripts, proc
+//! macros, binaries and tests are units of their own. how the units fit together is in
 //! docs/architecture/rust-backend.md.
 //!
 //! every unit runs [`shikumi_rust_builder`]'s program, whichever executor runs it, so both give
@@ -31,9 +31,9 @@ use shikumi_transport::TransportError;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-pub use ask::{InputKind, Missed, Planned, Unkeyed};
+pub use ask::{Caller, InputKind, Missed, Planned, Unkeyed};
 pub use build::{
-    Built, OwnerTrace, Report, Request, Seeding, Unseeded, build, owner_log, sessions_dir,
+    Built, OwnerTrace, Report, Request, Seeding, Unseeded, build, owner_log, sessions_of,
 };
 pub use plan::{Executable, HostVariable, RustFamily, RustPlan};
 pub use project::{place_proc_macros, rust_project};
@@ -113,9 +113,9 @@ pub const LLD_LINK: &str = "lld";
 /// probe link of each shape Shikumi links, and refuses a toolchain whose shapes disagree.
 pub const LINK_RPATH: &str = "link-rpath";
 
-/// reads a toolchain's [`LINK_RPATH`] file; none for a toolchain an older tree built, which has
-/// none, and whose links keep the wrapper's own search, as every link did before the file. the
-/// bench reads every candidate's toolchain, an older tree's among them.
+/// reads a toolchain's [`LINK_RPATH`] file; none for a toolchain without one, whose links keep
+/// the wrapper's own search. the bench reads every candidate's toolchain, one an older tree built
+/// among them.
 fn link_rpath(path: &Path) -> Result<Option<shikumi_rust_builder::Rpath>, RustError> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -246,9 +246,9 @@ pub enum RustError {
         error: Box<RustError>,
         limit: shikumi_descriptors::RanOut,
     },
-    /// the build failed, and its trace couldn't be written either, so nothing names what it
-    /// added.
-    Untraced {
+    /// the build failed, and its trace failed too: it broke the trace's rules, or couldn't be
+    /// written.
+    BothFailed {
         error: Box<RustError>,
         trace: Box<RustError>,
     },
@@ -272,10 +272,7 @@ impl fmt::Display for RustError {
             Self::Interrupted => f.write_str("interrupted"),
             Self::Print(error) => write!(f, "printing the build's executables: {error}"),
             Self::RanOut { error, limit } => write!(f, "{error}\n{limit}"),
-            Self::Untraced { error, trace } => write!(
-                f,
-                "{error}\nits trace wasn't written, so nothing names what it added: {trace}"
-            ),
+            Self::BothFailed { error, trace } => write!(f, "{error}\n{trace}"),
         }
     }
 }
@@ -288,7 +285,7 @@ impl RustError {
             Self::Io { source, .. } | Self::Print(source) => source.raw_os_error(),
             Self::Engine(error) => error.os_error(),
             Self::Transport(error) => error.raw_os_error(),
-            Self::RanOut { error, .. } | Self::Untraced { error, .. } => error.os_error(),
+            Self::RanOut { error, .. } | Self::BothFailed { error, .. } => error.os_error(),
             Self::Tool { .. }
             | Self::Lock(_)
             | Self::Workspace(_)
@@ -373,7 +370,7 @@ impl Host {
                 let mut command = caller.command(Path::new(&rustc));
                 command.env_remove(VERSION_OVERRIDE).args(args);
                 let output =
-                    crate::ask::output(command)
+                    shikumi_parallel::process::output(command)
                         .await
                         .map_err(|source| RustError::Tool {
                             tool: rustc.clone(),
@@ -420,22 +417,31 @@ impl Host {
 /// its graph from Cargo, or from the plan cache when nothing Cargo's planning reads has changed,
 /// and its packages' sources scanned, at the store paths they'll have once the engine adds them.
 /// asking is timed in `trace` as planning, and scanning as the source scan. `choice` is the
-/// executor the plan's build asks for, which decides whether its sources are kept as trees.
+/// executor the plan's build asks for, which decides whether its sources are kept as trees. Cargo
+/// runs where `caller` says, with its environment. its source caches vouch for the boot of the
+/// machine this process runs on.
 pub async fn plan(
     dir: &StoreDir,
     toolchain: &Toolchain,
     manifest: &Path,
     selection: Selection,
     choice: Choice,
+    caller: &Caller,
     trace: &Trace,
 ) -> Result<RustPlan, RustError> {
-    let caller = ask::Caller::current()?;
     let asking = Asking {
         manifest,
         selection,
         choice,
     };
-    let made = make(dir, toolchain, &asking, &caller, trace).await?;
+    let made = make(
+        dir,
+        toolchain,
+        &asking,
+        caller,
+        (trace, &shikumi_stat::Boot::host()),
+    )
+    .await?;
     Ok(made.plan)
 }
 
@@ -453,17 +459,17 @@ pub(crate) struct Asking<'a> {
 pub(crate) struct Made {
     pub(crate) plan: RustPlan,
     pub(crate) planned: Planned,
-    pub(crate) span: SpanId,
+    pub(crate) span: Option<SpanId>,
 }
 
-/// [`plan`] for `caller`. none of it needs the store, so a build makes its plan while its store's
-/// connections open.
+/// [`plan`] for `caller`, its source caches vouching for `boot`. none of it needs the store, so a
+/// build makes its plan while its store's connections open.
 pub(crate) async fn make(
     dir: &StoreDir,
     toolchain: &Toolchain,
     asking: &Asking<'_>,
     caller: &ask::Caller,
-    trace: &Trace,
+    (trace, boot): (&Trace, &shikumi_stat::Boot),
 ) -> Result<Made, RustError> {
     let (asked, planned, planning) = ask::ask(
         dir,
@@ -490,8 +496,9 @@ pub(crate) async fn make(
         &wanted,
         &asked.lock,
         source::Told {
-            released: &[Release::After { span: planning }],
+            released: &[Release::after(planning)],
             trace,
+            boot,
         },
     )
     .await?;
@@ -500,7 +507,7 @@ pub(crate) async fn make(
         .time_async(
             shikumi_trace::Step::Planning,
             None,
-            &[Release::After { span: scanned }],
+            &[Release::after(scanned)],
             shikumi_parallel::run(move || {
                 RustPlan::new(&dir, toolchain, asked, sources.sources(), sources.inputs())
             }),

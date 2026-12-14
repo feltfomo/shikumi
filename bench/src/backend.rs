@@ -5,10 +5,7 @@
 //! [`Pending`] holding a row's record until the [`reference`] build its outputs are held to is in.
 //!
 //! what a record says comes from what the command left: its trace for the buckets, which units
-//! ran and the bytes sent, and its state database for each unit's output. `shikumi-bench backend`
-//! gives each build a workspace new to the store and a state directory of its own, so every unit
-//! runs and no action index from another build stands in for one, and an untimed build of the same
-//! workspace by the other executor, with its own state, is the reference.
+//! ran and the bytes sent, and its state database for each unit's output.
 
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
@@ -18,7 +15,9 @@ use shikumi_derivation::StoreDir;
 use shikumi_rust::{Selection, Toolchain};
 use shikumi_sandbox::count::Counts;
 use shikumi_state::{Database, StateDir};
-use shikumi_trace::{Executor, Line, Outcome as UnitOutcome, Run, Trace, monotonic_ns, unix_ms};
+use shikumi_trace::{
+    Executor, Line, Outcome as UnitOutcome, Run, Trace, build_line, monotonic_ns, unix_ms,
+};
 use shikumi_transport::{CliStore, Endpoint, StoreTransport, WorkerStore};
 
 use crate::bar::{Part, Parts};
@@ -408,8 +407,9 @@ pub(crate) async fn row(
     )
     .await?;
     // taken before the owner's upkeep can move the sessions, so what they share still stands.
+    let sessions = sessions_dir(job.state, job.root)?;
     let at_return = match job.short {
-        Some(short) => Some(short_reading(short, job.root).await?),
+        Some(_) => Some(short_reading(&sessions).await?),
         None => None,
     };
     parts.next(Part::OwnerWait);
@@ -433,18 +433,18 @@ pub(crate) async fn row(
     };
     // counted before any reference build, which may keep sessions of its own.
     let work_products = shikumi_parallel::start_blocking({
-        let (root, view) = (job.root.to_owned(), namespace.map(|n| n.view()));
-        move || sessions_after(&root, view)
+        let sessions = sessions.clone();
+        move || work_products(&sessions)
     })
     .await
     .expect("counting files doesn't panic")
     .map_err(|e| format!("counting the build's work products: {e}"))?;
-    // a short-memory row's sessions are read where its builds and their owners found them.
+    // a short-memory row's sessions are read again once its owners are done.
     let short_memory = match (job.short, at_return) {
         (Some(short), Some(at_return)) => Some(
             short
                 .memory
-                .after(at_return, short_reading(short, job.root).await?),
+                .after(at_return, short_reading(&sessions).await?),
         ),
         _ => None,
     };
@@ -452,10 +452,15 @@ pub(crate) async fn row(
     let text = shikumi_parallel::blocking(move || std::fs::read_to_string(path))
         .await
         .map_err(|e| format!("reading {}: {e}", job.trace.display()))?;
-    let (version, lines) = crate::traces::read(&text)?;
-    let (trace, ran, before_ns) = rebuild(&lines, &timed, job.executor)?;
+    let crate::traces::Read {
+        version,
+        started_ns,
+        lines,
+    } = crate::traces::read(&text)?;
+    let (trace, ran, before_ns) = rebuild((started_ns, &lines), &timed, job.executor)?;
     let steps = steps::of(trace).map_err(|e| e.to_string())?;
     let (late, critical_path) = waits(&lines, before_ns, timed.wall_time_ns, tail);
+    let held = steps::held(&lines);
     let built = crates_built(job.crates, &ran);
     let sent = build_line(&lines)
         .ok_or_else(|| "the build's trace doesn't say what it sent".to_owned())?;
@@ -538,6 +543,7 @@ pub(crate) async fn row(
             identity: Identity::Seeded,
             warm,
             late: Some(late),
+            held: Some(held),
             critical_path: Some(critical_path),
             owner_wait_ns: timed.owner_wait_ns,
             trace_version: Some(version),
@@ -581,8 +587,9 @@ pub(crate) async fn reference(
     ))
 }
 
-/// one cold record per iteration, each of a workspace new to the store, held to a build of the
-/// same workspace by the other executor with its own state.
+/// one cold record per iteration, each of a workspace new to the store and a state directory of
+/// its own, so every unit runs and no action index from another build stands in for one, held to
+/// an untimed build of the same workspace by the other executor with its own state.
 pub async fn measure(
     backend: &Backend,
     write: &mut dyn FnMut(&Record) -> Result<(), String>,
@@ -733,14 +740,6 @@ fn warm_state(
     }))
 }
 
-/// what the trace says the whole build sent and reused.
-fn build_line(lines: &[Line]) -> Option<&shikumi_trace::BuildLine> {
-    lines.iter().find_map(|line| match line {
-        Line::Build(build) => Some(build),
-        _ => None,
-    })
-}
-
 /// the output family each of `entries`' outputs was recorded in, in their order.
 fn families(
     database: &Database,
@@ -808,29 +807,10 @@ fn lock_held(locks: &str, meta: &std::fs::Metadata, holds: impl Fn(u32) -> bool)
     })
 }
 
-/// the worktree at `root`'s sessions as a command in the short-memory row's namespace reads them.
-async fn short_reading(
-    short: Short<'_>,
-    root: &Path,
-) -> Result<crate::record::SessionsAfter, String> {
-    let bench =
-        std::env::current_exe().map_err(|e| format!("finding the bench's own program: {e}"))?;
-    let sessions = shikumi_rust::sessions_dir(root);
-    let mut command = short.namespace.sessions_command(&bench, &sessions)?;
-    let output = shikumi_parallel::blocking(move || command.output()).await;
-    crate::memory_fs::read_sessions(output)
-}
-
-/// the work products the sessions of the worktree at `root` hold after its build, read through
-/// `namespace`, the build's own memory filesystem's where it had one: the worktree's link to them
-/// names a path in that filesystem, which the bench sees only through the namespace.
-fn sessions_after(root: &Path, namespace: Option<crate::memory_fs::View>) -> std::io::Result<u32> {
-    let sessions = shikumi_rust::sessions_dir(root);
-    let at = match namespace {
-        Some(namespace) => namespace.outside(&sessions)?.0,
-        None => sessions,
-    };
-    work_products(&at)
+/// what the worktree's sessions at `sessions` take on disk, read on the blocking pool.
+async fn short_reading(sessions: &Path) -> Result<crate::record::SessionsAfter, String> {
+    let sessions = sessions.to_owned();
+    shikumi_parallel::blocking(move || crate::memory_fs::sessions_reading(&sessions)).await
 }
 
 /// the object files in the newest finished session of each crate a build kept under `sessions`,
@@ -898,10 +878,11 @@ fn objects(dir: &Path) -> std::io::Result<u32> {
 
 /// writes the workspace's `Cargo.lock`, which planning reads with `--locked`, before any timer.
 async fn lock(cargo: PathBuf, root: PathBuf) -> Result<(), String> {
-    let output = tokio::process::Command::new(&cargo)
+    let mut locking = std::process::Command::new(&cargo);
+    locking
         .args(["generate-lockfile", "--offline"])
-        .current_dir(root)
-        .output()
+        .current_dir(root);
+    let output = shikumi_parallel::process::output(locking)
         .await
         .map_err(|e| format!("running {}: {e}", cargo.display()))?;
     if output.status.success() {
@@ -992,7 +973,7 @@ pub(crate) async fn added_by(trace: &Path) -> Result<Vec<String>, String> {
     let text = shikumi_parallel::blocking(move || std::fs::read_to_string(path))
         .await
         .map_err(|e| format!("reading {}: {e}", trace.display()))?;
-    let (_, lines) = crate::traces::read(&text)?;
+    let lines = crate::traces::read(&text)?.lines;
     let mut added = match (build_line(&lines), lines.last()) {
         (Some(build), _) => build.added.clone(),
         (None, Some(Line::Failed(failed))) => failed.added.clone(),
@@ -1044,25 +1025,27 @@ async fn run(
     let around = crate::measure::ConditionsReading::now();
     let least = crate::measure::LeastAvailable::start();
     let peak = crate::measure::PeakMemory::start();
-    let started_at_unix_ms = unix_ms();
-    let cpu = CpuReading::now().map_err(|e| e.to_string())?;
-    let start_ns = monotonic_ns();
+    // the timer's start: when, the machine's CPU then, and the clock the wall is taken from, read
+    // as Cargo's are, on the thread that spawns the build, just before the spawn.
+    let started = || (unix_ms(), CpuReading::now(), monotonic_ns());
     let running = |error: std::io::Error| format!("running {}: {error}", backend.shikumi.display());
-    let (output, counts, said_ns) = match counted {
+    let ((started_at_unix_ms, cpu, start_ns), output, counts, said_ns) = match counted {
         true => {
+            let begun = started();
             let (output, counts) = shikumi_parallel::start_blocking(move || {
                 shikumi_sandbox::count::count(|| command.output())
             })
             .await
             .expect("counting a build doesn't panic")
             .map_err(running)?;
-            (output.map_err(running)?, Some(counts), None)
+            (begun, output.map_err(running)?, Some(counts), None)
         }
         false => {
-            let (output, said) = output_said(command).await.map_err(running)?;
-            (output, None, said)
+            let (begun, output, said) = output_said(command, started).await.map_err(running)?;
+            (begun, output, None, said)
         }
     };
+    let cpu = cpu.map_err(|e| e.to_string())?;
     let wall_time_ns = monotonic_ns() - start_ns;
     let load = load.map(crate::load::Load::release);
     let cpu = CpuReading::now()
@@ -1115,10 +1098,12 @@ async fn run(
 /// runs `command` as `Output` does, with no input, and says when its output last gave bytes, on
 /// either stream: both are read as they're written, so that moment is when the command wrote its
 /// last. its standard output closes only as its process exits, so no earlier moment of its end
-/// shows on it.
-async fn output_said(
-    command: std::process::Command,
-) -> std::io::Result<(std::process::Output, Option<u64>)> {
+/// shows on it. `before` runs on the spawning thread just before the spawn, and what it read comes
+/// back first.
+async fn output_said<T: Send + 'static>(
+    mut command: std::process::Command,
+    before: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<(T, std::process::Output, Option<u64>)> {
     use tokio::io::AsyncReadExt;
     async fn drain(
         mut pipe: impl tokio::io::AsyncRead + Unpin,
@@ -1133,17 +1118,23 @@ async fn output_said(
             read.extend_from_slice(&buffer[..got]);
         }
     }
-    let mut command = tokio::process::Command::from(command);
     command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let mut child = command.spawn()?;
+    let (read, child) = shikumi_parallel::process::spawn_after(
+        command,
+        shikumi_parallel::process::OnDrop::Leave,
+        before,
+    )
+    .await;
+    let mut child = child?;
     let out = child.stdout.take().expect("the command's output is piped");
     let err = child.stderr.take().expect("the command's errors are piped");
     let ((stdout, out_said), (stderr, err_said)) = tokio::try_join!(drain(out), drain(err))?;
     let status = child.wait().await?;
     Ok((
+        read,
         std::process::Output {
             status,
             stdout,
@@ -1165,6 +1156,13 @@ fn state_home(state: &Path) -> Result<PathBuf, String> {
 /// cache or another candidate's.
 fn cache_home(state: &Path) -> Result<PathBuf, String> {
     Ok(state_home(state)?.join("cache"))
+}
+
+/// the sessions directory of the worktree at `root` whose builds' state is `state`: in the cache
+/// [`cache_home`] gives them.
+pub(crate) fn sessions_dir(state: &Path, root: &Path) -> Result<PathBuf, String> {
+    let cache = shikumi_state::CacheDir::in_home(&cache_home(state)?);
+    Ok(shikumi_rust::sessions_of(&cache, root).dir)
 }
 
 /// the `shikumi build` command [`run`] runs.
@@ -1259,8 +1257,7 @@ async fn wait_for_owner(
             .map_err(|e| format!("joining the row's memory filesystem: {e}"))?;
     }
     let start_ns = monotonic_ns();
-    let output = tokio::process::Command::from(command)
-        .output()
+    let output = shikumi_parallel::process::output(command)
         .await
         .map_err(|e| format!("running {}: {e}", backend.shikumi.display()))?;
     let waited_ns = monotonic_ns() - start_ns;
@@ -1291,7 +1288,7 @@ async fn owner_added(trace: &Path) -> Result<Owned, String> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(format!("reading {}: {error}", path.display())),
         };
-        let (_, lines) = crate::traces::read(&text)?;
+        let lines = crate::traces::read(&text)?.lines;
         let line = build_line(&lines)
             .ok_or_else(|| format!("{} doesn't say what its owner added", path.display()))?;
         owned.added.extend(line.added.iter().cloned());
@@ -1320,7 +1317,7 @@ async fn delete_failed(trace: &Path) -> Result<(), String> {
     let text = shikumi_parallel::blocking(move || std::fs::read_to_string(path))
         .await
         .map_err(|e| format!("reading {}: {e}", trace.display()))?;
-    let (_, lines) = crate::traces::read(&text)?;
+    let lines = crate::traces::read(&text)?.lines;
     let Some(Line::Failed(failed)) = lines.last() else {
         return Err(format!(
             "{} doesn't end with a failed build's line",
@@ -1330,18 +1327,15 @@ async fn delete_failed(trace: &Path) -> Result<(), String> {
     shikumi_cleanup::delete_added(failed.added.clone()).await
 }
 
-/// the command's trace placed on the timer's clock, and the units an executor ran. the trace
-/// starts inside the command, after the timer, and says when only to the millisecond, so its
-/// spans are placed that much later, never past the build's end: what the command did before its
-/// trace started is uncovered time, never time moved outside the timer.
+/// the command's trace, which started at `started_ns` on the monotonic clock, placed on the
+/// timer's clock, and the units an executor ran. the trace starts inside the command, after the
+/// timer, so its spans are placed that much later, never past the build's end: what the command
+/// did before its trace started is uncovered time, never time moved outside the timer.
 fn rebuild(
-    lines: &[Line],
+    (started_ns, lines): (u64, &[Line]),
     timed: &Timed,
     executor: Executor,
 ) -> Result<(Trace, Vec<String>, u64), String> {
-    let Some(Line::Header(header)) = lines.first() else {
-        return Err("the trace has no header".to_owned());
-    };
     let last_end = lines
         .iter()
         .filter_map(|line| match line {
@@ -1351,8 +1345,7 @@ fn rebuild(
         .max()
         .unwrap_or(0);
     // the trace's start on the clock the timer read, which every process on the machine shares.
-    let late = header
-        .started_at_monotonic_ns
+    let late = started_ns
         .saturating_sub(timed.start_ns)
         .min(timed.wall_time_ns.saturating_sub(last_end));
     let trace = Trace::starting_at(timed.start_ns);
@@ -1397,12 +1390,7 @@ fn rebuild(
                 }
             }
             Line::Header(_) => return Err("the trace has a second header".to_owned()),
-            Line::Build(_)
-            | Line::Failed(_)
-            | Line::Wake(_)
-            | Line::Wait(_)
-            | Line::Publish(_)
-            | Line::Landing(_) => {}
+            Line::Build(_) | Line::Failed(_) | Line::Wake(_) | Line::Wait(_) | Line::Lock(_) => {}
         }
     }
     Ok((trace, ran, late))
@@ -1417,7 +1405,7 @@ fn waits(
     tail: shikumi_trace::Tail,
 ) -> (Vec<LateStep>, Vec<Stretch>) {
     let spans = steps::spans(lines);
-    let late = shikumi_trace::past_bound(&spans)
+    let late = shikumi_trace::past_bound(&spans, &steps::wakes(lines))
         .iter()
         .map(LateStep::of)
         .collect();
@@ -1428,9 +1416,11 @@ fn waits(
             _ => None,
         })
         .collect();
+    let waits: Vec<shikumi_trace::WaitLine> =
+        lines.iter().filter_map(Line::wait).cloned().collect();
     (
         late,
-        Stretch::path(&spans, &units, before_ns, wall_ns, tail),
+        Stretch::path(&spans, &units, &waits, (before_ns, wall_ns), tail),
     )
 }
 
@@ -1586,12 +1576,12 @@ pub(crate) fn nominated(candidate: &Side, reference: &Side) -> Vec<shikumi_deriv
         .collect()
 }
 
-/// a timed build's outputs held to its reference's. the marked sets come from each side's state
-/// database and have to be the same: a mismatch refuses the row. with none marked, every action is
-/// compared. with some, the digests leave out each marked derivation and every derivation only
-/// one side ran, which a marked input gave other bytes to, since every other action both ran is
-/// held to the same output; a nominated derivation the check found reproducible stays in, and
-/// refuses the row.
+/// a timed build's outputs held to its reference's, a fresh build of the same plan. the marked
+/// sets have to be the same, or the row is refused. the build's rows are held to the reference's
+/// derivations, and a row of an earlier plan's, which the action index keeps until its output
+/// goes, is left out. with some marked, the digests also leave out each marked derivation and
+/// every derivation only one side ran; a nominated derivation the check found reproducible stays
+/// in, and refuses the row.
 pub(crate) fn compare(
     candidate: &Side,
     reference: &Side,
@@ -1610,17 +1600,28 @@ pub(crate) fn compare(
             names(&marked.reference)
         )));
     }
-    if marked.candidate.is_empty() {
-        return Ok(Identity::Compared {
-            outputs: identity(&candidate.entries),
-            reference: identity(&reference.entries),
-            coverage: Some(crate::record::Coverage::whole(candidate.entries.len())),
-        });
-    }
     let ran = |side: &Side| -> std::collections::HashSet<shikumi_derivation::StorePath> {
         side.entries.iter().map(|(drv, _)| drv.clone()).collect()
     };
     let (ours, theirs) = (ran(candidate), ran(reference));
+    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    if marked.candidate.is_empty() {
+        let made: Vec<_> = candidate
+            .entries
+            .iter()
+            .filter(|(drv, _)| theirs.contains(drv))
+            .cloned()
+            .collect();
+        return Ok(Identity::Compared {
+            outputs: identity(&made),
+            reference: identity(&reference.entries),
+            coverage: Some(crate::record::Coverage {
+                compared: count(made.len()),
+                actions: count(candidate.entries.len()),
+                marked: 0,
+            }),
+        });
+    }
     // TODO: hold every action both sides ran to the same output again once Shikumi's trust layer
     // for outputs that differ per build lands. until then nothing records the input a marked
     // derivation's dependents were built from, so they can't be verified, and only Shikumi's own
@@ -1633,7 +1634,6 @@ pub(crate) fn compare(
             .collect::<Vec<_>>()
     };
     let (compared, held) = (kept(candidate, &theirs), kept(reference, &ours));
-    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
     Ok(Identity::Compared {
         outputs: identity(&compared),
         reference: identity(&held),
@@ -1788,6 +1788,49 @@ mod tests {
         );
     }
 
+    // a copy that saw two plans, a lead's and the timed build's, keeps the lead's superseded rows
+    // beside the timed build's, as the action index's contract has it: the timed build's rows are
+    // what's held to its reference, and they match. a wrong output among them, or a derivation
+    // the reference built that the build's state lacks, still differs.
+    #[test]
+    fn a_copy_that_saw_two_plans_is_held_by_what_its_timed_build_made() {
+        let theirs = side(&[("lib.drv", "lib"), ("large-timed.drv", "large-timed")]);
+        let ours = side(&[
+            ("lib.drv", "lib"),
+            ("large-lead.drv", "large-lead"),
+            ("large-timed.drv", "large-timed"),
+        ]);
+        let (outputs, reference, coverage) =
+            digests(compare(&ours, &theirs, &Marked::default()).unwrap());
+        assert_eq!(
+            outputs, reference,
+            "the lead's superseded rows refused a build that made what its reference made"
+        );
+        assert_eq!(
+            coverage,
+            Some(crate::record::Coverage {
+                compared: 2,
+                actions: 3,
+                marked: 0,
+            })
+        );
+        let wrong = side(&[
+            ("lib.drv", "lib-planted-wrong"),
+            ("large-lead.drv", "large-lead"),
+            ("large-timed.drv", "large-timed"),
+        ]);
+        let (outputs, reference, _) =
+            digests(compare(&wrong, &theirs, &Marked::default()).unwrap());
+        assert_ne!(outputs, reference, "a planted wrong output was let through");
+        let short = side(&[("lib.drv", "lib"), ("large-lead.drv", "large-lead")]);
+        let (outputs, reference, _) =
+            digests(compare(&short, &theirs, &Marked::default()).unwrap());
+        assert_ne!(
+            outputs, reference,
+            "a derivation the reference built and the build's state lacks was let through"
+        );
+    }
+
     // a wrong output outside the marked cone is still compared, and differs; a nominated
     // derivation the check found reproducible isn't marked, so it stays in, and differs.
     #[test]
@@ -1824,14 +1867,26 @@ mod tests {
     }
     use crate::record::CpuTime;
 
-    /// a trace's header line at the trace crate's own version.
-    fn header(started_ms: u64, monotonic_ns: u64) -> String {
-        format!(
-            "{{\"kind\":\"header\",\"schema_version\":{{\"major\":{},\"minor\":{}}},\
-             \"started_at_unix_ms\":{started_ms},\"started_at_monotonic_ns\":{monotonic_ns}}}",
-            shikumi_trace::TraceVersion::MAJOR,
-            shikumi_trace::TraceVersion::MINOR
-        )
+    /// a header and the two spans every placed trace here opens with: a connect from 0 to 100 ns
+    /// and a compile of c0001 it releases, from 200 to 900 ns, then `more`, as a trace's text.
+    fn connect_and_compile(
+        started_ms: u64,
+        monotonic_ns: u64,
+        more: &[shikumi_trace::Line],
+    ) -> String {
+        use crate::trace_text::{after, header, span, started, text};
+        let compile = span(
+            shikumi_trace::Step::Compile,
+            Some("c0001-0.1.0-codegen"),
+            (200, 900),
+            vec![after(0)],
+        );
+        let opening = [
+            header(started_ms, monotonic_ns),
+            started(shikumi_trace::Step::Connect, None, (0, 100)),
+            shikumi_trace::Line::Span(compile),
+        ];
+        text(&[&opening[..], more].concat())
     }
 
     // a build the bench runs keeps Shikumi's cache inside its own state, so the outputs it caches
@@ -1949,34 +2004,6 @@ mod tests {
         assert_eq!(work_products(sessions.path()).unwrap(), 2);
     }
 
-    // a short-memory row's sessions are in its namespace's memory filesystem, which outside the
-    // namespace is the machine's: they're counted, and said to be in memory, through the
-    // namespace, where the worktree's link to them finds nothing from outside.
-    #[test]
-    fn a_short_memory_row_s_sessions_are_read_through_its_namespace() {
-        let root = tempfile::tempdir().unwrap();
-        let sessions = shikumi_rust::sessions_dir(root.path());
-        std::fs::create_dir_all(sessions.parent().unwrap()).unwrap();
-        let private = crate::memory_fs::Private::start(16 << 20).unwrap();
-        let mut command = std::process::Command::new("sh");
-        command
-            .args([
-                "-c",
-                "d=/dev/shm/bench-sessions/key/session/p-0abc/s-ho1hx6r9o8-1qjomia-erfgnj6un8 \
-                 && mkdir -p $d && : > $d/0.o && ln -s /dev/shm/bench-sessions \"$1\"",
-                "sh",
-            ])
-            .arg(&sessions);
-        private.join(&mut command).unwrap();
-        let made = command.output().unwrap();
-        assert!(made.status.success(), "{made:?}");
-        assert_eq!(
-            sessions_after(root.path(), Some(private.view())).unwrap(),
-            1
-        );
-        assert_eq!(sessions_after(root.path(), None).unwrap(), 0);
-    }
-
     // a lock on the file is found by its inode whatever device /proc/locks names, as btrfs names
     // the filesystem's where stat gives the subvolume's, and it counts only for a process that has
     // the file open; a lock on another file, or on the same inode for a process without the file,
@@ -2029,18 +2056,23 @@ mod tests {
 
     /// a trace that started `started_ms` milliseconds into both clocks, the monotonic one as
     /// [`timed`]'s timer reads it.
-    fn lines(started_ms: u64, run: &str) -> Vec<Line> {
+    fn lines(started_ms: u64, run: &str) -> crate::traces::Read {
         let monotonic = started_ms * 1_000_000;
         let text = format!(
-            "{}\n\
-             {{\"kind\":\"span\",\"step\":\"connect\",\"unit\":null,\"start_ns\":0,\"end_ns\":100,\
-             \"released\":[{{\"kind\":\"start\"}}]}}\n\
-             {{\"kind\":\"span\",\"step\":\"compile\",\"unit\":\"c0001-0.1.0-codegen\",\
-             \"start_ns\":200,\"end_ns\":900,\"released\":[{{\"kind\":\"after\",\"span\":0}}]}}\n\
-             {{\"kind\":\"unit\",\"unit\":\"c0001-0.1.0-codegen\",\"outcome\":{{\"kind\":\"ran\",\"run\":{run},\"provenance\":\"asserted\"}}}}\n",
-            header(started_ms, monotonic)
+            "{}{{\"kind\":\"unit\",\"unit\":\"c0001-0.1.0-codegen\",\"outcome\":{{\"kind\":\"ran\",\
+             \"run\":{run},\"provenance\":\"asserted\"}}}}\n",
+            connect_and_compile(started_ms, monotonic, &[])
         );
-        shikumi_trace::read(&text).unwrap()
+        crate::traces::read(&text).unwrap()
+    }
+
+    /// `read` placed as [`rebuild`] places a job's trace.
+    fn placed(
+        read: &crate::traces::Read,
+        timed: &Timed,
+        executor: Executor,
+    ) -> Result<(Trace, Vec<String>, u64), String> {
+        rebuild((read.started_ns, &read.lines), timed, executor)
     }
 
     const OWNED: &str = r#"{"executor":"owned-sandbox","fused":false,"seeded":false}"#;
@@ -2068,7 +2100,7 @@ mod tests {
     // later by that much, and never so far that one ends after the build did.
     #[test]
     fn a_trace_is_placed_after_the_timer_and_never_past_the_build() {
-        let (trace, ran, _) = rebuild(
+        let (trace, ran, _) = placed(
             &lines(1_000, OWNED),
             &timed(997, 3_000_000_000),
             Executor::OwnedSandbox,
@@ -2081,7 +2113,7 @@ mod tests {
             .iter()
             .find(|b| b.step == shikumi_trace::Step::Connect.into());
         assert_eq!(connect.unwrap().first_start_ns, 3_000_000);
-        let (trace, _, _) = rebuild(
+        let (trace, _, _) = placed(
             &lines(1_000, OWNED),
             &timed(997, 1_000),
             Executor::OwnedSandbox,
@@ -2096,9 +2128,14 @@ mod tests {
     #[test]
     fn a_trace_started_after_the_timer_puts_the_gap_in_start_up() {
         let timed = timed(997, 3_000_000_000);
-        let lines = lines(1_000, OWNED);
-        let (_, _, before_ns) = rebuild(&lines, &timed, Executor::OwnedSandbox).unwrap();
-        let (_, path) = waits(&lines, before_ns, timed.wall_time_ns, Default::default());
+        let read = lines(1_000, OWNED);
+        let (_, _, before_ns) = placed(&read, &timed, Executor::OwnedSandbox).unwrap();
+        let (_, path) = waits(
+            &read.lines,
+            before_ns,
+            timed.wall_time_ns,
+            Default::default(),
+        );
         let spent = |on| {
             path.iter()
                 .find(|stretch| stretch.on == crate::retired::OnPath::Current(on))
@@ -2116,20 +2153,26 @@ mod tests {
     // still names a span that covers it.
     #[test]
     fn a_release_part_way_through_a_compile_survives_the_placing() {
-        let lines = shikumi_trace::read(&format!(
-            "{}\n\
-             {{\"kind\":\"span\",\"step\":\"connect\",\"unit\":null,\"start_ns\":0,\"end_ns\":100,\
-             \"released\":[{{\"kind\":\"start\"}}]}}\n\
-             {{\"kind\":\"span\",\"step\":\"compile\",\"unit\":\"c0001-0.1.0-codegen\",\
-             \"start_ns\":200,\"end_ns\":900,\"released\":[{{\"kind\":\"after\",\"span\":0}}]}}\n\
-             {{\"kind\":\"span\",\"step\":\"output-add\",\"unit\":\"c0001-0.1.0-codegen\",\
-             \"start_ns\":500,\"end_ns\":600,\"released\":[{{\"kind\":\"partway\",\
-             \"step\":\"compile\",\"unit\":\"c0001-0.1.0-codegen\",\"at_ns\":500}}]}}\n",
-            header(1_000, 1_000_000_000)
+        let unit = shikumi_contract::Text::new("c0001-0.1.0-codegen").unwrap();
+        let partway = shikumi_trace::Release::Partway {
+            step: shikumi_trace::Step::Compile,
+            unit: unit.clone(),
+            at_ns: 500,
+        };
+        let added = crate::trace_text::span(
+            shikumi_trace::Step::OutputAdd,
+            Some(unit.as_str()),
+            (500, 600),
+            vec![partway],
+        );
+        let read = crate::traces::read(&connect_and_compile(
+            1_000,
+            1_000_000_000,
+            &[shikumi_trace::Line::Span(added)],
         ))
         .unwrap();
         let (trace, _, _) =
-            rebuild(&lines, &timed(1_000, 3_000_000_000), Executor::OwnedSandbox).unwrap();
+            placed(&read, &timed(1_000, 3_000_000_000), Executor::OwnedSandbox).unwrap();
         let finished = trace
             .finish()
             .expect("the placed trace keeps the trace's rules");
@@ -2150,7 +2193,7 @@ mod tests {
 
     #[test]
     fn a_unit_another_executor_ran_is_refused() {
-        let error = rebuild(
+        let error = placed(
             &lines(1_000, r#"{"executor":"derivation"}"#),
             &timed(1_000, 1_000_000),
             Executor::OwnedSandbox,
@@ -2197,6 +2240,9 @@ mod tests {
                 holds: Vec::new(),
                 ran_out: None,
                 irreproducible: None,
+                height: None,
+                started: None,
+                lookups: Vec::new(),
             })
         };
         let incremental = [family("rust-dev"), family("rust-dev-incremental")];
@@ -2222,14 +2268,7 @@ mod tests {
         let keeps_none = shikumi_trace::BuildLine {
             source_bytes_sent: 1,
             output_bytes_sent: 1,
-            reused: None,
-            added: Vec::new(),
-            handed: None,
-            copied: None,
-            installed: None,
-            held: Vec::new(),
-            rooted: Vec::new(),
-            memory: None,
+            ..shikumi_trace::BuildLine::default()
         };
         lines.push(Line::Build(keeps_none.clone()));
         assert_eq!(
@@ -2256,16 +2295,8 @@ mod tests {
         // takes their sum, with none from an owner handed nothing.
         lines.pop();
         lines.push(Line::Build(shikumi_trace::BuildLine {
-            source_bytes_sent: 1,
-            output_bytes_sent: 1,
             reused: Some(4),
-            added: Vec::new(),
-            handed: None,
-            copied: None,
-            installed: None,
-            held: Vec::new(),
-            rooted: Vec::new(),
-            memory: None,
+            ..keeps_none.clone()
         }));
         for (owner, reused) in [(Some(3), 7), (None, 4)] {
             assert_eq!(
@@ -2294,6 +2325,9 @@ mod tests {
                 holds: Vec::new(),
                 ran_out: None,
                 irreproducible: None,
+                height: None,
+                started: None,
+                lookups: Vec::new(),
             })
         };
         let ran = |seeded| UnitOutcome::Ran {

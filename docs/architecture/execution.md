@@ -12,13 +12,27 @@ What it gives you: [execution](../capabilities/execution.md).
 One process per command. One Tokio runtime per process. CPU work such as hashing and scanning runs on
 the data-parallel pool or the blocking pool and never on the runtime's workers. `shikumi-parallel`,
 in `crates/parallel/`, owns both pools: every job either runs is started through it, which records the
-call that started the job for the trace's wake lines.
+call that started the job for the trace's wake lines. It owns every thread a process starts outside
+the pools, each named, counted and joined by its owner, and every program a process starts from
+async code, which it spawns on the blocking pool rather than on a worker.
 
-It also builds a build's runtime, whose blocking pool starts one thread per core the process may use
-before the build begins, counted at run time with affinity and cgroup limits. It keeps every thread
-it starts for the runtime's life, so a job started during the build finds a thread waiting and the
-runtime's thread never stops to start one. That count is where the pool starts, not a cap: past it, a
-job starts a thread as it would in any Tokio runtime, and that thread stays too.
+It also builds a build's runtime: a worker for each core the build is given, counted at run time with
+affinity and cgroup limits, and a blocking pool that starts as many threads before the build begins.
+The workers steal ready tasks from each other, but a task queued behind a worker that's held waits
+for that hold unless another worker finds it first, so no task may hold its worker. The pool keeps every thread it starts for the runtime's life, so a job started during the
+build finds a thread waiting and no worker stops to start one. The build's own future runs as a task
+on the workers, never on the thread that started the runtime.
+
+A job that finds no thread idle makes one, and Tokio makes it holding the lock every job's start
+takes, so every other start waits out the thread's making. So in the build's run set-up, before any
+unit is issued, the engine starts the pool ahead for the most jobs its units can have in flight at
+once, which its own queues bound whatever the plan's size. A slow start of those threads is then
+run set-up's time in the trace, not a unit's lateness.
+
+An admitted unit and a unit holding a place for unit work each start one job at a time, and a unit
+holding a slot two: its run's beside its output's hand-over. The threads are made from a pool
+thread, never a worker. The trace's build line says the pool's threads as the units began and as
+they ended, and the two are equal when no unit's job made one.
 
 Every task belongs to the command that started it and is cancelled with it; Ctrl-C stops outstanding
 builds through the transport before the process exits.
@@ -43,8 +57,8 @@ index keys on.
 | The owned sandbox | the developer's edit loop | asserted |
 | One derivation per unit, over the daemon socket | confirmation of asserted outputs, CI, the push path, remote builders | built |
 
-- **The owned sandbox.** Shikumi runs the program itself in an unprivileged namespace sandbox and adds
-  the output to the store by content, and seeds a unit's warm state there, as
+- **The owned sandbox.** Shikumi runs the program itself in an unprivileged namespace sandbox, keeps
+  the output in its own cache, as [the cache](cache.md) says, and seeds a unit's warm state there, as
   [Rust below the crate](rust-incremental.md) describes. What it isolates and how is on
   [its own page](sandbox.md).
 - **One derivation per unit** is the sandboxed build that makes an output built, and the only kind a
@@ -120,13 +134,13 @@ run and one commit, whatever the outputs weigh.
 ## The generation
 
 A build that roots in a worktree works out its generation as [roots and state](roots-and-state.md)
-says. The store part is the outputs whose home is the store and the snapshots that are store paths.
+says. The store part is the outputs whose home is the store.
 When that is what the generations that stay already root, the generation is files alone, a link and
 its local list: the trace's `rooting-files` step. Otherwise the write adds a manifest and registers
 the root, which are daemon requests: a `rooting` step.
 
-A build that handed its owner runs' keeps leaves the write to the owner, so the snapshots it publishes
-for them go in the generation. Otherwise the build writes a files-alone generation itself, and leaves
+A build that handed its owner runs' keeps leaves the write to the owner, which it starts anyway, so
+the write is off the build's path. Otherwise the build writes a files-alone generation itself, and leaves
 one that asks the store to the owner, or makes it itself where no owner runs. Either writer's step
 says which the write was. The build starts an owner whenever it handed the cache anything or its runs
 left sessions to keep.
@@ -168,22 +182,13 @@ NixOS, and elsewhere it's unverified.
 ### The owner's work
 
 The owner first keeps the sessions of the runs the build handed it, each in its key's slot as a
-build's keep does. It keeps them all at once as it starts and beside whatever compiles, letting each
-key's lock go as its slot is kept.
+build's keep does, its record taken as it's kept, so it's every worktree's to seed from at once. It
+keeps them all as it starts and beside whatever compiles, letting each key's lock go as its slot is
+kept.
 
-Then it writes each session that publishes as a snapshot in the cache's disk tier, a NAR in a file,
-and records it there. It writes each under its key's lock taken again, and only while the session
-holds to the stats its keep recorded, hashing it as it writes.
-
-These publishes are steps of [the memory root's upkeep](memory-root.md) lane, under its upkeep lock,
-so one user's owners never publish at once. They run side by side on the data-parallel pool, each
-started only once a look at the user's build lock finds no build running. One that doesn't start,
-because a build started or another owner's upkeep holds the lane, leaves its session kept in its
-slot, which the worktree's next build seeds from, and no snapshot of it.
-
-Then it writes the named set's generation, with the snapshots that landed in its local list. Its last
-work is [the memory root's upkeep](memory-root.md), which lands what the front tier holds in the disk
-tier, and the cache's eviction.
+Then it writes the named set's generation. Its last work is
+[the memory root's upkeep](memory-root.md), which lands what the front tier holds in the disk tier,
+and the cache's eviction.
 
 A run of the next build that wants a key whose keep the owner hasn't made yet, in the owner's first
 moments, finds its lock held and seeds as a run whose key another run holds does. Every owner holds
@@ -251,7 +256,8 @@ none of them is an output whose home is the cache.
 
 An owner a build started writes its own trace beside the build's, with `.ingest` appended to its name.
 Its line names the store part of the generation it wrote, in `rooted`. It counts what the sessions it
-kept for the build reused and, in `copied`, the output and snapshot bytes it copied to the disk tier.
+kept for the build reused and, in `copied`, the output bytes it copied to the disk tier. Each keep is
+a span of its run's unit, and each part of its upkeep a span of its own.
 The build's line counts only the sessions it kept itself, so the build reused the sum of the two.
 
 `shikumi ingest --wait` returns once the worktree's owners are done, doing the owner's work if none is
@@ -313,9 +319,8 @@ A lock beside it is held while anything of the engine's may write there. The dir
 go when the engine ends, and the next engine to start removes those of every engine whose lock it can
 take, one that was killed among them.
 
-A session a run worked on in a directory of its own on disk, as a drained build's runs do, outlives
-its engine. At the build's end it's renamed into `handed-sessions/`, beside the engines in the work
-directory, with a lock beside it held the same way, which the build hands the worktree's owner as it
-hands a key's lock. The owner publishes the session after the build and removes it and its lock. An
-owner that dies drops the lock, and the next engine's sweep removes the entry as it removes an
-ended engine's directory.
+A run that keeps no session works in a directory of its own in its engine's directory: a run seeded
+from a copy, one whose key another run holds, and every run of a build without a sessions directory.
+The run removes that directory once it's done with it, and whatever a killed run leaves goes with
+its engine's directory. A session a run keeps never passes through here: it works in its key's slot
+in the worktree's sessions directory, as [Rust below the crate](rust-incremental.md) says.

@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, TransactionBehavior};
 
 use crate::StateError;
@@ -52,11 +53,12 @@ pub enum Busy {
 /// and after each sleep in it.
 pub type Contention = Arc<dyn Fn(Busy) + Send + Sync>;
 
-/// the per-user state database. cloning it shares the same connections and committer.
+/// the per-user state database. cloning it shares the same connections and committer. its calls
+/// block; async code uses the `_blocking` forms, which wait without holding a runtime worker.
 #[derive(Clone)]
 pub struct Database {
     inner: Arc<Inner>,
-    /// the boot its writers' unsynced copies are marked with.
+    /// the boot a kept session's record is taken and checked in.
     boot: crate::Boot,
 }
 
@@ -75,6 +77,19 @@ struct Inner {
     #[cfg(test)]
     waiting: std::sync::atomic::AtomicUsize,
     committer: Committer,
+    /// the one connection that checkpoints the WAL, apart from the committer's, which never does,
+    /// so a commit costs its rows and its commit and nothing that grows with the WAL.
+    checkpointer: Mutex<Connection>,
+}
+
+/// what one passive checkpoint did: the WAL's size in frames, the frames it copied into the
+/// database file, which stop at the oldest snapshot a reader holds, and when it ran, on the
+/// monotonic clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Checkpointed {
+    pub wal_frames: u64,
+    pub copied: u64,
+    pub ran: (u64, u64),
 }
 
 impl fmt::Debug for Database {
@@ -203,7 +218,8 @@ impl Database {
             idle: Mutex::new(idle),
             returned: Condvar::new(),
             running: Arc::new(tokio::sync::Semaphore::new(IDLE)),
-            committer: Committer::start(connect(path, on_contention)?, path)?,
+            committer: Committer::start(connect(path, on_contention.clone())?, path)?,
+            checkpointer: Mutex::new(connect(path, on_contention)?),
             writes: AtomicU64::new(0),
             #[cfg(test)]
             waiting: std::sync::atomic::AtomicUsize::new(0),
@@ -214,20 +230,48 @@ impl Database {
         })
     }
 
-    /// this database with its writers' unsynced copies marked with the boot `boot` names, for a
-    /// test that names a boot of its own.
+    /// this database in the boot `boot` names, for a test that names a boot of its own.
     pub fn with_boot(mut self, boot: crate::Boot) -> Self {
         self.boot = boot;
         self
     }
 
-    /// the boot its writers' unsynced copies are marked with.
+    /// the boot a kept session's record is taken and checked in.
     pub fn boot(&self) -> &crate::Boot {
         &self.boot
     }
 
     pub fn path(&self) -> &Path {
         &self.inner.path
+    }
+
+    /// copies what it can of the WAL into the database file with a passive checkpoint, on the
+    /// checkpointer's own connection: it takes SQLite's checkpoint lock and never the writer's
+    /// (sqlite3.c 3.54.1, `sqlite3WalCheckpoint`, which takes WAL_WRITE_LOCK only for a mode past
+    /// passive), so commits go on beside it, and it stops at a reader's snapshot rather than wait
+    /// for it; the next checkpoint carries on. the worktree's owner runs it after its upkeep, and
+    /// no build does before it returns.
+    pub fn checkpoint(&self) -> Result<Checkpointed, StateError> {
+        let path = &self.inner.path;
+        let connection = self
+            .inner
+            .checkpointer
+            .lock()
+            .expect("no panic holds the checkpointer's connection");
+        let from = shikumi_parallel::monotonic_ns();
+        #[cfg(test)]
+        self.inner.committer.probe.hold_checkpoint();
+        let (wal_frames, copied) = connection
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                Ok((row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
+            })
+            .map_err(failure(path, "checkpoint the WAL"))?;
+        let count = |frames: i64| u64::try_from(frames).unwrap_or(0);
+        Ok(Checkpointed {
+            wal_frames: count(wal_frames),
+            copied: count(copied),
+            ran: (from, shikumi_parallel::monotonic_ns()),
+        })
     }
 
     /// what the committer counted, for a test.
@@ -249,6 +293,15 @@ impl Database {
         &self,
         run: impl FnOnce(&Write<'_>) -> Result<T, StateError> + Send + 'static,
     ) -> Result<T, StateError> {
+        self.write_timed(run).map(|(value, _)| value)
+    }
+
+    /// [`Database::write`], with when each part of the write ran, for a caller that traces where
+    /// its write's time went.
+    pub fn write_timed<T: Send + 'static>(
+        &self,
+        run: impl FnOnce(&Write<'_>) -> Result<T, StateError> + Send + 'static,
+    ) -> Result<(T, crate::WriteTimes), StateError> {
         self.inner.writes.fetch_add(1, Ordering::Relaxed);
         self.inner.committer.write_blocking(run)
     }
@@ -281,34 +334,47 @@ impl Database {
         &self,
         run: impl FnOnce(&Write<'_>) -> Result<T, StateError> + Send + 'static,
     ) -> Result<T, StateError> {
+        self.write_blocking_timed(run).await.map(|(value, _)| value)
+    }
+
+    /// [`Database::write_blocking`], with when each part of the write ran, as
+    /// [`Database::write_timed`] gives them.
+    pub async fn write_blocking_timed<T: Send + 'static>(
+        &self,
+        run: impl FnOnce(&Write<'_>) -> Result<T, StateError> + Send + 'static,
+    ) -> Result<(T, crate::WriteTimes), StateError> {
         self.inner.writes.fetch_add(1, Ordering::Relaxed);
         self.inner.committer.write(run).await
     }
 
     /// [`Database::read`] on Tokio's blocking pool, waiting its turn among the [`IDLE`] that run at
-    /// once without holding a thread.
-    pub async fn read_blocking<T: Send + 'static>(
+    /// once without holding a thread. the job names the caller's line as the call that started
+    /// it, so a trace's wait line for it says which read it was.
+    #[track_caller]
+    pub fn read_blocking<T: Send + 'static>(
         &self,
         run: impl FnOnce(&Read<'_>) -> Result<T, StateError> + Send + 'static,
-    ) -> Result<T, StateError> {
-        let database = self.clone();
-        // the turn moves into the read's closure, so a caller dropped while the read runs still
-        // holds it until the read ends.
-        let turn = self
-            .inner
-            .running
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("the database's semaphore is never closed");
-        joined(
-            shikumi_parallel::start_blocking(move || {
-                let read = database.read(run);
-                drop(turn);
-                read
-            })
-            .await,
-        )
+    ) -> impl Future<Output = Result<T, StateError>> + Send + 'static {
+        let (database, site) = (self.clone(), std::panic::Location::caller());
+        async move {
+            // the turn moves into the read's closure, so a caller dropped while the read runs
+            // still holds it until the read ends.
+            let turn = database
+                .inner
+                .running
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("the database's semaphore is never closed");
+            joined(
+                shikumi_parallel::start_blocking_from(site, move || {
+                    let read = database.read(run);
+                    drop(turn);
+                    read
+                })
+                .await,
+            )
+        }
     }
 }
 
@@ -335,6 +401,19 @@ fn connect(path: &Path, on_contention: Option<Contention>) -> Result<Connection,
         return Err(StateError::Row {
             path: path.to_owned(),
             detail: format!("its journal mode stays '{mode}' when set to WAL"),
+        });
+    }
+    // the last connection of a database to close checkpoints the whole WAL inside its close
+    // (libsqlite3-sys 0.39.1, sqlite3/sqlite3.c, `sqlite3WalClose`), which a build waits on as it
+    // drops its database; the worktree owner's checkpointer is the one connection that copies the
+    // WAL, so none checkpoints as it closes.
+    let off = connection
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .map_err(failure(path, "turn off the checkpoint on close"))?;
+    if !off {
+        return Err(StateError::Row {
+            path: path.to_owned(),
+            detail: "SQLite keeps checkpointing as its last connection closes".to_owned(),
         });
     }
     // in WAL mode NORMAL can lose the last commits on power loss, and keeps the database whole.
@@ -476,6 +555,23 @@ mod tests {
             .unwrap()
     }
 
+    // a database whose committer can't turn SQLite's own checkpoint off doesn't open: its commits
+    // would checkpoint inside themselves again, the stall the committer exists to keep off them.
+    #[test]
+    fn a_committer_that_can_t_turn_sqlite_s_checkpoint_off_doesn_t_start() {
+        let directory = tempfile::tempdir().unwrap();
+        crate::commit::REFUSE_CHECKPOINTS_OFF.with(|refuse| refuse.set(true));
+        let opened = Database::open(&directory.path().join("state.sqlite"));
+        crate::commit::REFUSE_CHECKPOINTS_OFF.with(|refuse| refuse.set(false));
+        let Err(refused) = opened else {
+            panic!("the database opened with SQLite's checkpoint still on in its committer");
+        };
+        assert!(
+            refused.to_string().contains("checkpoint"),
+            "the refusal doesn't name what failed: {refused}"
+        );
+    }
+
     // a write held up by another command's says the wait once as it starts, and each sleep of it
     // with its two clock readings, which together cover most of the hold.
     #[test]
@@ -514,6 +610,69 @@ mod tests {
         assert!(
             slept >= 20_000_000,
             "the sleeps came to {slept} ns of a {hold:?} hold: {events:?}"
+        );
+    }
+
+    // a write behind another command's write lock and behind a write of its own process's queued
+    // before it says where its time went: the queue while the committer ran the earlier write's
+    // group, the next transaction's wait for the lock, its own rows and the commit, in order,
+    // with nothing overlapping.
+    #[test]
+    fn a_timed_write_splits_its_wait_into_queue_lock_rows_and_commit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.sqlite");
+        let holder = Database::open(&path).unwrap();
+        // the holder keeps the lock until the writer's busy handler says it's waiting for it, so
+        // the writer waits whatever either thread's start costs.
+        let (waiting, waited) = std::sync::mpsc::channel::<()>();
+        let waiting = Mutex::new(waiting);
+        let contention: Contention = Arc::new(move |busy| {
+            if matches!(busy, Busy::Waiting) {
+                let _ = waiting.lock().unwrap().send(());
+            }
+        });
+        let writer = Database::open_with(&path, Some(contention)).unwrap();
+        let times = std::thread::scope(|scope| {
+            let (holding, held) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                holder
+                    .write(move |_| {
+                        holding.send(()).unwrap();
+                        waited.recv().unwrap();
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+            held.recv().unwrap();
+            let (_, times) = writer
+                .write_timed(|_| {
+                    std::thread::sleep(Duration::from_millis(10));
+                    Ok(())
+                })
+                .unwrap();
+            times
+        });
+        let length = |(from, to): (u64, u64)| to.saturating_sub(from);
+        assert!(
+            length(times.lock) > 0,
+            "the wait for the other command's lock wasn't its lock part: {times:?}"
+        );
+        assert!(
+            length(times.rows) >= 10_000_000,
+            "the write's own run wasn't its rows: {times:?}"
+        );
+        let order = [
+            times.queue,
+            times.lock,
+            times.before,
+            times.rows,
+            times.after,
+            times.commit,
+            times.sync,
+        ];
+        assert!(
+            order.windows(2).all(|pair| pair[0].1 <= pair[1].0),
+            "the parts overlap or run out of order: {times:?}"
         );
     }
 
@@ -673,10 +832,9 @@ mod tests {
             .unwrap();
     }
 
-    // a build readies units by the thousand and each looks itself up as it starts. run all at
-    // once, every lookup opened a connection of its own and the process ran out of descriptors.
-    // reads run no more at once than the connections kept for them, and writes one at a time on
-    // the committer's.
+    // a build readies units by the thousand and each looks itself up as it starts; a connection
+    // for every lookup would run the process out of descriptors. reads run no more at once than
+    // the connections kept for them, and writes one at a time on the committer's.
     #[test]
     fn async_transactions_run_no_more_at_once_than_the_connections_kept() {
         use std::sync::atomic::AtomicUsize;
@@ -723,6 +881,25 @@ mod tests {
             writes, 1,
             "{writes} writes ran at once beside the committer"
         );
+    }
+
+    // a read on the blocking pool is a job of the caller's: the job, and the wait line a trace
+    // makes of it, name the line that asked for the read, not the database's own.
+    #[test]
+    fn a_blocking_read_s_job_names_its_caller() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (site, asked_at) = runtime.block_on(async {
+            let reading = database.read_blocking(|_| Ok(shikumi_parallel::site()));
+            // the read's call, two lines up, past this comment.
+            let asked_at = line!() - 2;
+            (reading.await.unwrap(), asked_at)
+        });
+        let site = site.expect("a blocking job names the call that started it");
+        assert_eq!((site.file(), site.line()), (file!(), asked_at));
     }
 
     // every connection reads use is opened with the database, and as many reads as it keeps run

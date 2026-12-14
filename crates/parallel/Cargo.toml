@@ -11,11 +11,11 @@ repository.workspace = true
 [dependencies]
 libc.workspace = true
 rayon.workspace = true
-tokio.workspace = true
+shikumi-contract.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 
 [dev-dependencies]
 shikumi-testing.workspace = true
-tokio = { workspace = true, features = ["time"] }
 
 [lints]
 workspace = true

@@ -116,11 +116,23 @@ const MIGRATIONS: &[&str] = &[
         output TEXT PRIMARY KEY NOT NULL,
         derivation TEXT NOT NULL
     ) STRICT, WITHOUT ROWID;",
-    // a snapshot's copy is written with no sync, and its row names the boot it was written in
-    // until the upkeep syncs it; a row from a boot that's over is checked against its hash as it
-    // seeds. every row recorded before was synced as it was written, so none is unsynced.
-    "ALTER TABLE cached ADD COLUMN unsynced TEXT CHECK (unsynced IS NULL OR length(unsynced) > 0);
-    CREATE INDEX cached_unsynced ON cached (unsynced) WHERE unsynced IS NOT NULL;",
+    // warm sessions rest in their worktrees' slots, each with the record its keep took, which
+    // replaces the store snapshots: per slot, by its worktree's sessions directory and its key,
+    // the worktree's roots, when it was kept and last used, and the record. the snapshots' rows go,
+    // and with them the cache's rows of their NARs, whose files the cache's sweep then takes as
+    // copies no row names.
+    "DROP TABLE snapshots;
+    DELETE FROM cached WHERE kind = 1;
+    CREATE TABLE sessions (
+        sessions TEXT NOT NULL,
+        key BLOB NOT NULL CHECK (length(key) = 32),
+        worktree TEXT NOT NULL,
+        kept_ms INTEGER NOT NULL,
+        used_ms INTEGER NOT NULL,
+        record BLOB NOT NULL,
+        PRIMARY KEY (sessions, key)
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX sessions_by_key ON sessions (key, kept_ms);",
 ];
 
 /// the schema version this build of Shikumi writes.
@@ -286,7 +298,7 @@ mod tests {
     const V3: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/v3.sqlite");
 
     #[test]
-    fn a_version_three_database_opens_migrated_with_its_rows_and_takes_snapshots() {
+    fn a_version_three_database_opens_migrated_with_its_rows_and_takes_kept_sessions() {
         let directory = tempfile::tempdir().unwrap();
         let copy = directory.path().join("state.sqlite");
         std::fs::copy(V3, &copy).unwrap();
@@ -307,21 +319,24 @@ mod tests {
             Some(Family::new("rust-dev").unwrap())
         );
         assert_eq!(actions[&drv], asserted);
-        let snapshot = crate::Snapshot {
+        let kept = crate::KeptSession {
             key: Sha256::from_bytes([3; 32]),
-            path: path("3mdqa9w1p6cmli6976v4wi0sw9r4p5pr-session"),
-            reads: String::new(),
-            shareable: crate::Shareable::Yes,
+            sessions: std::path::PathBuf::from("/sessions"),
+            worktree: std::path::PathBuf::from("/roots"),
+            kept_ms: 1,
+            record: b"record".to_vec(),
         };
         database
             .write({
-                let snapshot = snapshot.clone();
-                move |write| write.record_snapshot(&snapshot)
+                let kept = kept.clone();
+                move |write| write.keep_session(&kept)
             })
             .unwrap();
         assert_eq!(
-            database.read(|read| read.snapshot(&snapshot.key)).unwrap(),
-            Some(snapshot)
+            database
+                .read(|read| read.kept_sessions_of(&kept.key))
+                .unwrap(),
+            vec![kept]
         );
         let connection = Connection::open(&copy).unwrap();
         assert_eq!(version(&connection, &copy).unwrap(), VERSION);
@@ -341,18 +356,30 @@ mod tests {
         let asserted = path("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-asserted");
         let drv = path("2mdqa9w1p6cmli6976v4wi0sw9r4p5pr-unit.drv");
         let key = Sha256::from_bytes([3; 32]);
-        let (outputs, actions, snapshot) = database
+        let (outputs, actions) = database
             .read(|read| {
                 Ok((
                     read.outputs(std::slice::from_ref(&asserted))?,
                     read.actions(std::slice::from_ref(&drv))?,
-                    read.snapshot(&key)?,
                 ))
             })
             .unwrap();
         assert_eq!(outputs[&asserted].facts.provenance, Provenance::Asserted);
         assert_eq!(actions[&drv], asserted);
-        assert!(snapshot.is_some());
+        // the fixture's snapshot goes with its table, which the kept sessions replace.
+        let tables: Vec<String> = Connection::open(&copy)
+            .unwrap()
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            !tables.iter().any(|table| table == "snapshots"),
+            "{tables:?}"
+        );
+        assert!(tables.iter().any(|table| table == "sessions"), "{tables:?}");
         let record = crate::SourceReads {
             reads: "file\ta.rs\n".to_owned(),
             output: asserted.clone(),
@@ -413,6 +440,37 @@ mod tests {
             .unwrap();
         assert!(!tables.iter().any(|table| table == "pending"), "{tables:?}");
         assert_eq!(version(&connection, &copy).unwrap(), VERSION);
+    }
+
+    // the cache's rows of the snapshots' NARs go with the snapshots, and an output's row stays.
+    #[test]
+    fn the_cache_s_snapshot_rows_go_with_the_snapshots() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("state.sqlite");
+        let mut connection = Connection::open(&file).unwrap();
+        migrate_to(&mut connection, &file, 9).unwrap();
+        for (name, kind) in [("output", 0), ("snapshot", 1)] {
+            connection
+                .execute(
+                    "INSERT INTO cached (path, kind, nar_hash, bytes, refs, stats, front)
+                     VALUES (?1, ?2, ?3, 0, '', '{}', NULL)",
+                    rusqlite::params![
+                        path(&format!("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-{name}")).base_name(),
+                        kind,
+                        [5u8; 32].as_slice()
+                    ],
+                )
+                .unwrap();
+        }
+        migrate_to(&mut connection, &file, VERSION).unwrap();
+        let kinds: Vec<i64> = connection
+            .prepare("SELECT kind FROM cached")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(kinds, vec![0]);
     }
 
     // migrations 5 and 6 are released: the version 6 fixture is what they made.

@@ -2,10 +2,6 @@
 //! run directories and its jobservers, and the lock beside it that says the
 //! engine is running. [`layout`] is the one place that layout is named, so the engine that makes an
 //! entry, the sweep that removes an ended engine's, and the tests that look at them agree on it.
-//!
-//! an engine's name is its pid and a random part: a pid alone is reused by the kernel and repeated
-//! across PID namespaces, so two engines, or an engine and an ended one's leftovers, would share
-//! names. anything in the work directory outside [`layout::ENGINES`] is no engine's here.
 
 use std::fs::File;
 use std::io;
@@ -14,7 +10,8 @@ use std::sync::Arc;
 
 /// the names of the work directory's entries for the owned sandbox.
 pub mod layout {
-    /// where every engine's directory and lock are, in the work directory.
+    /// where every engine's directory and lock are, in the work directory; anything outside it
+    /// is no engine's.
     pub const ENGINES: &str = "engines";
     /// a lock's name is its engine's, then this.
     pub const LOCK: &str = ".lock";
@@ -118,8 +115,11 @@ impl WorkDir {
     }
 }
 
-/// a new name in `dir` with its lock made and held shared, as an engine's is: a sweep can find the lock in the moment before it's taken, take it, and remove it; the
-/// name then goes, and another is made.
+/// a new name in `dir` with its lock made and held shared, as an engine's is: a sweep can find the
+/// lock in the moment before it's taken, take it, and remove it; the name then goes, and another
+/// is made. a name is the pid and a random part, since a pid alone is reused by the kernel and
+/// repeated across PID namespaces, so two engines, or an engine and an ended one's leftovers,
+/// would share names.
 fn new_lock(dir: &Path) -> io::Result<(String, PathBuf, File)> {
     loop {
         let name = format!("{}-{}", std::process::id(), random_part()?);
@@ -147,12 +147,9 @@ fn random_part() -> io::Result<String> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// removes the directory and lock of every engine in `engines` but `mine` that has ended: one
-/// whose lock can be taken alone has no engine holding it. a lock is the test, never a pid, which
-/// is reused and means nothing across PID namespaces. a directory whose removal fails keeps its
-/// lock file for the next sweep. a directory with no lock file beside it stays: an engine makes its
-/// lock first and removes it last, so only something outside Shikumi, such as a cleaner of old
-/// files, removed it, and its engine may well be running. `between` is called with each ended
+/// removes the directory and lock of every engine in `engines` but `mine` that has ended, as
+/// [`ended`] finds them. a directory whose removal fails keeps its lock file for the next sweep.
+/// `between` is called with each ended
 /// engine's name once it's found ended and before its directory goes.
 fn sweep(engines: &Path, mine: &str, mut between: impl FnMut(&str)) {
     for ended in ended(engines, Some(mine)) {
@@ -177,8 +174,12 @@ impl Ended {
     }
 }
 
-/// every engine in `engines` but `mine` that has ended, as [`sweep`] tells them: for whoever
-/// removes their directories a step at a time, such as the memory root's upkeep, which reaches a
+/// every engine in `engines` but `mine` that has ended: one whose lock can be taken alone has no
+/// engine holding it. a lock is the test, never a pid, which is reused and means nothing across PID
+/// namespaces. a directory with no lock file beside it stays: an engine makes its lock first and
+/// removes it last, so only something outside Shikumi, such as a cleaner of old files, removed
+/// it, and its engine may well be running. for [`sweep`], and for whoever removes their
+/// directories a step at a time, such as the memory root's upkeep, which reaches a
 /// dead build's run directories without waiting for an engine to claim that work directory again.
 pub(crate) fn ended(engines: &Path, mine: Option<&str>) -> Vec<Ended> {
     let Ok(entries) = std::fs::read_dir(engines) else {

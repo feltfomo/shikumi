@@ -2,32 +2,8 @@
 //! laid out as the source's NAR, named for its store path, which the owned sandbox shows a unit
 //! in the store path's place. a build that changes a source then sends the store none of it
 //! unless an output it keeps refers to it, which [`shikumi_engine::Input`] describes, so what an
-//! edit costs grows with what it changed, not with the package.
-//!
-//! a tree's files are hard links into one directory of files named by their digests, each copied
-//! from the checkout once and held to the digest its source was addressed by as it's copied, so a
-//! new tree costs a link per file and the bytes of the files that changed. a tree sits in a
-//! directory of its package's own, beside a list of the files it links. it's made under a
-//! temporary name and renamed into place whole, and never written again, since its name is its
-//! bytes' address. its files are read-only. its directories stay writable by their owner, as a
-//! checkout's are, so whatever removes a worktree, `rm -r` or `git worktree remove`, removes its
-//! trees too: only the owner's own processes could add to one, as they could to its `.git`.
-//!
-//! what's reused is trusted by its name alone. a file gets its digest's name only once it's
-//! whole, and a tree its store path's only once it's made, so a build that dies, or a tree that
-//! fails part way, leaves only temporaries. nothing is synced, since the cache is rebuilt from
-//! the checkout whenever it can't be trusted, and an unclean end of the system is the one time
-//! it can't: a file or a tree renamed into place may come back short or empty. so the cache
-//! records the [`shikumi_stat::boot`] it was made in, and the first build of another boot
-//! discards it whole and makes it again.
-//!
-//! a build holds the trees' lock shared for as long as its plan lives, through each input's
-//! [`shikumi_engine::Tree`]. one that can take the lock alone makes its trees, then removes every
-//! other tree of the packages it built, every package the workspace doesn't have, and every
-//! file only those trees linked, as their lists name them. a package this build didn't select
-//! keeps its tree, so builds of different selections don't undo each other's. where a list can't
-//! say what its tree linked, because temporaries were left or a list is missing or names
-//! something that isn't a stored file, the sweep removes every stored file no tree links.
+//! edit costs grows with what it changed, not with the package. how a tree is made, trusted
+//! across a boot and removed is in docs/architecture/rust-sources.md, under Source trees.
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File};
@@ -64,11 +40,15 @@ struct Kept {
 }
 
 /// each of `sources`' tree, in their order, made where it isn't kept yet, under `caches`, each
-/// holding the lock that keeps it. `workspace` is every package id the workspace has.
+/// holding the lock that keeps it, in `boot`. `workspace` is every package id the workspace has.
+/// a build holds the trees' lock shared for as long as its plan lives, through each input's
+/// [`shikumi_engine::Tree`]; one that can take it alone first sweeps, keeping every tree of a
+/// package this build didn't select, so builds of different selections don't undo each other's.
 pub(super) fn keep(
     caches: &Path,
     sources: &[(&Laid, &SourceAddress)],
     workspace: &[&str],
+    boot: &shikumi_stat::Boot,
 ) -> Result<Vec<Tree>, RustError> {
     let cache = Cache {
         trees: caches.join(TREES),
@@ -87,7 +67,7 @@ pub(super) fn keep(
             name: address.path().base_name(),
         })
         .collect();
-    let boot = shikumi_stat::boot();
+    let boot = boot.id().ok();
     let stamp = caches.join(BOOT);
     let workspace: HashSet<String> = workspace.iter().map(|id| package(id)).collect();
     // a sweep needs the lock alone, and is skipped while another build holds it. the lock alone
@@ -477,6 +457,17 @@ mod tests {
     use super::*;
     use crate::source::Placed;
     use shikumi_derivation::{References, StoreDir, StoreName};
+
+    /// [`super::keep`], in a boot a file in `caches` names, so no test reads the machine's.
+    fn keep(
+        caches: &Path,
+        sources: &[(&Laid, &SourceAddress)],
+        workspace: &[&str],
+    ) -> Result<Vec<Tree>, RustError> {
+        let named = caches.join("boot_id");
+        fs::write(&named, "this boot").unwrap();
+        super::keep(caches, sources, workspace, &shikumi_stat::Boot::at(&named))
+    }
 
     /// `files`, each a path, its bytes and whether it's executable, written under `root` and laid
     /// out as the source of the package `id`, with the address its NAR gives.

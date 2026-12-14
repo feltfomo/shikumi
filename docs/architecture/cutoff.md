@@ -72,7 +72,8 @@ assumed.
 The conformance checks build a unit, re-address it, rebuild it with a changed derivation and the same
 bytes. They check that the second re-add sent nothing and the dependent's `.drv` and output were
 already there; a changed output has to give a new dependent. The derivation executor re-addresses
-every unit it builds; the owned sandbox adds its outputs at their content-addressed path directly.
+every unit it builds; the owned sandbox keeps its outputs in Shikumi's cache at their
+content-addressed path, and they reach the store only when something asks for them.
 
 ### No self-references
 
@@ -105,7 +106,7 @@ engine gives it the outputs of the unit's inputs. A build then runs in three ste
 2. For a build that roots its outputs in a worktree, the [no-op guards](roots-and-state.md#the-no-op-guards)
    come next, which read files and nothing of the store's: when they hold, every unit is reused and
    the store is never opened. Otherwise there's one hold over the plan's inputs, everything the walk
-   found, and the manifests and snapshots the worktree's generations name, which is one batched query.
+   found, and the manifests the worktree's generations name, which is one batched query.
    The inputs it found missing are added or built beside the units, each download a build of its own,
    at most half the store's operations at once, since each holds one for its whole download. A unit
    waits only for the inputs it reads, each as it lands, and only once it would run its program. A unit whose output is still valid, with all its inputs valid
@@ -121,9 +122,9 @@ reads, as a compile is given its package's whole source, has a source-reads key 
 everything the action names but the source. Each run of it records what it read, in the backend's
 words, in the state database's source-reads index under that key, beside its output.
 
-A unit's key is made only once the action index misses it, never on the runtime's thread. A unit the
-walk didn't look up makes its derivation, its index lookup, its key and its source-reads lookup in one
-job on the data-parallel pool, so it hands back to the runtime's thread once.
+A unit's key is made only once the action index misses it, never on a runtime worker. A unit the walk
+didn't look up makes its derivation, its index lookup, its key and its source-reads lookup in one job
+on the data-parallel pool, so it hands back to a worker once.
 
 A lookup the action index misses takes the newest record under the key whose reads the backend says
 still hold. Its output is held and reused like an index hit, though it stands for an action no sandbox

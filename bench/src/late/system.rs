@@ -1,18 +1,18 @@
 //! the system-wide capture's switches a breakdown keeps: read within the late steps' windows, then
 //! wider wherever a step's start or end is left uncovered.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
-use shikumi_parallel::rayon::prelude::*;
-use shikumi_trace::Late;
-
-use super::capture::{Capture, CaptureFiles, read_capture_named};
+use super::capture::{Capture, CaptureFiles, read_capture};
 use super::script::Switch;
 use super::thread::{MATCH_NS, Thread};
-use super::{Traced, observed_of};
+use super::{Stretch, Traced, observed_of};
 use crate::perf_data::{Read, Rounds, Sample, Symbols};
+use crate::user_symbols::UserSymbols;
+use shikumi_parallel::rayon::prelude::*;
 
 /// the system-wide capture as it's been read so far, so a breakdown can read more of it.
 #[derive(Debug, Clone)]
@@ -20,9 +20,13 @@ pub(super) struct System {
     pub(super) read: Read,
     rounds: Rounds,
     symbols: Symbols,
+    /// the user-space symbols of the files the capture's processes mapped, read once per file.
+    user: Arc<UserSymbols>,
+    /// the threads the traces name, whose switches are kept whatever their names.
+    threads: BTreeSet<i64>,
 }
 
-/// how far before a late step its window starts: far enough back that the runtime thread switched
+/// how far before a late step its window starts: far enough back that the step's worker switched
 /// on or off its CPU in it, so its state at the step's allowed moment is read, not guessed.
 const LEAD_NS: u64 = 100_000_000;
 
@@ -32,27 +36,36 @@ const LEAD_NS: u64 = 100_000_000;
 pub(super) fn system_switches(
     file: &Path,
     windows: &[(u64, u64)],
+    threads: &BTreeSet<i64>,
     kallsyms: &Path,
 ) -> Result<(System, Vec<Switch>), String> {
     let (read, rounds) = crate::perf_data::read(file, windows)?;
-    let text = std::fs::read_to_string(kallsyms)
-        .map_err(|e| format!("reading {}: {e}", kallsyms.display()))?;
-    let symbols = Symbols::of(&text)?;
+    let symbols = Symbols::read(kallsyms)?;
     symbols.check(read.kernel_text)?;
-    let switches = switches_of(&read, &symbols);
+    // a read keeps every mapping record whatever its windows, so widening finds no new file.
+    let user = Arc::new(UserSymbols::of(&read.mappings));
+    let switches = switches_of(&read, &symbols, &user, threads);
     Ok((
         System {
             read,
             rounds,
             symbols,
+            user,
+            threads: threads.clone(),
         },
         switches,
     ))
 }
 
 /// a read capture's samples as switches: each named by its task's command as its last COMM record
-/// before it had it, and its kernel frames by `symbols`, kept as [`Kept`] keeps them.
-pub(super) fn switches_of(read: &Read, symbols: &Symbols) -> Vec<Switch> {
+/// before it had it, its kernel frames by `symbols` and its user frames by `user`, kept as
+/// [`Kept`] keeps them.
+pub(super) fn switches_of(
+    read: &Read,
+    symbols: &Symbols,
+    user: &UserSymbols,
+    threads: &BTreeSet<i64>,
+) -> Vec<Switch> {
     let mut comms: BTreeMap<i64, Vec<(u64, &str)>> = BTreeMap::new();
     for comm in &read.comms {
         comms
@@ -69,18 +82,22 @@ pub(super) fn switches_of(read: &Read, symbols: &Symbols) -> Vec<Switch> {
             })
             .unwrap_or("")
     };
-    let mut kept = Kept::default();
+    let mut kept = Kept::of(threads);
     for sample in &read.samples {
         kept.push(sample, named(sample.tid, sample.at_ns));
     }
-    kept.done(symbols)
+    kept.done(symbols, user)
 }
 
 /// the samples of a system-wide capture a breakdown keeps, decided as they're read: every switch
-/// of a `shikumi` process's main thread, and the CPU's sample before each, which says when it came
+/// of a thread a trace names, as a step started off the workers names its thread; of every thread
+/// of a build's runtime, its workers and its blocking pool's, named
+/// [`shikumi_parallel::RUNTIME_THREAD`], or, in a build from before workers, a `shikumi` process's
+/// main thread; and the CPU's sample before each, which says when it came
 /// on. only what's kept is made into a switch.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Kept<'a> {
+    threads: &'a BTreeSet<i64>,
     /// each CPU's latest sample, with its task's command.
     last: BTreeMap<u32, (&'a Sample, &'a str)>,
     /// each kept sample with its task's command, and whether its kernel frames are kept with it:
@@ -89,8 +106,19 @@ struct Kept<'a> {
 }
 
 impl<'a> Kept<'a> {
+    fn of(threads: &'a BTreeSet<i64>) -> Self {
+        Self {
+            threads,
+            last: BTreeMap::new(),
+            kept: Vec::new(),
+        }
+    }
+
     fn push(&mut self, sample: &'a Sample, comm: &'a str) {
-        if comm == "shikumi" && sample.pid == sample.tid {
+        if self.threads.contains(&sample.tid)
+            || comm == shikumi_parallel::RUNTIME_THREAD
+            || (comm == "shikumi" && sample.pid == sample.tid)
+        {
             if let Some(&(before, before_comm)) = self.last.get(&sample.cpu) {
                 self.kept.push((before, before_comm, false));
             }
@@ -99,7 +127,7 @@ impl<'a> Kept<'a> {
         self.last.insert(sample.cpu, (sample, comm));
     }
 
-    fn done(mut self, symbols: &Symbols) -> Vec<Switch> {
+    fn done(mut self, symbols: &Symbols, user: &UserSymbols) -> Vec<Switch> {
         // a main thread's switch is kept with its frames, and again without them as the next
         // switch's sample before it on that CPU: one sample, so the copy with its frames stays.
         self.kept
@@ -108,29 +136,39 @@ impl<'a> Kept<'a> {
             (later.at_ns, later.tid, later.cpu) == (kept.at_ns, kept.tid, kept.cpu)
         });
         self.kept
-            .into_iter()
-            .map(|(sample, comm, framed)| Switch {
-                comm: comm.to_owned(),
-                pid: sample.pid,
-                tid: sample.tid,
-                cpu: Some(sample.cpu),
-                at_ns: sample.at_ns,
-                kernel: match framed {
-                    true => sample
-                        .kernel
-                        .iter()
-                        .map(|ip| symbols.name(*ip).unwrap_or("[unknown]").to_owned())
-                        .collect(),
-                    false => Vec::new(),
-                },
-                user: Vec::new(),
+            .into_par_iter()
+            .map(|(sample, comm, framed)| {
+                let (kernel, user) = match framed {
+                    true => (
+                        sample
+                            .kernel
+                            .iter()
+                            .map(|ip| symbols.named(*ip).to_owned())
+                            .collect(),
+                        sample
+                            .user
+                            .iter()
+                            .map(|ip| user.name(sample.pid, sample.at_ns, *ip))
+                            .collect(),
+                    ),
+                    false => (Vec::new(), Vec::new()),
+                };
+                Switch {
+                    comm: comm.to_owned(),
+                    pid: sample.pid,
+                    tid: sample.tid,
+                    cpu: Some(sample.cpu),
+                    at_ns: sample.at_ns,
+                    kernel,
+                    user,
+                }
             })
             .collect()
     }
 }
 
 /// `files` read for `traced`'s late steps: within each step's window first, then wider wherever
-/// that left the runtime thread's state at a step's start or end unread.
+/// that left a step's worker's state at its start or end unread.
 pub(super) fn observe(
     traced: &[Traced],
     files: &CaptureFiles,
@@ -138,9 +176,18 @@ pub(super) fn observe(
 ) -> Result<Capture, String> {
     let windows: Vec<(u64, u64)> = traced
         .iter()
-        .flat_map(|build| build.late.iter().map(|step| window(build, step)))
+        .flat_map(|build| {
+            stretches(build)
+                .into_iter()
+                .map(|(ends, _)| window(build, ends))
+        })
         .collect();
-    let mut capture = read_capture_named(files, &windows, kallsyms);
+    let threads: BTreeSet<i64> = traced
+        .iter()
+        .flat_map(stretches)
+        .filter_map(|(_, thread)| thread.map(i64::from))
+        .collect();
+    let mut capture = read_capture(files, &windows, &threads, kallsyms);
     widen(traced, &mut capture)?;
     // a wakeup lies inside the stretch off its CPU it ends, and a stretch is drawn only inside
     // one read window, so the wakeups the stretches need lie inside the windows read.
@@ -151,18 +198,31 @@ pub(super) fn observe(
     Ok(capture)
 }
 
-/// the stretch of the capture's clock a late step's breakdown reads first.
-fn window(build: &Traced, step: &Late) -> (u64, u64) {
+/// a stretch as the capture is read for it: its ends, then the worker it's read on.
+type ReadFor = ((u64, u64), Option<u32>);
+
+/// each of `build`'s late steps, then each of its held polls, as the capture is read for it.
+fn stretches(build: &Traced) -> Vec<ReadFor> {
+    build
+        .late
+        .iter()
+        .map(|late| (late.ends(), late.worker()))
+        .chain(build.held.iter().map(|held| (held.ends(), held.worker())))
+        .collect()
+}
+
+/// the stretch of the capture's clock a stretch's breakdown reads first.
+fn window(build: &Traced, (lo, hi): (u64, u64)) -> (u64, u64) {
     (
-        (build.start_ns + step.allowed_ns).saturating_sub(LEAD_NS),
-        build.start_ns + step.at_ns.max(step.allowed_ns) + MATCH_NS,
+        (build.start_ns + lo).saturating_sub(LEAD_NS),
+        build.start_ns + hi + MATCH_NS,
     )
 }
 
 /// how far past a step's window its first widening reads; each widening after reads twice as far.
 const WIDEN_NS: u64 = 10_000_000;
 
-/// reads more of the system-wide capture around each late step whose runtime thread's stretches
+/// reads more of the system-wide capture around each late step whose worker's stretches
 /// don't cover its start or its end, until they do or the step's build is read to its ends. a
 /// switch-out only says when its thread came on its CPU through the CPU's sample before it, and
 /// only says how long it was off through its next switch-out, so a thread's state at a moment is
@@ -177,37 +237,44 @@ fn widen(traced: &[Traced], capture: &mut Capture) -> Result<(), String> {
         return Ok(());
     };
     let started = Instant::now();
-    // how far each step's window has been read past, before it and after it.
-    let mut reach: Vec<Vec<(u64, u64)>> = traced
+    let each: Vec<Vec<ReadFor>> = traced.iter().map(stretches).collect();
+    // how far each stretch's window has been read past, before it and after it.
+    let mut reach: Vec<Vec<(u64, u64)>> = each
         .iter()
-        .map(|build| vec![(0, 0); build.late.len()])
+        .map(|stretches| vec![(0, 0); stretches.len()])
         .collect();
     loop {
         let short: Vec<Vec<(bool, bool)>> = traced
             .par_iter()
-            .map(|build| {
-                let thread = observed_of(build, Some(capture)).thread;
-                build
-                    .late
+            .zip(&each)
+            .map(|(build, stretches)| {
+                // a late step is read on the worker that started it, a held poll on the worker
+                // it held.
+                let mut threads = BTreeMap::new();
+                stretches
                     .iter()
-                    .map(|step| {
-                        thread
+                    .map(|&(ends, worker)| {
+                        threads
+                            .entry(worker)
+                            .or_insert_with(|| observed_of(build, Some(capture), worker).thread)
                             .as_ref()
-                            .map_or((false, false), |t| short_of(t, step))
+                            .map_or((false, false), |t| short_of(t, ends))
                     })
                     .collect()
             })
             .collect();
         let mut more = Vec::new();
-        for ((build, short), reach) in traced.iter().zip(&short).zip(&mut reach) {
-            // the runtime thread lives inside its build's process, so nothing past the build's
+        for (((build, stretches), short), reach) in
+            traced.iter().zip(&each).zip(&short).zip(&mut reach)
+        {
+            // a worker lives inside its build's process, so nothing past the build's
             // ends can hold its state.
             let floor = build.start_ns.max(first_ns);
             let ceiling = (build.start_ns + build.end_ns + MATCH_NS).min(last_ns);
-            for ((step, &(start, end)), (back, ahead)) in
-                build.late.iter().zip(short).zip(reach.iter_mut())
+            for ((&(ends, _), &(start, end)), (back, ahead)) in
+                stretches.iter().zip(short).zip(reach.iter_mut())
             {
-                let (from, to) = window(build, step);
+                let (from, to) = window(build, ends);
                 if start {
                     let read_to = from.saturating_sub(*back);
                     let want = from.saturating_sub((*back * 2).max(WIDEN_NS)).max(floor);
@@ -238,7 +305,12 @@ fn widen(traced: &[Traced], capture: &mut Capture) -> Result<(), String> {
         system.read.comms.dedup();
         more.extend_from_slice(&capture.decoded);
         capture.decoded = crate::perf_data::merged(&more);
-        capture.switches = Ok(switches_of(&system.read, &system.symbols));
+        capture.switches = Ok(switches_of(
+            &system.read,
+            &system.symbols,
+            &system.user,
+            &system.threads,
+        ));
         capture.timing.widenings += 1;
     }
     capture.timing.widened = started.elapsed();
@@ -246,9 +318,9 @@ fn widen(traced: &[Traced], capture: &mut Capture) -> Result<(), String> {
     Ok(())
 }
 
-/// whether `thread`'s stretches leave `step`'s start, and its end, uncovered.
-fn short_of(thread: &Thread, step: &Late) -> (bool, bool) {
-    let (lo, hi) = (step.allowed_ns, step.at_ns.max(step.allowed_ns));
+/// whether `thread`'s stretches leave the start of a stretch with these ends, and its end,
+/// uncovered.
+fn short_of(thread: &Thread, (lo, hi): (u64, u64)) -> (bool, bool) {
     let start = !thread
         .stretches
         .iter()
@@ -266,7 +338,7 @@ mod tests {
 
     use super::*;
     use crate::late::breakdown::{Observed, Part, Unobserved, break_down};
-    use crate::late::fixtures::{MS, late, thread_of};
+    use crate::late::fixtures::{MS, late, thread_of, traced};
 
     // a capture is kept as it's read: a main thread's switches and the CPU's sample before each,
     // once each, so its stretches on and off its CPU come out as the whole capture gives them,
@@ -283,6 +355,7 @@ mod tests {
             cpu: 0,
             at_ns: at_ms * MS,
             kernel: kernel.to_vec(),
+            user: Vec::new(),
             addr: None,
         };
         let samples = [
@@ -292,16 +365,16 @@ mod tests {
             sample(7, 60, &[0x1010, 0x1020]),
             sample(7, 70, &[0x1010, 0x1020]),
         ];
-        let mut kept = Kept::default();
+        let none = BTreeSet::new();
+        let mut kept = Kept::of(&none);
         for sample in &samples {
             kept.push(sample, if sample.tid == 7 { "shikumi" } else { "other" });
         }
         let observed = Observed {
             parks: None,
-            thread: Some(thread_of(&kept.done(&symbols), 7, 0)),
+            thread: Some(thread_of(&kept.done(&symbols, &UserSymbols::of(&[])), 7, 0)),
             without: Unobserved::OutsideCapture,
             locks: Vec::new(),
-            counts: false,
         };
         let broken = &break_down(&[late(10, 70)], &observed)[0];
         let parts: Vec<(Part, u64)> = broken.parts.clone().into_iter().collect();
@@ -347,13 +420,17 @@ mod tests {
             let read = crate::perf_data::read_split(&path, &windows, pieces)
                 .unwrap()
                 .0;
-            let switches = switches_of(&read, &symbols);
+            let switches = switches_of(
+                &read,
+                &symbols,
+                &UserSymbols::of(&read.mappings),
+                &BTreeSet::new(),
+            );
             let observed = Observed {
                 parks: None,
                 thread: Some(Thread::of_within(&switches, 7, 0, &windows, &read.losses)),
                 without: Unobserved::OutsideCapture,
                 locks: Vec::new(),
-                counts: false,
             };
             let broken = break_down(&steps, &observed);
             broken
@@ -379,7 +456,7 @@ mod tests {
         }
     }
 
-    // a late step whose runtime thread switched in inside its window but switched out again only
+    // a late step whose worker switched in inside its window but switched out again only
     // well past it is read further until that switch-out is, so the step is covered and none of it
     // is outside the switch records.
     #[test]
@@ -400,23 +477,13 @@ mod tests {
             "0000000000001000 T _text\n0000000000001010 t futex_wait\n",
         )
         .unwrap();
-        let build = Traced {
-            row: "cold".to_owned(),
-            candidate: "c".to_owned(),
-            round: 0,
-            counted: false,
-            timeline: crate::late::Timeline::of(&[], &[]),
-            lines: Vec::new(),
-            start_ns: 0,
-            end_ns: 500 * MS,
-            late: vec![late(40, 60)],
-        };
+        let build = traced((0, 500 * MS), vec![late(40, 60)]);
         let files = CaptureFiles {
             switches: Some(system),
             wakes: None,
         };
         let capture = observe(std::slice::from_ref(&build), &files, &kallsyms).unwrap();
-        let broken = &break_down(&build.late, &observed_of(&build, Some(&capture)))[0];
+        let broken = &break_down(&build.late, &observed_of(&build, Some(&capture), None))[0];
         let parts: Vec<(Part, u64)> = broken.parts.clone().into_iter().collect();
         assert_eq!(
             parts,
@@ -431,7 +498,309 @@ mod tests {
         );
     }
 
-    // a stretch the runtime thread spent off its CPU is named by the wakeup that ended it, the
+    // a poll that held its worker is broken down over that worker as a late step on it is, set on
+    // its task's step where one covers the hold and between its steps where none does: thread 7 is
+    // a runtime worker of process 5, named as the runtime names its workers, switched out in a
+    // futex wait across a held line under its task's `state` span and a late step it started, and
+    // on its CPU again across a held line after that span. the futex wait's user frames name the
+    // function that called it, from the symbol table of this test binary, mapped where it is in
+    // this process. the capture is switches alone, laid out as perf 7.3.1 records `-e
+    // context-switches -c 1 -g -k CLOCK_MONOTONIC`, whose `perf evlist -v` gives the switches
+    // IP|TID|TIME|CALLCHAIN|CPU|IDENTIFIER with no `exclude_callchain_user`, and the dummy event
+    // that carries the COMM and MMAP2 records IP|TID|TIME|CPU|IDENTIFIER, so a worker's name is a
+    // COMM record whose pid isn't its tid.
+    #[test]
+    fn a_worker_s_held_poll_and_late_step_are_broken_down_over_its_switches() {
+        use crate::perf_data::tests::{
+            file, mapped, named, round, switch_region, thread_named, thread_switch,
+        };
+        use crate::user_symbols::tests::{marker, marker_mapping};
+        let directory = tempfile::tempdir().unwrap();
+        let held_in = marker_mapping(5);
+        let mut records = vec![
+            mapped(0x1000),
+            switch_region(
+                5,
+                1,
+                (held_in.start, held_in.len, held_in.pgoff),
+                held_in.id.unwrap(),
+                &held_in.file,
+            ),
+            named(5, 0, "shikumi"),
+            thread_named(5, 7, 1, shikumi_parallel::RUNTIME_THREAD),
+            named(9, 0, "other"),
+        ];
+        // the worker's switch-out at 20 ms was called from `marker`, as its user frames say.
+        let called_from = [marker as fn() -> u64 as usize as u64 + 1];
+        for (tid, at_ms) in [(9u32, 10u64), (7, 20), (9, 30), (9, 200), (7, 400)] {
+            let (pid, chain): (u32, (&[u64], &[u64])) = match (tid, at_ms) {
+                (7, 20) => (5, (&[0x1010], &called_from)),
+                (7, _) => (5, (&[0x1010], &[])),
+                _ => (9, (&[], &[])),
+            };
+            records.push(thread_switch(pid, tid, 0, at_ms * MS, chain));
+            records.push(round());
+        }
+        let futex = || {
+            Part::Off(
+                "futex_wait, called from shikumi_bench::user_symbols::tests::marker".to_owned(),
+            )
+        };
+        let system = directory.path().join("system.data");
+        std::fs::write(&system, file(&records)).unwrap();
+        let kallsyms = directory.path().join("kallsyms");
+        std::fs::write(
+            &kallsyms,
+            "0000000000001000 T _text\n0000000000001010 t futex_wait\n",
+        )
+        .unwrap();
+        let span = shikumi_trace::Span::new(
+            shikumi_trace::Step::State,
+            None,
+            30 * MS,
+            70 * MS,
+            vec![shikumi_trace::Release::Start],
+        )
+        .unwrap()
+        .with_task(Some(1));
+        let held = shikumi_trace::WaitLine::new(
+            shikumi_trace::WaitKind::Held,
+            None,
+            None,
+            (40 * MS, 40 * MS, 60 * MS),
+        )
+        .unwrap()
+        .with_task(Some(1))
+        .with_thread(Some(7));
+        let between = shikumi_trace::WaitLine::new(
+            shikumi_trace::WaitKind::Held,
+            None,
+            None,
+            (200 * MS, 200 * MS, 300 * MS),
+        )
+        .unwrap()
+        .with_task(Some(1))
+        .with_thread(Some(7));
+        let build = Traced {
+            held: shikumi_trace::held_stretches(&[span], &[], &[held, between]),
+            ..traced(
+                (0, 500 * MS),
+                vec![shikumi_trace::Late {
+                    worker: Some(7),
+                    ..late(100, 150)
+                }],
+            )
+        };
+        assert_eq!(
+            build.held.len(),
+            2,
+            "a held line on its worker was left out"
+        );
+        let files = CaptureFiles {
+            switches: Some(system),
+            wakes: None,
+        };
+        let capture = observe(std::slice::from_ref(&build), &files, &kallsyms).unwrap();
+        let late_parts: Vec<(Part, u64)> =
+            crate::late::broken_by_worker(&build, &build.late, Some(&capture))[0]
+                .parts
+                .clone()
+                .into_iter()
+                .collect();
+        assert_eq!(
+            late_parts,
+            [(futex(), 50 * MS)],
+            "the late step on the worker"
+        );
+        let broken = crate::late::broken_by_worker(&build, &build.held, Some(&capture));
+        let parts: Vec<Vec<(Part, u64)>> = broken
+            .iter()
+            .map(|held| held.parts.clone().into_iter().collect())
+            .collect();
+        assert_eq!(
+            parts,
+            [vec![(futex(), 20 * MS)], vec![(Part::Running, 100 * MS)]],
+            "the held polls on the worker, under its task's step and between its steps"
+        );
+        let report = crate::late::render(
+            &[crate::late::Build {
+                row: "cold".to_owned(),
+                candidate: "c".to_owned(),
+                round: 0,
+                steps: Vec::new(),
+                admission: crate::late::Admission::default(),
+                timeline: crate::late::Timeline::of(&[], &[]),
+                on_cpu: None,
+                held: broken,
+                held_on_cpu: None,
+                starts: crate::late::Starts::default(),
+            }],
+            Some(&capture),
+        );
+        assert!(
+            report.contains("every poll that held its worker")
+                && report.contains("on span 0 (state)")
+                && report.contains("between its task's steps"),
+            "{report}"
+        );
+    }
+
+    // a stretch spent waiting on a lock names who held it: worker 7 waits in a futex, called from
+    // `marker`, and worker 8 of the same process switched out inside `marker` too, in a thread
+    // spawn's `kernel_clone`, not waiting itself, over the same stretch. the report names thread 8
+    // as the holder, inside `marker`, in `kernel_clone`, with the user frames it was called from,
+    // which say whose call it was; thread 9, another process's, in no lock, isn't named. worker 7
+    // waits in `marker` again later, where no thread switches out inside it, and the report says
+    // it looked and found none.
+    #[test]
+    fn a_lock_waited_on_is_named_with_the_thread_that_held_it() {
+        use crate::perf_data::tests::{
+            file, mapped, named, round, switch_region, thread_named, thread_switch,
+        };
+        use crate::user_symbols::tests::{marker, marker_mapping};
+        let directory = tempfile::tempdir().unwrap();
+        let held_in = marker_mapping(5);
+        let mut records = vec![
+            mapped(0x1000),
+            switch_region(
+                5,
+                1,
+                (held_in.start, held_in.len, held_in.pgoff),
+                held_in.id.unwrap(),
+                &held_in.file,
+            ),
+            named(5, 0, "shikumi"),
+            thread_named(5, 7, 1, shikumi_parallel::RUNTIME_THREAD),
+            thread_named(5, 8, 1, shikumi_parallel::RUNTIME_THREAD),
+            named(9, 0, "other"),
+        ];
+        let inside = [marker as fn() -> u64 as usize as u64 + 1];
+        for (tid, at_ms) in [
+            (9u32, 10u64),
+            (7, 30),
+            (9, 32),
+            (8, 35),
+            (9, 200),
+            (7, 400),
+            (8, 410),
+        ] {
+            let (pid, chain): (u32, (&[u64], &[u64])) = match (tid, at_ms) {
+                (7, 30) | (7, 400) => (5, (&[0x1010], &inside)),
+                (8, 35) => (5, (&[0x1020], &inside)),
+                (9, _) => (9, (&[], &[])),
+                _ => (5, (&[], &[])),
+            };
+            records.push(thread_switch(pid, tid, 0, at_ms * MS, chain));
+            records.push(round());
+        }
+        let system = directory.path().join("system.data");
+        std::fs::write(&system, file(&records)).unwrap();
+        let kallsyms = directory.path().join("kallsyms");
+        std::fs::write(
+            &kallsyms,
+            "0000000000001000 T _text\n0000000000001010 t futex_wait\n\
+             0000000000001020 t kernel_clone\n",
+        )
+        .unwrap();
+        let build = traced(
+            (0, 500 * MS),
+            vec![
+                shikumi_trace::Late {
+                    worker: Some(7),
+                    ..late(40, 60)
+                },
+                shikumi_trace::Late {
+                    worker: Some(7),
+                    ..late(395, 420)
+                },
+            ],
+        );
+        let files = CaptureFiles {
+            switches: Some(system),
+            wakes: None,
+        };
+        let capture = observe(std::slice::from_ref(&build), &files, &kallsyms).unwrap();
+        let steps = crate::late::broken_by_worker(&build, &build.late, Some(&capture));
+        let report = crate::late::render(
+            &[crate::late::Build {
+                row: "cold".to_owned(),
+                candidate: "c".to_owned(),
+                round: 0,
+                steps,
+                admission: crate::late::Admission::default(),
+                timeline: crate::late::Timeline::of(&[], &[]),
+                on_cpu: None,
+                held: Vec::new(),
+                held_on_cpu: None,
+                starts: crate::late::Starts::default(),
+            }],
+            Some(&capture),
+        );
+        assert!(
+            report.contains(
+                "held by thread 8 inside shikumi_bench::user_symbols::tests::marker, switched out \
+                 at 35.000 ms in kernel_clone, called from \
+                 shikumi_bench::user_symbols::tests::marker"
+            ) && !report.contains("held by thread 9")
+                && report.contains(
+                    "no holder switched out inside shikumi_bench::user_symbols::tests::marker"
+                ),
+            "{report}"
+        );
+    }
+
+    // a late step started on a thread of the build's process that isn't a runtime worker, here
+    // one named `shikumi-output`, is read on that thread as the trace names it: its switches are
+    // kept though its name isn't the runtime's, and the step reads as the futex wait it spent off
+    // its CPU in, not as outside the capture.
+    #[test]
+    fn a_step_started_off_the_workers_is_broken_down_on_the_thread_that_started_it() {
+        use crate::perf_data::tests::{file, mapped, named, round, thread_named, thread_switch};
+        let directory = tempfile::tempdir().unwrap();
+        let mut records = vec![
+            mapped(0x1000),
+            named(5, 0, "shikumi"),
+            thread_named(5, 11, 1, "shikumi-output"),
+            named(9, 0, "other"),
+        ];
+        for (tid, at_ms) in [(9u32, 10u64), (11, 20), (9, 30), (9, 200), (11, 400)] {
+            let (pid, chain): (u32, (&[u64], &[u64])) = match tid {
+                11 => (5, (&[0x1010], &[])),
+                _ => (9, (&[], &[])),
+            };
+            records.push(thread_switch(pid, tid, 0, at_ms * MS, chain));
+            records.push(round());
+        }
+        let system = directory.path().join("system.data");
+        std::fs::write(&system, file(&records)).unwrap();
+        let kallsyms = directory.path().join("kallsyms");
+        std::fs::write(
+            &kallsyms,
+            "0000000000001000 T _text\n0000000000001010 t futex_wait\n",
+        )
+        .unwrap();
+        let build = traced(
+            (0, 500 * MS),
+            vec![shikumi_trace::Late {
+                worker: Some(11),
+                ..late(100, 150)
+            }],
+        );
+        let files = CaptureFiles {
+            switches: Some(system),
+            wakes: None,
+        };
+        let capture = observe(std::slice::from_ref(&build), &files, &kallsyms).unwrap();
+        let parts: Vec<(Part, u64)> =
+            crate::late::broken_by_worker(&build, &build.late, Some(&capture))[0]
+                .parts
+                .clone()
+                .into_iter()
+                .collect();
+        assert_eq!(parts, [(Part::Off("futex_wait".to_owned()), 50 * MS)]);
+    }
+
+    // a stretch a worker spent off its CPU is named by the wakeup that ended it, the
     // task that woke it and that task's kernel path, until the wakeup, and is the waker's runnable
     // part from then until the thread had its CPU back. without a wakeup capture the same stretch
     // is its kernel chain alone, and with one that recorded no wakeup of it inside, it says so.
@@ -471,24 +840,14 @@ mod tests {
             std::fs::write(&path, wakes_file(&records)).unwrap();
             path
         };
-        let build = Traced {
-            row: "cold".to_owned(),
-            candidate: "c".to_owned(),
-            round: 0,
-            counted: false,
-            timeline: crate::late::Timeline::of(&[], &[]),
-            lines: Vec::new(),
-            start_ns: 0,
-            end_ns: 100 * MS,
-            late: vec![late(10, 70)],
-        };
+        let build = traced((0, 100 * MS), vec![late(10, 70)]);
         let parts = |wakes: Option<PathBuf>| {
             let files = CaptureFiles {
                 switches: Some(system.clone()),
                 wakes,
             };
             let capture = observe(std::slice::from_ref(&build), &files, &kallsyms).unwrap();
-            let broken = &break_down(&build.late, &observed_of(&build, Some(&capture)))[0];
+            let broken = &break_down(&build.late, &observed_of(&build, Some(&capture), None))[0];
             assert_eq!(broken.remainder_ns, 0);
             broken
                 .parts
@@ -559,23 +918,13 @@ mod tests {
             "0000000000001000 T _text\n0000000000001010 t futex_wait\n",
         )
         .unwrap();
-        let build = Traced {
-            row: "cold".to_owned(),
-            candidate: "c".to_owned(),
-            round: 0,
-            counted: false,
-            timeline: crate::late::Timeline::of(&[], &[]),
-            lines: Vec::new(),
-            start_ns: 0,
-            end_ns: 100 * MS,
-            late: vec![late(10, 80)],
-        };
+        let build = traced((0, 100 * MS), vec![late(10, 80)]);
         let files = CaptureFiles {
             switches: Some(system),
             wakes: None,
         };
         let capture = observe(std::slice::from_ref(&build), &files, &kallsyms).unwrap();
-        let broken = &break_down(&build.late, &observed_of(&build, Some(&capture)))[0];
+        let broken = &break_down(&build.late, &observed_of(&build, Some(&capture), None))[0];
         let parts: Vec<(Part, u64)> = broken.parts.clone().into_iter().collect();
         assert_eq!(
             parts,

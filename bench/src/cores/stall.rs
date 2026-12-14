@@ -1,7 +1,6 @@
 //! each job step's stall on storage I/O, placed on where it fell: the step's own cgroup, the
-//! machine's swap beside it, and the rest of the machine, with the processes that wrote most
-//! inside the step. every count is read over the samples from the last at or before the step's
-//! start to the first at or after its end, as the memory reading reads them.
+//! machine's swap beside it, and the tasks outside the cgroup, with the processes that wrote most
+//! inside the step.
 
 use std::fmt::Write as _;
 
@@ -41,6 +40,10 @@ pub struct StepStall {
     pub swapped: Option<Swapped>,
     /// pages the step's own cgroup swapped in and out.
     pub own_swapped: OwnRead<Swapped>,
+    /// /proc/meminfo's `Dirty` and `Writeback` at the step's start, from the last sample at or
+    /// before it, in bytes: what the step began with still to write.
+    pub start_dirty: Option<u64>,
+    pub start_writeback: Option<u64>,
     /// the most /proc/meminfo's `Dirty` and `Writeback` held over the step, in bytes.
     pub most_dirty: Option<u64>,
     pub most_writeback: Option<u64>,
@@ -49,11 +52,16 @@ pub struct StepStall {
 }
 
 impl StepStall {
-    /// the machine's stall the step's own cgroup doesn't account for: the rest of the machine's
-    /// tasks, read as a remainder, since no count names them. none unless both are read.
-    pub fn rest(&self) -> Option<Stall> {
+    /// the time over the step some task outside its own cgroup was stalled while none of the
+    /// cgroup's was: the machine's `some` less the cgroup's, which lies inside it. `full` has no
+    /// such difference: it's the time every non-idle task of its scope was stalled at once
+    /// (Documentation/accounting/psi.rst, as docs.kernel.org served it on 2026-12-10), so the
+    /// machine's full time lies inside the cgroup's, not beside it. none unless both are read.
+    pub fn outside_some_us(&self) -> Option<u64> {
         match (self.machine, self.own) {
-            (Some(machine), OwnRead::Read(own)) => Some(machine.since(own)),
+            (Some(machine), OwnRead::Read(own)) => {
+                Some(machine.some_us.saturating_sub(own.some_us))
+            }
             _ => None,
         }
     }
@@ -97,18 +105,35 @@ fn own_swapped(step: &StepUsage) -> Option<Swapped> {
     })
 }
 
+/// the machine's stall on storage I/O over the stretch from `from_ns` to `to_ns`, from the samples
+/// around it; none where no sample surrounds it or either lacks the reading.
+pub fn machine_stall(record: &Record, (from_ns, to_ns): (u64, u64)) -> Option<Stall> {
+    let samples = &record.samples;
+    let (first, last) = super::around(samples, |sample| sample.at_ns, (from_ns, to_ns))?;
+    samples[first]
+        .io_pressure
+        .zip(samples[last].io_pressure)
+        .map(|(before, after)| after.since(before))
+}
+
 /// each of `steps`, as the breakdown paired them, with its stall on storage I/O; a step no
-/// sample surrounds has none.
+/// sample surrounds has none. every count is read over the samples from the last at or before the
+/// step's start to the first at or after its end, as the memory reading reads them.
 pub fn stall(record: &Record, steps: &[JobStep]) -> Vec<StepStall> {
     let samples = &record.samples;
-    steps
+    let surrounded: Vec<(&JobStep, (usize, usize))> = steps
         .iter()
         .filter_map(|step| {
-            let first = samples
-                .partition_point(|sample| sample.at_ns <= step.from_ns)
-                .checked_sub(1)?;
-            let last = samples.partition_point(|sample| sample.at_ns < step.to_ns);
-            let (before, after) = (samples.get(first)?, samples.get(last)?);
+            let around = super::around(samples, |sample| sample.at_ns, (step.from_ns, step.to_ns))?;
+            Some((step, around))
+        })
+        .collect();
+    let stretches: Vec<(usize, usize)> = surrounded.iter().map(|(_, around)| *around).collect();
+    surrounded
+        .into_iter()
+        .zip(own_io_each(samples, &stretches))
+        .map(|((step, (first, last)), (owns, _))| {
+            let (before, after) = (&samples[first], &samples[last]);
             let (own, own_swapped) = match &step.cgroup {
                 None => (OwnRead::Uncounted, OwnRead::Uncounted),
                 Some(dir) => {
@@ -129,7 +154,6 @@ pub fn stall(record: &Record, steps: &[JobStep]) -> Vec<StepStall> {
                     .filter_map(|sample| sample.memory.as_deref().and_then(count))
                     .max()
             };
-            let (owns, _) = own_io(record, first, last);
             let mut writers: Vec<Writer> = owns
                 .into_iter()
                 .filter(|own| own.bytes.write_bytes > 0 || write_calls(own.bytes) > 0)
@@ -147,21 +171,20 @@ pub fn stall(record: &Record, steps: &[JobStep]) -> Vec<StepStall> {
                     .then(write_calls(b.bytes).cmp(&write_calls(a.bytes)))
                     .then(a.pid.cmp(&b.pid))
             });
-            Some(StepStall {
+            StepStall {
                 name: step.name.clone(),
                 depth: step.depth,
                 wall_ns: step.wall_ns(),
-                machine: before
-                    .io_pressure
-                    .zip(after.io_pressure)
-                    .map(|(a, b)| b.since(a)),
+                machine: machine_stall(record, (step.from_ns, step.to_ns)),
                 own,
                 swapped: before.swap.zip(after.swap).map(|(a, b)| b.since(a)),
                 own_swapped,
+                start_dirty: before.memory.as_deref().and_then(|memory| memory.dirty),
+                start_writeback: before.memory.as_deref().and_then(|memory| memory.writeback),
                 most_dirty: most(|memory| memory.dirty),
                 most_writeback: most(|memory| memory.writeback),
                 writers,
-            })
+            }
         })
         .collect()
 }
@@ -170,16 +193,7 @@ pub fn stall(record: &Record, steps: &[JobStep]) -> Vec<StepStall> {
 const WRITERS_SHOWN: usize = 3;
 
 fn seconds(stall: Option<Stall>) -> String {
-    stall.map_or_else(
-        || "not read".to_owned(),
-        |stall| {
-            format!(
-                "{:.2}/{:.2}",
-                stall.some_us as f64 / 1e6,
-                stall.full_us as f64 / 1e6
-            )
-        },
-    )
+    Stall::shown(stall, crate::record::StallUnit::Seconds)
 }
 
 fn own_text<T>(read: OwnRead<T>, text: impl Fn(T) -> String) -> String {
@@ -220,26 +234,38 @@ fn write_calls(bytes: ProcessIo) -> u64 {
     bytes.write_call_bytes.unwrap_or(0)
 }
 
-/// `steps` as a table: each step's stall, some and full in seconds, on its own cgroup and on the
-/// rest of the machine, the pages swapped in and out, the most dirty and writeback, and its
-/// writers, indented by how many steps enclose it.
+/// `steps` as a table: each step's stall, some and full in seconds, on the machine and on its own
+/// cgroup, the some only tasks outside it stalled, the pages swapped in and out, the most dirty
+/// and writeback, and its writers, indented by how many steps enclose it.
 pub fn render_stall(record: &Record, steps: &[StepStall]) -> String {
-    let mib = |bytes: u64| bytes as f64 / f64::from(1u32 << 20);
+    let mib = crate::mib;
     let mut out = String::from(
         "\nthe stall on storage I/O by job step, some/full in seconds: the machine's, the step's \
-         own cgroup's, and the remainder, the rest of the machine's tasks, which no count names; \
-         pages swapped in/out by the machine and by the step's cgroup; the most dirty and \
-         writeback, in MiB; then each writer by pid, with the MiB it had the block layer write \
-         and the MiB it passed through write calls, to files, pipes, sockets and the terminal \
-         alike, an upper bound that says nothing of where they went. bytes a child wrote that \
-         no sample listed are on the process that reaped it, so the writers add up to what was \
-         written, but the split between a child and its reaper isn't exact:\n",
+         own cgroup's, and outside, the some seconds only tasks outside the step's cgroup were \
+         stalled, with no full beside it, since full counts every task of its scope at once; \
+         pages swapped in/out by the machine and by the step's cgroup; dirty and writeback at \
+         the step's start, then the most of each over it, in MiB; then each writer by pid, with \
+         the MiB it dirtied for writeback and the MiB it passed through write calls, to files, \
+         pipes, sockets and the terminal alike, an upper bound that says nothing of where they \
+         went. bytes a child wrote that no sample listed are on the process that reaped it, so \
+         the writers add up to what was written, but the split between a child and its reaper \
+         isn't exact:\n",
     );
     writeln!(out, "{}", delay_accounting(record.header.delay_accounting)).unwrap();
     writeln!(
         out,
-        "{:>9} {:>13} {:>13} {:>13} {:>15} {:>15} {:>9} {:>9}  step, then its writers",
-        "wall s", "machine", "own", "remainder", "swapped", "own swapped", "dirty", "writeback"
+        "{:>9} {:>13} {:>13} {:>13} {:>15} {:>15} {:>11} {:>11} {:>9} {:>9}  step, then its \
+         writers",
+        "wall s",
+        "machine",
+        "own",
+        "outside some",
+        "swapped",
+        "own swapped",
+        "start dirty",
+        "start wb",
+        "dirty",
+        "writeback"
     )
     .unwrap();
     if steps.is_empty() {
@@ -282,13 +308,18 @@ pub fn render_stall(record: &Record, steps: &[StepStall]) -> String {
         }
         writeln!(
             out,
-            "{:>9.2} {:>13} {:>13} {:>13} {:>15} {:>15} {:>9} {:>9}  {}{}{writers}",
+            "{:>9.2} {:>13} {:>13} {:>13} {:>15} {:>15} {:>11} {:>11} {:>9} {:>9}  {}{}{writers}",
             step.wall_ns as f64 / 1e9,
             seconds(step.machine),
             own_text(step.own, |stall| seconds(Some(stall))),
-            seconds(step.rest()),
+            step.outside_some_us().map_or_else(
+                || "not read".to_owned(),
+                |us| format!("{:.2}", us as f64 / 1e6)
+            ),
             step.swapped.map_or_else(|| "not read".to_owned(), pages),
             own_text(step.own_swapped, pages),
+            most(step.start_dirty),
+            most(step.start_writeback),
             most(step.most_dirty),
             most(step.most_writeback),
             "  ".repeat(step.depth),
@@ -339,11 +370,12 @@ mod tests {
         })
     }
 
-    // a step's own cgroup stalled 4 s of the machine's 6, and swapped 1,000 pages out: the
-    // reading places 4 s on the step, 1,000 pages on its swap, and the 2 s left on the rest of
-    // the machine, a remainder of its own.
+    // a step's own cgroup stalled some 5 s of the machine's 7 and full 4 s of its 6, and swapped
+    // 1,000 pages out: the reading places 1,000 pages on its swap and the 2 s of some only tasks
+    // outside the cgroup stalled beside it, and draws no full difference, since the machine's
+    // full time lies inside the cgroup's.
     #[test]
-    fn a_step_s_stall_is_placed_on_its_cgroup_and_the_rest_is_a_remainder() {
+    fn a_step_s_stall_is_placed_on_its_cgroup_with_only_the_outside_some_beside_it() {
         let lines = vec![
             Line::Header(with_job(header())),
             machine(0, stall(0, 0), 0, vec![]),
@@ -365,7 +397,7 @@ mod tests {
         let build = &read[0];
         assert_eq!(build.own, OwnRead::Read(stall(5, 4).unwrap()));
         assert_eq!(build.machine, stall(7, 6));
-        assert_eq!(build.rest(), stall(2, 2));
+        assert_eq!(build.outside_some_us(), Some(2_000_000));
         assert_eq!(
             build.own_swapped,
             OwnRead::Read(Swapped {
@@ -382,9 +414,59 @@ mod tests {
         );
         let table = render_stall(&record, &read);
         assert!(table.contains("5.00/4.00"), "{table}");
-        assert!(table.contains("2.00/2.00"), "{table}");
-        assert!(table.contains("remainder"), "{table}");
+        assert!(!table.contains("2.00/2.00"), "{table}");
+        assert!(table.contains("outside some"), "{table}");
         assert!(table.contains("delay accounting was off"), "{table}");
+    }
+
+    // a step's dirty and writeback at its start are the last sample's at or before it, apart
+    // from the most of each over the step: a build that starts with 250 MiB still to write is
+    // read so, whatever the step later grows or flushes to.
+    #[test]
+    fn a_step_s_dirty_at_its_start_is_the_sample_before_it() {
+        const MIB: u64 = 1 << 20;
+        let with = |at_ms: u64, dirty: u64, writeback: u64| {
+            Line::Sample(Sample {
+                memory: Some(Box::new(MachineMemory {
+                    dirty: Some(dirty * MIB),
+                    writeback: Some(writeback * MIB),
+                    ..MachineMemory::default()
+                })),
+                cgroup_usec: None,
+                ..job_sample(at_ms, 0)
+            })
+        };
+        let lines = vec![
+            Line::Header(header()),
+            with(0, 250, 180),
+            mark(
+                10,
+                Edge::Start,
+                "round 0 build edit-after-cold c: timed build",
+            ),
+            with(100, 300, 40),
+            with(200, 20, 0),
+            mark(
+                250,
+                Edge::End,
+                "round 0 build edit-after-cold c: timed build",
+            ),
+            with(300, 0, 0),
+            end_at(300),
+        ];
+        let record = Record::from_lines(lines).unwrap();
+        let steps = breakdown(&record, SECOND).job_steps;
+        let [build] = &super::stall(&record, &steps)[..] else {
+            panic!("one step");
+        };
+        assert_eq!(
+            (build.start_dirty, build.start_writeback),
+            (Some(250 * MIB), Some(180 * MIB))
+        );
+        assert_eq!(build.most_dirty, Some(300 * MIB));
+        let table = render_stall(&record, std::slice::from_ref(build));
+        assert!(table.contains("start dirty"), "{table}");
+        assert!(table.contains("250.0"), "{table}");
     }
 
     // a cgroup that gives no io.pressure, or a memory.stat without pswpout, reads as not read for
@@ -406,7 +488,7 @@ mod tests {
         let read = super::stall(&record, &steps);
         assert_eq!(read[0].own, OwnRead::NotRead);
         assert_eq!(read[0].own_swapped, OwnRead::NotRead);
-        assert_eq!(read[0].rest(), None);
+        assert_eq!(read[0].outside_some_us(), None);
         let table = render_stall(&record, &read);
         assert!(table.contains("not read"), "{table}");
     }

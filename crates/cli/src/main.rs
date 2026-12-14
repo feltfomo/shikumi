@@ -9,6 +9,12 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+/// mimalloc takes its memory with `mmap`, never from the program break (libmimalloc-sys 0.1.49,
+/// c_src/mimalloc/v3/src/prim/unix/prim.c), so no allocation of a build's workers grows glibc's
+/// main arena with `brk`.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "shikumi",
@@ -225,5 +231,90 @@ mod tests {
             wrote,
             "a thread writing to stderr waited for the build, which holds stderr's lock"
         );
+    }
+
+    // the binary's allocations never grow the program break, even where glibc's malloc would serve
+    // them from its main arena, which grows with `brk`. the check runs in a child whose glibc is
+    // told to keep that one arena for every thread, as a test's own thread otherwise wouldn't be.
+    #[test]
+    #[cfg(target_env = "gnu")]
+    fn the_binary_s_allocations_never_grow_the_program_break() {
+        let output = shikumi_testing::rerun("tests::allocating_leaves_the_program_break_as_it_was")
+            .env("GLIBC_TUNABLES", "glibc.malloc.arena_max=1")
+            .output()
+            .unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(output.status.success(), "{stdout}{stderr}");
+        assert!(
+            stdout.contains("1 passed"),
+            "the check didn't run: {stdout}"
+        );
+    }
+
+    // the check above, in a process of its own: 256 MiB in blocks under glibc's mmap threshold,
+    // each of which glibc's main arena would take from the program break, all live at once.
+    #[test]
+    #[cfg(target_env = "gnu")]
+    #[ignore = "run by the_binary_s_allocations_never_grow_the_program_break"]
+    fn allocating_leaves_the_program_break_as_it_was() {
+        const BLOCK: usize = 64 * 1024;
+        const BLOCKS: usize = 4096;
+        // SAFETY: sbrk(0) moves nothing and returns the current program break.
+        let before = unsafe { libc::sbrk(0) } as usize;
+        let blocks: Vec<Vec<u8>> = (0..BLOCKS).map(|_| vec![1; BLOCK]).collect();
+        // SAFETY: as above.
+        let after = unsafe { libc::sbrk(0) } as usize;
+        assert_eq!(blocks.len(), BLOCKS);
+        let grew = after.saturating_sub(before);
+        assert!(
+            grew < BLOCK * BLOCKS / 16,
+            "allocating {} MiB grew the program break by {grew} bytes",
+            (BLOCK * BLOCKS) >> 20
+        );
+    }
+
+    // the binary's heap asks for no transparent huge pages: the mapping mimalloc serves a large
+    // allocation from isn't advised `MADV_HUGEPAGE`, whose `hg` flag the kernel shows in the
+    // mapping's smaps entry, so a fault on it is the host's default rather than a huge page the
+    // heap asked for.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_heap_s_mappings_are_not_huge_page_advised() {
+        let held = vec![1u8; 64 << 20];
+        let at = held.as_ptr() as usize;
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut inside = false;
+        let mut flags = None;
+        for line in smaps.lines() {
+            let range = line
+                .split_whitespace()
+                .next()
+                .and_then(|range| range.split_once('-'))
+                .and_then(|(from, to)| {
+                    Some((
+                        usize::from_str_radix(from, 16).ok()?,
+                        usize::from_str_radix(to, 16).ok()?,
+                    ))
+                });
+            if let Some((from, to)) = range {
+                inside = (from..to).contains(&at);
+            } else if inside && let Some(listed) = line.strip_prefix("VmFlags:") {
+                flags = Some(
+                    listed
+                        .split_whitespace()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>(),
+                );
+            }
+        }
+        let flags = flags.expect("the allocation's mapping is in smaps");
+        assert!(
+            !flags.iter().any(|flag| flag == "hg"),
+            "the heap's mapping is advised for huge pages: {flags:?}"
+        );
+        drop(held);
     }
 }

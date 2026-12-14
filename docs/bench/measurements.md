@@ -44,7 +44,7 @@ it, side by side:
 | `store delete` | one `nix store delete --skip-live` naming what the worktree stopped rooting, still-rooted units among them, checking the delete took nothing else |
 | `store delete --one-path` | one call naming a single path nothing refers to |
 
-All three change the store for good, so they refuse to run on a machine whose store isn't declared
+All of them change the store for good, so they refuse to run on a machine whose store isn't declared
 disposable. The flake's `measure-gc-*` packages are NixOS VMs that declare theirs, one per
 implementation and store layout: the image with an overlay, the same with auto-optimise-store, and a
 plain ext4 store. They're never part of the gate.
@@ -53,8 +53,8 @@ plain ext4 store. They're never part of the gate.
 
 `shikumi-bench cores record --out <file> -- <command>` runs a command and samples the machine and the
 command every 100 ms. The command can be the gate's `nix run .#gate -- --log-format internal-json`,
-a measured job or a reading. The record is JSON lines in a published schema at version 2.8, which
-reads records at 2.0 to 2.7 too, and the recorder prints its own CPU over the run. Its header says
+a measured job or a reading. The record is JSON lines in a published schema at version 2.10, which
+reads records at 2.0 to 2.9 too, and the recorder prints its own CPU over the run. Its header says
 whether the kernel kept each task's delays (`kernel.task_delayacct`), the user's setting, which the
 recorder reads and never changes.
 
@@ -169,6 +169,32 @@ its frontend's end, and a whole build at its end.
 It gives each chain unit's window, from its release
 to the next one's, with the command's CPU, cores and idle core-seconds of the record's CPUs. The
 windows cover the build's wall once, and the command's CPU outside them is a remainder of its own.
+
+`--trace <file>` reads a trace the command wrote, such as `shikumi registry document --trace`'s,
+against its CPU. Each of the trace's spans without a unit is a part, and so is each stretch between
+spans that no span covers. Every part gets its wall and the command's CPU inside it, split by
+program into each program's own processes and the children it reaped that no sample listed. The parts'
+walls add up to the extent from the first span's start to the last span's end, printed after
+them, and the command's CPU outside that extent is a remainder of its own.
+
+Uncovered stretches under
+1 ms, which back-to-back steps leave, are summed into one row. A part marked `*` holds no whole
+stretch between two samples, so its CPU is only its stretches' CPU in proportion to its time.
+
+Under a keyed-stage span that says its work by kind come its workers' times: making directories, opening
+and reading sources, creating copies, writing and closing them, hashing, setting modes, other work on a file, and
+waiting with no file in hand. They add up to the workers' whole time, threads times the wall.
+
+`registry-stage --root <dir> --trace <file> [--without-stage-parts]` makes a repository's registry
+document once through the registry's library, its trace written as `shikumi registry document
+--trace` writes one. With `--without-stage-parts` the keyed-stage spans are recorded without their
+work by kind, so pairs of runs read what recording that work costs. It reads its declaration layer
+from `SHIKUMI_NIX`, as the installed `shikumi` does.
+
+`cores parts --record <file> --trace <file> ...` reads several runs that way, each record paired with
+its trace by order, and then sums them. Each step's spans become one row with their count, and every
+stretch no span covers becomes one more. The runs' extents and the CPU outside them are summed the same
+way. Each run's memory over the whole run follows its parts, and one row reads every run's together.
 
 A build claims the build user whose span of live processes starts near the build's start and ends
 within two samples of its stop, so builds that start together are told apart by when each ends. A

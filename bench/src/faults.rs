@@ -206,7 +206,10 @@ impl<'r> Index<'r> {
                 .addr
                 .and_then(|addr| self.region(fault.pid, fault.at_ns, addr));
             let (file, place) = match region {
-                Some(region) => (region.file.clone(), self.places.of_dev(region.dev)),
+                Some(region) => (
+                    region.file.clone(),
+                    self.places.of_dev(region.id.map(|id| id.dev)),
+                ),
                 None => ("no mapping holds it".to_owned(), Place::NotRecorded),
             };
             let ns = stretch.unwrap_or(0);
@@ -398,7 +401,9 @@ pub fn read(inputs: &Inputs<'_>) -> Result<Vec<Timed>, String> {
             let from_ns = faults
                 .comms
                 .iter()
-                .filter(|comm| comm.pid == timer.root && comm.at_ns <= timer.seen_ns)
+                .filter(|comm| {
+                    comm.pid == timer.root && comm.tid == comm.pid && comm.at_ns <= timer.seen_ns
+                })
                 .map(|comm| comm.at_ns)
                 .max()
                 .unwrap_or(timer.seen_ns);
@@ -409,23 +414,35 @@ pub fn read(inputs: &Inputs<'_>) -> Result<Vec<Timed>, String> {
         .collect()
 }
 
+/// a late step of a build's trace: its name, when it could start and when it did on the monotonic
+/// clock, and the worker it waited on.
+#[derive(Debug, Clone)]
+struct LateWindow {
+    name: String,
+    ready_ns: u64,
+    started_ns: u64,
+    /// the worker's thread id; none in a trace from before workers, whose one runtime thread was
+    /// its root's main thread.
+    worker: Option<u32>,
+}
+
 /// what `timer`'s build met over its wall from `from_ns`, its first [`START_NS`], and each of
-/// `late`'s stretches, a late step's name with when it could start and when it did.
+/// `late`'s windows.
 fn builds(
     index: &Index<'_>,
     timer: &Timer,
     (from_ns, wall_ns): (u64, u64),
-    late: &[(String, u64, u64)],
+    late: &[LateWindow],
 ) -> Builds {
     Builds {
         whole: index.met(&timer.pids, (from_ns, from_ns + wall_ns), None),
         start: index.met(&timer.pids, (from_ns, from_ns + START_NS), None),
         late: late
             .iter()
-            .map(|(step, ready_ns, started_ns)| {
-                // a late step waits on the build's runtime thread, its root's main thread.
-                let met = index.met(&timer.pids, (*ready_ns, *started_ns), Some(timer.root));
-                (step.clone(), met)
+            .map(|late| {
+                let thread = late.worker.map_or(timer.root, i64::from);
+                let met = index.met(&timer.pids, (late.ready_ns, late.started_ns), Some(thread));
+                (late.name.clone(), met)
             })
             .collect(),
     }
@@ -443,63 +460,40 @@ fn timed(record: &Record, met: Result<Builds, String>) -> Timed {
 }
 
 /// each step of `record`'s kept trace that started late, as the late reader counts them, by its
-/// step's name and unit, with when it was ready and when it started on the monotonic clock; none
-/// for a record whose trace wasn't kept, such as Cargo's.
-fn late_steps(record: &Record, traces: &Path) -> Result<Vec<(String, u64, u64)>, String> {
+/// step's name and unit; none for a record whose trace wasn't kept, such as Cargo's.
+fn late_steps(record: &Record, traces: &Path) -> Result<Vec<LateWindow>, String> {
     let Some(kept) = crate::traces::kept(record, traces)? else {
         return Ok(Vec::new());
     };
-    let start_ns = kept
-        .lines
-        .iter()
-        .find_map(|line| match line {
-            shikumi_trace::Line::Header(header) => Some(header.started_at_monotonic_ns),
-            _ => None,
-        })
-        .ok_or_else(|| format!("{}: no header", kept.path.display()))?;
+    let start_ns = kept.started_ns;
     let spans = crate::steps::spans(&kept.lines);
-    Ok(shikumi_trace::past_bound(&spans)
-        .into_iter()
-        .filter(|late| late.is_late())
-        .map(|late| {
-            (
-                match &late.unit {
+    Ok(
+        shikumi_trace::past_bound(&spans, &crate::steps::wakes(&kept.lines))
+            .into_iter()
+            .filter(|late| late.is_late())
+            .map(|late| LateWindow {
+                name: match &late.unit {
                     Some(unit) => format!("{} of {unit}", late.step),
                     None => late.step.to_string(),
                 },
-                start_ns + late.allowed_ns,
-                start_ns + late.at_ns,
-            )
-        })
-        .collect())
+                ready_ns: start_ns + late.allowed_ns,
+                started_ns: start_ns + late.at_ns,
+                worker: late.worker,
+            })
+            .collect(),
+    )
 }
 
 /// each timed-build step's start and end, by row, round and candidate, as
-/// [`crate::placement::of_record`] names it: the bar marks one
-/// `round <n> build <row> <candidate>: timed build`, so two Shikumi builds of one round are two
-/// steps.
+/// [`crate::placement::of_record`] names it: the bar marks one step per timed build, which
+/// [`crate::bar::timed_build`] reads, so two Shikumi builds of one round are two steps.
 fn timed_marks(steps: &[crate::cores::StepLine]) -> BTreeMap<(String, u32, String), (u64, u64)> {
     let mut out: BTreeMap<(String, u32, String), (u64, u64)> = BTreeMap::new();
     for step in steps {
-        let Some(rest) = step
-            .mark
-            .name
-            .as_str()
-            .strip_prefix("round ")
-            .and_then(|rest| rest.strip_suffix(": timed build"))
-        else {
+        let Some(key) = crate::bar::timed_build(step.mark.name.as_str()) else {
             continue;
         };
-        let mut words = rest.splitn(4, ' ');
-        let (Some(round), Some("build"), Some(row), Some(candidate)) =
-            (words.next(), words.next(), words.next(), words.next())
-        else {
-            continue;
-        };
-        let Ok(round) = round.parse() else { continue };
-        let entry = out
-            .entry((row.to_owned(), round, candidate.to_owned()))
-            .or_insert((0, u64::MAX));
+        let entry = out.entry(key).or_insert((0, u64::MAX));
         match step.mark.edge {
             Edge::Start => entry.0 = step.at_ns,
             Edge::End => entry.1 = step.at_ns,
@@ -528,7 +522,9 @@ pub fn render(builds: &[Timed]) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     let ms = |ns: u64| ns as f64 / 1e6;
-    let line = |out: &mut String, label: &str, met: &Met| {
+    const WRITING: &str = "writing to a String can't fail";
+    // one stretch's line, then its `shown` most faulted files.
+    let section = |out: &mut String, label: &str, met: &Met, shown: usize| {
         let places: Vec<String> = met
             .places
             .iter()
@@ -536,7 +532,7 @@ pub fn render(builds: &[Timed]) -> String {
                 format!("{} {faults} faults {:.3} ms", place.name(), ms(*ns))
             })
             .collect();
-        let _ = writeln!(
+        writeln!(
             out,
             "  {label}: {} major faults, {} switches; {:.3} ms switched out before its faults, {} \
              faults with no stretch placed; by where the file lived: {}",
@@ -549,66 +545,45 @@ pub fn render(builds: &[Timed]) -> String {
             } else {
                 places.join(", ")
             }
-        );
+        )
+        .expect(WRITING);
+        for (file, place, faults, ns) in met.files.iter().take(shown) {
+            writeln!(
+                out,
+                "    {:10.3} ms  {faults:6} faults  {}  {file}",
+                ms(*ns),
+                place.name()
+            )
+            .expect(WRITING);
+        }
     };
     for build in builds {
         let side = match build.cargo {
             true => "Cargo".to_owned(),
             false => format!("Shikumi {}", build.candidate),
         };
-        let _ = writeln!(
+        writeln!(
             out,
             "round {} {} {side}: wall {:.2} s",
             build.round,
             build.row,
             build.wall_ns as f64 / 1e9
-        );
+        )
+        .expect(WRITING);
         match &build.met {
-            Err(why) => {
-                let _ = writeln!(out, "  not read: {why}");
-            }
+            Err(why) => writeln!(out, "  not read: {why}").expect(WRITING),
             Ok(builds) => {
-                line(&mut out, "its timer", &builds.whole);
-                for (file, place, faults, ns) in builds.whole.files.iter().take(8) {
-                    let _ = writeln!(
-                        out,
-                        "    {:10.3} ms  {faults:6} faults  {}  {file}",
-                        ms(*ns),
-                        place.name()
-                    );
-                }
-                line(
-                    &mut out,
-                    &format!("its first {} ms", START_NS / 1_000_000),
-                    &builds.start,
-                );
-                for (file, place, faults, ns) in builds.start.files.iter().take(4) {
-                    let _ = writeln!(
-                        out,
-                        "    {:10.3} ms  {faults:6} faults  {}  {file}",
-                        ms(*ns),
-                        place.name()
-                    );
-                }
+                section(&mut out, "its timer", &builds.whole, 8);
+                let first = format!("its first {} ms", START_NS / 1_000_000);
+                section(&mut out, &first, &builds.start, 4);
                 for (step, met) in &builds.late {
-                    line(
-                        &mut out,
-                        &format!("late step {step}, on its own thread"),
-                        met,
-                    );
-                    for (file, place, faults, ns) in met.files.iter().take(4) {
-                        let _ = writeln!(
-                            out,
-                            "    {:10.3} ms  {faults:6} faults  {}  {file}",
-                            ms(*ns),
-                            place.name()
-                        );
-                    }
+                    let late = format!("late step {step}, on its own thread");
+                    section(&mut out, &late, met, 4);
                 }
             }
         }
     }
-    let _ = write!(
+    write!(
         out,
         "\nthe limits of this reading: a fault's stretch is its thread's switch-out to its return \
          on the fault's CPU, when it returned within {:.1} ms of the fault's end; a fault that \
@@ -619,7 +594,8 @@ pub fn render(builds: &[Timed]) -> String {
          any other; a device the table lacks is an unknown device, and a mapping whose record \
          carried a build ID in the device's place has no device recorded.\n",
         ms(NEAR_NS)
-    );
+    )
+    .expect(WRITING);
     out
 }
 
@@ -636,6 +612,7 @@ mod tests {
             cpu,
             at_ns,
             kernel: Vec::new(),
+            user: Vec::new(),
             addr,
         }
     }
@@ -653,7 +630,7 @@ mod tests {
             len: 0x1000,
             pgoff: 0,
             file: file.to_owned(),
-            dev: Some(dev),
+            id: Some(crate::perf_data::FileId { dev, ino: 0 }),
         }
     }
 
@@ -733,9 +710,20 @@ mod tests {
         );
     }
 
+    /// a late step, compile of c0193, from 100 to 450 ms, waiting on `worker`.
+    fn late_window(worker: Option<u32>) -> LateWindow {
+        LateWindow {
+            name: "compile of c0193".to_owned(),
+            ready_ns: 100 * MS,
+            started_ns: 450 * MS,
+            worker,
+        }
+    }
+
     // a build whose root is 7, over a second from 0: its timer holds its three faults; its first
-    // 50 ms only the fault at 30 ms; and a late step from 100 to 450 ms only the root's own
-    // thread's fault there and its switch, not its child's fault at 400 ms.
+    // 50 ms only the fault at 30 ms; and a late step from 100 to 450 ms of a trace from before
+    // workers only the root's own thread's fault there and its switch, not its child's fault at
+    // 400 ms.
     #[test]
     fn a_build_s_start_and_a_late_step_count_only_their_own_window_and_thread() {
         let (faults, switches) = captures();
@@ -747,7 +735,7 @@ mod tests {
             seen_ns: 0,
             pids: BTreeSet::from([7, 8]),
         };
-        let late = [("compile of c0193".to_owned(), 100 * MS, 450 * MS)];
+        let late = [late_window(None)];
         let builds = builds(&index, &timer, (0, 1000 * MS), &late);
         assert_eq!(builds.whole.faults, 3);
         assert_eq!((builds.start.faults, builds.start.files.len()), (1, 1));
@@ -755,6 +743,43 @@ mod tests {
         let (step, met) = &builds.late[0];
         assert_eq!(step, "compile of c0193");
         assert_eq!((met.faults, met.switches, met.blocked_ns), (1, 1, 50 * MS));
+    }
+
+    // a late step waits on the worker that started it, a thread of the root's other than its main
+    // one, where the build's future never runs: its window counts that worker's two faults, not
+    // the main thread's one.
+    #[test]
+    fn a_late_step_counts_its_worker_s_faults() {
+        let faults = Read {
+            samples: vec![
+                sample(7, 7, 0, 200 * MS, Some(0x1800)),
+                sample(7, 70, 1, 250 * MS, Some(0x1800)),
+                sample(7, 70, 1, 300 * MS, Some(0x1800)),
+            ],
+            mappings: vec![region(
+                7,
+                5,
+                0x1000,
+                (0, 37),
+                "/nix/store/x-shikumi/bin/shikumi",
+            )],
+            ..Read::default()
+        };
+        let switches = Read::default();
+        let parents = BTreeMap::new();
+        let places = Places::of(MOUNTS);
+        let index = Index::new(&faults, &switches, &parents, &places);
+        let timer = Timer {
+            root: 7,
+            seen_ns: 0,
+            pids: BTreeSet::from([7]),
+        };
+        let late = [late_window(Some(70))];
+        let builds = builds(&index, &timer, (0, 1000 * MS), &late);
+        assert_eq!(
+            builds.late[0].1.faults, 2,
+            "a late step's window read a thread other than its worker"
+        );
     }
 
     // two Shikumi builds timed in one round, the layout Shikumi makes and a placed one, are two

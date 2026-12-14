@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 nixlog.workspace = true
+shikumi-parallel.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

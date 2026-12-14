@@ -22,7 +22,8 @@ use std::path::{Path, PathBuf};
 pub(super) const STATE: &str = "nix/var/nix";
 
 /// the socket's path under a state directory, as every implementation makes it (cppnix 2.35.3
-/// src/libstore/gc.cc:44, determinate 3.24.2 gc.cc:46, lix 2.95.4 and 2.96.0 lix/libstore/gc.cc:36).
+/// src/libstore/gc.cc:44, determinate 3.24.2 gc.cc:46, lix 2.95.4 and 2.96.0
+/// lix/libstore/gc.cc:36).
 const SOCKET: &str = "gc-socket/socket";
 
 /// the longest socket path every platform's socket address holds, macOS's, without its NUL.

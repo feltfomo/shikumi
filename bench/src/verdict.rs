@@ -8,8 +8,8 @@
 //! under whatever load the machine had then. a row fails when the median of its paired
 //! differences, Shikumi's wall minus Cargo's in each round, is above zero, when Shikumi's median is
 //! above the last campaign's for the same row, or when a build of Shikumi's waited for something
-//! its trace didn't say. none of these has a margin: a spread of paired differences is answered with
-//! more rounds, which the campaign states, never by the verdict.
+//! its trace didn't say. none of these has a margin: a spread of paired differences is answered
+//! with more rounds, which the campaign states, never by the verdict.
 
 use std::collections::BTreeMap;
 
@@ -35,8 +35,8 @@ pub struct Side {
 }
 
 /// a row's paired differences: in each round both candidates built, one after the other under the
-/// same load, Shikumi's wall minus Cargo's. load moves both halves of a pair together, so the pairs'
-/// median is what a row is judged on, never the two sides' own medians.
+/// same load, Shikumi's wall minus Cargo's. load moves both halves of a pair together, so the
+/// pairs' median is what a row is judged on, never the two sides' own medians.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Paired {
     pub median_ns: i64,
@@ -74,9 +74,12 @@ pub enum Failure {
     /// Shikumi's median is above the last campaign's for the same row.
     SlowerThanLast,
     /// a build of Shikumi's waited for something its trace didn't say: a step late by the
-    /// trace's rule, [`shikumi_trace::is_late`], once its runtime thread's wait for a CPU is
+    /// trace's rule, [`shikumi_trace::is_late`], once its worker's wait for a CPU is
     /// taken off.
     Late,
+    /// a poll of one of Shikumi's tasks held its worker past the late bound, by
+    /// [`shikumi_trace::held`]: a step queued behind that worker could wait the poll out.
+    Held,
     /// a record of Shikumi's says nothing of its waits or its critical path, which every record
     /// a current bench writes does: only the last campaign's records, read as the baseline, may.
     /// or its path crosses a compile or link that didn't say when its tool ran, so the floor
@@ -130,6 +133,9 @@ pub struct Row {
     /// each step of Shikumi's builds past the late bound, late by the trace's rule or not, with
     /// the round it was in.
     pub late: Vec<(u32, LateStep)>,
+    /// each poll of Shikumi's builds that held its worker past the late bound, with the round it
+    /// was in; any fails the row.
+    pub held: Vec<(u32, crate::record::HeldPoll)>,
     /// for a row in a copy of its own, its control's Shikumi side from the same records and
     /// candidate, where they measured it; the control is the row's scenario's.
     pub control: Option<Side>,
@@ -147,7 +153,7 @@ impl Row {
         self.late.iter().filter(|(_, step)| step.is_late())
     }
 
-    /// the runtime thread's wait for a CPU across every step past the bound, which the rule took
+    /// the workers' wait for a CPU across every step past the bound, which the rule took
     /// off their lateness.
     pub fn cpu_wait_ns(&self) -> u64 {
         self.late
@@ -229,6 +235,9 @@ pub struct Measured {
     cpu_ns: Option<u64>,
     /// none from a record that says nothing of them, as Cargo's and the last campaign's don't.
     late: Option<Vec<LateStep>>,
+    /// none from a record that says nothing of them, as Cargo's and one from before they were
+    /// named don't.
+    held: Option<Vec<crate::record::HeldPoll>>,
     path: Option<Vec<Stretch>>,
     read: ReadRecord,
     conditions: Option<crate::record::Conditions>,
@@ -248,13 +257,14 @@ impl Measured {
             .selection()
             .map(|selection| selection.as_str().to_owned())
             .unwrap_or_else(|| "none".to_owned());
-        let (late, path) = match record.outcome() {
+        let (late, held, path) = match record.outcome() {
             Outcome::Build {
                 late,
+                held,
                 critical_path,
                 ..
-            } => (late.clone(), critical_path.clone()),
-            _ => (None, None),
+            } => (late.clone(), held.clone(), critical_path.clone()),
+            _ => (None, None, None),
         };
         let cargo = record.candidate().mechanism == crate::record::Mechanism::Cargo;
         Some(Self {
@@ -280,6 +290,7 @@ impl Measured {
             wall_ns: record.wall_time_ns(),
             cpu_ns: counted(record.cpu()),
             late,
+            held,
             path,
             read: record.read_version(),
             conditions: record.conditions().copied(),
@@ -381,6 +392,18 @@ pub fn rows(measured: &[Measured], last: &[Measured]) -> Vec<Row> {
         if late.iter().any(|(_, step)| step.is_late()) {
             failures.push(Failure::Late);
         }
+        let held: Vec<(u32, crate::record::HeldPoll)> = ours
+            .iter()
+            .flat_map(|one| {
+                one.held
+                    .iter()
+                    .flatten()
+                    .map(|poll| (one.round, poll.clone()))
+            })
+            .collect();
+        if !held.is_empty() {
+            failures.push(Failure::Held);
+        }
         // a compile or link on the path that didn't say when its tool ran can't be held to the
         // floor, so its row isn't measured either.
         let untimed = |one: &&Measured| {
@@ -433,6 +456,7 @@ pub fn rows(measured: &[Measured], last: &[Measured]) -> Vec<Row> {
             paired: differences,
             verdict,
             late,
+            held,
             control: None,
         });
     }
@@ -762,6 +786,10 @@ fn named(stretch: &Stretch) -> String {
             "before asking for the next resource it waited on".to_owned()
         }
         shikumi_trace::Critical::Between => "the runtime between steps".to_owned(),
+        shikumi_trace::Critical::Waited { on } => format!("waiting on a {on} the trace records"),
+        shikumi_trace::Critical::Polled => {
+            "a busy poll that ran or was off its CPU, past its own work".to_owned()
+        }
         shikumi_trace::Critical::Unrecorded => "waiting for what no trace says".to_owned(),
         shikumi_trace::Critical::Ended => "after the last step".to_owned(),
         shikumi_trace::Critical::Written => "writing the build's trace".to_owned(),
@@ -779,6 +807,7 @@ impl Failure {
             Self::Unpaired => "unpaired",
             Self::SlowerThanLast => "slower than last",
             Self::Late => "late",
+            Self::Held => "held",
             Self::Unmeasured => "unmeasured",
         }
     }
@@ -790,6 +819,7 @@ impl Failure {
             Self::Unpaired => "no round had both tools' builds to pair",
             Self::SlowerThanLast => "Shikumi's median was slower than the last campaign's",
             Self::Late => "a step of Shikumi's started late with nothing in its trace to say why",
+            Self::Held => "a poll of Shikumi's held its worker past the late bound",
             Self::Unmeasured => {
                 "a record of Shikumi's doesn't say what its build waited on, so its floor can't be \
                  told from its own work"
@@ -871,9 +901,23 @@ fn opening(rows: &[Row]) -> String {
         let Verdict::Failed(first, rest) = &row.verdict else {
             continue;
         };
-        let why: Vec<&str> = std::iter::once(first)
+        // a row's held polls are counted apart by whether their readings leave each surely past
+        // the bound, so a row failed by unsure ones alone shows as that.
+        let unsure = row
+            .held
+            .iter()
+            .filter(|(_, poll)| poll.holding() != Some(shikumi_trace::Holding::Past))
+            .count();
+        let why: Vec<String> = std::iter::once(first)
             .chain(rest)
-            .map(|failure| failure.words())
+            .map(|failure| match failure {
+                Failure::Held => format!(
+                    "{}: {} past it, {unsure} unsure",
+                    failure.words(),
+                    row.held.len() - unsure
+                ),
+                _ => failure.words().to_owned(),
+            })
             .collect();
         out.push_str(&format!(
             "\n\n{} failed: {}. Shikumi's median was {} s against Cargo's {} s, {} in its \
@@ -889,7 +933,7 @@ fn opening(rows: &[Row]) -> String {
 }
 
 /// the rows as a markdown table, then each row's steps past the late bound: how many are late by
-/// the trace's rule beside how many the bound alone counts, the runtime thread's wait for a CPU
+/// the trace's rule beside how many the bound alone counts, the workers' wait for a CPU
 /// across them on its own line, and each step, marked where its wait for a CPU kept it from
 /// being late; then each row's gap above its floor by what it was spent on, its findings named.
 pub fn render(rows: &[Row]) -> String {
@@ -1016,6 +1060,28 @@ pub fn render(rows: &[Row]) -> String {
                 late.unit.as_ref().map_or("the build", |unit| unit.as_str()),
                 late.what,
                 late.by_ns as f64 / 1e6,
+            ));
+        }
+        for (round, poll) in &row.held {
+            let site = shikumi_trace::WakeSite::named(poll.site.as_ref());
+            let cpu = poll.cpu_wait.map_or_else(String::new, |wait| {
+                format!(
+                    ", {:.3} to {:.3} ms of it waiting for a CPU",
+                    wait.least_ns() as f64 / 1e6,
+                    wait.most_ns() as f64 / 1e6
+                )
+            });
+            // a poll its readings can't tell from a wait for a CPU fails its row as one past the
+            // bound does, and says so.
+            let unsure = if poll.holding() == Some(shikumi_trace::Holding::Past) {
+                ""
+            } else {
+                ", unsure whether past the bound"
+            };
+            failed.push_str(&format!(
+                "- {named_row}, round {round}: a poll of the task spawned at {site} held its \
+                 worker {:.3} ms{cpu}{unsure}\n",
+                poll.held_ns as f64 / 1e6,
             ));
         }
         let gap: Vec<String> = row
@@ -1253,6 +1319,7 @@ mod tests {
             wall_ns,
             cpu_ns: Some(wall_ns),
             late: (!cargo).then_some(late),
+            held: (!cargo).then(Vec::new),
             path: (!cargo).then(Vec::new),
             read: ReadRecord::CURRENT,
             conditions: None,
@@ -1498,8 +1565,8 @@ mod tests {
     }
 
     // a build that started and ended with room and dipped low between says the dip: the column is
-    // the least read while the builds ran, not as they started, as capture5's cold row went from
-    // 23.7 GB at its start to 3.1 GB and back. a record with no such reading says nothing.
+    // the least read while the builds ran, not as they started. a record with no such reading says
+    // nothing.
     #[test]
     fn a_round_s_least_available_is_the_dip_inside_its_builds() {
         let at = |started: u64, least: Option<u64>| crate::record::Conditions {
@@ -1732,7 +1799,13 @@ mod tests {
             .unwrap(),
         ];
         let mut all = paired(&[100], &[200]);
-        all[0].path = Some(Stretch::path(&spans, &[], 0, 50 * ms, Tail::default()));
+        all[0].path = Some(Stretch::path(
+            &spans,
+            &[],
+            &[],
+            (0, 50 * ms),
+            Tail::default(),
+        ));
         let table = render(&rows(&all, &[]));
         assert!(
             table.contains("waiting for write-lock behind file-work 30.000 ms"),
@@ -1792,8 +1865,6 @@ mod tests {
         );
     }
 
-    // both sides' CPU is the machine's: Cargo's record carries its process tree beside the
-    // machine, Shikumi's the machine alone, and the verdict counts the machine for both.
     // both candidates are charged the job's CPU, their cgroup's and the daemon's, never their
     // process tree's or the machine's, and a record without the job's is counted as none.
     #[test]
@@ -1906,6 +1977,51 @@ mod tests {
         let table = render(&failed);
         assert!(
             table.contains("connect of the build Started 40.000 ms late"),
+            "{table}"
+        );
+    }
+
+    // a poll that held its worker past the late bound fails its row whatever its steps' times,
+    // and the table names where its task was spawned.
+    #[test]
+    fn a_held_poll_fails_its_row_and_is_named() {
+        let poll = crate::record::HeldPoll {
+            site: Some(shikumi_trace::WakeSite {
+                file: "crates/engine/src/schedule.rs".into(),
+                line: std::num::NonZeroU32::new(42).unwrap(),
+            }),
+            at_ns: 1_000_000,
+            held_ns: 30_000_000,
+            cpu_wait: shikumi_trace::CpuWait::new(1_000_000, 2_000_000),
+        };
+        // one whose readings could put all but 3 ms of it on a wait for a CPU fails it too.
+        let unsure = crate::record::HeldPoll {
+            at_ns: 40_000_000,
+            cpu_wait: shikumi_trace::CpuWait::new(1_000_000, 27_000_000),
+            ..poll.clone()
+        };
+        let mut ours = measured(false, 0, 1, Vec::new());
+        ours.held = Some(vec![poll, unsure]);
+        let failed = rows(&[ours, measured(true, 0, 100, Vec::new())], &[]);
+        assert_eq!(
+            failed[0].verdict,
+            Verdict::Failed(Failure::Held, Vec::new())
+        );
+        let table = render(&failed);
+        assert!(
+            table.contains(
+                "a poll of the task spawned at crates/engine/src/schedule.rs:42 held its worker \
+                 30.000 ms, 1.000 to 2.000 ms of it waiting for a CPU\n"
+            ) && table.contains(
+                "held its worker 30.000 ms, 1.000 to 27.000 ms of it waiting for a CPU, unsure \
+                 whether past the bound\n"
+            ),
+            "{table}"
+        );
+        // the row's verdict counts its unsure polls apart from those surely past the bound.
+        let words = table.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            words.contains("held its worker past the late bound: 1 past it, 1 unsure"),
             "{table}"
         );
     }

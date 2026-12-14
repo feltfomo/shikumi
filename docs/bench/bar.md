@@ -43,6 +43,12 @@ the state its row built, taken before an edit changed it. They share the cores b
 at once as there are and each with its share of the slots, since a build opens a daemon connection
 for each slot and a daemon's socket refuses past its limit.
 
+A reference starts from nothing, so its derivations are what the timed build's plan made. The timed
+build's state is held to it by those: each of their outputs has to be the reference's, and a
+derivation the reference built that the state lacks refuses the row. A row the state keeps from an
+earlier plan in the same copy, such as a lead build's, which the action index keeps until its output
+goes, isn't the timed build's, and is left out.
+
 Builds with the same toolchain give the same outputs for the same source. So each Shikumi build's copy
 and its reference copy end every crate root with a static of their own, which no program reads and
 which changes each output and nothing else of the work; Cargo's copy has none. A round whose Shikumi
@@ -83,12 +89,12 @@ sized from what the round's cold build's sessions took, so the reserve holds as 
 and doesn't as the edit's does; the row refuses to time otherwise.
 
 The row near the reserve holds a load of the bench's own across its Shikumi build's timer: one memfd,
-so its pages are shared memory, as the memory root's are. Its bytes are written, not fallocated: shmem's
-fallocate gives up with ENOMEM once reclaim tries to swap the pages it hasn't finished making, which a
-load this close to available memory meets whenever filling it needs swap. A written page swaps like
-any other. It's sized from one
-reading of the machine's available memory, through the same source the engine reads, less the engine's
-`near_reserve` line for the build's slots. A reading already at that line refuses the row.
+so its pages are shared memory, as the memory root's are. Its bytes are written, not fallocated:
+shmem's fallocate gives up with ENOMEM once reclaim tries to swap the pages it hasn't finished
+making (Linux v7.3.1, mm/shmem.c, `shmem_fallocate` and `shmem_writeout`), which a load this close
+to available memory meets whenever filling it needs swap. A written page swaps like any other.
+It's sized from one reading of the machine's available memory, through the same source the engine
+reads, less the engine's `near_reserve` line for the build's slots. A reading already at that line refuses the row.
 
 While the load is held, the bench reads the machine every 100 ms and gives it back at the first
 reading under the reserve. The kernel frees a memfd's pages with its last descriptor, so a bench that stops any way gives
@@ -185,11 +191,13 @@ A table of the machine through each round follows, over both candidates' builds 
 | --- | --- |
 | meets | the median of its differences is below zero |
 | ties | that median is zero |
-| fails | that median is above zero, Shikumi's median is above the last campaign's, or a Shikumi build waited for something its trace didn't say |
+| fails | that median is above zero, Shikumi's median is above the last campaign's, a Shikumi build waited for something its trace didn't say, or a poll of a Shikumi build held its worker |
 
-An unexplained wait is a step past its reasons by more than 5 ms once its runtime thread's wait for a
-CPU is taken off, judged whole where no wait was recorded. The table names the steps, and gives per
-row the CPU wait on a line of its own and how many steps the bound alone counts. None of those has a
+An unexplained wait is a step past its reasons by more than 5 ms once its worker's wait for a CPU is
+taken off, judged whole where no wait was recorded. The table names the steps, and gives per
+row the CPU wait on a line of its own and how many steps the bound alone counts. A held worker is a
+task poll that held its worker past the same bound, judged the same way, which the trace names by
+where the task was spawned and the table names with its round and how long it held. None of those has a
 margin: a spread of differences is answered with more rounds.
 
 ### The floor and the critical path
@@ -201,7 +209,9 @@ path.
 
 The rest of the path is broken down by what it was spent on. A wait for a full resource is split by
 what its holders were doing over it, its holders being units and the steps a queue names as holding
-it. Any of the path that isn't the compiler, the linker or a full resource is named as a finding.
+it. Any of the path that isn't the compiler, the linker or a full resource is named as a finding. A
+gap a busy poll covers is its own work only as far as its line shows it ran on its CPU, and the
+rest is named polled: the poll ran or was off its CPU, and the trace can't say which.
 
 ### Cargo's critical path
 

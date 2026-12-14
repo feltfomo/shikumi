@@ -65,14 +65,15 @@ the worktree's ingest owner keeps the sessions as soon as it starts, beside what
 
 Every build can record where its time went, in JSON lines with a published schema,
 `crates/trace/schema/trace.schema.json`, whose steps are the ones a benchmark record's buckets name.
-Traces are maintained product, not a debugging aid. A trace records:
+Traces are maintained product. A trace records:
 
 - the time each part took: evaluation, `.drv` writing, store round trips, holds, sandbox setup,
   compiling and linking, per unit;
 - which executor ran each unit, or that it was reused;
 - what let each step start: the steps whose data it needed, or the resource it queued for, and each
   resource a unit held and when;
-- each time the build's runtime thread parked and came back, whether it blocked and what woke it,
+- each time one of the build's runtime workers parked and came back, whether it blocked and what
+  woke it,
   and each input the build's gatherer took;
 - in its build line, every store path the build added: the sources and derivations it sent, the
   outputs it published or had built, and its roots' generation, so whoever ran it can delete them
@@ -80,7 +81,8 @@ Traces are maintained product, not a debugging aid. A trace records:
 - the outputs it handed Shikumi's cache.
 
 A build that fails still writes its trace, ending in a failed line that names what it added before it
-stopped, and a benchmark job deletes those as it deletes a finished build's. The lines are described
+stopped, and a benchmark job deletes those as it deletes a finished build's. So does a build whose
+trace breaks the trace's rules: its trace is its header and that failed line alone. The lines are described
 in [the contracts](../architecture/contracts.md#the-build-trace).
 
 ## Queries

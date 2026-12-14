@@ -4,10 +4,6 @@
 //! against the one before it. it answers how much of a new session's bytes an earlier session
 //! already held, by inode and by content, which is what a store of sessions by file would save
 //! over one by whole session.
-//!
-//! a worktree's sessions directory holds a slot per key, each with the session rustc keeps there
-//! in `session`. inside it rustc names each of its own sessions `s-<time>-<random>-<hash>`, so a
-//! file's name with that component written as `s-*` is the same name in every session of a crate.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -78,13 +74,25 @@ pub fn manifest_schema() -> Schema {
     schemars::schema_for!(Manifest)
 }
 
-/// the manifest of the worktree's sessions at `sessions`, through its link where it's one, as
-/// round `round`'s build `candidate` of `scenario` left them. it reads every file once, on the
-/// pool's threads, and changes nothing a kept session's stats record: a read moves no size, time
-/// or inode the stat cache holds. it blocks.
+/// the build of a campaign that left a worktree's sessions as a manifest finds them.
+#[derive(Debug, Clone)]
+pub struct LeftBy {
+    pub round: u32,
+    pub scenario: Scenario,
+    pub candidate: String,
+}
+
+/// the manifest of the worktree's sessions at `sessions`, through its link where it's one, as the
+/// build `left_by` left them. it reads every file once, on the pool's threads, and changes nothing
+/// a kept session's stats record: a read moves no size, time or inode the stat cache holds. it
+/// blocks.
 pub fn take(
     sessions: &Path,
-    (round, scenario, candidate): (u32, Scenario, &str),
+    LeftBy {
+        round,
+        scenario,
+        candidate,
+    }: LeftBy,
 ) -> Result<Manifest, String> {
     let mut found: Vec<(String, PathBuf)> = Vec::new();
     let slots = std::fs::read_dir(sessions).map_err(reading(sessions))?;
@@ -134,7 +142,7 @@ pub fn take(
         schema_version: ManifestVersion,
         round,
         scenario,
-        candidate: Text::new(candidate.to_owned()).map_err(|e| e.to_string())?,
+        candidate: Text::new(candidate).map_err(|e| e.to_string())?,
         files,
     })
 }
@@ -144,7 +152,11 @@ fn reading(path: &Path) -> impl FnOnce(std::io::Error) -> String + '_ {
 }
 
 /// the rustc session a path inside a slot's session is in, and its name with that component
-/// written as `s-*`.
+/// written as `s-*`. a worktree's sessions directory holds a slot per key, each with the session
+/// rustc keeps there in `session`, and inside it rustc names each of its own sessions
+/// `s-<time>-<random>-<hash>` (rustc 1.99.0, compiler/rustc_incremental/src/persist/fs.rs,
+/// `generate_session_dir_path` and `finalize_session_directory`), so a file's name with that
+/// component written as `s-*` is the same name in every session of a crate.
 fn named(inside: &Path) -> (Option<String>, String) {
     let mut session = None;
     let parts: Vec<String> = inside
@@ -322,14 +334,14 @@ pub fn render(all: &[Changes]) -> String {
         out.push_str("no build has a manifest before it of the same round and build\n");
         return out;
     }
-    let mib = |bytes: u64| format!("{:.1}", bytes as f64 / f64::from(1 << 20));
+    let mib = |bytes: u64| format!("{:.1}", crate::mib(bytes));
     let share = |part: u64, whole: u64| match whole {
         0 => "-".to_owned(),
         _ => format!("{:.1}%", part as f64 * 100.0 / whole as f64),
     };
     for changes in all {
         let whole = changes.bytes();
-        let _ = writeln!(
+        writeln!(
             out,
             "\nround {} {}: {} to {}: {} new sessions in {} slots, {} MiB",
             changes.round,
@@ -339,7 +351,8 @@ pub fn render(all: &[Changes]) -> String {
             changes.sessions,
             changes.slots,
             mib(whole)
-        );
+        )
+        .expect("writing to a String can't fail");
         let mut table = Table::new(&[
             ("kind", Align::Left),
             ("class", Align::Left),
@@ -402,14 +415,19 @@ mod tests {
         let first = cold(&slot);
         cold(&sessions.join("bbbb"));
         std::fs::write(sessions.join("aaaa.lock"), b"").unwrap();
-        let earlier = take(&sessions, (0, Scenario::Cold, "built")).unwrap();
+        let left_by = |scenario| LeftBy {
+            round: 0,
+            scenario,
+            candidate: "built".to_owned(),
+        };
+        let earlier = take(&sessions, left_by(Scenario::Cold)).unwrap();
         let edited = slot.join(SESSION).join("krate-1a2b/s-ho2-def-1");
         std::fs::create_dir_all(&edited).unwrap();
         std::fs::hard_link(first.join("a.o"), edited.join("a.o")).unwrap();
         std::fs::write(edited.join("query-cache.bin"), vec![2; 300]).unwrap();
         std::fs::write(edited.join("dep-graph.bin"), vec![9; 500]).unwrap();
         std::fs::write(edited.join("c.o"), vec![5; 50]).unwrap();
-        let later = take(&sessions, (0, Scenario::OneFunctionEdit, "built")).unwrap();
+        let later = take(&sessions, left_by(Scenario::OneFunctionEdit)).unwrap();
         let text = format!("{}{}", earlier.to_json_line(), later.to_json_line());
         let read = read(&text).unwrap();
         assert_eq!(read, [earlier, later]);

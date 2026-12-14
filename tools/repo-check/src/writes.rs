@@ -2,10 +2,7 @@
 //! directory in a scratch home it makes, and names each path the command created, changed or
 //! removed in the trees it's told to watch, outside that home and the paths it's told to skip. a
 //! test that reaches past the directories it's given into the machine's own state is a finding
-//! where it reached into a watched tree. HOME is left as it is, reached only where it's under
-//! one: a test that falls back to it writes outside the scratch home, and the watch names that
-//! write only then. it compares the trees before the command with the trees after it, so what a
-//! test wrote and removed again before the command ended isn't seen.
+//! where it reached into a watched tree.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
@@ -26,7 +23,8 @@ type Snapshot = BTreeMap<PathBuf, Seen>;
 
 /// one XDG directory the command is given: its variable, its name in the scratch home, and
 /// whether it's the user's alone, as the XDG base directory specification asks of the runtime
-/// directory.
+/// directory. HOME is left as it is, reached only where it's under a watched tree: a test that
+/// falls back to it writes outside the scratch home, and the watch names that write only then.
 struct Xdg {
     variable: &'static str,
     name: &'static str,
@@ -220,20 +218,17 @@ pub(crate) fn run(watch: &Watch) -> Result<(ExitStatus, Vec<Written>), String> {
     Ok((status, written(&before, &after)))
 }
 
-/// every path under `roots`, each root walked on a thread of its own, but those under `skipped`.
-/// a root that isn't there is an empty tree.
+/// every path under `roots`, the roots walked beside each other on the data-parallel pool, but
+/// those under `skipped`. a root that isn't there is an empty tree.
 fn snapshot(roots: &[PathBuf], skipped: &[PathBuf]) -> Result<Snapshot, String> {
-    std::thread::scope(|scope| {
-        let walks: Vec<_> = roots
-            .iter()
-            .map(|root| scope.spawn(move || walk(root, skipped)))
-            .collect();
-        let mut seen = Snapshot::new();
-        for walk in walks {
-            seen.extend(walk.join().expect("a walk doesn't panic")?);
-        }
-        Ok(seen)
-    })
+    use shikumi_parallel::rayon::prelude::*;
+    let walks: Vec<Result<Snapshot, String>> =
+        roots.par_iter().map(|root| walk(root, skipped)).collect();
+    let mut seen = Snapshot::new();
+    for walk in walks {
+        seen.extend(walk?);
+    }
+    Ok(seen)
 }
 
 fn walk(root: &Path, skipped: &[PathBuf]) -> Result<Snapshot, String> {
@@ -274,7 +269,8 @@ fn walk(root: &Path, skipped: &[PathBuf]) -> Result<Snapshot, String> {
     Ok(seen)
 }
 
-/// every path `after` has that `before` didn't, every one it lost, and every one that changed.
+/// every path `after` has that `before` didn't, every one it lost, and every one that changed,
+/// so what a test wrote and removed again before the command ended isn't seen.
 /// a directory whose entries changed is named by those entries, never on its own: its change
 /// time moves with them.
 fn written(before: &Snapshot, after: &Snapshot) -> Vec<Written> {

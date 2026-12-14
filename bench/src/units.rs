@@ -8,7 +8,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use shikumi_action::Work;
-use shikumi_parallel::rayon::prelude::*;
 use shikumi_trace::{Line, Memory, Outcome, Run};
 
 use crate::record::Record;
@@ -131,23 +130,15 @@ pub fn of_lines(lines: &[Line]) -> Result<Units, String> {
 /// every Shikumi record of `records` whose trace the job kept in `traces`, its units by how they
 /// ran, in `records`' order. the traces are read and summed on the pool.
 pub fn read_job(records: &[Record], traces: &Path) -> Result<Vec<Build>, String> {
-    let kept: Vec<Option<Build>> = records
-        .par_iter()
-        .map(|record| {
-            let Some(kept) = crate::traces::kept(record, traces)? else {
-                return Ok(None);
-            };
-            let units =
-                of_lines(&kept.lines).map_err(|e| format!("{}: {e}", kept.path.display()))?;
-            Ok(Some(Build {
-                row: record.scenario().name().to_owned(),
-                candidate: kept.candidate,
-                round: record.iteration(),
-                units,
-            }))
-        })
-        .collect::<Result<_, String>>()?;
-    Ok(kept.into_iter().flatten().collect())
+    crate::traces::each_kept(records, traces, |record, kept| {
+        let units = of_lines(&kept.lines).map_err(|e| format!("{}: {e}", kept.path.display()))?;
+        Ok(Some(Build {
+            row: record.scenario().name().to_owned(),
+            candidate: kept.candidate,
+            round: record.iteration(),
+            units,
+        }))
+    })
 }
 
 /// the label a way of running and a work print under.
@@ -330,11 +321,7 @@ pub(crate) mod tests {
 
     /// a span of `step` for the unit `name`.
     fn span(name: &str, step: Step) -> Line {
-        serde_json::from_value(serde_json::json!({
-            "kind": "span", "step": step, "unit": name, "start_ns": 0, "end_ns": 1,
-            "released": [{"kind": "start"}], "runtime_thread": null, "stopped": false
-        }))
-        .unwrap()
+        crate::trace_text::started(step, Some(name), (0, 1))
     }
 
     // a planted build's tool seconds come back summed by how each unit ran: seeded and unseeded

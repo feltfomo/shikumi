@@ -30,6 +30,10 @@ while every binary links what it would unsalted.
 A workspace member the salt doesn't reach is refused. Both candidates resolve registry crates
 offline from a Cargo home given with the checkout.
 
+Every bar of a job takes the same salts, since each starts its Shikumi builds' salts from the same
+base, so two bars on one workload add the same paths. That's harmless only because every bar frees
+what it added before the next bar starts; a delete put off past a bar meets it first.
+
 ## An overhead fixture
 
 The overhead fixture is a graph of units whose builders do nothing but write their output, so a
@@ -65,7 +69,7 @@ Cargo command `shikumi build` plans that selection from.
 
 ## The result record
 
-The result record is one JSON line per measured build, in a published schema at version 17.2.
+The result record is one JSON line per measured build, in a published schema at version 18.6.
 
 ### What a row names
 

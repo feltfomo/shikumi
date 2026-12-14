@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
+use rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use shikumi_derivation::{Sha256, StorePath};
 
 use crate::StateError;
@@ -26,6 +26,8 @@ const LANDING: &str = "landing";
 /// in the cache's directory, the lock a writer shares while it makes its own directory in
 /// [`LANDING`], and the sweep takes whole.
 const LANDING_LOCK: &str = "landing.lock";
+/// in the cache's directory, every worktree's warm sessions, a directory per worktree.
+const SESSIONS: &str = "sessions";
 
 /// the user's cache home, which every cache of Shikumi's lives under: `XDG_CACHE_HOME`, or
 /// `.cache` in `HOME`. none where neither gives one.
@@ -78,7 +80,13 @@ impl CacheDir {
     /// the directory for this user, under [`cache_home`].
     pub fn for_user() -> Result<Self, StateError> {
         let base = cache_home().ok_or(StateError::NoStateDirectory)?;
-        Ok(Self::new(base.join("shikumi").join(LAYOUT)))
+        Ok(Self::in_home(&base))
+    }
+
+    /// the cache in the cache home `base`, where [`CacheDir::for_user`] finds it when `base` is
+    /// the home the environment names.
+    pub fn in_home(base: &Path) -> Self {
+        Self::new(base.join("shikumi").join(LAYOUT))
     }
 
     pub fn root(&self) -> &Path {
@@ -115,6 +123,12 @@ impl CacheDir {
     /// the sweep takes whole, so the sweep never finds a writer's directory not yet locked.
     pub fn landing_lock(&self) -> PathBuf {
         self.root.join(LANDING_LOCK)
+    }
+
+    /// where every worktree's warm sessions rest, each worktree's in a directory of its own, so a
+    /// worktree links or adopts another's slot by a link or a rename on one filesystem.
+    pub fn sessions(&self) -> PathBuf {
+        self.root.join(SESSIONS)
     }
 
     /// makes the cache's directories, once a writer needs them, and only the first time.
@@ -183,43 +197,14 @@ impl FromSql for CopyStats {
     }
 }
 
-/// what the cache holds at a path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CachedKind {
-    /// a unit's output, the tree its program left.
-    Output,
-    /// a session's snapshot, a NAR in a file, which a seed unpacks.
-    Snapshot,
-}
-
-// the column's encoding, which the schema's migration fixed.
-impl ToSql for CachedKind {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(ToSqlOutput::from(match self {
-            Self::Output => 0,
-            Self::Snapshot => 1,
-        }))
-    }
-}
-
-impl FromSql for CachedKind {
-    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
-        match value.as_i64()? {
-            0 => Ok(Self::Output),
-            1 => Ok(Self::Snapshot),
-            other => Err(FromSqlError::OutOfRange(other)),
-        }
-    }
-}
-
-/// a path the cache is home to, as its row has it: what it is, the hash it's addressed with, its
-/// bytes, its references, the stats its copy was recorded with, and where its copy is in the
-/// front tier until the owner lands it in the disk tier at its stable name.
+/// a unit's output the cache is home to, the tree its program left, as its row has it: the hash
+/// it's addressed with, its bytes, its references, the stats its copy was recorded with, and
+/// where its copy is in the front tier until the owner lands it in the disk tier at its stable
+/// name. the row's `kind` column is always 0, an output's, since the cache holds nothing else.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cached {
     pub path: StorePath,
-    pub kind: CachedKind,
-    /// the NAR hash the path is addressed with, which a landing copy and a seed are held to.
+    /// the NAR hash the path is addressed with, which a landing copy is held to.
     pub nar_hash: Sha256,
     /// the bytes its copy takes, which the disk tier's bound counts.
     pub bytes: u64,
@@ -270,15 +255,7 @@ pub enum Homed {
 }
 
 /// one row as the table holds it.
-type Row = (
-    String,
-    CachedKind,
-    Vec<u8>,
-    i64,
-    String,
-    CopyStats,
-    Option<String>,
-);
+type Row = (String, Vec<u8>, i64, String, CopyStats, Option<String>);
 
 impl Read<'_> {
     /// the rows of whichever of `paths` the cache is home to.
@@ -289,8 +266,7 @@ impl Read<'_> {
         let mut statement = self
             .connection
             .prepare_cached(
-                "SELECT path, kind, nar_hash, bytes, refs, stats, front FROM cached
-                 WHERE path = ?1",
+                "SELECT path, nar_hash, bytes, refs, stats, front FROM cached WHERE path = ?1",
             )
             .map_err(self.fail("prepare a cache lookup"))?;
         let mut found = HashMap::new();
@@ -307,7 +283,7 @@ impl Read<'_> {
     }
 
     /// each of `paths`' home, the one rule every reader of a location goes by: a record names one
-    /// home, and a path with no record, a node or a snapshot, is the cache's where it has a row
+    /// home, and a path with no record, such as a node, is the cache's where it has a row
     /// and the store's otherwise.
     pub fn homes(&self, paths: &[StorePath]) -> Result<HashMap<StorePath, Homed>, StateError> {
         let records = self.outputs(paths)?;
@@ -344,36 +320,6 @@ impl Read<'_> {
         )
     }
 
-    /// the cache's rows whose copies were written unsynced in the boot `boot`, by path, found
-    /// through the index on the mark: what the upkeep syncs.
-    pub fn unsynced_in(&self, boot: &str) -> Result<Vec<StorePath>, StateError> {
-        let rows: Vec<String> = self
-            .connection
-            .prepare_cached(
-                "SELECT path FROM cached INDEXED BY cached_unsynced WHERE unsynced = ?1
-                 ORDER BY path",
-            )
-            .map_err(self.fail("prepare the cache's unsynced rows"))?
-            .query_map([boot], |row| row.get(0))
-            .map_err(self.fail("list the cache's unsynced rows"))?
-            .collect::<Result<_, _>>()
-            .map_err(self.fail("read a cache row"))?;
-        rows.iter().map(|path| self.row_path(path)).collect()
-    }
-
-    /// the boot the cache's row of `path` was written unsynced in; none where it's synced or the
-    /// cache has no row of it.
-    pub fn unsynced_boot(&self, path: &StorePath) -> Result<Option<String>, StateError> {
-        use rusqlite::OptionalExtension;
-        self.connection
-            .prepare_cached("SELECT unsynced FROM cached WHERE path = ?1")
-            .map_err(self.fail("prepare a cache row's sync mark"))?
-            .query_row([path.base_name()], |row| row.get(0))
-            .optional()
-            .map(Option::flatten)
-            .map_err(self.fail("read a cache row's sync mark"))
-    }
-
     fn copies(&self, query: &str) -> Result<Vec<CachedCopy>, StateError> {
         let rows: Vec<(String, i64, Option<String>)> = self
             .connection
@@ -399,7 +345,7 @@ impl Read<'_> {
         let rows: Vec<Row> = self
             .connection
             .prepare_cached(
-                "SELECT path, kind, nar_hash, bytes, refs, stats, front FROM cached ORDER BY path",
+                "SELECT path, nar_hash, bytes, refs, stats, front FROM cached ORDER BY path",
             )
             .map_err(self.fail("prepare the cache's listing"))?
             .query_map([], row)
@@ -441,10 +387,9 @@ impl Read<'_> {
 
     fn parse(
         &self,
-        (path, kind, nar_hash, bytes, refs, stats, front): Row,
+        (path, nar_hash, bytes, refs, stats, front): Row,
     ) -> Result<Cached, StateError> {
         Ok(Cached {
-            kind,
             nar_hash: nar_hash.try_into().map(Sha256::from_bytes).map_err(|_| {
                 self.broken(format!(
                     "{path}'s cache row has a NAR hash that isn't 32 bytes"
@@ -470,7 +415,6 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         row.get(3)?,
         row.get(4)?,
         row.get(5)?,
-        row.get(6)?,
     ))
 }
 
@@ -483,9 +427,9 @@ impl Write<'_> {
                 .connection
                 .prepare_cached(
                     "INSERT INTO cached (path, kind, nar_hash, bytes, refs, stats, front)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                     ON CONFLICT (path) DO UPDATE SET kind = excluded.kind,
-                         nar_hash = excluded.nar_hash, bytes = excluded.bytes,
+                     VALUES (?1, 0, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT (path) DO UPDATE SET nar_hash = excluded.nar_hash,
+                         bytes = excluded.bytes,
                          refs = excluded.refs, stats = excluded.stats, front = excluded.front",
                 )
                 .map_err(self.fail("prepare a cache record"))?;
@@ -498,7 +442,6 @@ impl Write<'_> {
                 statement
                     .execute(rusqlite::params![
                         one.path.base_name(),
-                        one.kind,
                         one.nar_hash.as_bytes().as_slice(),
                         i64::try_from(one.bytes).unwrap_or(i64::MAX),
                         refs,
@@ -534,23 +477,6 @@ impl Write<'_> {
                 ])
                 .map_err(self.fail("record a landing"))?;
             Ok(changed == 1)
-        })
-    }
-
-    /// marks the cache's rows of `paths` unsynced, their copies written in the boot `boot` with no
-    /// sync, or confirms them synced where `boot` is none.
-    pub fn mark_unsynced(&self, paths: &[StorePath], boot: Option<&str>) -> Result<(), StateError> {
-        self.writing(crate::durability::Kind::Cached, || {
-            let mut statement = self
-                .connection
-                .prepare_cached("UPDATE cached SET unsynced = ?2 WHERE path = ?1")
-                .map_err(self.fail("prepare a cache row's sync mark"))?;
-            for path in paths {
-                statement
-                    .execute(rusqlite::params![path.base_name(), boot])
-                    .map_err(self.fail("mark a cache row's sync"))?;
-            }
-            Ok(())
         })
     }
 
@@ -629,57 +555,12 @@ mod tests {
     fn cached(name: &str, front: Option<&str>) -> Cached {
         Cached {
             path: path(name),
-            kind: if name == "snap" {
-                CachedKind::Snapshot
-            } else {
-                CachedKind::Output
-            },
             nar_hash: Sha256::from_bytes([4; 32]),
             bytes: 11,
             references: vec![path("dep")],
             stats: stats(""),
             front: front.map(PathBuf::from),
         }
-    }
-
-    // a row marked unsynced reads back with the boot it was written in, is listed only for that
-    // boot, keeps its mark when it's recorded again, and reads as synced once it's confirmed; a
-    // row recorded with no mark is synced.
-    #[test]
-    fn an_unsynced_row_reads_back_with_its_boot_until_it_s_confirmed() {
-        let directory = tempfile::tempdir().unwrap();
-        let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
-        let (snap, out) = (cached("snap", None), cached("out", None));
-        database
-            .write({
-                let (rows, marked) = (vec![snap.clone(), out.clone()], vec![snap.path.clone()]);
-                move |write| {
-                    write.record_cached(&rows)?;
-                    write.mark_unsynced(&marked, Some("boot-a"))
-                }
-            })
-            .unwrap();
-        let read = |boot: &str| database.read(|read| read.unsynced_in(boot)).unwrap();
-        assert_eq!(read("boot-a"), std::slice::from_ref(&snap.path));
-        assert_eq!(read("boot-b"), Vec::<StorePath>::new());
-        let boot_of = |of: &StorePath| database.read(|read| read.unsynced_boot(of)).unwrap();
-        assert_eq!(boot_of(&snap.path).as_deref(), Some("boot-a"));
-        assert_eq!(boot_of(&out.path), None);
-        database
-            .write({
-                let rows = vec![snap.clone()];
-                move |write| write.record_cached(&rows)
-            })
-            .unwrap();
-        assert_eq!(boot_of(&snap.path).as_deref(), Some("boot-a"));
-        database
-            .write({
-                let paths = vec![snap.path.clone()];
-                move |write| write.mark_unsynced(&paths, None)
-            })
-            .unwrap();
-        assert_eq!(boot_of(&snap.path), None);
-        assert_eq!(read("boot-a"), Vec::<StorePath>::new());
     }
 
     // a landing names the copy it landed: a later build that recorded its own front-tier copy of
@@ -689,10 +570,10 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
         let first = cached("out", Some("/shm/a/out"));
-        let snap = cached("snap", None);
+        let other = cached("other", None);
         database
             .write({
-                let rows = vec![first.clone(), snap.clone()];
+                let rows = vec![first.clone(), other.clone()];
                 move |write| write.record_cached(&rows)
             })
             .unwrap();
@@ -723,21 +604,18 @@ mod tests {
             front: None,
             ..later
         };
-        assert_eq!(rows, [landed, snap]);
+        assert_eq!(rows, [other, landed]);
     }
 
-    // only an output's copy is ever in the front tier: a snapshot row naming one is refused, and
     // the narrow reads give each row's copy and bytes, the front tier's alone where asked.
     #[test]
-    fn only_an_output_has_a_front_and_the_narrow_reads_find_each_copy() {
+    fn the_narrow_reads_find_each_copy() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
-        let refused = database.write(|write| write.record_cached(&[cached("snap", Some("/s"))]));
-        assert!(refused.is_err(), "a snapshot row with a front was recorded");
         database
             .write(|write| {
                 write.record_cached(&[
-                    cached("snap", None),
+                    cached("other", None),
                     cached("out", Some("/shm/a/out")),
                     cached("landed", None),
                 ])
@@ -754,7 +632,7 @@ mod tests {
         );
         assert_eq!(
             database.read(|read| read.landed_copies()).unwrap(),
-            [copy("landed", None), copy("snap", None)]
+            [copy("landed", None), copy("other", None)]
         );
     }
 

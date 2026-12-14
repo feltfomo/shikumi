@@ -1,15 +1,14 @@
-//! the build's runtime thread's parks and unparks as wake lines of its trace, and what woke each:
-//! the runtime's hooks, which record them on the thread a [`Waking`] names, and the [`Watched`]
-//! wrapper, whose wakers mark where each wake was fired. the wrapper also records the waits its
-//! task's polls and jobs tell it of: each job its task awaited, the sleeps they made, and each
-//! poll that held the thread past [`BUSY`].
+//! the build's runtime workers' parks and unparks as wake lines of its trace, and what woke each,
+//! and every task poll that held its worker past the late bound as a held wait line: the
+//! runtime's hooks, which record them into the trace a [`Waking`] names for the runtime, and
+//! the [`Watched`] wrapper, whose wakers mark where each wake was fired.
 
 use std::fmt;
 use std::num::NonZeroU32;
 use std::panic::Location;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering, fence};
 use std::task::{Context, Poll, Wake, Waker};
 
 use crate::{Trace, WakeSite, WakeSource, WokenBy};
@@ -17,7 +16,9 @@ use crate::{Trace, WakeSite, WakeSource, WokenBy};
 /// what the runtime's park and unpark hooks on a thread record into, the thread's voluntary
 /// switches as it last parked, and what a wake fired on the thread says of a park.
 struct ThreadWaking {
-    live: std::cell::RefCell<std::sync::Weak<Live>>,
+    /// the runtime's slot, which every thread its hooks started shares, or one of the thread's
+    /// own on a current-thread runtime, which starts none but its blocking pool's.
+    slot: std::cell::RefCell<Option<Arc<Slot>>>,
     switches: std::cell::Cell<Option<u64>>,
     here: std::cell::Cell<Here>,
     /// how many watched futures are being polled on the thread, one inside another: only the
@@ -26,71 +27,315 @@ struct ThreadWaking {
     /// how long the watched polls inside the one being polled took so far: each poll is busy
     /// by its own time less theirs, so a long poll names the future whose own work held it.
     nested_ns: std::cell::Cell<u64>,
+    /// when the runtime began polling the task it's polling on the thread, if it is.
+    task_poll_ns: std::cell::Cell<Option<u64>>,
+    /// what the kernel had counted of the thread at its last wake under a trace, read where its
+    /// unpark hook already reads: what a build's held line counts from.
+    woke: std::cell::Cell<Option<crate::Usage>>,
+    /// the latest reading of the thread's scheduler counters by the time the poll under way
+    /// began, with its clock: what a held line's wait for a CPU and its time on one are bounded
+    /// from.
+    poll_from: std::cell::Cell<Option<(u64, crate::Schedstat)>>,
+    /// what the kernel had counted of the thread as the poll under way began, where the trace
+    /// reads the counters at every poll's start.
+    poll_usage: std::cell::Cell<Option<crate::Usage>>,
+    /// the trace's number for the watched task that poll is of, once its watched future is polled.
+    task_polled: std::cell::Cell<Option<u64>>,
+    /// where the task being polled was spawned, for a guard dropped inside its poll, which names
+    /// the poll itself.
+    task_spawned_at: std::cell::Cell<Option<&'static Location<'static>>>,
+    /// the outermost watched poll under way on the thread, by [`POLLS`]' number for it.
+    poll: std::cell::Cell<u64>,
+}
+
+/// numbers each outermost watched poll in the process, from 1, in the order they begin: what tells
+/// the units one poll started from those the next did.
+static POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// the outermost watched poll under way on this thread, by its number; none outside one.
+pub fn poll_number() -> Option<u64> {
+    WAKING
+        .try_with(|waking| (waking.polling.get() > 0).then(|| waking.poll.get()))
+        .ok()
+        .flatten()
 }
 
 thread_local! {
     static WAKING: ThreadWaking = const {
         ThreadWaking {
-            live: std::cell::RefCell::new(std::sync::Weak::new()),
+            slot: std::cell::RefCell::new(None),
             switches: std::cell::Cell::new(None),
             here: std::cell::Cell::new(Here::Elsewhere),
             polling: std::cell::Cell::new(0),
             nested_ns: std::cell::Cell::new(0),
+            task_poll_ns: std::cell::Cell::new(None),
+            woke: std::cell::Cell::new(None),
+            poll_from: std::cell::Cell::new(None),
+            poll_usage: std::cell::Cell::new(None),
+            task_polled: std::cell::Cell::new(None),
+            task_spawned_at: std::cell::Cell::new(None),
+            poll: std::cell::Cell::new(0),
         }
     };
 }
 
-/// how long one poll of a build's task may hold the runtime's thread before it's a wait of its
-/// own, a busy wait line naming the task. the late bound is 5 ms, and fifty polls this long one
-/// after another would make a step late, so a poll under it is noise in that bound's terms and a
+/// how long one poll of a build's task may hold its worker before it's a wait of its own, a busy
+/// wait line naming the task. fifty polls this long one after another would make a step late by
+/// [`crate::SCHEDULING_BOUND_NS`], so a poll under it is noise in that bound's terms and a
 /// poll past it is worth its line; it's also far above the two clock readings that time it.
 pub const BUSY: std::time::Duration = std::time::Duration::from_micros(100);
+
+/// the readings of the thread's scheduler counters a watched poll takes, each with the clock it
+/// was read at: the worker's latest as the poll begins, a thread-local copy, and a read of its own
+/// as a poll past [`BUSY`] ends. a test plants them, so its polls run on their CPU exactly as long
+/// as it says, whatever the machine's load.
+mod readings {
+    #[cfg(not(test))]
+    pub(super) fn latest() -> Option<(u64, crate::Schedstat)> {
+        crate::sched::latest()
+    }
+
+    #[cfg(not(test))]
+    pub(super) fn now() -> Option<(u64, crate::Schedstat)> {
+        // read before its clock, so time off its CPU between the two counts as outside the poll.
+        let counters = crate::sched::read()?;
+        Some((crate::monotonic_ns(), counters))
+    }
+
+    #[cfg(test)]
+    pub(super) use planted::{latest, now};
+
+    /// counters a test plants on its thread: its time on a CPU is what [`planted::ran`] says it
+    /// ran, and nothing else it does, so a stretch it spins without saying is off its CPU.
+    #[cfg(test)]
+    pub(super) mod planted {
+        use crate::Schedstat;
+
+        thread_local! {
+            static ON_CPU_NS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+        }
+
+        /// planted counters on this thread while it lives.
+        pub(crate) struct Plant;
+
+        impl Plant {
+            pub(crate) fn new() -> Self {
+                ON_CPU_NS.with(|on_cpu| on_cpu.set(Some(0)));
+                Self
+            }
+        }
+
+        impl Drop for Plant {
+            fn drop(&mut self) {
+                ON_CPU_NS.with(|on_cpu| on_cpu.set(None));
+            }
+        }
+
+        /// holds the thread for `held` and counts all of it as on its CPU.
+        pub(crate) fn ran(held: std::time::Duration) {
+            let held_ns = held.as_nanos() as u64;
+            let until = crate::monotonic_ns() + held_ns;
+            while crate::monotonic_ns() < until {
+                std::hint::spin_loop();
+            }
+            ON_CPU_NS.with(|on_cpu| on_cpu.set(on_cpu.get().map(|ns| ns + held_ns)));
+        }
+
+        fn planted() -> Option<Schedstat> {
+            ON_CPU_NS
+                .with(std::cell::Cell::get)
+                .map(|on_cpu_ns| Schedstat {
+                    on_cpu_ns,
+                    run_delay_ns: 0,
+                    thread: Some(0),
+                })
+        }
+
+        pub(in crate::wake) fn latest() -> Option<(u64, Schedstat)> {
+            match planted() {
+                Some(counters) => Some((crate::monotonic_ns(), counters)),
+                None => crate::sched::latest(),
+            }
+        }
+
+        pub(in crate::wake) fn now() -> Option<(u64, Schedstat)> {
+            let counters = planted().or_else(crate::sched::read)?;
+            Some((crate::monotonic_ns(), counters))
+        }
+    }
+}
 
 /// the trace a [`Waking`] names, held by the guard alone, so the thread's hooks find it only while
 /// the guard lives, on whichever thread the guard is dropped.
 #[derive(Debug)]
 struct Live {
     trace: std::sync::Weak<Trace>,
+    /// set as the guard is dropped: a hook that finds it set records nothing.
+    ended: AtomicBool,
+    /// the hooks holding the trace now, each from before it looks at `ended` until it has let the
+    /// trace go.
+    holders: AtomicUsize,
+    /// the thread [`Waking::settle`] waits on, for the last hook to let go to wake.
+    settler: std::sync::Mutex<Option<std::thread::Thread>>,
 }
 
-impl ThreadWaking {
-    fn trace(&self) -> Option<Arc<Trace>> {
-        self.live.borrow().upgrade()?.trace.upgrade()
+/// a hook's hold on the trace while it records. the trace is let go before the hold, since a
+/// struct's fields drop in the order they're declared, so once no hook holds the guard's record
+/// none holds the trace.
+struct Recording {
+    trace: Arc<Trace>,
+    _hold: Hold,
+}
+
+/// a hook counted among the guard's record's holders until it's dropped.
+struct Hold {
+    live: Arc<Live>,
+}
+
+impl Hold {
+    fn of(live: Arc<Live>) -> Self {
+        live.holders.fetch_add(1, Ordering::SeqCst);
+        Self { live }
     }
 }
 
-/// whether this is the thread `trace`'s runtime hooks record on, its build's runtime thread.
+impl Drop for Hold {
+    fn drop(&mut self) {
+        // the last hook to let go of an ended guard's trace wakes whoever settles it. a settler
+        // that looked before this saw a holder and waits; one that looks after sees none.
+        if self.live.holders.fetch_sub(1, Ordering::SeqCst) == 1
+            && self.live.ended.load(Ordering::SeqCst)
+            && let Some(settler) = self
+                .live
+                .settler
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+        {
+            settler.unpark();
+        }
+    }
+}
+
+impl std::ops::Deref for Recording {
+    type Target = Trace;
+
+    fn deref(&self) -> &Trace {
+        &self.trace
+    }
+}
+
+/// the trace a runtime's hooks record into, shared by every thread the runtime started: a
+/// build's tasks move between its workers, so whichever worker parks records into the one trace.
+#[derive(Debug, Default)]
+struct Slot {
+    live: std::sync::RwLock<std::sync::Weak<Live>>,
+    /// whether the trace the slot was last given reads the counters at every poll's start, here
+    /// so a poll's start learns it without looking the trace up.
+    each_poll: AtomicBool,
+}
+
+impl Slot {
+    fn live(&self) -> std::sync::Weak<Live> {
+        self.live
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set(&self, live: std::sync::Weak<Live>) {
+        *self
+            .live
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = live;
+    }
+}
+
+impl ThreadWaking {
+    /// whether the runtime's trace reads the counters at every poll's start.
+    fn counts_each_poll(&self) -> bool {
+        self.slot
+            .borrow()
+            .as_ref()
+            .is_some_and(|slot| slot.each_poll.load(Ordering::Relaxed))
+    }
+
+    fn trace(&self) -> Option<Recording> {
+        let hold = Hold::of(self.slot.borrow().as_ref()?.live().upgrade()?);
+        // pairs with the fence as the guard ends: either a settler sees this hold, or this sees
+        // `ended`.
+        fence(Ordering::SeqCst);
+        if hold.live.ended.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some(Recording {
+            trace: hold.live.trace.upgrade()?,
+            _hold: hold,
+        })
+    }
+}
+
+/// whether this is one of the workers `trace`'s runtime hooks record on: a thread of the
+/// runtime the trace is waking that runs its tasks, never one of its blocking pool's.
 pub(crate) fn is_runtime_thread_of(trace: &Trace) -> bool {
     WAKING
         .try_with(|waking| {
-            waking
-                .live
-                .borrow()
-                .upgrade()
-                .is_some_and(|live| std::ptr::eq(live.trace.as_ptr(), trace))
+            matches!(waking.here.get(), Here::Running | Here::Parked)
+                && waking.slot.borrow().as_ref().is_some_and(|slot| {
+                    slot.live()
+                        .upgrade()
+                        .is_some_and(|live| std::ptr::eq(live.trace.as_ptr(), trace))
+                })
         })
         .unwrap_or(false)
 }
 
-/// while it lives, the runtime's park and unpark hooks on the thread that made it record into the
-/// trace that made it. dropped, they record nowhere, so the hooks of a runtime that outlives the
-/// build record nothing of what comes after.
+/// while it lives, the park and unpark hooks of the runtime it was made on record into the trace
+/// that made it. dropped, they record nowhere, so the hooks of a runtime that outlives the build
+/// record nothing of what comes after. a hook that took the trace before the drop finishes its
+/// record on its own: the drop doesn't wait for it, since it may run on a runtime worker, which a
+/// hook preempted mid-record would hold. an owner that takes the trace whole settles the guard
+/// instead.
 #[derive(Debug)]
 pub struct Waking {
     live: Arc<Live>,
+    slot: Arc<Slot>,
+}
+
+impl Waking {
+    /// ends the guard, as dropping it does, and returns once no hook holds its trace, so its owner
+    /// can take the trace whole. it waits for any hook that took the trace before the end, so it's
+    /// for a thread that runs none of the runtime's tasks.
+    pub fn settle(self) {
+        let live = Arc::clone(&self.live);
+        *live
+            .settler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::thread::current());
+        drop(self);
+        while live.holders.load(Ordering::SeqCst) != 0 {
+            std::thread::park();
+        }
+    }
 }
 
 impl Drop for Waking {
-    // the guard is `Send`, as the build's future that holds it is, so it may be dropped on a
-    // thread other than its own, whose hooks may record into another guard's trace: only the
-    // thread still naming this guard is reset.
+    // another build may have set the slot since, so only a slot still naming this guard is reset.
     fn drop(&mut self) {
+        if std::ptr::eq(self.slot.live().as_ptr(), Arc::as_ptr(&self.live)) {
+            self.slot.set(std::sync::Weak::new());
+        }
+        // a poll that drops its own task's guard is named here, up to the drop: its end's hook
+        // runs after the task's waiter is woken (tokio 1.54.1, runtime/scheduler/multi_thread/
+        // worker.rs, `task.run()` before `poll_stop_callback`), by when the trace may be its
+        // owner's alone.
         let _ = WAKING.try_with(|waking| {
-            if std::ptr::eq(waking.live.borrow().as_ptr(), Arc::as_ptr(&self.live)) {
-                *waking.live.borrow_mut() = std::sync::Weak::new();
-                waking.here.set(Here::Elsewhere);
+            if let Some(trace) = self.live.trace.upgrade() {
+                record_held(waking, &trace);
             }
         });
+        self.live.ended.store(true, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
     }
 }
 
@@ -105,22 +350,27 @@ fn parking() {
         trace.woken.take();
         waking.here.set(Here::Parked);
         trace.wake(WakeSource::Park);
-        // read after the wakes' lock is taken, so a wait for it isn't counted as the park's.
+        // read after the park's own wake is recorded, so anything that record waits on, its
+        // thread's first part of the log, isn't counted as the park's.
         waking.switches.set(voluntary_switches());
     });
 }
 
-/// the runtime's unpark hook. a park runs both hooks whether or not the thread blocked: tokio's
-/// current-thread scheduler polls its driver without waiting when it has work pending, and a
-/// driver with events ready returns at once (tokio 1.54.1, runtime/scheduler/current_thread/mod.rs,
-/// `park`). so it records the thread as having blocked only when the kernel counted a voluntary
-/// switch of it since [`parking`].
+/// the runtime's unpark hook. a park runs both hooks whether or not the worker blocked: a worker
+/// that finds work as it goes to park doesn't park at all, and a driver with events ready returns
+/// at once (tokio 1.54.1, runtime/scheduler/multi_thread/worker.rs, `Context::park`). so it records
+/// the worker as having blocked only when the kernel counted a voluntary switch of it since
+/// [`parking`].
 fn unparked() {
     WAKING.with(|waking| {
         let Some(trace) = waking.trace() else {
             return;
         };
-        let source = match (waking.switches.take(), voluntary_switches()) {
+        let usage = thread_usage();
+        let source = match (
+            waking.switches.take(),
+            usage.map(|usage| usage.voluntary_switches),
+        ) {
             (Some(before), Some(after)) if after > before => WakeSource::Woke,
             (Some(_), Some(_)) => WakeSource::Ready,
             _ => WakeSource::Unmeasured,
@@ -128,58 +378,205 @@ fn unparked() {
         waking.here.set(Here::Running);
         let (by, site) = trace.woken.take().unwrap_or_else(|| (unwatched(), None));
         trace.record_wake(source, Some(by), site.and_then(wake_site));
+        waking.woke.set(usage);
     });
 }
 
 /// how many times the kernel has switched this thread out because it waited.
-#[cfg(target_os = "linux")]
 fn voluntary_switches() -> Option<u64> {
+    thread_usage().map(|usage| usage.voluntary_switches)
+}
+
+/// what the kernel has counted of `who`, `RUSAGE_THREAD` for the calling thread or `RUSAGE_SELF`
+/// for the whole process; none where it won't say.
+#[cfg(target_os = "linux")]
+pub(crate) fn rusage(who: libc::c_int) -> Option<libc::rusage> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     // SAFETY: getrusage writes one rusage into the pointer, which points at a live local of that
-    // type; RUSAGE_THREAD asks for the calling thread's.
-    let status = unsafe { libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) };
+    // type, for `who`, which the kernel checks.
+    let status = unsafe { libc::getrusage(who, usage.as_mut_ptr()) };
     if status != 0 {
         return None;
     }
     // SAFETY: the call succeeded, so it wrote the whole rusage, and a zeroed one is valid anyway.
-    let usage = unsafe { usage.assume_init() };
-    u64::try_from(usage.ru_nvcsw).ok()
+    Some(unsafe { usage.assume_init() })
 }
 
-/// other kernels don't count a thread's own voluntary switches, so a wake there is unmeasured.
+/// what the kernel has counted of this thread so far: its page faults and its switches.
+#[cfg(target_os = "linux")]
+pub(crate) fn thread_usage() -> Option<crate::Usage> {
+    let usage = rusage(libc::RUSAGE_THREAD)?;
+    Some(crate::Usage {
+        minor_faults: u64::try_from(usage.ru_minflt).ok()?,
+        major_faults: u64::try_from(usage.ru_majflt).ok()?,
+        voluntary_switches: u64::try_from(usage.ru_nvcsw).ok()?,
+        involuntary_switches: u64::try_from(usage.ru_nivcsw).ok()?,
+    })
+}
+
+/// other kernels don't count a thread's own faults and switches, so a wake there is unmeasured and
+/// a held line carries no counts.
 #[cfg(not(target_os = "linux"))]
-fn voluntary_switches() -> Option<u64> {
+pub(crate) fn thread_usage() -> Option<crate::Usage> {
     None
 }
 
-/// sets up a runtime's hooks as a build's runtime has them: its thread's parks and unparks go into
-/// the trace [`Trace::waking`] names, and each of its blocking-pool threads is known as one, so a
-/// wake fired there is named [`WokenBy::Blocking`]. a current-thread runtime starts no thread but
-/// its blocking pool's, and the start hook runs on each of those before its first job (tokio
-/// 1.54.1, runtime/blocking/pool.rs, `Inner::run`).
+/// sets up a runtime's hooks as a build's runtime has them: its workers' parks and unparks go into
+/// the trace [`Trace::waking`] names on it, and each thread it starts is known as a blocking-pool
+/// thread until it runs a task, so a wake fired from the pool is named [`WokenBy::Blocking`]. the
+/// start hook runs on every thread the runtime starts, its workers among them, since a
+/// multi-thread runtime starts its workers through its blocking pool (tokio 1.54.1,
+/// runtime/blocking/pool.rs, `Inner::run`, and runtime/scheduler/multi_thread/worker.rs,
+/// `create` and `launch`).
 pub fn watch_wakes(builder: &mut tokio::runtime::Builder) -> &mut tokio::runtime::Builder {
-    watch_wakes_then(builder, || {})
+    watch_wakes_then(builder, || {}, || {})
 }
 
-/// [`watch_wakes`], running `after_park` once the park hook has recorded a park: a test fires
-/// its planted source from there, so the source is sure to end a park and not to come before one.
+/// [`watch_wakes`], running `after_park` once the park hook has recorded a park and
+/// `after_unpark` once the unpark hook has recorded the worker coming back: a test fires its
+/// planted source after a park, so the source is sure to end a park and not to come before one,
+/// and holds a worker after an unpark, where the worker runs no task until the hook returns.
 pub fn watch_wakes_then(
     builder: &mut tokio::runtime::Builder,
     after_park: impl Fn() + Send + Sync + 'static,
+    after_unpark: impl Fn() + Send + Sync + 'static,
 ) -> &mut tokio::runtime::Builder {
+    let slot = Arc::new(Slot::default());
     builder
-        .on_thread_start(|| WAKING.with(|waking| waking.here.set(Here::Blocking)))
+        .on_thread_start(move || {
+            WAKING.with(|waking| {
+                *waking.slot.borrow_mut() = Some(Arc::clone(&slot));
+                waking.here.set(Here::Blocking);
+            });
+        })
         .on_thread_park(move || {
             parking();
             after_park();
         })
-        .on_thread_unpark(unparked)
+        .on_thread_unpark(move || {
+            unparked();
+            after_unpark();
+        })
+        .on_before_task_poll(|task| polling_task(task.spawned_at()))
+        .on_after_task_poll(|_| polled_task())
 }
 
-/// what a wake fired on a thread says of the runtime thread's park: Tokio's driver fires its I/O,
-/// signal and timer wakes on the runtime thread between the park and unpark hooks (tokio 1.54.1,
-/// runtime/scheduler/current_thread/mod.rs, `park` and `park_internal`), and a wake the runtime
-/// thread fires while it runs a task ends no park.
+/// the runtime's hook before it polls a task spawned at `spawned_at`: when the poll began, and
+/// where the task was spawned, for [`polled_task`].
+fn polling_task(spawned_at: &'static Location<'static>) {
+    let _ = WAKING.try_with(|waking| {
+        // a build's poll reads nothing of the kernel's here, which every poll would pay for: it
+        // keeps the latest reading its worker took, which a poll that stamps a step replaces
+        // inside itself, after the poll began.
+        // a worker that hasn't taken a reading yet, one that took up a task without parking
+        // since it started, takes one here, once.
+        let read_now = || {
+            let ns = crate::monotonic_ns();
+            crate::sched::Moment::on_this_thread(ns)
+                .counters()
+                .map(|counters| (ns, counters))
+        };
+        let from = if waking.counts_each_poll() {
+            waking.poll_usage.set(thread_usage());
+            read_now()
+        } else {
+            readings::latest().or_else(read_now)
+        };
+        waking.poll_from.set(from);
+        waking.task_poll_ns.set(Some(crate::monotonic_ns()));
+        waking.task_polled.set(None);
+        waking.task_spawned_at.set(Some(spawned_at));
+    });
+}
+
+/// the runtime's hook after it polled a task: a poll that held its worker past the late bound,
+/// unless the worker's readings show it waited long enough for a CPU to bring it under, is a held
+/// wait line naming where the task was spawned, the worker's thread, and the trace's number for
+/// the task where it's a watched one, whose spans say what it was doing. every task the runtime
+/// polls passes here, whatever spawned it, so no poll that holds a worker goes unnamed.
+fn polled_task() {
+    let _ = WAKING.try_with(|waking| {
+        if let Some(trace) = waking.trace() {
+            record_held(waking, &trace);
+        }
+        // taken whether or not anything was recorded, so no later poll is read from this one's.
+        waking.task_poll_ns.take();
+    });
+}
+
+/// the poll under way on `waking`'s thread, as a held wait line in `trace` if it has held its
+/// worker past the late bound so far by [`crate::holding`], with its wait for a CPU and its time
+/// on one as the worker's readings bound them; taken, so the poll is named once.
+fn record_held(waking: &ThreadWaking, trace: &Trace) {
+    let (Some(from_ns), Some(spawned_at)) =
+        (waking.task_poll_ns.get(), waking.task_spawned_at.get())
+    else {
+        return;
+    };
+    let to_ns = crate::monotonic_ns();
+    // the counters are read only for a poll whose whole length already passes the bound.
+    if !crate::is_late(to_ns - from_ns, None) {
+        return;
+    }
+    let after = readings::now();
+    let (cpu_wait, on_cpu) =
+        waking
+            .poll_from
+            .take()
+            .zip(after)
+            .map_or((None, None), |(before, after)| {
+                (
+                    crate::Bound::cpu_wait_across(before, (from_ns, to_ns), after),
+                    crate::Bound::on_cpu_across(before, (from_ns, to_ns), 0, after),
+                )
+            });
+    if crate::holding(to_ns - from_ns, cpu_wait).is_none() {
+        return;
+    }
+    waking.task_poll_ns.take();
+    let counted = if waking.counts_each_poll() {
+        waking
+            .poll_usage
+            .take()
+            .map(|usage| (crate::CountedSince::Poll, usage))
+    } else {
+        waking
+            .woke
+            .get()
+            .map(|usage| (crate::CountedSince::Woke, usage))
+    };
+    let counts = counted
+        .zip(thread_usage())
+        .map(|((since, before), now)| crate::Counts {
+            since,
+            usage: now.since(before),
+        });
+    trace.waits.record_on(
+        crate::WaitKind::Held,
+        Some(spawned_at),
+        None,
+        crate::Tags {
+            task: waking.task_polled.take(),
+            thread: after.and_then(|(_, after)| after.thread),
+            counts,
+            cpu_wait,
+            on_cpu,
+        },
+        crate::Times {
+            asked_ns: from_ns,
+            began_ns: from_ns,
+            ended_ns: to_ns,
+        },
+    );
+}
+
+/// what a wake fired on a thread says of a worker's park: Tokio's driver fires its I/O, signal and
+/// timer wakes on a parked worker between the park and unpark hooks (tokio 1.54.1,
+/// runtime/scheduler/multi_thread/worker.rs, `Context::park` and `park_internal`), and a wake a
+/// worker fires while it runs a task ends no park. nor does a wake the driver fires while a running
+/// worker polls it with a zero timeout, which runs no hooks and never blocks: every
+/// `event_interval` ticks in `Context::maintenance`, and with only deferred wakes pending in
+/// `Context::run`, each through `park_yield` (the same file).
 #[derive(Debug, Clone, Copy)]
 enum Here {
     Elsewhere,
@@ -210,7 +607,7 @@ fn wake_site(site: &'static Location<'static>) -> Option<WakeSite> {
     })
 }
 
-/// the first watched wake since the runtime thread last came back, shared by every watched
+/// the first watched wake since any worker last came back, shared by every watched
 /// future's waker, with the site of the job that fired it.
 #[derive(Debug, Default)]
 pub(crate) struct Woken {
@@ -260,10 +657,14 @@ impl Woken {
     }
 }
 
-/// a future whose wakes are marked with where they were fired, for the unpark of the build's
-/// runtime thread they end. a task Tokio wakes from another thread goes through Tokio's own
-/// waker, so a build's root and its tasks are each wrapped where they start; a task that isn't
-/// leaves a park it ended named [`WokenBy::Unwatched`] or [`WokenBy::Unseen`].
+/// a future whose wakes are marked with where they were fired, for the unpark of the worker they
+/// end. the mark is the trace's, not a worker's: Tokio picks which worker a wake unparks, so the
+/// first watched wake since any worker last came back is the one the next unpark takes. a task
+/// Tokio wakes from another thread goes through Tokio's own waker, so a build's root and its
+/// tasks are each wrapped where they start; a task that isn't leaves a park it ended named
+/// [`WokenBy::Unwatched`] or [`WokenBy::Unseen`]. it also records the waits its task's polls and
+/// jobs tell it of: each job its task awaited, the sleeps they made, and each poll that held its
+/// worker past [`BUSY`].
 pub struct Watched<F> {
     // boxed once, so the wrapper is `Unpin` and polling it needs no unsafe projection.
     future: Pin<Box<F>>,
@@ -277,6 +678,8 @@ pub struct Watched<F> {
     /// the waker the future was last polled with, wrapped, made again only when that changes:
     /// a Tokio task's waker is the same at every poll, so a wake costs no allocation.
     waker: Option<(Arc<Watch>, Waker)>,
+    /// whether its first poll inside another task's has been recorded.
+    nested_seen: bool,
 }
 
 impl<F> fmt::Debug for Watched<F> {
@@ -305,8 +708,30 @@ impl<F: Future> Future for Watched<F> {
         let mut cx = Context::from_waker(waker);
         let task = Some(this.task);
         let future = &mut this.future;
+        // only a worker runs tasks, and one can run a task before its first park, still known as
+        // the blocking-pool thread it was started as.
+        if tokio::task::try_id().is_some() {
+            let _ = WAKING.try_with(|waking| {
+                if matches!(waking.here.get(), Here::Blocking | Here::Elsewhere) {
+                    waking.here.set(Here::Running);
+                }
+            });
+        }
         let polling = Polling::enter();
         let outermost = polling.outermost;
+        // a future polled inside another task's poll waits on that task's behalf, which its lines
+        // say through the task it was first polled in.
+        if !outermost && !this.nested_seen {
+            if let Some(parent) = shikumi_parallel::owner() {
+                this.waits.nested(this.task, parent);
+            }
+            this.nested_seen = true;
+        }
+        // the task's own watched future names the task for a held line its poll may end in.
+        if outermost {
+            let _ = WAKING.try_with(|waking| waking.task_polled.set(Some(this.task)));
+        }
+        let before = readings::latest();
         let from_ns = crate::monotonic_ns();
         let polled = shikumi_parallel::owning(task, || match outermost {
             true => shikumi_parallel::telling(|| future.as_mut().poll(&mut cx)),
@@ -318,14 +743,27 @@ impl<F: Future> Future for Watched<F> {
             record_sleeps(&this.waits);
         }
         // the line covers the whole poll, so a reader sees what it held, but only the future
-        // whose own work passed the bound writes one.
+        // whose own wall passed the bound writes one. only such a poll reads its thread's
+        // counters, against the latest reading before it rather than one of its own: reading
+        // them at every watched poll's start would cost a build tens of milliseconds.
         if (to_ns - from_ns).saturating_sub(inner_ns) > BUSY.as_nanos() as u64 {
-            this.waits.record(
+            let on_cpu = before.zip(readings::now()).and_then(|(before, after)| {
+                crate::Bound::on_cpu_across(before, (from_ns, to_ns), inner_ns, after)
+            });
+            this.waits.record_on(
                 crate::WaitKind::Busy,
                 Some(this.site),
                 None,
-                task,
-                (from_ns, from_ns, to_ns),
+                crate::Tags {
+                    task,
+                    on_cpu,
+                    ..crate::Tags::default()
+                },
+                crate::Times {
+                    asked_ns: from_ns,
+                    began_ns: from_ns,
+                    ended_ns: to_ns,
+                },
             );
         }
         polled
@@ -344,10 +782,18 @@ struct Polling {
 impl Polling {
     fn enter() -> Self {
         WAKING
-            .try_with(|waking| Self {
-                outermost: waking.polling.replace(waking.polling.get() + 1) == 0,
-                enclosing_ns: waking.nested_ns.replace(0),
-                left: false,
+            .try_with(|waking| {
+                let outermost = waking.polling.replace(waking.polling.get() + 1) == 0;
+                if outermost {
+                    waking
+                        .poll
+                        .set(POLLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
+                }
+                Self {
+                    outermost,
+                    enclosing_ns: waking.nested_ns.replace(0),
+                    left: false,
+                }
             })
             .unwrap_or(Self {
                 outermost: false,
@@ -406,7 +852,7 @@ impl Wake for Watch {
         self.wake_by_ref();
     }
 
-    // marked before the wake it passes on, which is what unparks the runtime thread. a job's
+    // marked before the wake it passes on, which is what unparks a worker. a job's
     // result's wake carries the job's site and times, so the job and the sleeps it made are
     // waits of this build's, whether or not the wake ends a park.
     fn wake_by_ref(self: &Arc<Self>) {
@@ -433,11 +879,10 @@ impl Wake for Watch {
     }
 }
 
-/// what woke a runtime thread no watched wake ended the park of. a task woken from a thread
-/// outside the runtime waits in the runtime's global queue until the thread runs it, after its
-/// unpark hook (tokio 1.54.1, runtime/scheduler/current_thread/mod.rs, `Handle::schedule` and
-/// `CoreGuard::block_on`), and `global_queue_depth` is that queue's length
-/// (runtime/metrics/runtime.rs).
+/// what woke a worker no watched wake ended the park of. a task woken from a thread outside the
+/// runtime waits in the runtime's global queue until a worker takes it, after that worker's unpark
+/// hook (tokio 1.54.1, runtime/scheduler/multi_thread/worker.rs, `Handle::schedule_task` and
+/// `Context::run`), and `global_queue_depth` is that queue's length (runtime/metrics/runtime.rs).
 fn unwatched() -> WokenBy {
     match tokio::runtime::Handle::try_current() {
         Ok(runtime) if runtime.metrics().global_queue_depth() > 0 => WokenBy::Unwatched,
@@ -461,24 +906,39 @@ impl Trace {
             woken: Arc::clone(&self.woken),
             waits: self.waits.clone(),
             waker: None,
+            nested_seen: false,
         }
     }
 
-    /// makes this trace the one the runtime's park and unpark hooks record into on this thread,
-    /// until the guard is dropped. a current-thread runtime runs its hooks and every task on the
-    /// thread that drives it, so the build's future, made on that thread, sets it there; the guard
-    /// holds only a weak handle, so it never keeps a trace alive.
+    /// makes this trace the one the park and unpark hooks of the runtime this runs on record into,
+    /// on every worker, until the guard is dropped. a thread no hook started, the one driving a
+    /// current-thread runtime, gets a slot of its own, since that runtime runs its hooks and every
+    /// task there. the guard holds only a weak handle, so it never keeps a trace alive; its drop
+    /// doesn't wait for a hook mid-record, and an owner that takes the trace whole calls
+    /// [`Waking::settle`] instead.
     pub fn waking(self: &Arc<Self>) -> Waking {
         let live = Arc::new(Live {
             trace: Arc::downgrade(self),
+            ended: AtomicBool::new(false),
+            holders: AtomicUsize::new(0),
+            settler: std::sync::Mutex::new(None),
         });
-        WAKING.with(|waking| {
-            *waking.live.borrow_mut() = Arc::downgrade(&live);
+        let slot = WAKING.with(|waking| {
+            // the build's future runs as a task, so the thread making the guard runs tasks.
             waking.here.set(Here::Running);
+            Arc::clone(
+                waking
+                    .slot
+                    .borrow_mut()
+                    .get_or_insert_with(|| Arc::new(Slot::default())),
+            )
         });
-        // a wake marked before the thread was the trace's ended no park of it.
+        slot.each_poll
+            .store(self.counts_each_poll(), Ordering::Relaxed);
+        slot.set(Arc::downgrade(&live));
+        // a wake marked before the runtime was the trace's ended no park of it.
         self.woken.take();
-        Waking { live }
+        Waking { live, slot }
     }
 }
 
@@ -504,6 +964,98 @@ mod tests {
         woken.mark(WokenBy::Pool, Some(here));
         woken.mark(WokenBy::Blocking, None);
         assert_eq!(woken.take(), Some((WokenBy::Pool, Some(here))));
+    }
+
+    /// a runtime with the build's hooks and the guard of `trace`'s waking on it, and a thread that
+    /// took the trace through the runtime's slot as a hook does and holds it, mid-record, until
+    /// the sender it gives is sent to or dropped.
+    fn held_mid_record(
+        trace: &Arc<Trace>,
+    ) -> (
+        tokio::runtime::Runtime,
+        Waking,
+        std::sync::mpsc::Sender<()>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let runtime = watch_wakes(tokio::runtime::Builder::new_multi_thread().worker_threads(1))
+            .build()
+            .unwrap();
+        let guard = runtime
+            .block_on(runtime.spawn({
+                let trace = Arc::clone(trace);
+                async move { trace.waking() }
+            }))
+            .unwrap();
+        let slot = Arc::clone(&guard.slot);
+        let (took, taken) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let hook = std::thread::spawn(move || {
+            WAKING.with(|waking| *waking.slot.borrow_mut() = Some(slot));
+            let recording = WAKING.with(ThreadWaking::trace).expect("the guard is live");
+            took.send(()).unwrap();
+            let _ = released.recv();
+            drop(recording);
+        });
+        taken.recv().unwrap();
+        (runtime, guard, release, hook)
+    }
+
+    // a hook that took the trace before its guard ended finishes its record on its own: the
+    // guard's drop on a runtime worker doesn't wait for it, since a hook preempted mid-record
+    // would hold the worker, and every task behind it, for as long as the scheduler keeps the
+    // hook off its CPU.
+    #[test]
+    fn the_guard_s_drop_on_a_worker_waits_for_no_hook() {
+        let trace = Arc::new(Trace::start());
+        let (runtime, guard, release, hook) = held_mid_record(&trace);
+        let (dropped, returned) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            drop(guard);
+            dropped.send(()).unwrap();
+        });
+        // the hook holds the trace until it's told to let go, so a drop that waits for it can't
+        // return within any bound; one that doesn't returns at once.
+        let returned = returned.recv_timeout(std::time::Duration::from_secs(10));
+        release.send(()).unwrap();
+        hook.join().unwrap();
+        assert!(
+            returned.is_ok(),
+            "the guard's drop on a worker waited for a hook's record to end"
+        );
+    }
+
+    // an owner that takes the trace whole settles its guard, which waits for a hook that took the
+    // trace before the end: this one lets go only once it sees the guard ended.
+    #[test]
+    fn a_settled_guard_leaves_the_trace_whole() {
+        let trace = Arc::new(Trace::start());
+        let runtime = watch_wakes(tokio::runtime::Builder::new_multi_thread().worker_threads(1))
+            .build()
+            .unwrap();
+        let guard = runtime
+            .block_on(runtime.spawn({
+                let trace = Arc::clone(&trace);
+                async move { trace.waking() }
+            }))
+            .unwrap();
+        let slot = Arc::clone(&guard.slot);
+        let (took, taken) = std::sync::mpsc::channel();
+        let hook = std::thread::spawn(move || {
+            WAKING.with(|waking| *waking.slot.borrow_mut() = Some(slot));
+            let recording = WAKING.with(ThreadWaking::trace).expect("the guard is live");
+            took.send(()).unwrap();
+            while !recording._hold.live.ended.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            drop(recording);
+        });
+        taken.recv().unwrap();
+        guard.settle();
+        assert!(
+            Arc::into_inner(trace).is_some(),
+            "a hook held the trace past its guard's settle"
+        );
+        hook.join().unwrap();
     }
 
     /// the runtime thread's parks, counted once each is recorded, for a planted source to wait on.
@@ -542,7 +1094,7 @@ mod tests {
         let mut builder = tokio::runtime::Builder::new_current_thread();
         builder.enable_all();
         let notified = Arc::clone(&parks);
-        let runtime = watch_wakes_then(&mut builder, move || notified.parked())
+        let runtime = watch_wakes_then(&mut builder, move || notified.parked(), || {})
             .build()
             .unwrap();
         let trace = Arc::new(Trace::start());
@@ -745,52 +1297,6 @@ mod tests {
             .collect()
     }
 
-    /// whether the thread `tid` of this process sleeps in a futex wait on a word inside `lock`.
-    #[cfg(target_os = "linux")]
-    fn waits_on<T>(tid: &str, lock: &Mutex<T>) -> bool {
-        let start = std::ptr::from_ref(lock).addr();
-        let end = start + std::mem::size_of_val(lock);
-        shikumi_testing::futex_word(format!("/proc/self/task/{tid}"))
-            .is_some_and(|word| (start..end).contains(&word))
-    }
-
-    // the park hook waits for the trace's wakes' lock, held by another thread, and the park
-    // itself blocks on nothing: the wait for the lock is the hook's, so the unpark says the park
-    // didn't block.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_park_hook_waiting_for_the_trace_s_lock_is_no_blocked_park() {
-        let trace = Arc::new(Trace::start());
-        let _waking = trace.waking();
-        let tid = std::fs::read_link("/proc/thread-self").unwrap();
-        let tid = tid.file_name().unwrap().to_string_lossy().into_owned();
-        let (locked, locking) = std::sync::mpsc::channel();
-        let holder = std::thread::spawn({
-            let trace = Arc::clone(&trace);
-            move || {
-                let held = trace.wakes.lock().unwrap();
-                locked.send(()).unwrap();
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-                while !waits_on(&tid, &trace.wakes) {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "the park hook never waited for the trace's wakes' lock"
-                    );
-                    std::thread::yield_now();
-                }
-                drop(held);
-            }
-        });
-        locking.recv().unwrap();
-        parking();
-        unparked();
-        holder.join().unwrap();
-        assert_eq!(
-            unparks(&trace),
-            [(WakeSource::Ready, Some(WokenBy::Unseen))]
-        );
-    }
-
     // a watched wake fired while the runtime thread runs ends no park, so the park after it
     // isn't put down to it.
     #[test]
@@ -867,6 +1373,54 @@ mod tests {
         );
     }
 
+    // a watched poll that holds its worker 2 ms while its readings say it ran on its CPU for
+    // 10 µs of that gives its own work no more than those 10 µs of a stretch it covers: the rest
+    // was off its CPU, whatever the wall says.
+    #[test]
+    fn a_long_poll_mostly_off_its_cpu_gives_its_own_work_no_more_than_it_ran() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let trace = Arc::new(Trace::start());
+        let plant = readings::planted::Plant::new();
+        runtime.block_on(trace.watched(async {
+            readings::planted::ran(std::time::Duration::from_micros(10));
+            spin(std::time::Duration::from_millis(2));
+        }));
+        drop(plant);
+        let waits = trace.finish().unwrap().waits;
+        let busy: Vec<&crate::WaitLine> = waits
+            .iter()
+            .filter(|wait| wait.kind() == crate::WaitKind::Busy)
+            .collect();
+        let [line] = busy[..] else {
+            panic!("the poll held its worker past the bound once: {busy:?}");
+        };
+        let parts = crate::timeline::Covering::new(&[], &waits).parts(
+            0,
+            (None, line.task()),
+            line.began_ns(),
+            line.ended_ns(),
+        );
+        let own: u64 = parts
+            .iter()
+            .filter(|(cause, _)| {
+                matches!(
+                    cause,
+                    crate::Cause::Wait {
+                        kind: crate::WaitKind::Busy,
+                        ..
+                    }
+                )
+            })
+            .map(|(_, ns)| ns)
+            .sum();
+        assert!(
+            own <= 10_000,
+            "the poll's own work took {own} ns of its stretch, past the 10 µs it ran: {parts:?}"
+        );
+    }
+
     // a job awaited by a watched future inside another is one job wait, though its result's wake
     // goes through both futures' wakers, and it's the inner future's task's.
     #[test]
@@ -893,9 +1447,11 @@ mod tests {
         assert_eq!(job.task(), Some(1), "the job isn't the inner future's");
     }
 
-    // a watched future inside another, holding the thread 2 ms, is the one its busy line names,
-    // and the future around it, whose own work in that poll is short, writes none; the outer
-    // one's own 2 ms in a later poll is its own line.
+    // a watched future inside another, working 2 ms on its CPU, is the one whose own work a busy
+    // line shows, and the future around it, whose own work in that poll is none, shows none,
+    // however long the thread was off its CPU between them; the outer one's own 2 ms in a later
+    // poll is its own. the planted readings count only the work, so the machine's load can't move
+    // it.
     #[test]
     fn a_long_poll_names_the_watched_future_whose_own_work_held_it() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -905,21 +1461,34 @@ mod tests {
         let (outer_at, inner_at) = (line!() + 1, line!() + 2);
         let outer = trace.watched({
             let inner = trace.watched(async {
-                spin(std::time::Duration::from_millis(2));
+                readings::planted::ran(std::time::Duration::from_millis(2));
             });
             async move {
                 inner.await;
                 tokio::task::yield_now().await;
-                spin(std::time::Duration::from_millis(2));
+                readings::planted::ran(std::time::Duration::from_millis(2));
             }
         });
+        let plant = readings::planted::Plant::new();
         runtime.block_on(outer);
-        let mut busy = waits_of(&trace, crate::WaitKind::Busy);
-        busy.sort_unstable();
+        drop(plant);
+        let mut worked: Vec<(Option<u32>, u64)> = trace
+            .finish()
+            .unwrap()
+            .waits
+            .iter()
+            .filter(|wait| wait.kind() == crate::WaitKind::Busy)
+            .filter_map(|wait| {
+                let least_ns = wait.on_cpu()?.least_ns();
+                (least_ns > BUSY.as_nanos() as u64)
+                    .then(|| (wait.site().map(|site| site.line.get()), least_ns))
+            })
+            .collect();
+        worked.sort_unstable();
         assert_eq!(
-            busy.iter().map(|(line, _)| *line).collect::<Vec<_>>(),
+            worked.iter().map(|(line, _)| *line).collect::<Vec<_>>(),
             [Some(outer_at), Some(inner_at)],
-            "{busy:?}"
+            "{worked:?}"
         );
     }
 
@@ -1054,7 +1623,7 @@ mod tests {
             "the two tasks' waits don't each name their own task: {:?}",
             finished.waits
         );
-        let placed = crate::place(&finished.spans, &finished.waits);
+        let placed = crate::place(&finished.spans, &finished.waits, &finished.wakes);
         let [step] = &placed[..] else {
             panic!("the step isn't the one late: {placed:?}");
         };
@@ -1093,5 +1662,286 @@ mod tests {
         parking();
         unparked();
         assert_eq!(unparks(&trace), []);
+    }
+
+    // no poll may hold its worker, so one that holds it past the late bound comes out of the
+    // trace named by where its task was spawned, whatever spawned it: the task here isn't watched,
+    // and runs six times the bound on its own CPU, however long the machine keeps it waiting for
+    // one, so what's left once its wait for a CPU is taken off is still past the bound.
+    #[test]
+    fn a_poll_that_holds_its_worker_past_the_late_bound_is_named() {
+        let held = std::time::Duration::from_millis(30);
+        let workers = std::num::NonZeroUsize::new(2).unwrap();
+        let runtime = shikumi_parallel::runtime(workers, watch_wakes).unwrap();
+        let trace = Arc::new(Trace::start());
+        let watching = Arc::clone(&trace);
+        let line = runtime
+            .block_on(runtime.spawn(async move {
+                let _waking = watching.waking();
+                let task = async move { crate::on_cpu_for(held) };
+                let (holding, line) = (tokio::spawn(task), line!());
+                holding.await.unwrap();
+                line
+            }))
+            .unwrap();
+        drop(runtime);
+        let waits = trace.finish().unwrap().waits;
+        let named: Vec<u64> = waits
+            .iter()
+            .filter(|wait| wait.kind().as_str() == "held")
+            .filter(|wait| {
+                wait.site()
+                    .is_some_and(|site| site.file == file!() && site.line.get() == line)
+            })
+            .map(|wait| wait.ended_ns() - wait.began_ns())
+            .collect();
+        assert!(
+            matches!(named[..], [ns] if ns >= held.as_nanos() as u64),
+            "a poll held its worker {held:?} and the trace named it {named:?}: {waits:?}"
+        );
+    }
+
+    // a task's last poll that holds its worker past the late bound and then drops the task's own
+    // guard is named all the same: the guard's drop takes its trace from the slot, but the poll
+    // under way still records into it. it runs its time on its own CPU, as the test above does.
+    #[test]
+    fn a_poll_that_holds_its_worker_and_drops_its_own_guard_is_named() {
+        let held = std::time::Duration::from_millis(30);
+        let workers = std::num::NonZeroUsize::new(2).unwrap();
+        let runtime = shikumi_parallel::runtime(workers, watch_wakes).unwrap();
+        let trace = Arc::new(Trace::start());
+        let watching = Arc::clone(&trace);
+        let task = async move {
+            let waking = watching.waking();
+            crate::on_cpu_for(held);
+            drop(waking);
+        };
+        let (holding, line) = (runtime.spawn(task), line!());
+        runtime.block_on(holding).unwrap();
+        drop(runtime);
+        let waits = trace.finish().unwrap().waits;
+        let named: Vec<u64> = waits
+            .iter()
+            .filter(|wait| wait.kind().as_str() == "held")
+            .filter(|wait| {
+                wait.site()
+                    .is_some_and(|site| site.file == file!() && site.line.get() == line)
+            })
+            .map(|wait| wait.ended_ns() - wait.began_ns())
+            .collect();
+        assert!(
+            matches!(named[..], [ns] if ns >= held.as_nanos() as u64),
+            "a poll held its worker {held:?} and dropped its guard, and the trace named it \
+             {named:?}: {waits:?}"
+        );
+    }
+
+    /// the finished trace of a watched task whose `state` step's poll blocks on a lock another
+    /// thread holds for 30 ms: a poll that holds its worker, off its CPU, under a step.
+    fn blocked_on_a_lock() -> crate::Finished {
+        let workers = std::num::NonZeroUsize::new(2).unwrap();
+        let runtime = shikumi_parallel::runtime(workers, watch_wakes).unwrap();
+        let trace = Arc::new(Trace::start());
+        let lock = Arc::new(Mutex::new(()));
+        let (taken, took) = std::sync::mpsc::channel();
+        let holder = {
+            let lock = Arc::clone(&lock);
+            std::thread::spawn(move || {
+                let _held = lock.lock().unwrap();
+                taken.send(()).unwrap();
+                spin(std::time::Duration::from_millis(30));
+            })
+        };
+        took.recv().unwrap();
+        let watching = Arc::clone(&trace);
+        runtime
+            .block_on(runtime.spawn(async move {
+                // the guard lives in this task, so the hooks still record once the blocked task's
+                // poll ends.
+                let _waking = watching.waking();
+                let stepping = Arc::clone(&watching);
+                let blocked = tokio::spawn(watching.watched(async move {
+                    stepping
+                        .time_step(
+                            &mut crate::Chain::start(),
+                            crate::Step::State,
+                            None,
+                            async { drop(lock.lock().unwrap()) },
+                        )
+                        .await;
+                }));
+                blocked.await.unwrap();
+            }))
+            .unwrap();
+        holder.join().unwrap();
+        drop(runtime);
+        Arc::into_inner(trace).unwrap().finish().unwrap()
+    }
+
+    // a poll that holds its worker blocked on a lock names the worker it held and the watched
+    // task it held under, so a reader can put that worker's switches and samples, and the task's
+    // steps, on it.
+    #[test]
+    fn a_held_poll_names_its_worker_and_its_task() {
+        let finished = blocked_on_a_lock();
+        let mut bytes = Vec::new();
+        finished.write(&mut bytes).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        let held: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("\"on\":\"held\""))
+            .collect();
+        assert!(
+            held.len() == 1
+                && held[0].contains("\"thread\":")
+                && !held[0].contains("\"task\":null"),
+            "the held poll's line names no worker or task: {held:?}"
+        );
+    }
+
+    // a poll that holds its worker 10 ms while its readings say it ran on its CPU for 2 ms of it
+    // is a held line saying it ran no more than those 2 ms. the planted readings count only the
+    // work, so the machine's load can't move it.
+    #[test]
+    fn a_held_poll_says_how_long_it_ran_on_its_cpu() {
+        let workers = std::num::NonZeroUsize::new(1).unwrap();
+        let runtime = shikumi_parallel::runtime(workers, watch_wakes).unwrap();
+        let trace = Arc::new(Trace::start());
+        let watching = Arc::clone(&trace);
+        runtime
+            .block_on(runtime.spawn(async move {
+                let _waking = watching.waking();
+                tokio::spawn(async {
+                    // planted inside the task, on the worker that polls it, and dropped only
+                    // after the poll that holds its worker has ended and been read.
+                    let plant = readings::planted::Plant::new();
+                    tokio::task::yield_now().await;
+                    readings::planted::ran(std::time::Duration::from_millis(2));
+                    spin(std::time::Duration::from_millis(8));
+                    tokio::task::yield_now().await;
+                    drop(plant);
+                })
+                .await
+                .unwrap();
+            }))
+            .unwrap();
+        drop(runtime);
+        let waits = Arc::into_inner(trace).unwrap().finish().unwrap().waits;
+        let held: Vec<&crate::WaitLine> = waits
+            .iter()
+            .filter(|wait| wait.kind() == crate::WaitKind::Held)
+            .collect();
+        let [line] = held[..] else {
+            panic!("the poll held its worker past the bound once: {held:?}");
+        };
+        let on_cpu = line
+            .on_cpu()
+            .unwrap_or_else(|| panic!("the held line says nothing of its CPU: {line:?}"));
+        assert_eq!(on_cpu.most_ns(), 2_000_000, "{line:?}");
+    }
+
+    // a held stretch whose line bounds both its wait for a CPU and its time on one says the rest
+    // of its hold was asleep, and that what it slept on isn't recorded.
+    #[test]
+    fn a_held_stretch_says_how_long_it_slept() {
+        let held = crate::WaitLine::new(
+            crate::WaitKind::Held,
+            None,
+            None,
+            (40_000_000, 40_000_000, 50_000_000),
+        )
+        .unwrap()
+        .with_thread(Some(7))
+        .with_cpu_wait(crate::CpuWait::new(1_000_000, 2_000_000))
+        .unwrap()
+        .with_on_cpu(crate::OnCpu::new(3_000_000, 4_000_000))
+        .unwrap();
+        let stretches = crate::held_stretches(&[], &[], &[held]);
+        let [stretch] = &stretches[..] else {
+            panic!("the held line is one stretch: {stretches:?}");
+        };
+        assert!(
+            stretch.to_string().contains(
+                ", 3.000 to 4.000 ms on its CPU, and 4.000 to 6.000 ms asleep, on what \
+                           isn't recorded"
+            ),
+            "{stretch}"
+        );
+    }
+
+    // a held poll is set on the span of its task it held under, as a stretch on its worker: here
+    // the `state` step whose poll blocked, off its CPU, so surely past the bound.
+    #[test]
+    fn a_held_poll_is_set_on_the_step_it_held_under() {
+        let finished = blocked_on_a_lock();
+        let stretches = crate::held_stretches(&finished.spans, &finished.wakes, &finished.waits);
+        assert!(
+            matches!(&stretches[..], [stretch] if matches!(stretch.under, Some((_, crate::Step::State, _)))
+                && stretch.ended_ns - stretch.began_ns >= 25_000_000
+                && stretch.holding == crate::Holding::Past),
+            "{stretches:?}"
+        );
+    }
+
+    // a held poll between its task's spans is still a stretch on its worker, named by where its
+    // task was spawned, with no step: the hold happened, and its worker's records say what over.
+    #[test]
+    fn a_held_poll_between_its_task_s_spans_is_a_stretch_with_no_step() {
+        let counts = crate::Counts {
+            since: crate::CountedSince::Woke,
+            usage: crate::Usage {
+                minor_faults: 3,
+                major_faults: 1,
+                voluntary_switches: 2,
+                involuntary_switches: 5,
+            },
+        };
+        let site = WakeSite {
+            file: "crates/engine/src/schedule.rs".into(),
+            line: std::num::NonZeroU32::new(42).unwrap(),
+        };
+        let held = crate::WaitLine::new(
+            crate::WaitKind::Held,
+            Some(site.clone()),
+            None,
+            (40_000_000, 40_000_000, 50_000_000),
+        )
+        .unwrap()
+        .with_task(Some(1))
+        .with_thread(Some(7))
+        .with_counts(Some(counts));
+        let before = crate::Span::new(
+            crate::Step::State,
+            None,
+            0,
+            30_000_000,
+            vec![crate::Release::Start],
+        )
+        .unwrap()
+        .with_task(Some(1));
+        let cpu_wait = crate::CpuWait::new(1_000_000, 2_500_000);
+        let held = held.with_cpu_wait(cpu_wait).unwrap();
+        let stretches = crate::held_stretches(&[before], &[], &[held]);
+        assert_eq!(
+            stretches,
+            [crate::HeldStretch {
+                worker: 7,
+                began_ns: 40_000_000,
+                ended_ns: 50_000_000,
+                site: Some(site),
+                under: None,
+                counts: Some(counts),
+                cpu_wait,
+                on_cpu: None,
+                holding: crate::Holding::Past,
+            }]
+        );
+        assert_eq!(
+            stretches[0].to_string(),
+            "a poll of the task spawned at crates/engine/src/schedule.rs:42, between its task's \
+             steps, 1.000 to 2.500 ms of its hold waiting for a CPU, since its worker woke its \
+             thread faulting 4 pages, 1 from disk, and switched out 2 times waiting and 5 times \
+             preempted"
+        );
     }
 }

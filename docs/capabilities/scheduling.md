@@ -25,14 +25,13 @@ process runs, and a free slot goes to the unit with the most work still dependin
 
 A build's steps start as soon as the data they need exists, and wait otherwise only for a resource
 that's full. Each step in a build's trace names what released it, and `shikumi-bench waits` names
-every step that started later than that allows once its runtime thread's wait for a CPU is taken
-off. The resources are:
+every step that started later than that allows once its worker's wait for a CPU is taken off. The resources are:
 
 - every core busy, every pooled connection in use, or the state database's write lock;
 - a build slot;
 - the room for unit work around a process, which a unit holds for its setup and for queueing its
   output, and not while it waits for a slot or runs;
-- admission, which bounds the units started and still running;
+- admission, which bounds the units set up, or setting up, and not yet in a build slot;
 - a session's lock, or the worktree's ingest lock;
 - the build's quiet, which work held until the last compiler ends queues for;
 - one short step of the memory root's upkeep.

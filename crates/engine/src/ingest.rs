@@ -14,7 +14,7 @@ use std::sync::Arc;
 use shikumi_derivation::{StoreDir, StoreName, StorePath};
 use shikumi_outputs::{Generation, Generations, Rooted};
 use shikumi_parallel::blocking;
-use shikumi_state::{CacheDir, Database, lock};
+use shikumi_state::{Database, lock};
 use shikumi_trace::{Chain, Moment, Resource, Step, Trace, monotonic_ns};
 use shikumi_transport::StoreTransport;
 
@@ -60,7 +60,7 @@ pub(crate) struct Handing {
 /// the worktree's ingest lock, with when it was granted.
 #[derive(Debug)]
 struct Begun {
-    _ingest: File,
+    _ingest: lock::Lock,
     granted: u64,
 }
 
@@ -180,7 +180,7 @@ pub(crate) async fn supersede(generations: &Generations) -> Result<(), EngineErr
 pub(crate) async fn ingest_lock(
     generations: &Generations,
     (trace, chain): (&Trace, &mut Chain),
-) -> Result<File, EngineError> {
+) -> Result<lock::Lock, EngineError> {
     let path = generations.dir().join(LOCK);
     let (at, on_wait) = (path.clone(), trace.waits().on_wait());
     let (file, waited) = blocking(move || {
@@ -220,15 +220,9 @@ pub struct Owner<T: StoreTransport> {
     store: Arc<T>,
     database: Database,
     dir: StoreDir,
-    cache: CacheDir,
     generations: Generations,
     hold: T::Hold,
     running: File,
-    /// the snapshots the owner published for the runs a build handed it, which go in the
-    /// generation it writes.
-    published: Vec<StorePath>,
-    /// the NAR bytes of the snapshots it landed.
-    snapshot_bytes: u64,
 }
 
 /// what an owner's keeps of a build's runs came to: the work products their sessions kept from
@@ -236,8 +230,6 @@ pub struct Owner<T: StoreTransport> {
 #[derive(Debug, Default)]
 pub struct KeptRuns {
     pub reused: u64,
-    /// the kept sessions the upkeep lane didn't publish, each still kept in its slot.
-    pub unpublished: usize,
     pub warnings: Vec<String>,
 }
 
@@ -247,9 +239,7 @@ pub struct KeptRuns {
 pub struct Ingested {
     /// the generation it wrote, if the last build named one.
     pub generation: Option<Generation>,
-    /// the NAR bytes of the snapshots it landed in the cache's disk tier.
-    pub snapshot_bytes: u64,
-    _locked: File,
+    _locked: lock::Lock,
     running: File,
 }
 
@@ -296,13 +286,13 @@ pub async fn running(generations: &Generations) -> Result<Running, EngineError> 
 }
 
 impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
-    /// the owner of the worktree whose generations are in `roots`, which keeps what it publishes
-    /// in `cache`, holding the store part of what its build named in `hold`.
+    /// the owner of the worktree whose generations are in `roots`, holding the store part of
+    /// what its build named in `hold`.
     pub async fn hold(
         store: Arc<T>,
         database: Database,
         dir: StoreDir,
-        (roots, cache): (&Path, CacheDir),
+        roots: &Path,
         hold: T::Hold,
     ) -> Result<Self, EngineError> {
         let generations = generations_at(roots).await?;
@@ -324,114 +314,69 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
             store,
             database,
             dir,
-            cache,
             generations,
             hold,
             running,
-            published: Vec::new(),
-            snapshot_bytes: 0,
         })
     }
 
     /// keeps the session of each run a build handed over at once, whatever the worktree's
-    /// compilers are doing, then publishes those that publish, each landing its snapshot in the
-    /// cache's disk tier, as steps of the user's upkeep lane, `root`'s where there is one: side by
-    /// side, each only while none of the user's builds runs. a publish the lane doesn't start
-    /// leaves its session kept in its slot and its snapshot out of the generation, or, for a
-    /// session handed in a run's own directory, removes it unpublished and counts it. why the keeps
-    /// don't wait is in docs/architecture/execution.md, under One rule, against file
-    /// work beside a compiler. a key's lock goes as its slot is kept, and a publish takes it
-    /// again. each keep and each publish is a span of the run's in `trace`, ending as the key's
-    /// lock goes.
-    pub async fn keep_runs(
-        &mut self,
-        keeps: Vec<crate::HandedKeep>,
-        root: Option<shikumi_state::memory::Root>,
-        trace: &Trace,
-    ) -> KeptRuns {
-        let mut kept = KeptRuns::default();
+    /// compilers are doing, each recorded as it's kept, so every kept session is a later
+    /// worktree's to seed from with no step after it. why the keeps don't wait is in
+    /// docs/architecture/execution.md, under One rule, against file work beside a compiler. a
+    /// key's lock goes as its slot is kept. each keep is a span of the run's in `trace`, ending as
+    /// the key's lock goes.
+    pub async fn keep_runs(&mut self, keeps: Vec<crate::HandedKeep>, trace: &Trace) -> KeptRuns {
         if keeps.is_empty() {
-            return kept;
+            return KeptRuns::default();
         }
+        let (database, worktree) = (self.database.clone(), self.generations.dir().to_owned());
+        // a keep's hashing spread is written only into a kept trace.
+        let counters = if trace.kept() {
+            crate::warm::Counters::Read
+        } else {
+            crate::warm::Counters::Unread
+        };
         let Kept {
             reused,
-            publishes,
             warnings,
             timed,
-        } = blocking(move || keep_all(keeps)).await;
-        kept.reused = reused;
-        kept.warnings = warnings;
-        let (cache, dir) = (self.cache.clone(), self.dir.clone());
-        let in_lane = blocking(move || {
-            crate::upkeep::publish_in_lane(root.as_ref(), &cache, publishes, |publish| {
-                let name = publish.name().clone();
-                let start_ns = monotonic_ns();
-                let written = publish.write((&cache, &dir));
-                (name, start_ns, monotonic_ns(), written)
-            })
-        })
-        .await;
-        // the keeps come first, then the publishes, which ran side by side after them, then the
-        // batch's landing after every publish.
-        let mut chain = Chain::start();
-        for (name, start_ns, end_ns) in &timed {
-            run_span(trace, &mut chain, name, *start_ns, *end_ns);
-        }
-        let mut landing = chain.clone();
-        let mut written = Vec::new();
-        for ran in in_lane.ran {
-            let Some((name, start_ns, end_ns, published)) = ran else {
-                kept.unpublished += 1;
-                continue;
-            };
-            let mut publishing = chain.clone();
-            run_span(trace, &mut publishing, &name, start_ns, end_ns);
-            landing.join(&publishing);
-            match published {
-                Ok(Some(one)) => {
-                    one.times().record(trace, shikumi_trace::Publisher::Owner);
-                    written.push(one);
+        } = blocking(move || keep_all(keeps, (&database, &worktree), counters)).await;
+        for (name, start_ns, end_ns, parts) in &timed {
+            // keeps run beside each other, so each is released by nothing before it.
+            run_span(trace, &mut Chain::start(), name, *start_ns, *end_ns);
+            if let (Some(parts), Ok(unit)) = (parts, shikumi_trace::UnitName::new(name.as_str())) {
+                // a keep's parts run one after another inside its span, each released by the last.
+                let mut within = Chain::start();
+                for (step, (from, to)) in parts.steps() {
+                    use shikumi_trace::Detail;
+                    let detail = shikumi_trace::SpanDetail {
+                        spread: Detail::Spread
+                            .carried_by(step)
+                            .then_some(parts.hashing)
+                            .flatten(),
+                        wal_pages: Detail::WalPages
+                            .carried_by(step)
+                            .then_some(parts.written.wal_pages)
+                            .flatten(),
+                        copied_pages: None,
+                        staging: None,
+                    };
+                    trace.step_detailed(
+                        &mut within,
+                        (step, Some(&unit)),
+                        (from.into(), to.into()),
+                        detail,
+                    );
                 }
-                Ok(None) => {}
-                Err(error) => kept
-                    .warnings
-                    .push(format!("publishing a kept session: {error}")),
             }
         }
-        // each snapshot's file is synced by its own publish; the batch is named with one sync of
-        // the cache's names and recorded in one transaction, so a snapshot is recorded only once
-        // its file is durable, and the batch pays the names' sync and the commit once.
-        if !written.is_empty() {
-            let (database, cache) = (self.database.clone(), self.cache.clone());
-            let start_ns = monotonic_ns();
-            let landed =
-                blocking(move || crate::warm::land_snapshots(&database, &cache, written)).await;
-            trace.step(&mut landing, Step::State, None, start_ns, monotonic_ns());
-            match landed {
-                Ok(landed) => {
-                    landed.record(trace, shikumi_trace::Publisher::Owner);
-                    for (path, bytes) in landed.paths {
-                        self.published.push(path);
-                        self.snapshot_bytes = self.snapshot_bytes.saturating_add(bytes);
-                    }
-                }
-                Err(error) => kept
-                    .warnings
-                    .push(format!("recording the published sessions: {error}")),
-            }
-        }
-        if let Some(why) = in_lane.skipped {
-            kept.warnings.push(format!(
-                "publishing kept sessions: {why}; {} stay kept in their slots, unpublished",
-                kept.unpublished
-            ));
-        }
-        kept
+        KeptRuns { reused, warnings }
     }
 
     /// writes the generation the worktree's last build named, if it named one, through the store,
-    /// under the worktree's ingest lock, with the snapshots the owner published for it, and clears
-    /// what was named. what it did goes in `trace`, the lock's wait on `chain`.
+    /// under the worktree's ingest lock, and clears what was named. what it did goes in `trace`,
+    /// the lock's wait on `chain`.
     pub async fn run(self, trace: &Trace, chain: &mut Chain) -> Result<Ingested, EngineError> {
         let roots = self.generations.dir().to_owned();
         let locked = ingest_lock(&self.generations, (trace, chain)).await?;
@@ -446,9 +391,6 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
         };
         let generation = match named.and_then(|named| named.rooted) {
             Some(mut rooted) => {
-                // the snapshots the owner published for the build that named the set, which are
-                // the cache's.
-                rooted.add_cached_snapshots(self.published.iter().cloned());
                 let store_part: Vec<StorePath> = rooted.store_part().into_iter().collect();
                 let valid = self.store.hold(&self.hold, &store_part).await?;
                 // what the store lost since the build named it isn't rooted.
@@ -475,7 +417,6 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
             })?;
         Ok(Ingested {
             generation,
-            snapshot_bytes: self.snapshot_bytes,
             _locked: locked,
             running: self.running,
         })
@@ -500,8 +441,8 @@ async fn generations_at(roots: &Path) -> Result<Generations, EngineError> {
     })
 }
 
-/// a span of a handed run's keep or publish in an owner's trace, from `start` until its key's
-/// lock went at `end`, under the run's output's name, released by `chain`. a name that isn't a
+/// a span of a handed run's keep in an owner's trace, from `start` until its key's lock went at
+/// `end`, under the run's output's name, released by `chain`. a name that isn't a
 /// unit's name, which no backend gives a run, records none.
 fn run_span(
     trace: &Trace,
@@ -520,53 +461,146 @@ fn run_span(
 struct Kept {
     /// the work products the kept sessions kept from their seeds.
     reused: u64,
-    /// the publishes they're owed.
-    publishes: Vec<crate::warm::Publish>,
     warnings: Vec<String>,
-    /// each keep made, by its run's output's name, from its start until its key's lock went.
-    timed: Vec<(StoreName, u64, u64)>,
+    /// each keep made, by its run's output's name, from its start until its key's lock went, with
+    /// when its parts ran where it kept a session.
+    timed: Vec<(StoreName, u64, u64, Option<crate::warm::KeepParts>)>,
 }
 
-/// keeps each of `keeps` one after another in its key's slot, each timed by the clock of the
-/// sessions directory its slot is in, on disk or in memory. a keep it can't make lets its key's
-/// lock go as it is, for the next holder to give back.
-fn keep_all(keeps: Vec<crate::HandedKeep>) -> Kept {
+/// keeps each of `keeps` in its key's slot, in the worktree whose roots are `worktree`, its record
+/// in `database`, each timed by the clock of the sessions directory its slot is in, its hashes'
+/// counters read as `counters` says. a keep it can't make lets its key's lock go as it is, for the
+/// next holder to give back.
+fn keep_all(
+    keeps: Vec<crate::HandedKeep>,
+    (database, worktree): (&Database, &Path),
+    counters: crate::warm::Counters,
+) -> Kept {
+    use shikumi_parallel::rayon::prelude::*;
     let mut kept = Kept::default();
     let mut clocks: std::collections::HashMap<std::path::PathBuf, shikumi_stat::Clock> =
         std::collections::HashMap::new();
-    for keep in keeps {
-        let name = keep.name().clone();
-        let start_ns = monotonic_ns();
-        let slots = keep.slots().to_owned();
-        if !clocks.contains_key(&slots) {
-            match crate::warm::clock_in(&slots) {
+    for keep in &keeps {
+        if let std::collections::hash_map::Entry::Vacant(vacant) =
+            clocks.entry(keep.slots().to_owned())
+        {
+            match crate::warm::clock_in(vacant.key()) {
                 Ok(clock) => {
-                    clocks.insert(slots.clone(), clock);
+                    vacant.insert(clock);
                 }
                 Err(error) => kept
                     .warnings
                     .push(format!("keeping the runs' sessions: {error}")),
             }
         }
-        let made = keep.keep(clocks.get(&slots));
-        // the keep has let its key go however it ended.
-        kept.timed.push((name, start_ns, monotonic_ns()));
-        match made {
-            Ok((reused, publish)) => {
-                kept.reused = kept.reused.saturating_add(reused);
-                kept.publishes.extend(publish);
-            }
-            Err(error) => kept
-                .warnings
-                .push(format!("keeping a run's session: {error}")),
-        }
     }
+    // each keep is walked and hashed beside the others on the data-parallel pool, and sent here as
+    // it's readied. this thread writes them in the order they came and lets each one's keys go, so
+    // a key goes soon after its own hash, whatever the rest of the pass still has to hash or write.
+    let (sender, readied) = std::sync::mpsc::channel();
+    // the hashing goes to the pool as a job of its own, while this thread, which isn't one of the
+    // pool's, writes; the scope waits for the job before it returns.
+    shikumi_parallel::rayon::in_place_scope(|scope| {
+        let clocks = &clocks;
+        scope.spawn(move |_| {
+            keeps
+                .into_par_iter()
+                .with_min_len(1)
+                .for_each_with(sender, |sender, keep| {
+                    let (name, start_ns) = (keep.name().clone(), monotonic_ns());
+                    let clock = clocks.get(keep.slots());
+                    let prepared = keep.prepare((database, worktree), (clock, counters));
+                    // the receiver lives until every sender has gone.
+                    let _ = sender.send((name, start_ns, prepared));
+                });
+        });
+        // everything readied while the last keeps were written goes next, in transactions each
+        // bounded by the late bound, since a build may be waiting on any one key.
+        while let Ok(first) = readied.recv() {
+            let mut prepared = Vec::new();
+            let mut waiting = Vec::new();
+            for (name, start_ns, made) in std::iter::once(first).chain(readied.try_iter()) {
+                match made {
+                    Ok(Some(keep)) => {
+                        prepared.push(keep);
+                        waiting.push((name, start_ns));
+                    }
+                    // a slot given back has let its key go.
+                    Ok(None) => kept.timed.push((name, start_ns, monotonic_ns(), None)),
+                    Err(error) => kept
+                        .warnings
+                        .push(format!("keeping a run's session: {error}")),
+                }
+            }
+            match crate::warm::keep_prepared(database, prepared, shikumi_trace::SCHEDULING_BOUND_NS)
+            {
+                Ok(made) => {
+                    for ((name, start_ns), (reused, parts)) in waiting.into_iter().zip(made) {
+                        kept.reused = kept.reused.saturating_add(reused);
+                        kept.timed
+                            .push((name, start_ns, parts.writeback.1, Some(parts)));
+                    }
+                }
+                Err(error) => kept
+                    .warnings
+                    .push(format!("keeping the runs' sessions: {error}")),
+            }
+        }
+    });
     kept
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // each key's lock goes once its own keep is written, whatever the rest of the pass still has to
+    // hash: beside a slow keep, a quick one's key is free while the slow one's is still held.
+    #[test]
+    fn a_quick_keep_lets_its_key_go_before_a_slow_one_beside_it_is_done() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+        let (sessions, worktree) = (
+            directory.path().join("sessions"),
+            directory.path().join("roots"),
+        );
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        let (slow, quick) = (
+            shikumi_derivation::Sha256::from_bytes([1; 32]),
+            shikumi_derivation::Sha256::from_bytes([2; 32]),
+        );
+        let keeps = vec![
+            crate::HandedKeep::planted(&sessions, slow, &[256 << 20]),
+            crate::HandedKeep::planted(&sessions, quick, &[1]),
+        ];
+        std::thread::scope(|scope| {
+            let keeping = scope
+                .spawn(|| keep_all(keeps, (&database, &worktree), crate::warm::Counters::Unread));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            loop {
+                if crate::warm::try_key_lock(&sessions, &quick.to_hex())
+                    .unwrap()
+                    .is_some()
+                {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the quick keep never let its key go"
+                );
+                std::thread::yield_now();
+            }
+            assert!(
+                crate::warm::try_key_lock(&sessions, &slow.to_hex())
+                    .unwrap()
+                    .is_none(),
+                "the quick keep's key went only once the slow keep beside it was done"
+            );
+            let kept = keeping.join().unwrap();
+            assert_eq!(kept.warnings, Vec::<String>::new());
+        });
+    }
 
     /// whether a taker is blocked on the lock at `path`, as the kernel's lock table lists one:
     /// a planted holder lets go only once the taker it plants for is waiting, so the wait is
@@ -728,11 +762,7 @@ mod tests {
         };
         let named = |seed: u64| {
             let path = local(seed);
-            let rooted = Rooted::listed(
-                BTreeSet::from([path.clone()]),
-                BTreeSet::new(),
-                BTreeSet::from([path]),
-            );
+            let rooted = Rooted::listed(BTreeSet::from([path.clone()]), BTreeSet::from([path]));
             let trace = Trace::start();
             let mut chain = Chain::start();
             shikumi_testing::runtime()

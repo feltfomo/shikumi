@@ -25,7 +25,7 @@ use shikumi_transport::binary_cache::{Durability, FileCache};
 use crate::HarnessError;
 use crate::engine::{Context, engine_error};
 use crate::report::Report;
-use crate::rust::{io, located, lock, plan, rust_engine};
+use crate::rust::{io, located, lock, plan, rust_engine, write_files};
 
 /// the case every check here reports under.
 const CASE: &str = "rust-clock";
@@ -96,7 +96,8 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
         let root = work.join("ws");
         write(&root, context.salt.as_str()).await?;
         lock(toolchain, &root).await?;
-        let sessions = matches!(choice, Choice::Edit).then(|| root.join(".shikumi/roots/sessions"));
+        let sessions = matches!(choice, Choice::Edit)
+            .then(|| crate::rust::sessions_of(&work.join("engine"), &root));
         let engine = rust_engine(&store, &work.join("engine"), choice, sessions).await?;
         let built = |name: &'static str| {
             let (engine, root, work) = (&engine, &root, &work);
@@ -280,8 +281,7 @@ async fn seen(
             ))
         })?;
     let program = outputs[binary.unit].join(binary.file);
-    let printed = tokio::process::Command::new(&program)
-        .output()
+    let printed = shikumi_parallel::process::output(std::process::Command::new(&program))
         .await
         .map_err(io(&program))?;
     Ok(Seen {
@@ -326,21 +326,12 @@ fn set_by(
 
 /// writes the workspace, with the run's salt in the clock's package so every run builds afresh.
 async fn write(root: &Path, salt: &str) -> Result<(), HarnessError> {
-    let (root, salt) = (root.to_owned(), salt.to_owned());
-    shikumi_parallel::blocking(move || {
-        for (path, contents) in WORKSPACE
-            .iter()
-            .map(|&(path, contents)| (path, contents.to_owned()))
-            .chain([("clock/salt", salt)])
-        {
-            let target = root.join(path);
-            let parent = target.parent().expect("a file is in a directory");
-            std::fs::create_dir_all(parent).map_err(io(parent))?;
-            std::fs::write(&target, contents).map_err(io(&target))?;
-        }
-        Ok::<_, HarnessError>(())
-    })
-    .await
+    let files = WORKSPACE
+        .iter()
+        .map(|&(path, contents)| (path, contents.to_owned()))
+        .chain([("clock/salt", salt.to_owned())])
+        .collect();
+    write_files(root, files).await
 }
 
 async fn append(path: &Path, text: &'static str) -> Result<(), HarnessError> {

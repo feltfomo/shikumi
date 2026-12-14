@@ -21,14 +21,14 @@ use crate::report::Report;
 
 /// every valid path in the store, as `nix path-info --all` lists it.
 async fn valid() -> Result<BTreeSet<String>, HarnessError> {
-    let output = tokio::process::Command::new("nix")
-        .args([
-            "--extra-experimental-features",
-            "nix-command",
-            "path-info",
-            "--all",
-        ])
-        .output()
+    let mut listing = std::process::Command::new("nix");
+    listing.args([
+        "--extra-experimental-features",
+        "nix-command",
+        "path-info",
+        "--all",
+    ]);
+    let output = shikumi_parallel::process::output(listing)
         .await
         .map_err(|source| {
             HarnessError::Usage(format!("can't run 'nix path-info --all': {source}"))
@@ -64,18 +64,7 @@ async fn added<T: StoreTransport + Send + Sync + 'static>(
         .map_err(engine_error)?;
     drop(built);
     drop(engine);
-    trace.build(BuildLine {
-        source_bytes_sent: 0,
-        output_bytes_sent: 0,
-        reused: None,
-        added: Vec::new(),
-        handed: None,
-        copied: None,
-        installed: None,
-        held: Vec::new(),
-        rooted: Vec::new(),
-        memory: None,
-    });
+    trace.build(BuildLine::default());
     let finished = Arc::into_inner(trace)
         .expect("the engine keeps no handle on a trace once its build returns")
         .finish()

@@ -10,13 +10,15 @@ use std::sync::{Arc, Mutex};
 
 use shikumi_action::{Action, Family, Program, Template, Work, Writes};
 use shikumi_derivation::{Sha256, StoreName, StorePath};
-use shikumi_engine::{Built, Choice, Config, Engine, Pair, Plan, Unit};
+use shikumi_engine::{Built, Choice, Engine, Pair, Plan, Unit};
 use shikumi_state::{Database, Provenance};
 use shikumi_testing::runtime;
 use shikumi_trace::{Outcome, Run, Trace};
 use shikumi_transport::{MemoryHold, MemoryStore};
 
 mod common;
+#[path = "common/config.rs"]
+mod config;
 
 /// a unit that reads `read` and is given `exposed` beside it, which it never reads, as a compile
 /// is given its package's whole source; and a dependent of it. the unit records what it read in
@@ -150,16 +152,12 @@ impl World {
         let (engine, fallback) = Engine::new(
             store.shared(),
             database.clone(),
-            Config {
-                dir: store.dir().clone(),
-                work_dir: shikumi_engine::WorkPlace::on_disk(directory.path().join("work")),
-                slots: NonZeroUsize::new(2).unwrap(),
+            config::config(
+                store.dir().clone(),
+                directory.path(),
+                NonZeroUsize::new(2).unwrap(),
                 choice,
-                cache: cache_beside(directory.path()),
-                sessions: None,
-                machine: None,
-                cores: NonZeroUsize::new(4).unwrap(),
-            },
+            ),
         )
         .await
         .unwrap();
@@ -657,12 +655,4 @@ fn a_unit_s_action_and_key_are_made_in_one_job_of_the_pool() {
             "the unit's action and key were made in more than one job, each handing back: {jobs:?}"
         );
     });
-}
-
-/// a cache for an engine whose work directory is under `base`, beside it.
-fn cache_beside(base: &std::path::Path) -> shikumi_engine::Cache {
-    shikumi_engine::Cache {
-        dir: shikumi_state::CacheDir::new(base.join("cache")),
-        handed: shikumi_engine::WorkPlace::on_disk(base.join("handed")),
-    }
 }

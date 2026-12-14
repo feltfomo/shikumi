@@ -259,6 +259,14 @@ macro_rules! closed_set {
                     $(Self::$variant => $text,)*
                 }
             }
+
+            /// the name `text` is as documents write it, if it's one of the list's.
+            pub fn named(text: &str) -> Option<Self> {
+                match text {
+                    $($text => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
         }
 
         impl std::fmt::Display for $name {
@@ -397,6 +405,17 @@ pub enum Provenance {
     Asserted,
 }
 
+closed_set! {
+    /// which of a process's procfs reads failed, for the transport that reads a daemon process
+    /// serving a connection and the build trace that reports it, both from this one definition.
+    ProcRead {
+        Stat = "stat": "its stat, for its start and its scheduling class",
+        Task = "task": "its task directory, listing its threads",
+        Schedstat = "schedstat": "a thread's schedstat, its time on a CPU and waiting for one",
+        Clock = "clock": "its start's clock tick, put on the monotonic clock",
+    }
+}
+
 /// whether the daemon treats a client as trusted. Shikumi is built to work untrusted; a trusted
 /// client may override settings per connection, so a record says which kind it was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -406,6 +425,77 @@ pub enum Trust {
     Untrusted,
     /// the daemon didn't say, which older protocol versions and the CLI don't.
     Unknown,
+}
+
+/// one reading of a thread's scheduler counters, as the kernel's schedstat for it gives them, with
+/// the thread it was read on: what shikumi-parallel reads and the build trace writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = require_all_properties)]
+pub struct Schedstat {
+    /// the thread's time on a CPU so far, in nanoseconds.
+    pub on_cpu_ns: u64,
+    /// the thread's time runnable and waiting on a run queue for a CPU so far, in nanoseconds.
+    pub run_delay_ns: u64,
+    /// the thread's id, so readings from two threads never subtract. a trace written before a
+    /// build had more than one worker leaves it out, and its readings are all the one runtime
+    /// thread's.
+    #[serde(default)]
+    pub thread: Option<u32>,
+}
+
+/// a process's scheduling policy, numbered as `sched_setscheduler` numbers it, and its nice value:
+/// what the store transport reads of a daemon process and the build trace writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = require_all_properties)]
+pub struct SchedClass {
+    pub policy: u32,
+    pub nice: i32,
+}
+
+/// a step's work spread over a pool's threads, each part summed over the items it was done for:
+/// reading them, computing over what was read, and the threads' time on a CPU and waiting on a run
+/// queue for one over each item, null where they weren't read for every item. the stat cache
+/// counts its hashing in it and the build trace writes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = require_all_properties)]
+pub struct Spread {
+    pub items: u64,
+    pub bytes: u64,
+    pub reading_ns: u64,
+    pub computing_ns: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub on_cpu_ns: Option<u64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub run_delay_ns: Option<u64>,
+}
+
+impl Spread {
+    /// nothing spread yet, its counters read: what a sum over items starts from, which an item
+    /// whose counters weren't read leaves without them.
+    pub const ZERO: Self = Self {
+        items: 0,
+        bytes: 0,
+        reading_ns: 0,
+        computing_ns: 0,
+        on_cpu_ns: Some(0),
+        run_delay_ns: Some(0),
+    };
+}
+
+impl std::ops::AddAssign for Spread {
+    fn add_assign(&mut self, other: Self) {
+        self.items += other.items;
+        self.bytes += other.bytes;
+        self.reading_ns += other.reading_ns;
+        self.computing_ns += other.computing_ns;
+        // a sum is read only where every part of it was.
+        let sum = |a: Option<u64>, b: Option<u64>| a.zip(b).map(|(a, b)| a + b);
+        self.on_cpu_ns = sum(self.on_cpu_ns, other.on_cpu_ns);
+        self.run_delay_ns = sum(self.run_delay_ns, other.run_delay_ns);
+    }
 }
 
 /// the output family an output belongs to: the flags, incremental mode among them, that decide
@@ -610,8 +700,29 @@ contract_version!(
 );
 
 #[cfg(test)]
+closed_set! {
+    /// a closed set only the tests read.
+    Shade {
+        Light = "light": "a light shade",
+        DarkGrey = "dark-grey": "a dark shade",
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    // a closed set's names read back as what they name, by the name a document writes, and
+    // nothing else does, its variants' own spellings included.
+    #[test]
+    fn a_closed_set_finds_each_name_and_nothing_else() {
+        for &shade in Shade::ALL {
+            assert_eq!(Shade::named(shade.as_str()), Some(shade));
+        }
+        for text in ["", "DarkGrey", "dark_grey", "Light", "light "] {
+            assert_eq!(Shade::named(text), None, "{text:?}");
+        }
+    }
 
     // every contract's tracked schema carries this shape, so a change here fails each of their
     // drift tests at once.

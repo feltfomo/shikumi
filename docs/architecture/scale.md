@@ -17,10 +17,10 @@ A no-op build costs:
   units;
 - a stat of each file of every path package's source;
 - one read of the action index per group of the walk;
-- then the no-op guards: a stat per output and kept snapshot, a few links and the newest generation's
-  snapshot list, with no connection to the daemon;
+- then the no-op guards: a stat per output, a few links and the newest generation's local list, with
+  no connection to the daemon;
 - or, when a guard fails, one batched validity query over the sources, what the walk found and the
-  generations' manifests and snapshots.
+  generations' manifests.
 
 Synthesizing every unit's derivation for the lookup, and writing every node's file and path, grows
 with each unit's direct dependencies, since a unit names only its direct libraries and their
@@ -93,7 +93,7 @@ generations' union once.
 | action | unit's derivation |
 | source-reads | run of a unit with a source-reads key |
 | warm | recently hit output |
-| snapshot | session key |
+| sessions | worktree's sessions directory and session key, and session key alone |
 
 Each is looked up or written by its indexed path, so a batch costs what it touches.
 

@@ -671,25 +671,21 @@ mod linux {
         work: impl FnOnce() -> T + Send,
         follow: impl Fn(&[String]) -> bool + Send,
     ) -> io::Result<(T, Counts, Vec<Followed>)> {
-        std::thread::scope(|scope| {
+        shikumi_parallel::thread::beside(|scope| {
             let (give, listener) = std::sync::mpsc::sync_channel::<io::Result<OwnedFd>>(1);
             let (start, started) = std::sync::mpsc::sync_channel::<()>(1);
-            let worker = scope.spawn(move || {
-                let _site = shikumi_parallel::thread_site();
+            let worker = scope.start("counted", move || {
                 let installed = install();
                 let ok = installed.is_ok();
                 let _ = give.send(installed);
                 // the listener is served before the work makes its first counted call, since an
                 // unanswered one would wait for good.
                 (ok && started.recv().is_ok()).then(work)
-            });
+            })?;
             let listener = listener
                 .recv()
                 .expect("the worker says whether its filter is on")?;
-            let serving = scope.spawn(move || {
-                let _site = shikumi_parallel::thread_site();
-                serve(&listener, &follow)
-            });
+            let serving = scope.start("count-listener", move || serve(&listener, &follow))?;
             let _ = start.send(());
             let done = worker.join().expect("the counted work doesn't panic");
             let (counts, followed) = serving

@@ -1,8 +1,7 @@
 //! the store transport over the Nix CLI. it's the conformance oracle and the fallback that works
-//! wherever a Nix CLI does, so it uses only commands all four supported implementations share and
+//! wherever a Nix CLI does, so it uses only commands every supported implementation shares and
 //! runs as whatever user starts it. which command serves each operation is in
-//! docs/architecture/store-transport.md. `nix derivation add` reads one
-//! derivation, so it's a process per derivation, with independent ones added at once.
+//! docs/architecture/store-transport.md.
 
 mod derivation_json;
 mod hold;
@@ -28,8 +27,10 @@ use crate::{
 pub use self::hold::CliHold;
 pub use self::implementation::{Family, Implementation};
 
-/// every `nix` invocation turns the command on: CppNix and Lix keep it experimental, and naming an
-/// enabled feature again is harmless on Determinate Nix.
+/// every `nix` invocation turns the command on: CppNix 2.35.3 and Lix 2.95.4 keep it experimental
+/// (src/libutil/args.cc and lix/libutil/args.cc, `Command::experimentalFeature`), and naming an
+/// enabled feature again is harmless on Determinate Nix 3.24.2, which stabilizes it
+/// (src/libutil/experimental-features.cc, `stabilizedFeatures`).
 const NIX_COMMAND: [&str; 2] = ["--extra-experimental-features", "nix-command"];
 
 #[derive(Debug)]
@@ -173,9 +174,10 @@ impl StoreTransport for CliStore {
         &self,
         derivations: &[&StoreDerivation],
     ) -> Result<Vec<StorePath>, TransportError> {
-        // `nix derivation add` needs a derivation's inputs registered first, so each waits for its
-        // inputs in the batch and nothing else. a derivation can only name inputs synthesized
-        // before it, so the batch holds no cycle.
+        // `nix derivation add` reads one derivation, so it's a process per derivation, with
+        // independent ones added at once. it needs a derivation's inputs registered first, so each
+        // waits for its inputs in the batch and nothing else. a derivation can only name inputs
+        // synthesized before it, so the batch holds no cycle.
         let index: HashMap<&StorePath, usize> = derivations
             .iter()
             .enumerate()
@@ -385,7 +387,9 @@ impl StoreTransport for CliStore {
         let path = self.store_dir.display(&info.path);
         let args = vec!["--dump".to_owned(), path.clone()];
         let opening = async move {
-            stream("nix-store", &args).map(|streamed| Box::new(streamed) as NarReader)
+            stream("nix-store", &args)
+                .await
+                .map(|streamed| Box::new(streamed) as NarReader)
         };
         Box::new(Verified::new(Lazy::new(Box::pin(opening)), path, info))
     }

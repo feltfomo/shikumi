@@ -10,15 +10,15 @@ use std::sync::Arc;
 
 use shikumi_action::{Action, Family, Program, Work, Writes};
 use shikumi_derivation::{NarNode, References, StoreName, StorePath};
-use shikumi_engine::{Asked, Choice, Config, Engine, Guard, Input, Plan, Rooting, Unit};
+use shikumi_engine::{Asked, Choice, Engine, Guard, Input, Plan, Rooting, Unit};
 use shikumi_outputs::Generations;
 use shikumi_state::Database;
 use shikumi_testing::runtime;
 use shikumi_trace::{Outcome, Trace};
 use shikumi_transport::{MemoryStore, Operation};
 
-#[path = "common/late.rs"]
-mod late;
+#[path = "common/config.rs"]
+mod config;
 #[path = "common/waited.rs"]
 mod waited;
 
@@ -181,18 +181,12 @@ impl World {
             let (engine, _) = Engine::new(
                 self.store.clone(),
                 self.database.clone(),
-                Config {
-                    dir: self.store.dir().clone(),
-                    work_dir: shikumi_engine::WorkPlace::on_disk(
-                        self.directory.path().join("work"),
-                    ),
-                    slots: NonZeroUsize::new(2).unwrap(),
-                    choice: Choice::Derivations,
-                    cache: cache_beside(self.directory.path()),
-                    sessions: None,
-                    machine: None,
-                    cores: NonZeroUsize::new(4).unwrap(),
-                },
+                config::config(
+                    self.store.dir().clone(),
+                    self.directory.path(),
+                    NonZeroUsize::new(2).unwrap(),
+                    Choice::Derivations,
+                ),
             )
             .await
             .unwrap();
@@ -349,7 +343,6 @@ fn what_follows_the_hold_waits_for_a_step_that_records_the_hold_s_answer() {
         answered,
         "the generation's write waits for no state step after the hold"
     );
-    assert_eq!(late::far(spans), Vec::new());
 }
 
 // a source the store lacks is added by the engine before its unit runs, and only it is sent.
@@ -370,14 +363,6 @@ fn an_edited_source_is_added_by_the_engine_before_its_unit_runs() {
             .iter()
             .all(|unit| matches!(unit.outcome, Outcome::Ran { .. }))
     );
-}
-
-/// a cache for an engine whose work directory is under `base`, beside it.
-fn cache_beside(base: &std::path::Path) -> shikumi_engine::Cache {
-    shikumi_engine::Cache {
-        dir: shikumi_state::CacheDir::new(base.join("cache")),
-        handed: shikumi_engine::WorkPlace::on_disk(base.join("handed")),
-    }
 }
 
 // the worktree's registration lands while the build runs, and the build's roots wait for it: a

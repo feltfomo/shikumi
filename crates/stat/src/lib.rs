@@ -3,15 +3,24 @@
 //! stat changed. which entries are trusted, and why that's sound, is in
 //! docs/architecture/context-cache.md, under Cheap hits.
 //!
-//! it also owns what any cache that trusts a stat shares with it: [`Stat`] and its rule for a
-//! change made in the tick a run began, [`replace`], which writes a cache file whole, [`clock`],
-//! which takes a run's start, and [`Clock`], which reads the time for as long as its reader lives,
-//! [`boot`], the boot a cache vouches for, [`sweep`], which removes what a killed process left of
-//! any of them, and [`temporary`], the one way any of them names what it hasn't finished.
+//! it also owns what any cache that trusts a stat shares with it: the one rule for when a stat
+//! vouches for its file and when its digest has to, [`Kept`], a kept tree's record under that
+//! rule, [`Stat`] and its rule for a change made in the tick a run began, [`replace`], which
+//! writes a cache file whole, [`clock`], which takes a run's start, and [`Clock`], which reads the
+//! time for as long as its reader lives, [`Boot`], the boot a cache vouches for, [`sweep`], which
+//! removes what a killed process left of any of them, and [`temporary`], the one way any of them
+//! names what it hasn't finished.
 //!
 //! one cache per checkout, since inode numbers and times belong to one checkout's files. where a
 //! cache lives, and which entries outlive a run, are its caller's. a file is read through a fixed
 //! buffer, so a large one is never whole in memory.
+
+mod boot;
+mod kept;
+
+pub use boot::Boot;
+pub use kept::{Holds, Kept, Known};
+pub use shikumi_contract::Spread;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
@@ -135,18 +144,42 @@ struct Entry<A> {
     hashed: Option<i128>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+impl<A> Entry<A> {
+    /// whether the file's stat alone vouches for it: it's the stat the entry was recorded with,
+    /// in the boot that recorded it, and the file wasn't changed in the tick it was recorded in.
+    /// otherwise its digest decides, where the entry has one, and it's a miss where it hasn't.
+    fn vouches(&self, stat: &Stat) -> bool {
+        self.stat == *stat && !stat.racy(self.hashed)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Written<A> {
     /// the checkout the entries are for, so a cache of a checkout that's gone can be told apart.
     root: String,
-    /// the [`boot`] the entries were recorded in. nothing a cache writes is synced, and an unclean
+    /// the boot the entries were recorded in. nothing a cache writes is synced, and an unclean
     /// end can leave a file with the stat it had and other bytes, so an entry vouches for a file
-    /// only in the boot that recorded it.
+    /// by its stat only in the boot that recorded it, as [`Written::in_boot`] says.
     boot: Option<String>,
     /// the [`Reader::IDENTITY`] of what derived the entries' values.
     reader: String,
     files: HashMap<String, Entry<A>>,
+}
+
+impl<A> Written<A> {
+    /// the entries as they're read in the boot `boot`: those another boot recorded, or that a
+    /// boot nobody could name recorded, keep their digests and lose their stats' word, so each is
+    /// hashed again before it's trusted, and the cache is this boot's from then on.
+    fn in_boot(mut self, boot: Option<String>) -> Self {
+        if self.boot.is_none() || self.boot != boot {
+            for entry in self.files.values_mut() {
+                entry.hashed = None;
+            }
+            self.boot = boot;
+        }
+        self
+    }
 }
 
 /// a checkout's stat cache, loaded from `path`, keeping what `R` derives for each file.
@@ -170,27 +203,28 @@ where
     R: Reader,
     R::Out: Clone + Serialize + DeserializeOwned + Send + Sync,
 {
-    /// the cache at `path` for the checkout at `root`. a cache that's missing, unreadable, for
-    /// another root, for another reader or from another boot starts empty: it only ever saves
-    /// work. loading takes
-    /// when this run began, marks the cache used beside it, and removes temporary files beside it
-    /// that a process that's gone left.
+    /// the cache at `path` for the checkout at `root`, in the boot of the machine this process
+    /// runs on, as [`StatCache::load_in`] loads it.
     pub fn load(path: PathBuf, root: &str) -> Self {
+        Self::load_in(path, root, &Boot::host())
+    }
+
+    /// the cache at `path` for the checkout at `root`, in `boot`. a cache that's missing,
+    /// unreadable, for another root, for another reader or from another boot starts empty: it only
+    /// ever saves work. a boot that names nothing leaves nothing an earlier run wrote trusted.
+    /// loading takes when this run began, marks the cache used beside it, and removes temporary
+    /// files beside it that a process that's gone left.
+    pub fn load_in(path: PathBuf, root: &str, boot: &Boot) -> Self {
         sweep(&path);
         let began = clock(&path).ok();
         let _ = std::fs::write(used(&path), []);
         let read = std::fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Written<R::Out>>(&bytes).ok());
-        let boot = boot();
+        let boot = boot.id().ok();
         let cached = match read {
-            Some(cached)
-                if cached.root == root
-                    && cached.reader == R::IDENTITY
-                    && cached.boot.is_some()
-                    && cached.boot == boot =>
-            {
-                cached
+            Some(cached) if cached.root == root && cached.reader == R::IDENTITY => {
+                cached.in_boot(boot)
             }
             _ => Written {
                 root: root.to_owned(),
@@ -263,8 +297,7 @@ where
         let executable = stat.mode & 0o100 != 0;
         if let Some(entry) = self.cached.files.get(file)
             && let Some(digest) = entry.digest
-            && entry.stat == stat
-            && !stat.racy(entry.hashed)
+            && entry.vouches(&stat)
         {
             return Ok((
                 Seen::File {
@@ -275,7 +308,7 @@ where
                 None,
             ));
         }
-        let (digest, derived) = read(path, start(file))?;
+        let (digest, derived, _) = read(path, start(file))?;
         let entry = Entry {
             stat,
             digest: Some(digest),
@@ -309,175 +342,76 @@ where
     }
 }
 
-impl StatCache<Nothing> {
-    /// the cache at `path` for the checkout at `root`, read to be checked with
-    /// [`StatCache::holds`] and nothing else: it isn't marked used, nothing beside it is swept,
-    /// and no clock is read, since a check hashes nothing it would record.
-    pub fn read(path: PathBuf, root: &str) -> Self {
-        let read = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Written<()>>(&bytes).ok());
-        let boot = boot();
-        let cached = match read {
-            Some(cached)
-                if cached.root == root
-                    && cached.reader == Nothing::IDENTITY
-                    && cached.boot.is_some()
-                    && cached.boot == boot =>
-            {
-                cached
-            }
-            _ => Written {
-                root: root.to_owned(),
-                boot,
-                reader: Nothing::IDENTITY.to_owned(),
-                files: HashMap::new(),
-            },
-        };
-        Self {
-            path,
-            began: None,
-            cached,
-        }
-    }
-
-    /// an empty cache to [`StatCache::record`] into and write at `path`, for the checkout at
-    /// `root`, begun once `clock` has passed `after`, so what's recorded of a file last changed by
-    /// then isn't racy and needn't be hashed. what `path` held is replaced whole, so it's never
-    /// read. a clock that can't be read leaves the start unknown, which makes every entry racy.
-    pub fn recording(path: PathBuf, root: &str, clock: &Clock, after: i128) -> Self {
-        Self {
-            path,
-            began: clock.after(after).ok(),
-            cached: Written {
-                root: root.to_owned(),
-                boot: boot(),
-                reader: Nothing::IDENTITY.to_owned(),
-                files: HashMap::new(),
-            },
-        }
-    }
-
-    /// records `files`, relative to `root`, each with the stat its caller took of it, and no
-    /// other: a file changed in the tick this cache was loaded in could change again without its
-    /// stat showing it, so it's hashed too, and only it. what isn't hashed vouches for its stat,
-    /// which [`StatCache::holds`] checks. each is a regular file or a symlink, which is known by
-    /// its target, never by what it points at.
-    pub fn record(&mut self, root: &Path, files: &[(String, Stat)]) -> io::Result<()> {
-        let began = self.began;
-        let entries: Vec<io::Result<(String, Entry<()>)>> = files
-            .par_iter()
-            .with_min_len(shikumi_parallel::least(shikumi_parallel::STAT))
-            .map(|&(ref file, stat)| {
-                let digest = match stat.racy(began) {
-                    true => Some(own_digest(&root.join(file), &stat)?),
-                    false => None,
-                };
-                let entry = Entry {
-                    stat,
-                    digest,
-                    derived: (),
-                    hashed: began,
-                };
-                Ok((file.clone(), entry))
-            })
-            .collect();
-        self.cached.files = entries.into_iter().collect::<io::Result<_>>()?;
-        Ok(())
-    }
-
-    /// whether `files`, relative to `root`, each with the stat its caller took of it, are exactly
-    /// the files recorded, each as its entry says: the same stat, and, for one recorded in the
-    /// tick it was changed in, the bytes it had then. a file added, removed or changed since is
-    /// a mismatch.
-    pub fn holds(&self, root: &Path, files: &[(String, Stat)]) -> io::Result<bool> {
-        if files.len() != self.cached.files.len() {
-            return Ok(false);
-        }
-        files
-            .par_iter()
-            .with_min_len(shikumi_parallel::least(shikumi_parallel::STAT))
-            .map(|(file, stat)| self.holds_one(root, file, stat))
-            .try_reduce(|| true, |all, held| Ok(all && held))
-    }
-
-    /// whether `file`, relative to `root`, with the stat its caller took of it, is recorded and is
-    /// as its entry says, as [`StatCache::holds`] checks each file: for a caller that checks a
-    /// tree a file at a time, and counts them against [`StatCache::len`] to know none was added
-    /// or removed.
-    pub fn holds_one(&self, root: &Path, file: &str, stat: &Stat) -> io::Result<bool> {
-        let Some(entry) = self.cached.files.get(file) else {
-            return Ok(false);
-        };
-        if *stat != entry.stat {
-            return Ok(false);
-        }
-        if !entry.stat.racy(entry.hashed) {
-            return Ok(true);
-        }
-        let Some(digest) = entry.digest else {
-            return Ok(false);
-        };
-        match own_digest(&root.join(file), stat) {
-            Ok(now) => Ok(now == digest),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
-        }
-    }
-
-    /// how many files the cache records.
-    pub fn len(&self) -> usize {
-        self.cached.files.len()
-    }
-
-    /// every file the cache records, by its name, with the stat it was recorded with, in no
-    /// order.
-    pub fn stats(&self) -> impl Iterator<Item = (&str, &Stat)> {
-        self.cached
-            .files
-            .iter()
-            .map(|(name, entry)| (name.as_str(), &entry.stat))
-    }
-
-    /// whether the cache records no file.
-    pub fn is_empty(&self) -> bool {
-        self.cached.files.is_empty()
-    }
-
-    /// writes what [`StatCache::record`] recorded, whole.
-    pub fn write(&self) -> io::Result<()> {
-        let bytes = serde_json::to_vec(&self.cached).expect("the stat cache serializes");
-        replace(&self.path, &bytes)
-    }
+/// whether a hash reads its thread's scheduler counters around itself: two reads of procfs a file,
+/// worth it only where the spread they give is written somewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Counters {
+    Read,
+    Unread,
 }
 
 /// the digest of a regular file's bytes, or of a symlink's target as it reads, as `stat` says the
-/// path is: a link is never read through.
-fn own_digest(path: &Path, stat: &Stat) -> io::Result<Sha256> {
-    if stat.link() {
+/// path is: a link is never read through. beside it, the hash's own spread over its one file, its
+/// counters read as `counters` says.
+fn own_digest(path: &Path, stat: &Stat, counters: Counters) -> io::Result<(Sha256, Spread)> {
+    let read_counters = || match counters {
+        Counters::Read => shikumi_parallel::sched::thread_counters(),
+        Counters::Unread => None,
+    };
+    let before = read_counters();
+    let (digest, mut spread) = if stat.link() {
+        let from = shikumi_parallel::monotonic_ns();
         let target = std::fs::read_link(path)?;
-        return Ok(Sha256::digest(target.as_os_str().as_encoded_bytes()));
-    }
-    Ok(read(path, Nothing)?.0)
+        let read = shikumi_parallel::monotonic_ns();
+        let digest = Sha256::digest(target.as_os_str().as_encoded_bytes());
+        let spread = Spread {
+            reading_ns: read - from,
+            computing_ns: shikumi_parallel::monotonic_ns() - read,
+            bytes: target.as_os_str().len() as u64,
+            ..Spread::ZERO
+        };
+        (digest, spread)
+    } else {
+        let (digest, (), spread) = read(path, Nothing)?;
+        (digest, spread)
+    };
+    let after = read_counters();
+    spread.items = 1;
+    // a rayon job runs on one thread, so its two readings are that thread's.
+    let counted = before.zip(after).filter(|(a, b)| a.thread == b.thread);
+    spread.on_cpu_ns = counted.map(|(a, b)| b.on_cpu_ns.saturating_sub(a.on_cpu_ns));
+    spread.run_delay_ns = counted.map(|(a, b)| b.run_delay_ns.saturating_sub(a.run_delay_ns));
+    Ok((digest, spread))
 }
 
-/// a file's digest and what `reader` derived from it, read through a fixed buffer.
-fn read<R: Reader>(path: &Path, mut reader: R) -> io::Result<(Sha256, R::Out)> {
+/// a file's digest and what `reader` derived from it, read through a fixed buffer, with the reads'
+/// time, the digest's and the bytes, its counters unread.
+fn read<R: Reader>(path: &Path, mut reader: R) -> io::Result<(Sha256, R::Out, Spread)> {
+    let mut times = Spread {
+        on_cpu_ns: None,
+        run_delay_ns: None,
+        ..Spread::ZERO
+    };
     let mut file = std::fs::File::open(path)?;
     let mut hashing = Hashing::new(io::sink());
     let mut buffer = vec![0; BUFFER];
     loop {
+        let from = shikumi_parallel::monotonic_ns();
         let read = match file.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => read,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         };
+        let digesting = shikumi_parallel::monotonic_ns();
+        times.reading_ns += digesting - from;
         hashing.write_all(&buffer[..read])?;
         reader.update(&buffer[..read]);
+        times.computing_ns += shikumi_parallel::monotonic_ns() - digesting;
+        times.bytes += read as u64;
     }
     let (digest, _, _) = hashing.finish();
-    Ok((digest, reader.finish()))
+    Ok((digest, reader.finish(), times))
 }
 
 /// every directory, relative to `root`, between it and `files` that isn't a real directory: a
@@ -523,51 +457,6 @@ impl<A> Fresh<A> {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
-}
-
-/// names the boot the system is in, so whatever a cache wrote without syncing it can be told from
-/// what an earlier boot left, which an unclean end may have torn. none where the system gives no
-/// such name, which leaves nothing an earlier run wrote trusted.
-pub fn boot() -> Option<String> {
-    #[cfg(target_os = "linux")]
-    {
-        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-            .ok()
-            .map(|id| id.trim().to_owned())
-            .filter(|id| !id.is_empty())
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos_boot()
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        None
-    }
-}
-
-/// the time macOS says it booted, which names the boot as Linux's boot id does.
-#[cfg(target_os = "macos")]
-fn macos_boot() -> Option<String> {
-    let mut time = std::mem::MaybeUninit::<libc::timeval>::zeroed();
-    let mut size = std::mem::size_of::<libc::timeval>();
-    // SAFETY: the name is NUL-terminated, and the buffer is a timeval of the size given, which
-    // `kern.boottime` writes whole.
-    let read = unsafe {
-        libc::sysctlbyname(
-            c"kern.boottime".as_ptr(),
-            time.as_mut_ptr().cast(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if read != 0 || size != std::mem::size_of::<libc::timeval>() {
-        return None;
-    }
-    // SAFETY: the buffer was zeroed and sysctl filled it, so it holds a timeval.
-    let time = unsafe { time.assume_init() };
-    Some(format!("{}.{:06}", time.tv_sec, time.tv_usec))
 }
 
 /// the marker beside a stat cache that its last load touches, which eviction goes by.
@@ -845,7 +734,7 @@ mod tests {
                     .unwrap();
             }
         });
-        let cache = StatCache::<Nothing>::load(path, "/");
+        let cache = load_as::<Nothing>(path, "/");
         other.join().unwrap();
         let began = cache.began.expect("the load found when it began");
         assert!(
@@ -867,7 +756,22 @@ mod tests {
     }
 
     fn load(path: &Path, root: &str) -> StatCache<Nothing> {
-        StatCache::load(path.to_owned(), root)
+        load_as(path.to_owned(), root)
+    }
+
+    /// the boot every test's caches are loaded and recorded in, named by a file beside the cache
+    /// rather than by the machine.
+    const THIS_BOOT: &str = "this boot";
+
+    /// the cache at `path`, loaded in [`THIS_BOOT`].
+    fn load_as<R>(path: PathBuf, root: &str) -> StatCache<R>
+    where
+        R: Reader,
+        R::Out: Clone + Serialize + DeserializeOwned + Send + Sync,
+    {
+        let named = path.with_file_name("boot_id");
+        std::fs::write(&named, THIS_BOOT).unwrap();
+        StatCache::load_in(path, root, &Boot::at(&named))
     }
 
     fn see(
@@ -909,7 +813,7 @@ mod tests {
     /// the entry was hashed by a run that began at `hashed`, or by default in the tick the file
     /// was written. a test can't make a real write keep ctime, so it writes that cache itself.
     fn stale(root: &Path, cache: &Path, hashed: Option<i128>) -> (Vec<String>, PathBuf, Sha256) {
-        stale_from(root, cache, hashed, boot())
+        stale_from(root, cache, hashed, Some(THIS_BOOT.to_owned()))
     }
 
     /// [`stale`], recorded in the boot `recorded`.
@@ -954,13 +858,14 @@ mod tests {
         let after = Some(i128::MAX);
         let (files, path, old) =
             stale_from(root.path(), cache.path(), after, Some("another".to_owned()));
-        let (seen, fresh) = StatCache::<Nothing>::load(path, "/root")
+        let (seen, fresh) = load_as::<Nothing>(path, "/root")
             .see(root.path(), &files, |_| Nothing)
             .unwrap();
         assert_eq!(digest_of(&seen[0]), Sha256::digest(b"bbbb"));
         assert_eq!(fresh.len(), 1);
-        let (files, path, _) = stale_from(root.path(), cache.path(), after, boot());
-        let (seen, _) = StatCache::<Nothing>::load(path, "/root")
+        let (files, path, _) =
+            stale_from(root.path(), cache.path(), after, Some(THIS_BOOT.to_owned()));
+        let (seen, _) = load_as::<Nothing>(path, "/root")
             .see(root.path(), &files, |_| Nothing)
             .unwrap();
         assert_eq!(digest_of(&seen[0]), old, "this boot's entry wasn't trusted");
@@ -1017,100 +922,6 @@ mod tests {
             old,
             "a run that never hashed a racy file vouched for its stale digest"
         );
-    }
-
-    /// each of `files` under `root` that's there, with its stat now, as a caller's walk takes it.
-    fn stated(root: &Path, files: &[&str]) -> Vec<(String, Stat)> {
-        files
-            .iter()
-            .filter_map(|file| {
-                let metadata = std::fs::symlink_metadata(root.join(file)).ok()?;
-                Some(((*file).to_owned(), Stat::of(&metadata)))
-            })
-            .collect()
-    }
-
-    // a tree recorded by its stats holds until a file in it is written, added or removed, and
-    // recording it hashes nothing whose stat it can trust.
-    #[test]
-    fn a_recorded_tree_holds_until_a_file_is_changed_added_or_removed() {
-        let (root, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        std::fs::write(root.path().join("a"), "a").unwrap();
-        std::fs::write(root.path().join("b"), "b").unwrap();
-        let path = cache.path().join("stats.json");
-        let after = clock(&path).unwrap();
-        let held = Clock::open(&cache.path().join("clock")).unwrap();
-        let mut recorded = StatCache::<Nothing>::recording(path.clone(), "session", &held, after);
-        recorded
-            .record(root.path(), &stated(root.path(), &["a", "b"]))
-            .unwrap();
-        assert!(
-            recorded
-                .cached
-                .files
-                .values()
-                .all(|entry| entry.digest.is_none()),
-            "a file whose stat could be trusted was hashed"
-        );
-        recorded.write().unwrap();
-        let holds = |files: &[&str]| {
-            load(&path, "session")
-                .holds(root.path(), &stated(root.path(), files))
-                .unwrap()
-        };
-        assert!(holds(&["a", "b"]));
-        std::fs::write(root.path().join("c"), "c").unwrap();
-        assert!(!holds(&["a", "b", "c"]), "an added file held");
-        std::fs::remove_file(root.path().join("c")).unwrap();
-        std::fs::remove_file(root.path().join("b")).unwrap();
-        assert!(!holds(&["a"]), "a removed file held");
-        assert!(!holds(&["a", "b"]), "a removed file held");
-        std::fs::write(root.path().join("b"), "b").unwrap();
-        assert!(!holds(&["a", "b"]), "a file written again held");
-    }
-
-    // an entry recorded in the tick its file changed holds only while the file has the bytes it
-    // had: a same-size write in that tick keeps every stat field.
-    #[test]
-    fn a_racy_recorded_entry_holds_only_with_its_bytes() {
-        let (root, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let (files, path, _) = stale(root.path(), cache.path(), None);
-        let files: Vec<&str> = files.iter().map(String::as_str).collect();
-        let files = stated(root.path(), &files);
-        assert!(!load(&path, "/root").holds(root.path(), &files).unwrap());
-        let mut written: Written<()> =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        written.files.get_mut("a.nix").unwrap().digest = Some(Sha256::digest(b"bbbb"));
-        std::fs::write(&path, serde_json::to_vec(&written).unwrap()).unwrap();
-        assert!(load(&path, "/root").holds(root.path(), &files).unwrap());
-    }
-
-    // a link recorded in the tick it was made is known by its target, as the tree holds it: the
-    // file it points at is outside what was recorded, so writing that file isn't a change, and
-    // pointing the link elsewhere is.
-    #[test]
-    fn a_recorded_link_is_known_by_its_target_not_what_it_points_at() {
-        let (root, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let path = cache.path().join("stats.json");
-        std::fs::write(root.path().join("t"), "one").unwrap();
-        let mut recorded = StatCache::<Nothing>::load(path.clone(), "session");
-        std::os::unix::fs::symlink("t", root.path().join("l")).unwrap();
-        let files = stated(root.path(), &["l"]);
-        recorded.record(root.path(), &files).unwrap();
-        assert!(
-            recorded.cached.files["l"].digest.is_some(),
-            "a link made in the tick the record began wasn't hashed"
-        );
-        recorded.write().unwrap();
-        std::fs::write(root.path().join("t"), "two").unwrap();
-        assert!(
-            load(&path, "session").holds(root.path(), &files).unwrap(),
-            "a link was checked through the file it points at"
-        );
-        std::fs::remove_file(root.path().join("l")).unwrap();
-        std::os::unix::fs::symlink("u", root.path().join("l")).unwrap();
-        let moved = stated(root.path(), &["l"]);
-        assert!(!load(&path, "session").holds(root.path(), &moved).unwrap());
     }
 
     // a file whose index entry Git still holds, in a directory since replaced by a symlink to one
@@ -1237,19 +1048,19 @@ mod tests {
         let files = vec!["a.rs".to_owned()];
         std::fs::write(root.path().join("a.rs"), "12345").unwrap();
         let path = cache.path().join("stat.json");
-        let first = StatCache::<Counting>::load(path.clone(), "/root");
+        let first = load_as::<Counting>(path.clone(), "/root");
         let (seen, fresh) = first.see(root.path(), &files, |_| Counting(0)).unwrap();
         assert!(matches!(seen[0], Seen::File { derived: 5, .. }));
         first.save(|_| true, fresh);
         hashed(&path, 1);
-        let (seen, fresh) = StatCache::<Counting>::load(path.clone(), "/root")
+        let (seen, fresh) = load_as::<Counting>(path.clone(), "/root")
             .see(root.path(), &files, |_| -> Counting {
                 panic!("a file whose stat held was read again")
             })
             .unwrap();
         assert!(fresh.is_empty());
         assert!(matches!(seen[0], Seen::File { derived: 5, .. }));
-        let (seen, fresh) = StatCache::<Recounting>::load(path, "/root")
+        let (seen, fresh) = load_as::<Recounting>(path, "/root")
             .see(root.path(), &files, |_| Recounting)
             .unwrap();
         assert_eq!(

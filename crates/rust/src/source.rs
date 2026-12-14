@@ -10,15 +10,8 @@
 //! is (see [`crate::scan`]), so a new module, included file or crate root is built before it's
 //! tracked. a directory Git doesn't know is listed whole, by the same rule. which of these files a
 //! unit actually read decides when it's built again, not the source's store path; how, and what
-//! hashing a source costs, is in docs/architecture/rust-sources.md.
-//!
-//! a package inside the workspace is laid out from the workspace's root, holding only its own
-//! files at their places there, so a path a crate builds from `CARGO_MANIFEST_DIR`, such as a
-//! test's `../..`, lands where it does in the checkout rather than above the store path.
-//!
-//! for a build that may run in the owned sandbox, each source read from disk is also kept as a
-//! tree beside its caches, which [`trees`] owns, and added to the store from there. no other
-//! executor reads a tree, so any other build adds the source from the checkout.
+//! hashing a source costs, is in docs/architecture/rust-sources.md. for a build that may run in
+//! the owned sandbox, each source read from disk is also kept as a tree, which [`trees`] owns.
 
 mod trees;
 
@@ -35,7 +28,7 @@ use shikumi_derivation::{
 use shikumi_engine::{Input, Tree};
 use shikumi_parallel::rayon::prelude::*;
 use shikumi_rust_builder::{normalize, relative};
-use shikumi_stat::{Fresh, Seen, StatCache};
+use shikumi_stat::{Boot, Fresh, Seen, StatCache};
 use shikumi_trace::{Release, SpanId, Step, Trace};
 
 use crate::lock::{Key, Lock};
@@ -114,7 +107,10 @@ struct Wanted {
     name: String,
     package: PathBuf,
     /// where its source is laid out from, before anything it names outside it widens that: the
-    /// workspace's root for a package inside it, its own directory otherwise.
+    /// workspace's root for a package inside it, its own directory otherwise. laid out from the
+    /// workspace's root, a package holds only its own files at their places there, so a path a
+    /// crate builds from `CARGO_MANIFEST_DIR`, such as a test's `../..`, lands where it does in the
+    /// checkout rather than above the store path.
     base: PathBuf,
     /// the package's files, by their paths from the workspace's root.
     listed: Vec<String>,
@@ -217,10 +213,11 @@ pub(crate) struct Wants<'a> {
     pub(crate) trees: bool,
 }
 
-/// where a scan's spans go, and what released it.
+/// where a scan's spans go, what released it, and the boot its caches vouch for.
 pub(crate) struct Told<'a> {
     pub(crate) released: &'a [Release],
     pub(crate) trace: &'a Trace,
+    pub(crate) boot: &'a Boot,
 }
 
 /// scans every package `wanted` names: its files hashed where their stat changed and its
@@ -234,8 +231,12 @@ pub(crate) async fn scan(
     wanted: &Wants<'_>,
     lock: &Lock,
     told: Told<'_>,
-) -> Result<(Sources, SpanId), RustError> {
-    let Told { released, trace } = told;
+) -> Result<(Sources, Option<SpanId>), RustError> {
+    let Told {
+        released,
+        trace,
+        boot,
+    } = told;
     let scan_from = trace.now();
     let mut fetched = Vec::new();
     let mut on_disk = Vec::new();
@@ -289,10 +290,10 @@ pub(crate) async fn scan(
     // the stat cache needs nothing Git lists, and what each package wants needs nothing the stat
     // cache holds, so each starts as soon as its own input is there.
     let loading = {
-        let (caches, root) = (caches.clone(), root.clone());
+        let (caches, root, boot) = (caches.clone(), root.clone(), boot.clone());
         shikumi_parallel::run(move || {
             let _ = std::fs::create_dir_all(&caches);
-            StatCache::<Scanner>::load(caches.join("stat.json"), &root.to_string_lossy())
+            StatCache::<Scanner>::load_in(caches.join("stat.json"), &root.to_string_lossy(), &boot)
         })
     };
     let listings = Arc::new(listings(&root, &on_disk).await?);
@@ -338,13 +339,14 @@ pub(crate) async fn scan(
             .iter()
             .map(|package| package.id.clone())
             .collect();
+        let boot = boot.clone();
         shikumi_parallel::run(move || {
             let sources: Vec<(&Laid, &SourceAddress)> = addressed
                 .iter()
                 .map(|(laid, _, address)| (laid.as_ref(), address))
                 .collect();
             let workspace: Vec<&str> = workspace.iter().map(String::as_str).collect();
-            let made = trees::keep(&kept_in, &sources, &workspace)?;
+            let made = trees::keep(&kept_in, &sources, &workspace, &boot)?;
             Ok::<_, RustError>(
                 addressed
                     .into_iter()
@@ -363,7 +365,7 @@ pub(crate) async fn scan(
     let scanned = trace.record(
         Step::SourceScan,
         None,
-        &[Release::After { span: seen }],
+        &[Release::after(seen)],
         rest_from,
         trace.now(),
     );
@@ -541,14 +543,14 @@ const NOT_A_REPOSITORY: &str = "not a git repository";
 /// repository it won't read for its owner or a corrupt index, is an error naming what Git said,
 /// since listing the directory instead would take files Git doesn't track.
 async fn tracked(directory: &Path) -> Result<Option<Vec<String>>, RustError> {
-    let output = tokio::process::Command::from(shikumi_descriptors::command("git"))
+    let mut listing = shikumi_descriptors::command("git");
+    listing
         .arg("-C")
         .arg(directory)
         .args(["ls-files", "-z", "--cached", "--recurse-submodules"])
         .env("LC_ALL", "C")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await;
+        .stdin(std::process::Stdio::null());
+    let output = shikumi_parallel::process::output(listing).await;
     let failed = |detail: String| RustError::Tool {
         tool: "git ls-files".to_owned(),
         detail: format!("in {}: {detail}", directory.display()),
@@ -1216,6 +1218,16 @@ mod tests {
 
     use super::*;
 
+    /// the boot a test's caches beside `root` vouch for, named by a file among them, so no test
+    /// reads the machine's.
+    fn boot_of(root: &Path) -> Boot {
+        let caches = caches(root);
+        std::fs::create_dir_all(&caches).unwrap();
+        let named = caches.join("boot_id");
+        std::fs::write(&named, "this boot").unwrap();
+        Boot::at(&named)
+    }
+
     // the fast paths give exactly what the walks they skip give, on paths that take them and on
     // every kind of path that doesn't.
     #[test]
@@ -1293,9 +1305,11 @@ mod tests {
         }];
         let listings = runtime().block_on(listings(root, &on_disk))?;
         let wanted = wanted_of(root, on_disk, &listings)?;
-        let caches = caches(root);
-        std::fs::create_dir_all(&caches).unwrap();
-        let cache = StatCache::<Scanner>::load(caches.join("stat.json"), &root.to_string_lossy());
+        let cache = StatCache::<Scanner>::load_in(
+            caches(root).join("stat.json"),
+            &root.to_string_lossy(),
+            &boot_of(root),
+        );
         let (mut laid, fresh) = lay_out(root, &listings[root].0, &cache, wanted)?;
         let hashed = fresh.len();
         cache.save(|_| true, fresh);
@@ -1792,7 +1806,8 @@ mod tests {
             (laid, nar, address)
         };
         let (laid, nar, address) = addressed(lay(root, root).0);
-        let tree = trees::keep(&caches, &[(&laid, &address)], &[""])
+        let boot = boot_of(root);
+        let tree = trees::keep(&caches, &[(&laid, &address)], &[""], &boot)
             .unwrap()
             .remove(0);
         let shown = tree.path().to_owned();
@@ -1804,10 +1819,10 @@ mod tests {
         drop(sources);
         write(root, &[("src/lib.rs", "pub fn g() {}\n")]);
         let (edited, _, edited_at) = addressed(lay(root, root).0);
-        drop(trees::keep(&caches, &[(&edited, &edited_at)], &[""]).unwrap());
+        drop(trees::keep(&caches, &[(&edited, &edited_at)], &[""], &boot).unwrap());
         assert!(shown.exists(), "a tree the plan's inputs show was swept");
         drop(inputs);
-        drop(trees::keep(&caches, &[(&edited, &edited_at)], &[""]).unwrap());
+        drop(trees::keep(&caches, &[(&edited, &edited_at)], &[""], &boot).unwrap());
         assert!(!shown.exists(), "a tree nothing shows was kept");
     }
 

@@ -293,6 +293,7 @@ name = "gate"
 version = "0.1.0"
 dependencies = [
  "nixlog",
+ "shikumi-parallel",
  "tempfile",
 ]
 
@@ -369,6 +370,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libmimalloc-sys"
+version = "0.1.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "libsqlite3-sys"
 version = "0.39.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -392,6 +402,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "mimalloc"
+version = "0.1.52"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
+dependencies = [
+ "libmimalloc-sys",
+]
+
+[[package]]
 name = "mio"
 version = "1.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -405,6 +424,15 @@ dependencies = [
 [[package]]
 name = "nixlog"
 version = "0.1.0"
+
+[[package]]
+name = "object"
+version = "0.41.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "11dbdb66876026054e4ffc8d757d862bdf5df5aebd5c0b95a41f17832a94f7d2"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "once_cell"
@@ -528,6 +556,7 @@ version = "0.1.0"
 dependencies = [
  "pulldown-cmark",
  "sha2",
+ "shikumi-parallel",
  "tempfile",
 ]
 
@@ -544,6 +573,12 @@ dependencies = [
  "libsqlite3-sys",
  "smallvec",
 ]
+
+[[package]]
+name = "rustc-demangle"
+version = "0.1.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb"
 
 [[package]]
 name = "rustix"
@@ -673,6 +708,8 @@ name = "shikumi"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "libc",
+ "mimalloc",
  "shikumi-lock",
  "shikumi-registry",
  "shikumi-rust",
@@ -698,7 +735,9 @@ dependencies = [
  "clap",
  "libc",
  "nixlog",
+ "object",
  "rusqlite",
+ "rustc-demangle",
  "rustix",
  "schemars",
  "serde",
@@ -713,6 +752,7 @@ dependencies = [
  "shikumi-outputs",
  "shikumi-parallel",
  "shikumi-push",
+ "shikumi-registry",
  "shikumi-rust",
  "shikumi-sandbox",
  "shikumi-state",
@@ -859,6 +899,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "rayon",
+ "shikumi-contract",
  "shikumi-testing",
  "tokio",
 ]
@@ -892,6 +933,7 @@ dependencies = [
  "shikumi-derivation",
  "shikumi-descriptors",
  "shikumi-lock",
+ "shikumi-parallel",
  "shikumi-stat",
  "shikumi-state",
  "shikumi-testing",
@@ -999,6 +1041,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "rustix",
+ "shikumi-parallel",
  "shikumi-state",
  "tokio",
 ]
@@ -1008,12 +1051,15 @@ name = "shikumi-trace"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "mimalloc",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",
  "shikumi-contract",
  "shikumi-parallel",
  "shikumi-testing",
+ "tempfile",
  "tokio",
 ]
 

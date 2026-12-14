@@ -1,25 +1,16 @@
 //! a bounded resource, such as the engine's build slots, granted by priority. what a grant
-//! promises and why is in docs/architecture/scheduling.md; this file holds how
-//! it's kept.
-//!
-//! the state is one heap of waiters under one lock. a grant is sent to its waiter as the permit
-//! itself, so a waiter dropped once granted gives it back as it drops, and an ask dropped before
-//! its grant runs a pass on its way out, since it may have been the waiter that stopped one.
+//! promises and why is in docs/architecture/scheduling.md; this file holds how it's kept.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::BinaryHeap;
-use std::num::NonZeroUsize;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::{Arc, Mutex};
 
-use shikumi_trace::{Chain, Resource, Trace, UnitName, monotonic_ns};
-use tokio::sync::oneshot;
+use shikumi_trace::{Chain, Moment, Resource, Trace, UnitName, monotonic_ns};
+use tokio::sync::{mpsc, oneshot};
 
-/// what decides who gets a free unit of the resource: the build that asked first, then within a
-/// build a unit whose process has exited before one that hasn't, then the unit with the most work
-/// still depending on it, then the unit's place in its plan, so equal claims are settled the same
-/// way every time. within one build and stage that's the critical chain first. across builds it
-/// orders only the waiters: an earlier build's waiter is granted before a later build's, but units
-/// a build already holds aren't taken back for another.
+/// what decides who gets a free unit of the resource, in [`Priority::key`]'s order, ending on the
+/// unit's place in its plan so equal claims are settled the same way every time. what that order
+/// promises across builds is in docs/architecture/scheduling.md.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Priority {
     /// the order the asking build started in, among the engine's builds and confirmations.
@@ -56,33 +47,72 @@ pub(crate) enum Stage {
     Finishing,
 }
 
-/// a unit's place for unit work, as docs/architecture/scheduling.md says: held
-/// across the work before its process and after it, given back while it waits for a build slot
-/// and while its process runs, and taken again as the process exits, at [`Stage::Finishing`].
+/// a unit's hold on one of the engine's bounds, which it gives back and takes again around the work
+/// that doesn't need it, as docs/architecture/scheduling.md says of each.
 #[derive(Debug)]
-pub(crate) struct Place<'t> {
+pub(crate) struct Taken<'t> {
     claim: Claim<'t>,
+    resource: Resource,
     holder: Holder<'t>,
     held: Option<Held<'t, Permit>>,
 }
 
-impl<'t> Place<'t> {
-    /// takes the place through `claim` for `holder`, as [`Claim::take`] does.
-    pub(crate) async fn take(claim: Claim<'t>, chain: &mut Chain, holder: Holder<'t>) -> Self {
-        let held = claim.take(Resource::UnitWork, chain, holder).await;
+/// a unit's place for unit work: held across the work before its process and after it, given back
+/// while it waits for a build slot and while its process runs, and taken again as the process
+/// exits, at [`Stage::Finishing`].
+pub(crate) type Place<'t> = Taken<'t>;
+
+/// a unit's admission: taken before its place for unit work and given back as its build slot is
+/// granted, so the units set up, or setting up, and not yet in a slot are bounded. it's an open
+/// place or a lead place, and either is kept until the slot: nothing takes it back.
+pub(crate) type Admission<'t> = Taken<'t>;
+
+impl<'t> Taken<'t> {
+    /// takes `resource` through `claim` for `holder`, as [`Claim::take`] does.
+    pub(crate) async fn take(
+        claim: Claim<'t>,
+        resource: Resource,
+        chain: &mut Chain,
+        holder: Holder<'t>,
+    ) -> Self {
+        let held = claim.take(resource, chain, holder).await;
         Self {
             claim,
+            resource,
             holder,
             held: Some(held),
         }
     }
 
-    /// gives the place back, if it's held.
+    /// `permit`, which the run asked for through `claim`'s queue at `asked` and was granted at
+    /// `granted`, held for `holder` as [`Taken::take`] would have it: `chain` says it queued.
+    pub(crate) fn granted(
+        claim: Claim<'t>,
+        resource: Resource,
+        (permit, asked, granted): (Permit, Moment, Moment),
+        chain: &mut Chain,
+        holder: Holder<'t>,
+    ) -> Self {
+        chain.queued(resource, asked, granted);
+        let held = permit.held_as(resource);
+        Self {
+            claim,
+            resource,
+            holder,
+            held: Some(holder.held(permit, held, granted.ns())),
+        }
+    }
+
+    /// gives the resource back, if it's held.
     pub(crate) fn give_back(&mut self) {
         drop(self.held.take());
     }
 
-    /// takes the place again at `stage`, if it isn't held.
+    pub(crate) fn is_held(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// takes the resource again at `stage`, if it isn't held.
     pub(crate) async fn take_again(&mut self, stage: Stage, chain: &mut Chain) {
         if self.held.is_some() {
             return;
@@ -94,66 +124,7 @@ impl<'t> Place<'t> {
             },
             ..self.claim
         };
-        self.held = Some(claim.take(Resource::UnitWork, chain, self.holder).await);
-    }
-}
-
-/// a unit's admission, as docs/architecture/scheduling.md says: taken before
-/// its place for unit work, and given back as its process exits, or as its own work ends for a
-/// unit that runs none.
-#[derive(Debug)]
-pub(crate) struct Admission<'t> {
-    claim: Claim<'t>,
-    holder: Holder<'t>,
-    held: Option<Held<'t, Permit>>,
-}
-
-impl<'t> Admission<'t> {
-    /// takes `units` through `claim` for `holder`, as [`Claim::take_units`] does: more than one
-    /// only for a fused pair, whose metadata unit's is shared off before its process starts.
-    pub(crate) async fn take(
-        claim: Claim<'t>,
-        units: NonZeroUsize,
-        chain: &mut Chain,
-        holder: Holder<'t>,
-    ) -> Self {
-        let held = claim
-            .take_units(units, Resource::Admission, chain, holder)
-            .await;
-        Self {
-            claim,
-            holder,
-            held: Some(held),
-        }
-    }
-
-    /// one of the held units, as [`Held::share`] gives it.
-    pub(crate) fn share(&mut self) -> Share {
-        self.held
-            .as_mut()
-            .expect("a pair's admission is shared while it's held, before its process")
-            .share()
-    }
-
-    /// gives the admission back, if it's held.
-    pub(crate) fn give_back(&mut self) {
-        drop(self.held.take());
-    }
-
-    pub(crate) fn is_held(&self) -> bool {
-        self.held.is_some()
-    }
-
-    /// takes one unit again, if none is held, for a run again after its process exited: a run
-    /// again runs alone, so it never needs a pair's two.
-    pub(crate) async fn take_again(&mut self, chain: &mut Chain) {
-        if self.held.is_none() {
-            self.held = Some(
-                self.claim
-                    .take(Resource::Admission, chain, self.holder)
-                    .await,
-            );
-        }
+        self.held = Some(claim.take(self.resource, chain, self.holder).await);
     }
 }
 
@@ -178,33 +149,32 @@ pub(crate) struct Claim<'a> {
 }
 
 impl Claim<'_> {
-    /// takes one unit for `holder`, as [`Claim::take_units`] does.
+    /// takes one unit for `holder`, waiting as [`Queue::acquire`] does, says on `chain` that it
+    /// queued for `resource`, and records the hold once it's given back.
     pub(crate) async fn take<'t>(
         self,
         resource: Resource,
         chain: &mut Chain,
         holder: Holder<'t>,
     ) -> Held<'t, Permit> {
-        self.take_units(NonZeroUsize::MIN, resource, chain, holder)
-            .await
-    }
-
-    /// takes `units`, granted together, for `holder`, waiting as [`Queue::acquire`] does, says on
-    /// `chain` that it queued for `resource`, and records the hold once it's given back.
-    pub(crate) async fn take_units<'t>(
-        self,
-        units: NonZeroUsize,
-        resource: Resource,
-        chain: &mut Chain,
-        holder: Holder<'t>,
-    ) -> Held<'t, Permit> {
-        // read through the trace, so an ask and a grant on the build's runtime thread carry its
-        // counters.
+        // read through the trace, so an ask and a grant on one of the build's runtime workers carry
+        // its counters.
         let asked = holder.trace.now();
-        let permit = self.queue.acquire(self.priority, units).await;
+        let permit = self.queue.acquire(self.priority).await;
         let granted = holder.trace.now();
         chain.queued(resource, asked, granted);
-        holder.held(permit, resource, granted.ns())
+        let held = permit.held_as(resource);
+        holder.held(permit, held, granted.ns())
+    }
+}
+
+impl Permit {
+    /// what a hold of this permit is recorded as: `resource`, or a lead place where it's one.
+    fn held_as(&self, resource: Resource) -> Resource {
+        match self.place {
+            Kind::Open(_) => resource,
+            Kind::Lead => Resource::LeadAdmission,
+        }
     }
 }
 
@@ -219,7 +189,7 @@ impl<'t> Holder<'t> {
     /// `held`, granted to the holder at the monotonic-clock reading `granted_ns`.
     pub(crate) fn held<T>(self, held: T, resource: Resource, granted_ns: u64) -> Held<'t, T> {
         Held {
-            held,
+            _held: held,
             holder: self,
             resource,
             granted_ns,
@@ -232,8 +202,8 @@ impl<'t> Holder<'t> {
 /// resource is given back, since a field is dropped only after its owner's `drop`.
 #[derive(Debug)]
 pub(crate) struct Held<'t, T> {
-    /// read only to share part of it: dropping it gives the resource back.
-    held: T,
+    /// never read: dropping it gives the resource back.
+    _held: T,
     holder: Holder<'t>,
     resource: Resource,
     granted_ns: u64,
@@ -250,68 +220,79 @@ impl<T> Drop for Held<'_, T> {
     }
 }
 
-impl Held<'_, Permit> {
-    /// one of the held units, split off for another unit to hold from this grant on.
-    pub(crate) fn share(&mut self) -> Share {
-        Share {
-            permit: Some(self.held.split()),
-            granted_ns: self.granted_ns,
-            resource: self.resource,
-            trace: Arc::clone(self.holder.trace),
-            unit: self.holder.unit.clone(),
-        }
-    }
-}
-
-/// one unit of a grant of several, split off for another unit of the build, and held from that
-/// grant on: by that unit once it takes it, and until then by the unit whose grant it came in, so
-/// one dropped unused, as a fused pair's metadata unit's is when its codegen unit runs alone,
-/// still shows in the trace.
-#[derive(Debug)]
-pub(crate) struct Share {
-    permit: Option<Permit>,
-    granted_ns: u64,
-    resource: Resource,
-    trace: Arc<Trace>,
-    unit: UnitName,
-}
-
-impl Share {
-    /// the unit, handed to `holder`: the unit whose grant it came in held it from that grant until
-    /// now, and `holder` holds it from now on.
-    pub(crate) fn held<'t>(mut self, holder: Holder<'t>) -> Held<'t, Permit> {
-        let permit = self.permit.take().expect("a share is taken once, by value");
-        let handed = monotonic_ns();
-        self.trace
-            .hold(&self.unit, self.resource, self.granted_ns, handed);
-        holder.held(permit, self.resource, handed)
-    }
-}
-
-impl Drop for Share {
-    fn drop(&mut self) {
-        if let Some(permit) = self.permit.take() {
-            self.trace
-                .hold(&self.unit, self.resource, self.granted_ns, monotonic_ns());
-            drop(permit);
-        }
-    }
-}
-
-/// `count` units of a resource, granted by priority.
+/// units of a resource, granted by priority: open places, and lead places that go only to a waiter
+/// more urgent than the line, the least urgent holder of an open place.
 #[derive(Debug)]
 pub(crate) struct Queue {
-    count: usize,
     state: Mutex<State>,
+    count: usize,
 }
 
+/// one heap of waiters, the free places of each kind and the open places' holders, under the
+/// queue's one lock.
 #[derive(Debug)]
 struct State {
-    free: usize,
+    /// the open places free, by number.
+    free: Vec<u32>,
+    /// the lead places free.
+    free_lead: usize,
     waiting: BinaryHeap<Waiter>,
     /// how many waiters have asked, which orders waiters of equal priority by when they asked.
     asked: u64,
+    /// each held open place's holder's line key, by the place's number, so a permit carries only
+    /// the number: every ready unit's future holds its permits, and a key in each would grow them
+    /// all. a free place has none.
+    keys: Vec<Option<Line>>,
+    /// the open places' holders by their line key, each with how many hold it; the first is the
+    /// line.
+    open: BTreeMap<Line, usize>,
     visits: Visits,
+}
+
+/// how a holder of an open place stands against a waiter for a lead place: its build, the earlier
+/// first, then its height. its stage and its place in its plan are left out, so a waiter of equal
+/// build and height is never above the line, and the key grows with what orders the waiters, so
+/// only the top waiter ever needs comparing with it.
+type Line = (Reverse<u64>, u32);
+
+/// which kind of place a permit holds: an open place by its number, or a lead place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Open(u32),
+    Lead,
+}
+
+impl Priority {
+    fn line(&self) -> Line {
+        (Reverse(self.build), self.height)
+    }
+}
+
+impl State {
+    /// takes open place `number` for a holder of key `line`.
+    fn hold_open(&mut self, number: u32, line: Line) {
+        self.keys[number as usize] = Some(line);
+        *self.open.entry(line).or_default() += 1;
+    }
+
+    /// puts back the place a permit of `kind` held.
+    fn release(&mut self, kind: Kind) {
+        match kind {
+            Kind::Open(number) => {
+                self.free.push(number);
+                if let Some(line) = self.keys[number as usize].take()
+                    && let std::collections::btree_map::Entry::Occupied(mut held) =
+                        self.open.entry(line)
+                {
+                    *held.get_mut() -= 1;
+                    if *held.get() == 0 {
+                        held.remove();
+                    }
+                }
+            }
+            Kind::Lead => self.free_lead += 1,
+        }
+    }
 }
 
 /// how many waiters the queue's passes have popped, which the tests read to hold a pass to the
@@ -352,8 +333,42 @@ impl PartialOrd for Rank {
 #[derive(Debug)]
 struct Waiter {
     rank: Rank,
-    units: usize,
-    grant: oneshot::Sender<Permit>,
+    grant: Grant,
+}
+
+/// where a waiter's permit goes: to the future that waits for it, or, for a unit whose run asked
+/// for it before making its task, to the run, named by the unit.
+#[derive(Debug)]
+enum Grant {
+    Waiting(oneshot::Sender<Permit>),
+    Run {
+        unit: usize,
+        to: mpsc::Sender<(usize, Permit)>,
+    },
+}
+
+impl Grant {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Waiting(grant) => grant.is_closed(),
+            Self::Run { to, .. } => to.is_closed(),
+        }
+    }
+
+    /// sends `permit`, or gives it back where its waiter is gone. the run's channel holds a
+    /// place for each unit of its plan, and each asks once, so it's never full.
+    fn send(self, permit: Permit) -> Result<(), Permit> {
+        match self {
+            Self::Waiting(grant) => grant.send(permit),
+            Self::Run { unit, to } => {
+                to.try_send((unit, permit))
+                    .map_err(|refused| match refused {
+                        mpsc::error::TrySendError::Full((_, permit))
+                        | mpsc::error::TrySendError::Closed((_, permit)) => permit,
+                    })
+            }
+        }
+    }
 }
 
 impl PartialEq for Waiter {
@@ -376,48 +391,20 @@ impl PartialOrd for Waiter {
     }
 }
 
-/// units of the resource, given back when it's dropped.
+/// a unit of the resource, given back when it's dropped. a grant is sent to its waiter as the
+/// permit itself, so a waiter dropped once granted gives it back as it drops.
 #[derive(Debug)]
 pub(crate) struct Permit {
     queue: Option<Arc<Queue>>,
-    units: usize,
-}
-
-impl Permit {
-    /// one of the permit's units, as a permit of its own.
-    fn split(&mut self) -> Self {
-        assert!(self.units > 1, "a permit of one unit has none to share");
-        self.units -= 1;
-        Self {
-            queue: self.queue.clone(),
-            units: 1,
-        }
-    }
+    place: Kind,
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
         if let Some(queue) = self.queue.take() {
             let mut state = queue.lock_in_drop();
-            state.free += self.units;
+            state.release(self.place);
             Queue::grant(&queue, &mut state);
-        }
-    }
-}
-
-/// an ask still waiting for its grant. dropped first, its waiter's grant is closed, and a pass then
-/// passes over it: one asking for more units than were free stopped the pass, so what it held
-/// back is granted now rather than at some later release.
-struct Asking<'q> {
-    queue: &'q Arc<Queue>,
-    granted: bool,
-}
-
-impl Drop for Asking<'_> {
-    fn drop(&mut self) {
-        if !self.granted {
-            let mut state = self.queue.lock_in_drop();
-            Queue::grant(self.queue, &mut state);
         }
     }
 }
@@ -435,16 +422,39 @@ fn top(heap: &mut BinaryHeap<Waiter>, visits: &mut Visits) -> Option<Rank> {
 }
 
 impl Queue {
+    /// `count` open places and no lead place.
     pub(crate) fn new(count: usize) -> Arc<Self> {
+        Self::with_lead(count, 0)
+    }
+
+    /// the admissions of an engine with `slots` build slots: as many open places and as many lead
+    /// places, so the units set up and not yet in a slot stay bounded by twice the slots.
+    pub(crate) fn admission(slots: usize) -> Arc<Self> {
+        Self::with_lead(slots, slots)
+    }
+
+    /// `open` open places and `lead` lead places.
+    pub(crate) fn with_lead(open: usize, lead: usize) -> Arc<Self> {
         Arc::new(Self {
-            count,
             state: Mutex::new(State {
-                free: count,
+                // the numbers are taken from the end, so the first place goes first.
+                free: (0..u32::try_from(open).expect("a queue's places fit a u32"))
+                    .rev()
+                    .collect(),
+                free_lead: lead,
                 waiting: BinaryHeap::new(),
                 asked: 0,
+                keys: vec![None; open],
+                open: BTreeMap::new(),
                 visits: Visits::default(),
             }),
+            count: open + lead,
         })
+    }
+
+    /// how many units of the resource the queue grants, held and free together.
+    pub(crate) fn count(&self) -> usize {
+        self.count
     }
 
     /// the lock. a panic under it means one of the queue's invariants broke, so a later acquire
@@ -463,70 +473,96 @@ impl Queue {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// `units` of the resource for `priority`, granted together: at once if they're free and no
-    /// waiter they'd pass can be granted, otherwise once every more urgent waiter has had what it
-    /// asked for. dropping the future gives up its place.
-    async fn acquire(self: &Arc<Self>, priority: Priority, units: NonZeroUsize) -> Permit {
-        assert!(
-            units.get() <= self.count,
-            "{units} units asked of a queue of {}",
-            self.count
-        );
-        // declared before the grant's receiver, so it's dropped after it: the pass it runs then
-        // sees the waiter given up.
-        let mut asking = Asking {
-            queue: self,
-            granted: false,
-        };
+    /// a unit of the resource for `priority`: at once if one is free, otherwise once every more
+    /// urgent waiter has had one. dropping the future gives up its place.
+    async fn acquire(self: &Arc<Self>, priority: Priority) -> Permit {
         // made before the lock, which every grant and release on the queue shares.
         let (grant, granted) = oneshot::channel();
-        let granted = {
-            let mut state = self.lock();
-            state.asked += 1;
-            let rank = Rank {
-                priority,
-                asked: state.asked,
-            };
-            state.waiting.push(Waiter {
-                rank,
-                units: units.get(),
-                grant,
-            });
-            Self::grant(self, &mut state);
-            granted
-        };
-        let granted = granted
-            .await
-            .expect("a queue lives as long as anything waits on it");
-        asking.granted = true;
+        self.wait(priority, Grant::Waiting(grant));
         granted
+            .await
+            .expect("a queue lives as long as anything waits on it")
     }
 
-    /// grants the free units to the waiters, most urgent first; the first waiter that asks for
-    /// more than are free stops the pass, so no waiter less urgent takes them meanwhile.
+    /// asks for a unit for `unit` of a run, at `priority`, without waiting: its permit goes to
+    /// `to` with the unit's number once granted, at once if one is free. a run that drops `to`
+    /// gives up every ask it made, and a permit already sent goes back as the channel drops it.
+    pub(crate) fn ask_for(
+        self: &Arc<Self>,
+        priority: Priority,
+        unit: usize,
+        to: &mpsc::Sender<(usize, Permit)>,
+    ) {
+        self.wait(
+            priority,
+            Grant::Run {
+                unit,
+                to: to.clone(),
+            },
+        );
+    }
+
+    fn wait(self: &Arc<Self>, priority: Priority, grant: Grant) {
+        let mut state = self.lock();
+        state.asked += 1;
+        let rank = Rank {
+            priority,
+            asked: state.asked,
+        };
+        state.waiting.push(Waiter { rank, grant });
+        Self::grant(self, &mut state);
+    }
+
+    /// drops every waiter that gave up, so none is left in the heap after its run halted; a
+    /// grant pass would pass them over only once each reached the top.
+    pub(crate) fn sweep(&self) {
+        let mut state = self.lock();
+        state.waiting.retain(|waiter| !waiter.grant.is_closed());
+    }
+
+    /// how many asks wait, those that gave up and aren't yet swept included.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        self.lock().waiting.len()
+    }
+
+    /// how many places are free, open and lead together.
+    #[cfg(test)]
+    pub(crate) fn free(&self) -> usize {
+        let state = self.lock();
+        state.free.len() + state.free_lead
+    }
+
+    /// grants free places to the waiters, most urgent first: an open place to the top waiter, and,
+    /// with none open free, a lead place to the top waiter only if it's strictly above the line.
     fn grant(queue: &Arc<Self>, state: &mut State) {
-        let State {
-            free,
-            waiting,
-            visits,
-            ..
-        } = state;
-        while *free > 0 && top(waiting, visits).is_some() {
-            if waiting.peek().expect("the pass found a waiter").units > *free {
-                break;
-            }
-            let waiter = waiting.pop().expect("the pass found a waiter");
-            visits.one();
-            *free -= waiter.units;
+        while let Some(rank) = top(&mut state.waiting, &mut state.visits) {
+            let line = rank.priority.line();
+            let place = if let Some(number) = state.free.pop() {
+                state.hold_open(number, line);
+                Kind::Open(number)
+            } else if state.free_lead > 0
+                && state
+                    .open
+                    .first_key_value()
+                    .is_some_and(|(least, _)| line > *least)
+            {
+                state.free_lead -= 1;
+                Kind::Lead
+            } else {
+                return;
+            };
+            let waiter = state.waiting.pop().expect("the pass found a waiter");
+            state.visits.one();
             let permit = Permit {
                 queue: Some(Arc::clone(queue)),
-                units: waiter.units,
+                place,
             };
             // the waiter gave up its place since it was checked; its permit mustn't give the
-            // units back through a lock this pass holds.
+            // unit back through a lock this pass holds.
             if let Err(mut lost) = waiter.grant.send(permit) {
                 lost.queue = None;
-                *free += waiter.units;
+                state.release(place);
             }
         }
     }
@@ -558,7 +594,7 @@ mod tests {
 
     /// one unit of `queue` for `priority`.
     async fn one(queue: &Arc<Queue>, priority: Priority) -> Permit {
-        queue.acquire(priority, NonZeroUsize::MIN).await
+        queue.acquire(priority).await
     }
 
     // a free unit goes to the most urgent waiter, whenever it asked: the taller unit of the same
@@ -607,65 +643,12 @@ mod tests {
         assert!(poll_once(&mut granted).is_none());
         drop(again);
         drop(granted);
-        assert_eq!(queue.lock().free, 1);
-    }
-
-    // a waiter asking for more units than are free stops the pass, so nobody less urgent passes
-    // it; dropped before its grant, it runs a pass as it goes, and the waiter it held back is
-    // granted the unit that was free, with no other release in between.
-    #[test]
-    fn a_waiter_given_up_before_its_grant_lets_the_one_it_held_back_in() {
-        let queue = Queue::new(2);
-        let held = poll_once(&mut Box::pin(one(&queue, priority(1, 1, 0)))).unwrap();
-        let both = NonZeroUsize::new(2).expect("two isn't zero");
-        let mut pair = Box::pin(queue.acquire(priority(1, 5, 1), both));
-        assert!(poll_once(&mut pair).is_none());
-        let mut single = Box::pin(one(&queue, priority(1, 1, 2)));
-        assert!(
-            poll_once(&mut single).is_none(),
-            "a less urgent waiter passed one asking for two"
-        );
-        drop(pair);
-        assert!(
-            poll_once(&mut single).is_some(),
-            "the free unit stayed idle after the waiter holding it back gave up"
-        );
-        drop(held);
-    }
-
-    // a waiter asking for several units holds none of them until all are free, and nobody less
-    // urgent takes one meanwhile, so it can't wait forever behind smaller asks. a queue of two
-    // with one held, a waiter asking for both, and a less urgent one asking for one.
-    #[test]
-    fn a_waiter_asking_for_several_is_granted_them_together_and_never_passed() {
-        let queue = Queue::new(2);
-        let held = poll_once(&mut Box::pin(one(&queue, priority(1, 1, 0))))
-            .expect("a free unit is granted at once");
-        let both = NonZeroUsize::new(2).expect("two isn't zero");
-        let mut pair = Box::pin(queue.acquire(priority(1, 5, 1), both));
-        assert!(
-            poll_once(&mut pair).is_none(),
-            "two units were granted with one free"
-        );
-        let mut single = Box::pin(one(&queue, priority(1, 1, 2)));
-        assert!(
-            poll_once(&mut single).is_none(),
-            "a less urgent waiter took a unit a more urgent one asking for two needs"
-        );
-        drop(held);
-        let pair = poll_once(&mut pair).expect("both units went to the waiter that asked for two");
-        assert_eq!(pair.units, 2);
-        assert!(poll_once(&mut single).is_none());
-        drop(pair);
-        assert!(
-            poll_once(&mut single).is_some(),
-            "a grant of two given back didn't grant the next waiter"
-        );
+        assert_eq!(queue.lock().free.len(), 1);
     }
 
     // a panic while the queue's lock is held poisons it, and the drops that take the lock then run
     // as a panic unwinds, where a second panic aborts with no cause named. they recover the guard:
-    // a permit and an ask given up before its grant both run after such a panic.
+    // a permit given back after such a panic still returns its unit.
     #[test]
     fn a_panic_under_the_queue_s_lock_leaves_its_drops_working() {
         let queue = Queue::new(1);
@@ -682,56 +665,89 @@ mod tests {
         drop(asking);
         drop(held);
         assert_eq!(
-            queue.lock_in_drop().free,
+            queue.lock_in_drop().free.len(),
             1,
             "a unit given back after the panic was lost"
         );
     }
 
-    // a fused pair's metadata unit's share, dropped unused, still shows in the trace: as a hold
-    // of the codegen unit's, whose grant it came in, from that grant.
-    #[test]
-    fn a_share_dropped_unused_stays_on_the_codegen_unit_s_line() {
-        let queue = Queue::new(2);
-        let trace = Arc::new(Trace::start());
-        let unit = UnitName::new("code").unwrap();
-        let holder = Holder {
-            trace: &trace,
-            unit: &unit,
-        };
-        let both = NonZeroUsize::new(2).expect("two isn't zero");
-        let mut admitted = poll_once(&mut Box::pin(
-            Claim {
-                queue: &queue,
-                priority: priority(1, 1, 0),
-            }
-            .take_units(both, Resource::Admission, &mut Chain::start(), holder),
-        ))
-        .expect("two free units are granted at once");
-        let share = admitted.share();
-        drop(share);
-        drop(admitted);
-        // a unit's holds go out on its outcome's line.
-        trace.unit(&unit, shikumi_trace::Outcome::Reused);
-        let finished = trace.finish().unwrap();
-        let mut bytes = Vec::new();
-        finished.write(&mut bytes).unwrap();
-        let holds: Vec<_> = shikumi_trace::read(std::str::from_utf8(&bytes).unwrap())
-            .unwrap()
-            .into_iter()
-            .filter_map(|line| match line {
-                shikumi_trace::Line::Unit(line) if line.unit.as_str() == "code" => Some(line.holds),
-                _ => None,
+    /// an ask still waiting for its unit.
+    type Waiting<'q> = std::pin::Pin<Box<dyn std::future::Future<Output = Permit> + 'q>>;
+
+    /// asks `queue` for one unit of each of `asks`, in order, polling each once: the permits
+    /// granted at once, by position, and the waits still pending.
+    fn asked<'q>(queue: &'q Arc<Queue>, asks: &[Priority]) -> Vec<Result<Permit, Waiting<'q>>> {
+        asks.iter()
+            .map(|&priority| {
+                let mut waiting: Waiting<'q> = Box::pin(one(queue, priority));
+                poll_once(&mut waiting).ok_or(waiting)
             })
-            .flatten()
-            .filter(|hold| hold.resource == Resource::Admission)
-            .collect();
+            .collect()
+    }
+
+    // with two build slots, four leaves of height 1 then a unit of height 9: two leaves take the
+    // open places, the other two wait, since a leaf is no more urgent than the line, and the tall
+    // unit takes a lead place at once.
+    #[test]
+    fn a_tall_unit_takes_a_lead_place_past_leaves_waiting() {
+        let queue = Queue::admission(2);
+        let mut asks: Vec<Priority> = (0..4).map(|unit| priority(1, 1, unit)).collect();
+        asks.push(priority(1, 9, 4));
+        let granted: Vec<bool> = asked(&queue, &asks).iter().map(Result::is_ok).collect();
         assert_eq!(
-            holds.len(),
-            2,
-            "a share dropped unused left no hold: {holds:?}"
+            granted,
+            [true, true, false, false, true],
+            "leaves 3 and 4 wait and the tall unit is granted at once"
         );
-        assert_eq!(holds[0].start_ns, holds[1].start_ns);
-        assert_eq!(queue.lock().free, 2);
+    }
+
+    // with the open places held by leaves and the lead places free, another leaf of the same
+    // height waits: a lead place goes only to a unit strictly above the line.
+    #[test]
+    fn a_leaf_no_taller_than_the_line_waits_with_lead_places_free() {
+        let queue = Queue::admission(2);
+        let asks = [priority(1, 1, 0), priority(1, 1, 1), priority(1, 1, 2)];
+        let granted: Vec<bool> = asked(&queue, &asks).iter().map(Result::is_ok).collect();
+        assert_eq!(granted, [true, true, false]);
+    }
+
+    // with three build slots, six leaves then three units of height 9: the three tall units are
+    // all granted at once, and leaves 4 to 6 wait.
+    #[test]
+    fn every_lead_place_goes_to_a_tall_unit_past_the_leaves() {
+        let queue = Queue::admission(3);
+        let mut asks: Vec<Priority> = (0..6).map(|unit| priority(1, 1, unit)).collect();
+        asks.extend((6..9).map(|unit| priority(1, 9, unit)));
+        let granted: Vec<bool> = asked(&queue, &asks).iter().map(Result::is_ok).collect();
+        assert_eq!(
+            granted,
+            [true, true, true, false, false, false, true, true, true]
+        );
+    }
+
+    // with every place held, a taller unit waits, and the holder that gives its place back first
+    // lets it in, in that same pass.
+    #[test]
+    fn a_place_given_back_goes_to_the_taller_waiter_in_its_pass() {
+        let queue = Queue::admission(2);
+        let asks = [
+            priority(1, 1, 0),
+            priority(1, 1, 1),
+            priority(1, 9, 2),
+            priority(1, 9, 3),
+            priority(1, 20, 4),
+        ];
+        let mut asked = asked(&queue, &asks);
+        let Some(Err(mut tallest)) = asked.pop() else {
+            panic!("the tallest unit was granted with every place held");
+        };
+        let Some(Ok(last)) = asked.pop() else {
+            panic!("the fourth unit wasn't granted");
+        };
+        drop(last);
+        assert!(
+            poll_once(&mut tallest).is_some(),
+            "the place given back didn't reach the taller waiter"
+        );
     }
 }

@@ -1,21 +1,13 @@
 //! the Rust backend's units under both executors: a small generated workspace, planned as `shikumi
 //! build --tests` plans one, built as one derivation per unit and in the owned sandbox, has to give
 //! the same bytes for every unit from an empty start, canonical rlibs, lld's links and incremental
-//! sessions included, and each test harness, linked against those rlibs, has to run. one crate's
-//! build script, and a proc macro the crate loads, write a listing of the crate's directory into
-//! their outputs, so the bytes agree only where both executors show a program that lists it the
-//! same directory order. a compile two levels above a library reaches it only through its direct
-//! libraries' nodes: what the owned sandbox shows the program and what the builder reads from the
-//! nodes' files agree, and a build whose nodes withhold their libraries is refused, naming the
-//! crate it couldn't find. a second
-//! owned build after an edit seeds each crate from the session the first one kept, and its test
-//! harnesses have to run too; one crate's integration test reads a file of its package at run time
-//! through `CARGO_MANIFEST_DIR`, which the seeding has to survive, and the edit adds a module. a
-//! third build after an edit to a file no compile reads, and a fourth after one to a source a
-//! build script declares it doesn't read, run nothing the edit didn't reach. a workspace whose
-//! lints deny a lint its member breaks is refused, naming the lint, and once the lint only warns,
-//! its warning reaches the build's output. like the engine's other cases, the owned sandbox needs
-//! this machine's store, so this runs on the socket and the CLI.
+//! sessions included, and each test harness, linked against those rlibs, has to run. a compile
+//! two levels above a library reaches it only through its direct libraries' nodes, and a build
+//! whose nodes withhold their libraries is refused, naming the crate it couldn't find. builds after
+//! edits seed from the sessions the first one kept and run nothing the edit didn't reach, each
+//! case saying what it holds where it's made, and a workspace whose lints deny a lint its member
+//! breaks is refused, naming the lint. like the engine's other cases, the owned sandbox needs this
+//! machine's store, so this runs on the socket and the CLI.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroU32;
@@ -27,7 +19,7 @@ use shikumi_engine::{Choice, Config, Engine, Plan};
 use shikumi_fixtures::rust_workspace::{Percent, RustWorkspace, RustWorkspaceParams};
 use shikumi_rust::{RustPlan, Selection, Toolchain};
 use shikumi_state::Database;
-use shikumi_trace::Trace;
+use shikumi_trace::{Seed, Trace};
 use shikumi_transport::StoreTransport;
 
 use crate::HarnessError;
@@ -36,6 +28,25 @@ use crate::report::Report;
 
 pub(crate) fn io(path: &Path) -> impl FnOnce(std::io::Error) -> HarnessError + '_ {
     move |error| HarnessError::Usage(format!("{}: {error}", path.display()))
+}
+
+/// writes each of `files`, a path under `root` and its contents, making its directories, on the
+/// blocking pool, as a case lays out its workspace.
+pub(crate) async fn write_files(
+    root: &Path,
+    files: Vec<(&'static str, String)>,
+) -> Result<(), HarnessError> {
+    let root = root.to_owned();
+    shikumi_parallel::blocking(move || {
+        for (path, contents) in files {
+            let target = root.join(path);
+            let parent = target.parent().expect("a file is in a directory");
+            std::fs::create_dir_all(parent).map_err(io(parent))?;
+            std::fs::write(&target, contents).map_err(io(&target))?;
+        }
+        Ok::<_, HarnessError>(())
+    })
+    .await
 }
 
 /// adds `text` to the end of the file at `path`, on the blocking pool, as a case's edit does.
@@ -159,10 +170,11 @@ pub(crate) async fn workspace(
 /// writes the lock of the workspace at `root`, which Cargo writes offline since nothing in it
 /// comes from a registry, and a plan made `--locked` needs.
 pub(crate) async fn lock(toolchain: &Toolchain, root: &Path) -> Result<(), HarnessError> {
-    let status = tokio::process::Command::new(&toolchain.cargo)
+    let mut locking = std::process::Command::new(&toolchain.cargo);
+    locking
         .args(["generate-lockfile", "--offline"])
-        .current_dir(root)
-        .status()
+        .current_dir(root);
+    let status = shikumi_parallel::process::status(locking)
         .await
         .map_err(io(&toolchain.cargo))?;
     if !status.success() {
@@ -185,6 +197,7 @@ pub(crate) async fn plan(
         &root.join("Cargo.toml"),
         Selection::Tests,
         Choice::Edit,
+        &shikumi_rust::Caller::current().map_err(engine_error)?,
         &Trace::start(),
     )
     .await
@@ -192,11 +205,20 @@ pub(crate) async fn plan(
     Ok(Arc::new(plan))
 }
 
+/// the sessions of the worktree at `root` for an engine [`rust_engine`] makes in `work`, in the
+/// cache it gives that engine.
+pub(crate) fn sessions_of(work: &Path, root: &Path) -> shikumi_engine::Sessions {
+    shikumi_engine::Sessions::of(
+        &shikumi_state::CacheDir::new(work.join("cache")),
+        shikumi_outputs::Generations::for_worktree(root, std::num::NonZeroUsize::MIN).dir(),
+    )
+}
+
 pub(crate) async fn rust_engine<T: StoreTransport + Send + Sync + 'static>(
     store: &Arc<T>,
     work: &Path,
     choice: Choice,
-    sessions: Option<std::path::PathBuf>,
+    sessions: Option<shikumi_engine::Sessions>,
 ) -> Result<Engine<T>, HarnessError> {
     let database = Database::open(&work.join("state.sqlite"))?;
     let (engine, _) = Engine::new(
@@ -211,7 +233,7 @@ pub(crate) async fn rust_engine<T: StoreTransport + Send + Sync + 'static>(
                 dir: shikumi_state::CacheDir::new(work.join("cache")),
                 handed: shikumi_engine::WorkPlace::on_disk(work.join("handed")),
             },
-            sessions: sessions.map(shikumi_engine::Sessions::on_disk),
+            sessions,
             machine: None,
             cores: std::num::NonZeroUsize::new(4).expect("four isn't zero"),
         },
@@ -441,10 +463,10 @@ async fn run_harness(
     case: &str,
     report: &mut Report,
 ) -> Result<(), HarnessError> {
-    let ran = tokio::process::Command::new(program)
-        .current_dir(directory)
-        .stdin(std::process::Stdio::null())
-        .output()
+    let mut test = std::process::Command::new(program);
+    test.current_dir(directory)
+        .stdin(std::process::Stdio::null());
+    let ran = shikumi_parallel::process::output(test)
         .await
         .map_err(io(program))?;
     report.push(
@@ -489,7 +511,8 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
         )
         .await
         .map_err(engine_error)?;
-    let sessions = root.join(".shikumi/roots/sessions");
+    let sessions = sessions_of(&work.join("owned"), &root);
+    let kept = sessions.dir.clone();
     let owned = rust_engine(&store, &work.join("owned"), Choice::Edit, Some(sessions)).await?;
     let sandboxed = owned
         .build(
@@ -525,11 +548,17 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
     .await?;
     given(&plan, &outputs, context, report)?;
     withheld(&store, &work, &plan, report).await?;
+    let slots = std::fs::read_dir(&kept).map_or(0, |entries| {
+        entries
+            .flatten()
+            .filter(|entry| entry.path().join("session").is_dir())
+            .count()
+    });
     report.push(
         "rust-seeding",
-        "snapshots the owned build published from its empty start",
+        "sessions the owned build kept from its empty start",
         "more than none",
-        if sandboxed.snapshots.is_empty() {
+        if slots == 0 {
             "none".to_owned()
         } else {
             "more than none".to_owned()
@@ -614,7 +643,7 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
         "rust-seeding",
         "units the edit's owned build ran that started from the worktree's own session",
         keeping.to_string(),
-        seeded.seeds.own.to_string(),
+        seeded.seeds.of(Seed::Own).to_string(),
     );
     report.push(
         "rust-seeding",

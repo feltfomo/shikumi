@@ -48,12 +48,22 @@ goes to the one cause that says most of what held it, and a piece no line covers
 the parts add up to the stretch by construction of the cuts, never by a remainder taken off. A wait
 of another task isn't the step's, however long it ran beside it.
 
+A busy poll's own work takes no more of a stretch than its line's readings show it ran on its CPU
+there. The rest of the poll was
+on its CPU or off it, so it ranks below the held line, whose wait for a CPU may be where it went.
+
 The wait lines are what make the stretch the trace's own. A watched task records each blocking job it
-awaited, from the wake that hands the job's result over, and each poll that held the runtime's thread
-past `BUSY`. Lock takes and the database's retries are told by the state crate's hooks, and every
+awaited, from the wake that hands the job's result over, and each poll that held its worker past
+`BUSY`. Lock takes and the database's retries are told by the state crate's hooks, and every
 deliberate wait goes through shikumi-parallel's `sleep` or `pause`, which the gate's `lint-sleeps`
 holds. Lines are found by their start, from a search that reaches back by the longest line, so
 placing every late step costs a search and the few lines near each.
+
+A poll past `BUSY` reads its thread's counters once, at its end, against the worker's latest
+reading, a park's or a step's, so its line bounds its own work's time on a CPU rather than stating
+it. Reading the counters at every watched poll's start and end would make it exact, but a cold
+build of the generated workspace makes about 21,000 watched polls, and at about 0.6 µs a read that
+costs it about 25 ms, against under half a millisecond for the polls past `BUSY` alone.
 
 The same trace gives a build's idle cores, through the trace crate's `idle`. The cores are the build
 slots its record names, since the trace holds none, and a core is busy while a program's span runs on
@@ -70,13 +80,17 @@ release goes to the releasing unit's steps, the queued one to its resources, and
 as a late step's is. The bench sets the handoffs' sum beside the build's gap to Cargo in its row and
 round, from the job's records.
 
+A handoff ends at the dependent's first span, so the trace crate's `insides` walks the same path for
+what each unit's own steps and queues hold of it after that, with what neither covers as a remainder.
+
 ## Breaking a late step down
 
-With a system-wide capture, `bar late` also breaks each late step down by its runtime thread's side
-of the kernel, for a late row run again alone. It takes every step past the trace's late bound, marks
-those its wait for a CPU keeps from being late, and cuts each one's stretch at every record's edge.
-Each piece goes to the one part its record gives it: the trace's park and unpark lines, and the
-runtime thread's switch records.
+With a system-wide capture, `bar late` also breaks each late step down by its worker's side of the
+kernel, for a late row run again alone. It takes every step past the trace's late bound, marks those
+its wait for a CPU keeps from being late, and cuts each one's stretch at every record's edge. Each
+piece goes to the one part its record gives it: the park and unpark lines of the worker that started
+the step, and that worker's switch records. A worker's parks and switches say nothing of another's
+stretch, so each step is read on its own worker, which its counters name.
 
 A park is named by the wake that ended it and, for a pool's job, the file and line that started the
 job, so parts group by both; a piece a lock wait line covers names that lock's path. A piece no record
@@ -85,20 +99,26 @@ a blocking-pool job's wake ended that names no site, under no lock wait and with
 remainder of its own beside it, since the parts give it a kind and nothing else. A piece no record was
 there for is not observed, naming which.
 
-The runtime thread is the `shikumi` main thread the system-wide capture saw most inside the build's
-trace. With a wakeup capture, a stretch off its CPU is named by the wakeup that ended it, its waker's
-task and kernel path, and from the wakeup to the switch-in is the thread's runnable part. `bar late`
+A worker is found in the capture by its thread id, among the threads named `shikumi-runtime`. In a
+trace from before workers, whose counters name no thread, it's the `shikumi` main thread the capture
+saw most inside the build's trace. With a wakeup capture, a stretch off its CPU is named by the wakeup
+that ended it, its waker's task and kernel path, and from the wakeup to the switch-in is the
+thread's runnable part. `bar late`
 also sets each critical-path wait for admission beside the build slots held over it, on the path
 `shikumi_trace::path` walks, the same one the critical path's breakdown reads.
 
-Each step's lateness is also split by the runtime thread's counters where it began, its release's end
-or the grant after it, and where it ended, its own start or its ask. The parts are on its CPU, waiting
-for a CPU, parked as the rest, and as remainder any growth past the lateness. A trace that records
-none, or a stretch without readings at both ends, says why.
+Each step's lateness is also split by its worker's counters, from its last reading by the time the
+stretch began, at a step, a queue or a park, to where it ended, its own start or its ask. The parts
+are on its CPU, waiting for a CPU, parked as the rest, and as remainder any growth past the lateness.
+A trace that records none, or a stretch without readings at both ends, says why.
 
 A cpu-clock capture is read the same way, within the late steps' stretches only, its period from the
-capture's header. Its runtime thread is the build's own process, the `shikumi` main thread whose
-name came last before the trace began, since no trace line names a thread id.
+capture's header, each step on its worker's thread id. In a trace from before workers that's the
+build's own process, the `shikumi` main thread whose name came last before the trace began.
+
+A held poll is read as a late step is, over its own window, broken down by its worker's switches and
+samples there. It's named by where its task was spawned and by the span of its task that covers the
+hold, which names the step, or as between its task's steps where none does.
 
 ## Structure and units
 
@@ -152,12 +172,12 @@ records on the pool beside the decode and refuses a capture whose two counts dif
 ## Versions it reads
 
 The bench names every released trace version, so a record can say which one it read, and reads traces
-of the trace crate's own version, 14.0, alone, since every trace it reads goes through that crate's
+of the trace crate's own major, 15.0 to 15.4, since every trace it reads goes through that crate's
 reader. So an older campaign's traces are read by the bench of the commit that measured them, while
 its records, which name the versions they read, still read here.
 
 The bench's records are another matter, since the regression rule compares each row with the last
-campaign's. It reads every record version it can map, 14.0 to 18.0, which share one shape, and each
+campaign's. It reads every record version it can map, 14.0 to 18.6, which share one shape, and each
 record it reads keeps the version it was written at.
 
 - A record before 17.0 can name the steps and the resource 13.0 dropped, `output-wait`, `eviction` and
@@ -169,7 +189,9 @@ record it reads keeps the version it was written at.
   while the build ran.
 - A record before 17.4 has no row held near the reserve, and says nothing of a load.
 - A record before 18.0 says a short-memory row's sessions by their link and the memory root's record of
-  them, which a record from 18.0 on reads as what they take at rest on disk and in the root.
+  them, which a record from 18.0 on reads as what they take at rest on disk and in the root. One from
+  18.2 on says none in the root, since no build works on its sessions there.
+- A record before 18.3 names no poll that held its worker, so only its late steps can fail its row.
 - What else differs between the versions is what a critical path's waits mean, so a verdict over an
   older record says which version it read and what that version charged a wait to.
 

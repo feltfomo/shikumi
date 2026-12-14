@@ -345,9 +345,12 @@ fn evaluate<E: Evaluate>(
     // answers are read on Rayon's pool while the threads go on to the next job; the scope waits
     // for every read before it returns.
     rayon::in_place_scope(|reads| {
-        std::thread::scope(|threads| {
+        shikumi_parallel::thread::beside(|threads| {
             for _ in 0..workers {
-                threads.spawn(|| work(&shared, &changed, reads));
+                // std's scoped spawn panicked on a thread that couldn't start, and this keeps that.
+                threads
+                    .start("evaluate", || work(&shared, &changed, reads))
+                    .expect("an evaluation worker gets a thread");
             }
         });
     });

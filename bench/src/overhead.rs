@@ -3,16 +3,8 @@
 //! of the graph's size made of the program's own bytes, so a record's time is what the executor
 //! adds per unit for a wide graph, per level for a chain, and per unit against its reach for a
 //! fan-in graph, whose units declare every unit they reach. each build's units are new to the
-//! store, so every one of them runs.
-//!
-//! a record's buckets come from the build's own trace, and its timer covers everything a command
-//! pays: opening the store, the engine's sandbox probe, the build and rooting its outputs.
-//!
-//! [`again`] measures a command that finds its work done instead: each iteration builds the graph
-//! once untimed and syncs the disk, then times a second command over the same state, with the
-//! graph unchanged or one leaf edited, and writes that command's trace. a trace carries the hold's
-//! spans beside the build's, so the hold's share of a no-op or an edit is read from it; no record
-//! scenario describes these builds, so none is written.
+//! store, so every one of them runs. [`again`] measures a command that finds its work done
+//! instead.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -481,16 +473,9 @@ async fn command(
                 .map_err(|e| format!("reading the build's roots: {e}"))?;
         trace.added(roots);
         trace.build(BuildLine {
-            memory: None,
             source_bytes_sent: built.source_bytes,
             output_bytes_sent: built.units.iter().map(|unit| unit.sent).sum(),
-            reused: None,
-            added: Vec::new(),
-            handed: None,
-            copied: None,
-            installed: None,
-            held: Vec::new(),
-            rooted: Vec::new(),
+            ..BuildLine::default()
         });
         let trust = store.trust().await.map_err(|e| e.to_string())?;
         drop(engine);
@@ -643,17 +628,23 @@ pub async fn measure(
                     },
                     warm: None,
                     late: Some(
-                        shikumi_trace::past_bound(&finished.spans)
+                        shikumi_trace::past_bound(&finished.spans, &finished.wakes)
                             .iter()
                             .map(crate::record::LateStep::of)
+                            .collect(),
+                    ),
+                    held: Some(
+                        shikumi_trace::held(&finished.spans, &finished.wakes, &finished.waits)
+                            .iter()
+                            .map(crate::record::HeldPoll::of)
                             .collect(),
                     ),
                     // its trace starts with the timer.
                     critical_path: Some(crate::record::Stretch::path(
                         &finished.spans,
                         &finished.units,
-                        0,
-                        ran.wall_time_ns,
+                        &finished.waits,
+                        (0, ran.wall_time_ns),
                         // the engine runs in the harness's process, whose trace is never written.
                         shikumi_trace::Tail::default(),
                     )),
@@ -683,7 +674,9 @@ pub async fn measure(
 /// with the graph as `again` leaves it, and writes its trace to `<traces>/<iteration>.jsonl`. a
 /// line per iteration on `summary` gives the command's wall and machine CPU time, which a trace
 /// doesn't carry. the second command has to run exactly the units the change reaches before early
-/// cutoff, or the measurement stops: a no-op that ran something measures something else.
+/// cutoff, or the measurement stops: a no-op that ran something measures something else. a trace
+/// carries the hold's spans beside the build's, so the hold's share of a no-op or an edit is read
+/// from it; no record scenario describes these builds, so none is written.
 pub async fn again(
     overhead: &Overhead,
     again: Again,
@@ -710,8 +703,9 @@ pub async fn again(
             job.added
                 .extend(added(&untimed.trace.finish().map_err(|e| e.to_string())?));
             // the timed command's first commit syncs the database's directory, and on btrfs that
-            // commits whatever metadata the untimed build left uncommitted beneath it, and waits for
-            // writeback already in flight: the edit would pay for the build before it.
+            // can commit the whole transaction, with whatever metadata the untimed build left
+            // uncommitted, when the inode's log can't be used (Linux v7.3.1, fs/btrfs/file.c,
+            // `btrfs_sync_file`): the edit would pay for the build before it.
             crate::measure::flush_step(
                 Text::new("overhead flush").expect("a fixed step name is valid text"),
             )

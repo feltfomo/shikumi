@@ -1,15 +1,14 @@
-//! the committer: the one thread that runs this process's writes. each write a caller asks for
-//! joins a bounded queue, and the committer takes everything waiting there into one transaction,
-//! each write under a savepoint of its own, then answers every caller once that transaction has
-//! committed, and, when what it kept is a kind whose loss isn't a miss, once the WAL holding it is
-//! on the disk. why writes are grouped, what a failure takes with it, what a lost commit costs and
-//! how long the thread lives are in docs/architecture/roots-and-state.md.
+//! the committer: the one thread that runs this process's writes, taking everything its bounded
+//! queue holds into one transaction, each write under a savepoint of its own. when it answers,
+//! why writes are grouped, what a failure takes with it, what a lost commit costs, how long the
+//! thread lives and why it never checkpoints are in docs/architecture/roots-and-state.md.
 
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::thread::JoinHandle;
+use std::sync::Mutex;
 
 use rusqlite::{Connection, TransactionBehavior};
+use shikumi_parallel::thread::Dedicated;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::StateError;
@@ -23,21 +22,83 @@ const QUEUE: usize = 1024;
 /// for it, stays short however far behind the committer is.
 const GROUP: usize = 256;
 
-/// what a write's caller hears: its value or its error, or the panic it raised.
-type Answer<T> = std::thread::Result<Result<T, StateError>>;
+/// what a write's caller hears: its value or its error, or the panic it raised, and when its parts
+/// ran.
+type Answer<T> = (std::thread::Result<Result<T, StateError>>, WriteTimes);
+
+/// when a write's parts ran, from and to on the monotonic clock, one after another: waiting in the
+/// committer's queue until its group's transaction began, that transaction's wait for SQLite's
+/// write lock, the writes of its group run before it, its own run, the group's writes after it,
+/// SQLite's commit, and the WAL's sync where the group asked for one, empty where it didn't; and
+/// the WAL's size in pages at the commit's hook, none where the commit called no hook.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WriteTimes {
+    pub queue: (u64, u64),
+    pub lock: (u64, u64),
+    pub before: (u64, u64),
+    pub rows: (u64, u64),
+    pub after: (u64, u64),
+    pub commit: (u64, u64),
+    pub sync: (u64, u64),
+    pub wal_pages: Option<u32>,
+}
+
+/// when a group's transaction took SQLite's write lock, when it committed and what the WAL's hook
+/// saw inside that commit, and when its WAL was synced.
+#[derive(Debug, Clone, Copy, Default)]
+struct Ended {
+    lock: (u64, u64),
+    commit: (u64, u64),
+    hooked: Option<Hooked>,
+    sync: (u64, u64),
+}
+
+/// what the WAL's hook saw of the commit that called it: the WAL's size in pages then.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Hooked {
+    pages: u32,
+}
+
+/// the hook SQLite calls inside each commit of `connection` once the commit's frames are in the
+/// WAL. it takes the place of SQLite's own, `sqlite3WalDefaultHook` (sqlite3.c 3.54.1), which
+/// would checkpoint inside the commit once the WAL reached its threshold; this one checkpoints
+/// nothing, so a commit never pays for the WAL's size, and only keeps what it saw for the
+/// commit's times. the database's checkpointer copies the WAL.
+fn watch_wal(
+    connection: &mut Connection,
+    path: &Path,
+) -> Result<std::sync::Arc<Mutex<Option<Hooked>>>, StateError> {
+    let seen = std::sync::Arc::new(Mutex::new(None));
+    let hook = {
+        let seen = std::sync::Arc::clone(&seen);
+        move |_: &mut rusqlite::hooks::Wal, pages: std::ffi::c_int| {
+            *seen.lock().expect("no panic holds the WAL hook's reading") = Some(Hooked {
+                pages: u32::try_from(pages).unwrap_or(0),
+            });
+            Ok(())
+        }
+    };
+    connection
+        .wal_hook(Some(hook))
+        .map_err(failure(path, "watch the WAL"))?;
+    Ok(seen)
+}
 
 /// a queued write, with the caller waiting for it.
 trait Job: Send {
     /// runs the write in the committer's open transaction, and says whether what it did stays.
     fn run(&mut self, write: &Write<'_>) -> bool;
     /// answers the caller once the transaction has ended, with `failed` when it didn't commit.
-    fn answer(self: Box<Self>, failed: Option<&StateError>, path: &Path);
+    fn answer(self: Box<Self>, failed: Option<&StateError>, path: &Path, ended: Ended);
 }
 
 struct Queued<T, F> {
     run: Option<F>,
-    value: Option<Answer<T>>,
+    value: Option<std::thread::Result<Result<T, StateError>>>,
     reply: oneshot::Sender<Answer<T>>,
+    queued_ns: u64,
+    /// its own run, once it has run.
+    rows: Option<(u64, u64)>,
 }
 
 impl<T, F> Job for Queued<T, F>
@@ -47,15 +108,30 @@ where
 {
     fn run(&mut self, write: &Write<'_>) -> bool {
         let run = self.run.take().expect("a queued write runs once");
+        let from = shikumi_parallel::monotonic_ns();
         // a panic stays with the write that raised it: its savepoint rolls back, the rest of the
         // group commits, and the caller's thread carries on with it.
         let value = std::panic::catch_unwind(AssertUnwindSafe(|| run(write)));
+        self.rows = Some((from, shikumi_parallel::monotonic_ns()));
         let kept = matches!(value, Ok(Ok(_)));
         self.value = Some(value);
         kept
     }
 
-    fn answer(mut self: Box<Self>, failed: Option<&StateError>, path: &Path) {
+    fn answer(mut self: Box<Self>, failed: Option<&StateError>, path: &Path, ended: Ended) {
+        // a write that never ran has its own run where the commit began, so its parts still
+        // follow each other.
+        let rows = self.rows.unwrap_or((ended.commit.0, ended.commit.0));
+        let times = WriteTimes {
+            queue: (self.queued_ns, ended.lock.0.max(self.queued_ns)),
+            lock: ended.lock,
+            before: (ended.lock.1, rows.0),
+            rows,
+            after: (rows.1, ended.commit.0),
+            commit: ended.commit,
+            sync: ended.sync,
+            wal_pages: ended.hooked.map(|hooked| hooked.pages),
+        };
         // a write that never ran goes before its caller hears, so nothing it holds outlives the
         // answer.
         drop(self.run.take());
@@ -69,7 +145,7 @@ where
             })),
         };
         // a caller that stopped waiting gave up on the answer, not on the write.
-        let _ = self.reply.send(answer);
+        let _ = self.reply.send((answer, times));
     }
 }
 
@@ -96,43 +172,116 @@ pub(crate) struct Probe {
     pub(crate) waiting: std::sync::atomic::AtomicUsize,
     /// each commit's durability, in commit order.
     pub(crate) durabilities: std::sync::Mutex<Vec<Durability>>,
+    /// nanoseconds a durable commit's WAL sync is held for, so a test can plant a slow disk.
+    pub(crate) sync_delay_ns: std::sync::atomic::AtomicU64,
+    /// a checkpoint held open until the test lets it go, so a test orders a commit against it
+    /// rather than timing one: armed, whether the checkpoint has begun its hold, and whether
+    /// it's let go.
+    pub(crate) checkpoint_hold: std::sync::Mutex<CheckpointHold>,
+    pub(crate) checkpoint_held: std::sync::Condvar,
+    /// [`CHECKPOINTS_BACK`] as the committer started.
+    checkpoints_back: std::sync::atomic::AtomicBool,
+}
+
+/// where a planted checkpoint hold stands.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct CheckpointHold {
+    pub(crate) armed: bool,
+    pub(crate) holding: bool,
+    pub(crate) released: bool,
+}
+
+#[cfg(test)]
+impl Probe {
+    /// holds the checkpoint running on this thread, where a test armed a hold, until it's let go.
+    pub(crate) fn hold_checkpoint(&self) {
+        let mut hold = self
+            .checkpoint_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !hold.armed {
+            return;
+        }
+        hold.holding = true;
+        self.checkpoint_held.notify_all();
+        while !hold.released {
+            hold = self
+                .checkpoint_held
+                .wait(hold)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// waits until an armed checkpoint has begun its hold.
+    pub(crate) fn checkpoint_holding(&self) {
+        let mut hold = self
+            .checkpoint_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !hold.holding {
+            hold = self
+                .checkpoint_held
+                .wait(hold)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// lets a held checkpoint go.
+    pub(crate) fn release_checkpoint(&self) {
+        self.checkpoint_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .released = true;
+        self.checkpoint_held.notify_all();
+    }
 }
 
 pub(crate) struct Committer {
     path: PathBuf,
     queue: Option<mpsc::Sender<Box<dyn Job>>>,
-    thread: Option<JoinHandle<()>>,
+    /// joined as the committer drops, off any runtime worker, as [`Dedicated`] does.
+    thread: Option<Dedicated<()>>,
     #[cfg(test)]
     pub(crate) probe: std::sync::Arc<Probe>,
 }
 
 impl Committer {
-    /// starts the committer on `connection`, which it keeps for its whole life.
+    /// starts the committer on `connection`, which it keeps for its whole life, once SQLite's own
+    /// checkpoint is off on it: the committer never checkpoints, so a commit costs its rows and
+    /// nothing that grows with the WAL, and a connection that can't promise that isn't started.
     pub(crate) fn start(connection: Connection, path: &Path) -> Result<Self, StateError> {
+        checkpoints_off(&connection).map_err(|source| StateError::Database {
+            path: path.to_owned(),
+            operation: "turn off SQLite's automatic checkpoint for the committer",
+            source,
+        })?;
         let (queue, waiting) = mpsc::channel(QUEUE);
         #[cfg(test)]
-        let probe = std::sync::Arc::new(Probe::default());
-        let thread = std::thread::Builder::new()
-            .name("shikumi-state-commit".to_owned())
-            .spawn({
-                let path = path.to_owned();
-                #[cfg(test)]
-                let probe = probe.clone();
-                move || {
-                    let _site = shikumi_parallel::thread_site();
-                    commit(
-                        connection,
-                        &path,
-                        waiting,
-                        #[cfg(test)]
-                        &probe,
-                    )
-                }
-            })
-            .map_err(|source| StateError::Io {
-                path: path.to_owned(),
-                source,
-            })?;
+        let probe = std::sync::Arc::new(Probe {
+            checkpoints_back: std::sync::atomic::AtomicBool::new(
+                CHECKPOINTS_BACK.with(std::cell::Cell::get),
+            ),
+            ..Probe::default()
+        });
+        let thread = shikumi_parallel::thread::dedicated("state-commit", {
+            let path = path.to_owned();
+            #[cfg(test)]
+            let probe = probe.clone();
+            move || {
+                commit(
+                    connection,
+                    &path,
+                    waiting,
+                    #[cfg(test)]
+                    &probe,
+                )
+            }
+        })
+        .map_err(|source| StateError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
         Ok(Self {
             path: path.to_owned(),
             queue: Some(queue),
@@ -144,7 +293,7 @@ impl Committer {
 
     /// queues `run` and waits for its answer, which comes once its transaction has committed. a
     /// caller dropped while it waits leaves the write queued, and it still commits.
-    pub(crate) async fn write<T, F>(&self, run: F) -> Result<T, StateError>
+    pub(crate) async fn write<T, F>(&self, run: F) -> Result<(T, WriteTimes), StateError>
     where
         T: Send + 'static,
         F: FnOnce(&Write<'_>) -> Result<T, StateError> + Send + 'static,
@@ -155,7 +304,7 @@ impl Committer {
     }
 
     /// [`Committer::write`] for a caller off the runtime, which blocks while it waits.
-    pub(crate) fn write_blocking<T, F>(&self, run: F) -> Result<T, StateError>
+    pub(crate) fn write_blocking<T, F>(&self, run: F) -> Result<(T, WriteTimes), StateError>
     where
         T: Send + 'static,
         F: FnOnce(&Write<'_>) -> Result<T, StateError> + Send + 'static,
@@ -181,6 +330,8 @@ impl Committer {
             run: Some(run),
             value: None,
             reply,
+            queued_ns: shikumi_parallel::monotonic_ns(),
+            rows: None,
         });
         (job, answer)
     }
@@ -194,10 +345,10 @@ impl Committer {
     fn answered<T>(
         &self,
         answer: Result<Answer<T>, oneshot::error::RecvError>,
-    ) -> Result<T, StateError> {
+    ) -> Result<(T, WriteTimes), StateError> {
         match answer {
-            Ok(Ok(result)) => result,
-            Ok(Err(panic)) => std::panic::resume_unwind(panic),
+            Ok((Ok(result), times)) => result.map(|value| (value, times)),
+            Ok((Err(panic), _)) => std::panic::resume_unwind(panic),
             // the committer went without answering, so the write may or may not have committed.
             Err(_) => Err(self.stopped()),
         }
@@ -212,32 +363,39 @@ impl Committer {
 
 impl Drop for Committer {
     fn drop(&mut self) {
-        // closing the queue ends the committer's loop once it has answered what's queued.
+        // closing the queue ends the committer's loop once it has answered what's queued, so the
+        // join that follows, on the thread's drop, ends whether or not it's waited for. a write
+        // still queued here is one whose caller stopped waiting for its answer, and nothing waits
+        // on it: a hand-over's rows and records are one write its build waits on.
         drop(self.queue.take());
-        let Some(thread) = self.thread.take() else {
-            return;
-        };
-        // the last handle can go inside a write, on the committer itself, which can't wait for
-        // its own end; it's already on its way out of the loop.
-        if thread.thread().id() == std::thread::current().id() {
-            return;
-        }
-        // the committer answers what's queued before it ends, each commit waiting for the disk,
-        // so on a runtime the wait goes to its blocking pool rather than holding a worker. nothing
-        // awaits that join, and a runtime shutting down may drop it unstarted; losing it loses
-        // nothing, since the closed queue ends the committer's loop whether or not the wait ever
-        // runs, so the drain finishes either way. a write still queued here is one whose caller
-        // stopped waiting for its answer, and nothing waits on it: a hand-over's rows and records
-        // are one write its build waits on.
-        match tokio::runtime::Handle::try_current() {
-            Ok(_) => {
-                shikumi_parallel::start_blocking(move || thread.join());
-            }
-            Err(_) => {
-                let _ = thread.join();
-            }
-        }
+        drop(self.thread.take());
     }
+}
+
+/// turns SQLite's automatic checkpoint off on `connection`, or the error SQLite gave; a test
+/// makes it refuse on its thread.
+fn checkpoints_off(connection: &Connection) -> rusqlite::Result<()> {
+    #[cfg(test)]
+    if REFUSE_CHECKPOINTS_OFF.with(std::cell::Cell::get) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    connection.pragma_update(None, "wal_autocheckpoint", 0)
+}
+
+/// SQLite's own `wal_autocheckpoint`, in pages, which a committer that lost [`checkpoints_off`]
+/// would run with (libsqlite3-sys 0.39.1, sqlite3/sqlite3.c, `SQLITE_DEFAULT_WAL_AUTOCHECKPOINT`).
+#[cfg(test)]
+pub(crate) const AUTOCHECKPOINT_DEFAULT: u32 = 1000;
+
+#[cfg(test)]
+thread_local! {
+    /// set, [`checkpoints_off`] on this thread fails as SQLite refusing the pragma would.
+    pub(crate) static REFUSE_CHECKPOINTS_OFF: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// set, a committer started on this thread gives SQLite's own checkpoint back once its hook is
+    /// in, so a test can show its check fails on a committer that checkpoints.
+    pub(crate) static CHECKPOINTS_BACK: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// the committer's loop: a group of everything waiting, up to [`GROUP`], per transaction.
@@ -245,10 +403,23 @@ fn commit(
     mut connection: Connection,
     path: &Path,
     mut waiting: mpsc::Receiver<Box<dyn Job>>,
-    #[cfg(test)] probe: &Probe,
+    #[cfg(test)] probe: &std::sync::Arc<Probe>,
 ) {
     let mut group: Vec<Box<dyn Job>> = Vec::with_capacity(GROUP);
     let mut wal = Wal::new(path);
+    // `start` turned SQLite's automatic checkpoint off, which also takes its hook away (sqlite3.c
+    // 3.54.1, `sqlite3_wal_autocheckpoint`), so a connection that then refuses the watching hook
+    // still checkpoints nothing; all that's lost is the commits' split.
+    let hooked = watch_wal(&mut connection, path).ok();
+    // a test's committer that checkpoints, as one that lost both the setting and the hook would:
+    // the pragma puts SQLite's own hook back in place of the watching one.
+    #[cfg(test)]
+    if probe
+        .checkpoints_back
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        let _ = connection.pragma_update(None, "wal_autocheckpoint", AUTOCHECKPOINT_DEFAULT);
+    }
     while let Some(first) = waiting.blocking_recv() {
         group.push(first);
         while group.len() < GROUP {
@@ -257,37 +428,67 @@ fn commit(
                 Err(_) => break,
             }
         }
-        let failed = run_group(
+        let mut ended = Ended::default();
+        let seen = |taken: &mut Option<Hooked>| {
+            if let Some(hooked) = &hooked {
+                *taken = hooked
+                    .lock()
+                    .expect("no panic holds the WAL hook's reading")
+                    .take();
+            }
+        };
+        // a commit that writes no frame calls no hook, so an earlier commit's reading goes first.
+        seen(&mut None);
+        let ran = run_group(
             &mut connection,
             path,
-            &mut group,
+            (&mut group, &mut ended),
             #[cfg(test)]
             probe,
-        )
-        .and_then(|durability| match durability {
-            Durability::Synchronous => wal.sync(),
-            Durability::Lossy => Ok(()),
-        })
-        .err();
+        );
+        ended.commit.1 = shikumi_parallel::monotonic_ns();
+        seen(&mut ended.hooked);
+        ended.sync = (ended.commit.1, ended.commit.1);
+        let failed = match ran {
+            Ok(Durability::Synchronous) => {
+                #[cfg(test)]
+                shikumi_parallel::pause(std::time::Duration::from_nanos(
+                    probe
+                        .sync_delay_ns
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                ));
+                let synced = wal.sync();
+                ended.sync.1 = shikumi_parallel::monotonic_ns();
+                synced.err()
+            }
+            Ok(Durability::Lossy) => None,
+            Err(error) => Some(error),
+        };
         for job in group.drain(..) {
-            job.answer(failed.as_ref(), path);
+            job.answer(failed.as_ref(), path, ended);
         }
     }
 }
 
 /// runs a group in one transaction and commits it, returning the strictest durability of the
-/// writes it kept.
+/// writes it kept, and marks in `ended` when it took the write lock and began to commit.
 fn run_group(
     connection: &mut Connection,
     path: &Path,
-    group: &mut [Box<dyn Job>],
+    (group, ended): (&mut [Box<dyn Job>], &mut Ended),
     #[cfg(test)] probe: &Probe,
 ) -> Result<Durability, StateError> {
     let mut durability = Durability::Lossy;
+    let began = shikumi_parallel::monotonic_ns();
+    // a failed begin leaves every part from here empty at the commit's start.
+    ended.lock = (began, began);
+    ended.commit.0 = began;
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(failure(path, "start a write"))
         .map_err(|error| crate::database::waited(error, path))?;
+    ended.lock.1 = shikumi_parallel::monotonic_ns();
+    ended.commit.0 = ended.lock.1;
     for job in group.iter_mut() {
         transaction
             .execute_batch("SAVEPOINT queued")
@@ -313,6 +514,7 @@ fn run_group(
             .execute_batch(end)
             .map_err(failure(path, "end a queued write"))?;
     }
+    ended.commit.0 = shikumi_parallel::monotonic_ns();
     transaction
         .commit()
         .map_err(failure(path, "commit a write"))

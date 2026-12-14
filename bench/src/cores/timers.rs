@@ -1,12 +1,6 @@
 //! each timed build's timer in a record, as the machine wrote through it: the machine's stall on
-//! storage I/O, each process's bytes dirtied, and each block device's bytes written. the two
-//! counts aren't parts of one another: a process's is counted as it dirties a page
-//! (mm/page-writeback.c at v7.3.1, `folio_account_dirtied`), a device's as writeback sends it,
-//! after any compression the filesystem does and maybe after the timer, so neither is taken from
-//! the other. the timers come from the bar's records, found in the record by
-//! [`crate::faults::timers`].
+//! storage I/O, each process's bytes dirtied, and each block device's bytes written.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use shikumi_contract::Text;
@@ -22,37 +16,44 @@ pub struct Window {
     pub to_ns: u64,
 }
 
-/// what the machine wrote through one timer.
+/// what the machine wrote through one timer. its writers' bytes and its devices' aren't parts of
+/// one another: a process's are counted as it dirties a page (Linux v7.3.1, mm/page-writeback.c,
+/// `folio_account_dirtied`), a device's as writeback sends them, after any compression the
+/// filesystem does and maybe after the timer, so neither is taken from the other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimerWrites {
     pub label: String,
     pub wall_ns: u64,
     /// the machine's stall on storage I/O over it; none where a sample at either end has none.
     pub stall: Option<Stall>,
-    /// each process that wrote through the block layer over it, by pid with its name and bytes,
-    /// the most first.
+    /// each process that dirtied pages over it, by pid with its name and bytes, the most first.
     pub writers: Vec<(u32, String, u64)>,
     /// each block device's bytes written over it; none where a sample at either end has none.
     pub devices: Option<Vec<(Text, u64)>>,
 }
 
-/// one process's block-layer writes as a window's samples list them.
-struct Wrote {
-    name: String,
-    ppid: u32,
-    /// its count at the window's start, none for one that began inside.
-    from: Option<u64>,
-    /// its count at its last listing, and when that was.
-    last: u64,
-    last_ns: u64,
-}
-
 /// what `samples` say the machine wrote through each of `windows`: each count from the last
-/// sample at or before the window's start to the last at or before its end.
+/// sample at or before the window's start to the last at or before its end, each process's by
+/// [`super::own_io`].
 pub fn timer_writes(samples: &[Sample], windows: &[Window]) -> Vec<TimerWrites> {
-    windows
+    // each process's own writes between the window's two samples, by the one rule the record's
+    // other I/O readings use: a child is taken off its parent only once a sample says it's gone.
+    // a window with no sample before it starts at the first, and one with none by its end has
+    // no writers.
+    let place = |ns: u64| samples.partition_point(|sample| sample.at_ns <= ns);
+    let stretches: Vec<Option<(usize, usize)>> = windows
         .iter()
         .map(|window| {
+            let last = place(window.to_ns).checked_sub(1)?;
+            Some((place(window.from_ns).saturating_sub(1), last))
+        })
+        .collect();
+    let read: Vec<(usize, usize)> = stretches.iter().flatten().copied().collect();
+    let mut owns = super::own_io_each(samples, &read).into_iter();
+    windows
+        .iter()
+        .zip(&stretches)
+        .map(|(window, stretch)| {
             let at = |ns: u64| {
                 let k = samples.partition_point(|sample| sample.at_ns <= ns);
                 (k > 0).then(|| &samples[k - 1])
@@ -78,51 +79,23 @@ pub fn timer_writes(samples: &[Sample], windows: &[Window]) -> Vec<TimerWrites> 
                         .collect(),
                 )
             });
-            let mut wrote: BTreeMap<u32, Wrote> = BTreeMap::new();
-            for sample in samples
-                .iter()
-                .take_while(|sample| sample.at_ns <= window.to_ns)
-            {
-                let start = sample.at_ns <= window.from_ns;
-                for process in &sample.processes {
-                    let Some(io) = process.io else { continue };
-                    let entry = wrote.entry(process.pid).or_insert_with(|| Wrote {
-                        name: process.comm.as_str().to_owned(),
-                        ppid: process.ppid,
-                        from: None,
-                        last: 0,
-                        last_ns: 0,
-                    });
-                    if start {
-                        entry.from = Some(io.write_bytes);
-                    }
-                    entry.last = io.write_bytes;
-                    entry.last_ns = sample.at_ns;
-                }
-            }
-            // a parent's count takes in a child's whole count when it reaps it (kernel/exit.c at
-            // v7.3.1, `wait_task_zombie`, :1268-1269), so a child last listed inside the window,
-            // and gone from its end's sample, gives its last count back from its parent's.
-            let (from_ns, to_ns) = (
-                before.map_or(0, |sample| sample.at_ns),
-                after.map_or(0, |sample| sample.at_ns),
-            );
-            let mut reaped: BTreeMap<u32, u64> = BTreeMap::new();
-            for child in wrote.values() {
-                if child.last_ns >= from_ns && child.last_ns < to_ns {
-                    *reaped.entry(child.ppid).or_default() += child.last;
-                }
-            }
-            let mut writers: Vec<(u32, String, u64)> = wrote
-                .into_iter()
-                .filter_map(|(pid, wrote)| {
-                    let bytes = wrote
-                        .last
-                        .saturating_sub(wrote.from.unwrap_or(0))
-                        .saturating_sub(reaped.get(&pid).copied().unwrap_or(0));
-                    (bytes > 0).then_some((pid, wrote.name, bytes))
-                })
-                .collect();
+            let mut writers: Vec<(u32, String, u64)> = match stretch {
+                None => Vec::new(),
+                Some(_) => owns
+                    .next()
+                    .expect("each window with samples has its reading")
+                    .0
+                    .into_iter()
+                    .filter(|own| own.bytes.write_bytes > 0)
+                    .map(|own| {
+                        (
+                            own.key.pid,
+                            own.comm.as_str().to_owned(),
+                            own.bytes.write_bytes,
+                        )
+                    })
+                    .collect(),
+            };
             writers.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
             TimerWrites {
                 label: window.label.clone(),
@@ -141,8 +114,8 @@ pub fn render_timer_writes(timers: &[TimerWrites]) -> String {
     if timers.is_empty() {
         return out;
     }
-    let mib = |bytes: u64| bytes as f64 / f64::from(1 << 20);
-    let _ = writeln!(
+    let mib = crate::mib;
+    writeln!(
         out,
         "\neach timed build's timer, what the machine wrote through it: its stall on storage I/O, \
          some/full in seconds; the MiB its processes dirtied, counted as each page was dirtied, \
@@ -150,40 +123,38 @@ pub fn render_timer_writes(timers: &[TimerWrites]) -> String {
          later; the two are different counts, and neither is a part of the other. then the \
          biggest writers by bytes dirtied, each parent's less what the children it reaped inside \
          the timer carried; what a child wrote after its last sample stays on its reaper:"
-    );
+    )
+    .expect("writing to a String can't fail");
     for timer in timers {
-        let stall = timer.stall.map_or("not read".to_owned(), |stall| {
-            format!(
-                "{:.2}/{:.2}",
-                stall.some_us as f64 / 1e6,
-                stall.full_us as f64 / 1e6
-            )
-        });
+        let stall = crate::record::Stall::shown(timer.stall, crate::record::StallUnit::Seconds);
         let named: u64 = timer.writers.iter().map(|(_, _, bytes)| bytes).sum();
-        let _ = writeln!(
+        writeln!(
             out,
             "  {}: {:.2} s, stall {stall}, processes dirtied {:.1} MiB",
             timer.label,
             timer.wall_ns as f64 / 1e9,
             mib(named)
-        );
+        )
+        .expect("writing to a String can't fail");
         match &timer.devices {
             None => {
-                let _ = writeln!(out, "    devices not read");
+                writeln!(out, "    devices not read").expect("writing to a String can't fail");
             }
             Some(devices) => {
                 for (name, bytes) in devices.iter().filter(|(_, bytes)| *bytes > 0) {
-                    let _ = writeln!(
+                    writeln!(
                         out,
                         "    device {} wrote {:.1} MiB",
                         name.as_str(),
                         mib(*bytes)
-                    );
+                    )
+                    .expect("writing to a String can't fail");
                 }
             }
         }
         for (pid, name, bytes) in timer.writers.iter().take(5) {
-            let _ = writeln!(out, "    {pid} {name} dirtied {:.1} MiB", mib(*bytes));
+            writeln!(out, "    {pid} {name} dirtied {:.1} MiB", mib(*bytes))
+                .expect("writing to a String can't fail");
         }
     }
     out
@@ -226,6 +197,38 @@ mod tests {
             processes,
             ..job_sample(ms, 0)
         }
+    }
+
+    // a child of pid 10 dirties 2 MiB inside a timer from 100 to 300 ms and goes quiet, so the
+    // samples stop listing it, though no sample says it's gone: it wasn't reaped, so nothing of
+    // its count is in its parent's, and the parent keeps the 5 MiB it dirtied itself.
+    #[test]
+    fn a_live_child_that_went_quiet_is_never_taken_off_its_parent() {
+        const MIB: u64 = 1 << 20;
+        let child = crate::cores::contract::Process {
+            ppid: 10,
+            ..writing(11, 2 * MIB)
+        };
+        let samples = vec![
+            at(0, 0, 0, vec![writing(10, 0)]),
+            at(100, 0, 0, vec![writing(10, 0)]),
+            at(150, 0, 0, vec![writing(10, MIB), child]),
+            at(300, 0, 0, vec![writing(10, 5 * MIB)]),
+        ];
+        let read = timer_writes(
+            &samples,
+            &[Window {
+                label: "round 0 edit Shikumi".to_owned(),
+                from_ns: 100_000_000,
+                to_ns: 300_000_000,
+            }],
+        );
+        let writers: Vec<(u32, u64)> = read[0]
+            .writers
+            .iter()
+            .map(|(pid, _, bytes)| (*pid, *bytes))
+            .collect();
+        assert_eq!(writers, [(10, 5 * MIB), (11, 2 * MIB)]);
     }
 
     // over a timer from 100 to 300 ms, a process that wrote 4 MiB before it and 6 more inside
@@ -291,11 +294,20 @@ mod tests {
             ppid: 7,
             ..writing(pid, bytes)
         };
+        // a sample lists a process gone once it has exited since the sample before, as the
+        // recorder does.
+        let gone = |mut sample: Sample, pid: u32| {
+            sample.gone = vec![child(pid, 0).key()];
+            sample
+        };
         let samples = vec![
             at(0, 0, 0, vec![writing(7, 0), child(8, 2 * MIB)]),
-            at(100, 0, 0, vec![writing(7, 2 * MIB), child(9, 3 * MIB)]),
+            gone(
+                at(100, 0, 0, vec![writing(7, 2 * MIB), child(9, 3 * MIB)]),
+                8,
+            ),
             at(200, 0, 0, vec![writing(7, 2 * MIB), child(9, 8 * MIB)]),
-            at(300, 0, 0, vec![writing(7, 11 * MIB)]),
+            gone(at(300, 0, 0, vec![writing(7, 11 * MIB)]), 9),
         ];
         let read = timer_writes(
             &samples,

@@ -9,12 +9,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use shikumi_derivation::{StoreDir, StorePath};
 use shikumi_engine::{Choice, Config, Engine, Executor, Fallback, Plan, RootedBy, Rooting};
 use shikumi_outputs::{Generation, Generations};
+use shikumi_parallel::process::OnDrop;
 use shikumi_state::{Database, StateDir};
 use shikumi_trace::{BuildLine, Chain, Outcome, Release, Resource, Step, Trace};
 use shikumi_transport::{Endpoint, StoreTransport, WorkerStore};
@@ -143,12 +145,14 @@ pub struct Built {
     pub directory: PathBuf,
 }
 
-/// where the worktree at `root` keeps its incremental sessions: beside its root generations, so a
-/// deleted worktree's sessions go with its roots.
-pub fn sessions_dir(root: &Path) -> PathBuf {
-    Generations::for_worktree(root, NonZeroUsize::MIN)
-        .dir()
-        .join("sessions")
+/// the incremental sessions of the worktree at `root`, in `cache`: a directory of the
+/// worktree's own among every worktree's, named for its roots directory, whose absence says the
+/// worktree is gone.
+pub fn sessions_of(cache: &shikumi_state::CacheDir, root: &Path) -> shikumi_engine::Sessions {
+    shikumi_engine::Sessions::of(
+        cache,
+        Generations::for_worktree(root, NonZeroUsize::MIN).dir(),
+    )
 }
 
 /// builds the workspace `request` names. dropping the future stops the build, as
@@ -160,6 +164,17 @@ pub async fn build(request: Request) -> Result<Report, RustError> {
     // build's wakes are marked with where they're fired, for the unparks they end.
     let waking = trace.waking();
     let path = request.trace.clone();
+    if path.is_some() {
+        trace.keep();
+    }
+    // the additions go to a journal beside the trace as they're made, so a build killed before
+    // its trace is written still names them there.
+    if let Some(path) = &path {
+        let journal = shikumi_trace::journal_beside(path);
+        trace
+            .journal_to(&journal)
+            .map_err(RustError::io(&journal))?;
+    }
     let built = trace.watched(build_traced(request, &trace)).await;
     let written = traced(&trace, path.as_deref(), built).await;
     drop(waking);
@@ -183,7 +198,7 @@ async fn traced<T>(
     match (built, written) {
         (Ok(built), Ok(())) => Ok(built),
         (Ok(_), Err(error)) | (Err(error), Ok(())) => Err(error),
-        (Err(error), Err(trace)) => Err(RustError::Untraced {
+        (Err(error), Err(trace)) => Err(RustError::BothFailed {
             error: Box::new(error),
             trace: Box::new(trace),
         }),
@@ -191,23 +206,72 @@ async fn traced<T>(
 }
 
 /// writes `trace` to `path`, once the build that recorded it has returned. checking and
-/// serializing a large build's trace is CPU work, so it's the pool's.
+/// serializing a large build's trace is CPU work, so it's the pool's. a trace whose steps break
+/// its rules is still written, as its header and a failed line naming what the build added, so
+/// whoever ran the build can delete those paths, and the rule it broke is the error.
 pub(crate) async fn write_trace(trace: &Arc<Trace>, path: &Path) -> Result<(), RustError> {
+    let journaled = Arc::clone(trace);
     let trace = trace.clone();
-    let lines = shikumi_parallel::run(move || {
-        let finished = trace
-            .finish()
-            .map_err(|error| RustError::Trace(error.to_string()))?;
+    let (lines, broken) = shikumi_parallel::run(move || {
+        let (finished, broken) = match trace.finish_naming_added() {
+            Ok(finished) => (finished, None),
+            Err(broken) => {
+                let (error, named) = *broken;
+                (named, Some(error))
+            }
+        };
         let mut lines = Vec::new();
         finished
             .write(&mut lines)
             .expect("writing to a Vec doesn't fail");
-        Ok::<_, RustError>(lines)
+        (lines, broken)
     })
-    .await?;
+    .await;
     let path = path.to_owned();
+    let journal = shikumi_trace::journal_beside(&path);
     shikumi_parallel::blocking(move || std::fs::write(&path, lines).map_err(RustError::io(&path)))
-        .await
+        .await?;
+    // the trace now names every addition, so the journal has nothing left to say, unless an
+    // append to it failed, which leaves it to be read for what it did hold.
+    if let Some(failure) = journaled.journal_failure() {
+        return Err(RustError::Trace(format!(
+            "{failure}; the trace names every addition, and the journal is left as it was"
+        )));
+    }
+    shikumi_parallel::blocking(move || journaled.journal_done().map_err(RustError::io(&journal)))
+        .await?;
+    match broken {
+        Some(error) => Err(RustError::Trace(format!(
+            "{error}; it's written as what the build added alone"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// the state database at `path`, each sleep its busy handler takes while another command holds the
+/// write lock recorded as a wait of `trace`'s, for a build and for the owner its keeps go to alike.
+/// it blocks, so async code calls it off the runtime's workers.
+pub(crate) fn traced_database(
+    path: &Path,
+    trace: &Trace,
+) -> Result<Database, shikumi_state::StateError> {
+    Database::open_with(path, Some(recording(trace)))
+}
+
+/// records each sleep of a wait for the state database's write lock as a wait of `trace`'s.
+fn recording(trace: &Trace) -> shikumi_state::Contention {
+    let waits = trace.waits().clone();
+    Arc::new(move |busy| {
+        if let shikumi_state::Busy::Slept { from_ns, to_ns } = busy {
+            waits.record(
+                shikumi_trace::WaitKind::Database,
+                None,
+                Some("the state database's write lock"),
+                shikumi_parallel::owner(),
+                (from_ns, from_ns, to_ns),
+            );
+        }
+    })
 }
 
 /// [`build`], recording into `trace`.
@@ -230,7 +294,9 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         selection: request.selection,
         choice: request.choice,
     };
-    let planning = crate::make(&dir, &request.toolchain, &asking, &caller, trace);
+    // the boot the plan's source caches and the database's kept sessions both vouch for.
+    let boot = shikumi_state::Boot::host();
+    let planning = crate::make(&dir, &request.toolchain, &asking, &caller, (trace, &boot));
     // the state database needs nothing the plan says, so it opens beside planning.
     let opening = async {
         let (opened, span) = trace
@@ -239,22 +305,10 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
                 None,
                 &[Release::Start],
                 shikumi_parallel::start_blocking({
-                    // each sleep the database's busy handler takes is a wait of this build's.
-                    let waits = trace.waits().clone();
-                    let contention: shikumi_state::Contention = Arc::new(move |busy| {
-                        if let shikumi_state::Busy::Slept { from_ns, to_ns } = busy {
-                            waits.record(
-                                shikumi_trace::WaitKind::Database,
-                                None,
-                                Some("the state database's write lock"),
-                                shikumi_parallel::owner(),
-                                (from_ns, from_ns, to_ns),
-                            );
-                        }
-                    });
+                    let (trace, boot) = (Arc::clone(trace), boot.clone());
                     move || {
                         let state = StateDir::for_user()?;
-                        let database = Database::open_with(&state.database(), Some(contention))?;
+                        let database = traced_database(&state.database(), &trace)?.with_boot(boot);
                         Ok::<_, shikumi_state::StateError>((state, database))
                     }
                 }),
@@ -277,8 +331,10 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
     let plan = Arc::new(plan);
     // the engine keeps the worktree's sessions, whose directory the plan's root names, so it's
     // made once the plan is, and once the state is open, which the join above waits for too.
-    let mut made = Chain::after(span);
-    made.wait_for(opened);
+    let mut made = span.map_or_else(Chain::start, Chain::after);
+    if let Some(opened) = opened {
+        made.wait_for(opened);
+    }
     // the user's build lock comes first, past a chunk of the upkeep if one holds it, which is a
     // wait of its own: in the memory root where there is one, else in the cache.
     let cache = shikumi_state::CacheDir::for_user().map_err(RustError::State)?;
@@ -302,9 +358,9 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
     // the one read of the user's memory root a build makes: everything after its placement is
     // given this, so a test that gives a build its parts reads nothing of the machine's.
     let memory = building.0.clone();
-    let sessions = sessions_dir(plan.root());
+    let sessions = sessions_of(&cache, plan.root());
     let placing = async {
-        let placed = place(building, state, sessions.clone(), trace.waits()).await?;
+        let placed = place(building, state, trace.waits()).await?;
         let engine = Engine::new(
             store.clone(),
             database.clone(),
@@ -315,10 +371,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
                 cores: request.cores,
                 choice: request.choice,
                 cache: engine_cache(&cache, &placed.work),
-                sessions: Some(shikumi_engine::Sessions {
-                    dir: sessions.clone(),
-                    live: placed.live.clone(),
-                }),
+                sessions: Some(sessions.clone()),
                 machine: memory.as_ref().map(|root| root.machine().clone()),
             },
         )
@@ -410,6 +463,13 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         installed: None,
         held: Vec::new(),
         rooted: Vec::new(),
+        // the trace fills it from what the engine recorded as its units began and ended.
+        blocking_pool: None,
+        threads: None,
+        // read as the build ends, below.
+        daemon: None,
+        // the trace fills it from what the engine recorded committing.
+        records: None,
     };
     trace.step(&mut built.chain, Step::Results, None, returned, trace.now());
     let handed_cache = engine_cache(&cache, &placed.work);
@@ -446,7 +506,6 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
             store: &store,
             database: &database,
             generations: &rooting.generations,
-            cache: &cache,
             memory: memory.as_ref(),
         };
         let count = keeps.len();
@@ -457,7 +516,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
                 &request,
                 handing,
                 (keeps, &built.hold),
-                trace,
+                (trace, &mut built.chain),
             ))
             .await?
         {
@@ -490,6 +549,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
     }
     line.reused =
         (seeding == Seeding::Supported).then(|| u64::try_from(reused).unwrap_or(u64::MAX));
+    line.daemon = daemon_line(trace, &mut built.chain, &store).await;
     trace.build(line);
     projected?;
     warnings.splice(0..0, built.warnings.iter().cloned());
@@ -1120,7 +1180,6 @@ struct Handing<'a> {
     store: &'a Arc<WorkerStore>,
     database: &'a Database,
     generations: &'a Generations,
-    cache: &'a shikumi_state::CacheDir,
     /// the user's memory root the build was placed in, where there is one.
     memory: Option<&'a shikumi_state::memory::Root>,
 }
@@ -1138,7 +1197,7 @@ async fn hand_to_owner(
         Vec<shikumi_engine::HandedKeep>,
         &shikumi_transport::WorkerHold,
     ),
-    trace: &Arc<Trace>,
+    (trace, chain): (&Arc<Trace>, &mut Chain),
 ) -> Result<Owned, RustError> {
     let mut unstarted = None;
     if let Some(program) = &request.owner
@@ -1164,7 +1223,7 @@ async fn hand_to_owner(
                     keeps: &keeps,
                     sockets,
                 };
-                start_owner(program, args, log, handed).await
+                start_owner(program, args, log, handed, (trace.as_ref(), chain)).await
             }
             Err(error) => Err(std::io::Error::other(error.to_string())),
         };
@@ -1190,12 +1249,12 @@ async fn hand_to_owner(
         handing.store.clone(),
         handing.database.clone(),
         StoreDir::default(),
-        (handing.generations.dir(), handing.cache.clone()),
+        handing.generations.dir(),
         shikumi_transport::WorkerHold::default(),
     )
     .await
     .map_err(RustError::Engine)?;
-    let kept = owner.keep_runs(keeps, handing.memory.cloned(), trace).await;
+    let kept = owner.keep_runs(keeps, trace).await;
     let mut chain = Chain::start();
     let ingested = owner
         .run(trace, &mut chain)
@@ -1242,8 +1301,27 @@ struct Handed<'a> {
 /// at the descriptors it has here, which its arguments name, the keeps' locks through the file of
 /// keeps its arguments name: the child clears close-on-exec on
 /// exactly those and moves none, so nothing std opened to spawn it, such as the pipe a failed
-/// exec is reported on, is ever overwritten.
+/// exec is reported on, is ever overwritten. the start is on the build's path, so it's a step of
+/// the build's on `chain`.
 async fn start_owner(
+    program: &Path,
+    args: crate::cli::IngestArgs,
+    log: PathBuf,
+    handed: Handed<'_>,
+    (trace, chain): (&Trace, &mut Chain),
+) -> std::io::Result<()> {
+    trace
+        .time_step(
+            chain,
+            Step::OwnerStart,
+            None,
+            spawn_owner(program, args, log, handed),
+        )
+        .await
+}
+
+/// [`start_owner`]'s work, which its step times.
+async fn spawn_owner(
     program: &Path,
     mut args: crate::cli::IngestArgs,
     log: PathBuf,
@@ -1267,7 +1345,7 @@ async fn start_owner(
     };
     let inherited: Vec<std::os::fd::RawFd> = keeps
         .iter()
-        .map(|keep| keep.lock().as_raw_fd())
+        .flat_map(|keep| keep.locks().map(|lock| lock.as_raw_fd()))
         .chain(keeps_file.iter().map(AsRawFd::as_raw_fd))
         .chain(sockets.iter().map(AsRawFd::as_raw_fd))
         .collect();
@@ -1281,10 +1359,10 @@ async fn start_owner(
     args.hold_sockets = sockets.iter().map(AsRawFd::as_raw_fd).collect();
     let opened = log.clone();
     let log = shikumi_parallel::blocking(move || open_log(&opened)).await?;
-    let mut command = tokio::process::Command::from(shikumi_descriptors::setting_its_own_limit(
+    let mut command = shikumi_descriptors::setting_its_own_limit(
         program,
         shikumi_descriptors::SetsItsOwnLimit::Ingest,
-    ));
+    );
     command
         .arg(crate::cli::INGEST)
         .args(args.args())
@@ -1310,10 +1388,8 @@ async fn start_owner(
     // SAFETY: the hook runs in the child between fork and exec and calls only setsid and fcntl,
     // which are async-signal-safe, over a vector made before the fork.
     unsafe { command.pre_exec(inherit) };
-    // the hook makes std fork this whole process, a copy of its page tables that takes
-    // milliseconds at a build's end, so the spawn waits on a blocking thread, not the runtime's.
-    let spawning = shikumi_parallel::blocking(move || command.spawn().map(drop));
-    spawning.await
+    let spawning = shikumi_parallel::process::spawn(command, OnDrop::Leave);
+    spawning.await.map(drop)
 }
 
 /// starts `shikumi ingest --set-aside-only` for the worktree at `root`, which removes what builds
@@ -1351,18 +1427,22 @@ async fn start_remover(
     let started = match shikumi_parallel::blocking(move || open_log(&opened)).await {
         // the child goes on alone; the runtime reaps it once it ends, or init does once the build
         // has exited.
-        Ok(log) => tokio::process::Command::from(shikumi_descriptors::setting_its_own_limit(
-            program,
-            shikumi_descriptors::SetsItsOwnLimit::Ingest,
-        ))
-        .arg(crate::cli::INGEST)
-        .args(args.args())
-        .stdin(running)
-        .stdout(std::process::Stdio::null())
-        .stderr(log)
-        .process_group(0)
-        .spawn()
-        .map(drop),
+        Ok(log) => {
+            let mut remover = shikumi_descriptors::setting_its_own_limit(
+                program,
+                shikumi_descriptors::SetsItsOwnLimit::Ingest,
+            );
+            remover
+                .arg(crate::cli::INGEST)
+                .args(args.args())
+                .stdin(running)
+                .stdout(std::process::Stdio::null())
+                .stderr(log)
+                .process_group(0);
+            shikumi_parallel::process::spawn(remover, OnDrop::Leave)
+                .await
+                .map(drop)
+        }
         Err(error) => Err(error),
     };
     match started {
@@ -1394,19 +1474,21 @@ async fn remove_here(root: &Path, memory: Option<&shikumi_state::memory::Root>) 
 }
 
 /// every directory a build of the worktree at `root` sets trees aside in for a remover: its
-/// sessions directory, on disk and in the memory root `memory`, where a keep or a write-back sets
-/// aside the slot it replaces, and each engine work directory under the user's state, on disk and
-/// in the memory root, where a build that returned sets its run directories aside.
+/// sessions directory in the user's cache, where a seed or a bound sets aside a slot it refuses
+/// or lets go, its roots directory, where it sets aside a sessions directory it finds there,
+/// and each engine work directory under the user's state, on disk and in the memory root
+/// `memory`, where a build that returned sets its run directories aside.
 pub(crate) fn set_aside_in(
     root: &Path,
     memory: Option<&shikumi_state::memory::Root>,
 ) -> Vec<PathBuf> {
-    let sessions = sessions_dir(root);
-    let mut parents: Vec<PathBuf> = memory
-        .map(|memory| memory.live_of(&sessions))
-        .into_iter()
-        .collect();
-    parents.push(sessions);
+    let roots = Generations::for_worktree(root, NonZeroUsize::MIN)
+        .dir()
+        .to_owned();
+    let mut parents = vec![roots];
+    if let Ok(cache) = shikumi_state::CacheDir::for_user() {
+        parents.push(sessions_of(&cache, root).dir);
+    }
     if let Ok(state) = StateDir::for_user() {
         parents.extend(
             shikumi_state::memory::every_work(memory, &state)
@@ -1417,27 +1499,24 @@ pub(crate) fn set_aside_in(
     parents
 }
 
-/// places a build of the worktree whose sessions directory is `sessions`, under `state`, in the
-/// memory root if there is one, holding the user's build lock `building`, a wait for the root's
-/// own lock recorded in `waits`.
+/// places a build under `state`, in the memory root if there is one, holding the user's build
+/// lock `building`, a wait for the root's own lock recorded in `waits`.
 async fn place(
     (root, building): (
         Option<shikumi_state::memory::Root>,
         shikumi_state::memory::Building,
     ),
     state: StateDir,
-    sessions: PathBuf,
     waits: &shikumi_trace::Waits,
 ) -> Result<shikumi_state::memory::Placed, RustError> {
-    let (at, on_wait) = (sessions.clone(), waits.on_wait());
+    let (at, on_wait) = (state.root().to_owned(), waits.on_wait());
     shikumi_parallel::blocking(move || {
-        shikumi_state::memory::place((root.as_ref(), building), &state, &sessions, on_wait)
+        shikumi_state::memory::place((root.as_ref(), building), &state, on_wait)
     })
     .await
     .map_err(|source| RustError::State(shikumi_state::StateError::Io { path: at, source }))
 }
 
-/// one of a build's work directories, `which`, where it starts and on disk beside it.
 /// the cache the engine fills for a build placed at `work`: the user's cache directory and the
 /// front tier handed beside the engine's work directories.
 fn engine_cache(
@@ -1450,6 +1529,7 @@ fn engine_cache(
     }
 }
 
+/// one of a build's work directories, `which`, where it starts and on disk beside it.
 fn work_place(
     work: &shikumi_state::memory::Work,
     which: impl Fn(&shikumi_state::memory::Dirs) -> &PathBuf,
@@ -1478,6 +1558,64 @@ fn memory_of(
         Work::Short(_) => Memory::Short,
         Work::Unread(_) => Memory::Unread,
         Work::NoRoot(_) => Memory::NoFilesystem,
+    }
+}
+
+/// the build line's reading of the daemon processes that served `store`'s connections, a step of
+/// `chain`'s own, for a trace its process keeps; none for one it doesn't, which reads nothing of
+/// /proc.
+pub(crate) async fn daemon_line(
+    trace: &Trace,
+    chain: &mut shikumi_trace::Chain,
+    store: &WorkerStore,
+) -> Option<Box<shikumi_trace::Daemon>> {
+    if !trace.kept() {
+        return None;
+    }
+    let connections = trace
+        .time_step(chain, Step::DaemonRead, None, store.connections())
+        .await;
+    Some(Box::new(daemon_of(trace, connections)))
+}
+
+fn daemon_of(trace: &Trace, connections: shikumi_transport::Connections) -> shikumi_trace::Daemon {
+    shikumi_trace::Daemon {
+        open: connections.open,
+        found: connections.found,
+        other_form: connections.other_form,
+        unread: u32::try_from(connections.unread.len()).unwrap_or(u32::MAX),
+        unread_reads: connections
+            .unread
+            .iter()
+            .map(|unread| shikumi_trace::UnreadRead {
+                pid: unread.pid,
+                read: unread.read,
+                // a read that failed without a word still says which read it was.
+                error: shikumi_contract::Text::new(unread.error.as_str()).unwrap_or_else(|_| {
+                    shikumi_contract::Text::new("no error given").expect("the text isn't blank")
+                }),
+            })
+            .collect(),
+        class: connections.class,
+        connections: connections
+            .opened
+            .into_iter()
+            .map(|opened| shikumi_trace::DaemonConnection {
+                began_ns: trace.since_start(opened.began_ns),
+                connected_ns: trace.since_start(opened.connected_ns),
+                greeted_ns: trace.since_start(opened.greeted_ns),
+                served: opened.served.map(|served| shikumi_trace::ServingProcess {
+                    pid: served.pid,
+                    started: shikumi_trace::Interval {
+                        start_ns: trace.since_start(served.started_ns.0),
+                        end_ns: trace.since_start(served.started_ns.1),
+                    },
+                    on_cpu_ns: served.on_cpu_ns,
+                    run_delay_ns: served.run_delay_ns,
+                    class: served.class,
+                }),
+            })
+            .collect(),
     }
 }
 
@@ -1568,6 +1706,56 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    // the state database a build or an owner opens for its trace records each sleep of a write
+    // held up by another command's as a wait on the database, so an owner's record says how long
+    // it waited for SQLite's write lock.
+    #[test]
+    fn a_traced_database_names_its_waits_for_the_write_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.sqlite");
+        let holder = Database::open(&path).unwrap();
+        let trace = Trace::start();
+        // the holder keeps the lock until the waiter has slept once on it, so the waiter's wait
+        // is recorded whatever either thread's start costs.
+        let (slept, asleep) = std::sync::mpsc::channel::<()>();
+        let slept = std::sync::Mutex::new(slept);
+        let recorded = recording(&trace);
+        let contention: shikumi_state::Contention = Arc::new(move |busy| {
+            let woke = matches!(busy, shikumi_state::Busy::Slept { .. });
+            recorded(busy);
+            if woke {
+                let _ = slept.lock().unwrap().send(());
+            }
+        });
+        let waiter = Database::open_with(&path, Some(contention)).unwrap();
+        std::thread::scope(|scope| {
+            let (holding, held) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                holder
+                    .write(move |_| {
+                        holding.send(()).unwrap();
+                        asleep.recv().unwrap();
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+            held.recv().unwrap();
+            waiter.write(|_| Ok(())).unwrap();
+        });
+        let waited: u64 = trace
+            .finish()
+            .unwrap()
+            .waits
+            .iter()
+            .filter(|wait| wait.kind() == shikumi_trace::WaitKind::Database)
+            .map(|wait| wait.ended_ns() - wait.began_ns())
+            .sum();
+        assert!(
+            waited > 0,
+            "the write's wait for the lock, held until it slept once, recorded no wait"
+        );
+    }
 
     // whether a copy's filesystem runs programs is read once a tier, however many executables'
     // copies are in it: four in the front tier and one at the stable names make two readings, and
@@ -1742,6 +1930,38 @@ mod tests {
         });
     }
 
+    // a build that keeps no trace reads nothing of the daemon's processes and has no line for
+    // them, and one that keeps a trace reads them as a step of its own: of the two, one step.
+    #[test]
+    fn a_build_with_no_trace_reads_none_of_the_daemon_s_processes() {
+        let directory = tempfile::tempdir().unwrap();
+        let (socket, taken, _) = silent_daemon(directory.path());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let store = worker_store(socket);
+            let trace = Trace::start();
+            let _opening = Opening::start(store.clone(), Arc::new(Trace::start()));
+            assert!(reaches(&taken, 3).await, "the build opened no connections");
+            let mut chain = shikumi_trace::Chain::start();
+            assert_eq!(daemon_line(&trace, &mut chain, &store).await, None);
+            trace.keep();
+            assert!(daemon_line(&trace, &mut chain, &store).await.is_some());
+            let read = trace.finish().unwrap();
+            assert_eq!(
+                read.spans
+                    .iter()
+                    .filter(|span| span.step() == Step::DaemonRead)
+                    .count(),
+                1,
+                "the read isn't a step of its own: {:?}",
+                read.spans
+            );
+        });
+    }
+
     // a build that never asks the store ends without waiting on a greet the daemon is slow to
     // answer, and keeps none of the connections it opened. the daemon never answers, so an end
     // that waited on the greet would never come: the build runs on a thread of its own, and this
@@ -1818,12 +2038,14 @@ mod tests {
                 .build()
                 .unwrap();
             let (cargo_toml, planned) = (ws.join("Cargo.toml"), Trace::start());
+            let caller = crate::Caller::current().unwrap();
             let planning = crate::plan(
                 &dir,
                 &toolchain,
                 &cargo_toml,
                 Selection::Tests,
                 Choice::Edit,
+                &caller,
                 &planned,
             );
             let plan = Arc::new(runtime.block_on(planning).unwrap());
@@ -1842,7 +2064,6 @@ mod tests {
             let output = outputs[executable.unit].clone();
             let row = shikumi_state::Cached {
                 path: output.clone(),
-                kind: shikumi_state::CachedKind::Output,
                 nar_hash: shikumi_derivation::Sha256::from_bytes([0; 32]),
                 bytes: 0,
                 references: Vec::new(),
@@ -2120,39 +2341,57 @@ mod tests {
         assert_eq!(lines.last(), Some(&ended));
     }
 
-    // a failed build whose trace can't be finished says so beside its own error, since nothing
-    // then names what it added: the trace's error is kept, not dropped for the build's.
+    // what a build added is in the store whatever its steps' record says, so a trace that breaks
+    // the trace's rules is still written, naming those paths in a failed line, and the rule it
+    // broke is the build's error beside any of the build's own: whether the build failed or
+    // built, whoever ran it can delete what it added.
     #[test]
-    fn a_failed_build_whose_trace_can_t_be_written_says_so() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("trace.jsonl");
-        let trace = Arc::new(Trace::start());
-        trace.added(["/nix/store/00000000000000000000000000000000-a".to_owned()]);
-        trace.record(
-            shikumi_trace::Step::Planning,
-            None,
-            &[shikumi_trace::Release::Start],
-            0u64,
-            1u64,
-        );
-        let failed = RustError::Tool {
-            tool: "rustc".to_owned(),
-            detail: "refused".to_owned(),
-        };
+    fn a_trace_that_breaks_its_rules_still_names_what_the_build_added() {
+        let added = "/nix/store/00000000000000000000000000000000-a".to_owned();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let built = runtime.block_on(traced::<()>(&trace, Some(&path), Err(failed)));
-        let said = built.unwrap_err().to_string();
-        assert!(
-            said.contains("rustc: refused"),
-            "the build's own error: {said}"
-        );
-        assert!(
-            said.contains("its trace wasn't written") && said.contains("the build's trace"),
-            "the trace's error: {said}"
-        );
-        assert!(!path.exists(), "a trace that can't finish isn't written");
+        for built in [
+            Err(RustError::Tool {
+                tool: "rustc".to_owned(),
+                detail: "refused".to_owned(),
+            }),
+            Ok(()),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("trace.jsonl");
+            let trace = Arc::new(Trace::start());
+            trace.added([added.clone()]);
+            // a step recorded as starting before the trace did breaks its rules.
+            trace.record(
+                shikumi_trace::Step::Planning,
+                None,
+                &[shikumi_trace::Release::Start],
+                0u64,
+                1u64,
+            );
+            let failed = built.is_err();
+            let said = runtime
+                .block_on(traced(&trace, Some(&path), built))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                said.contains("the build's trace") && (!failed || said.contains("rustc: refused")),
+                "the errors: {said}"
+            );
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let lines = shikumi_trace::read(&text);
+            let ended = shikumi_trace::Line::Failed(shikumi_trace::FailedLine {
+                added: vec![added.clone()],
+            });
+            assert!(
+                lines
+                    .as_ref()
+                    .is_ok_and(|lines| lines.last() == Some(&ended)),
+                "a broken trace of a build that {} doesn't name what it added: {lines:?}",
+                if failed { "failed" } else { "built" }
+            );
+        }
     }
 
     /// an owner program for a test: a script `script` run by busybox's shell, whatever arguments
@@ -2248,6 +2487,7 @@ mod tests {
                 ingest_args(directory.path()),
                 directory.path().join("ingest.log"),
                 handed,
+                (trace.as_ref(), &mut Chain::start()),
             )
             .await;
             let_go(vec![0u8; 1 << 20]).await;
@@ -2272,6 +2512,43 @@ mod tests {
         assert!(
             found.iter().all(|(_, jobs)| *jobs <= 1),
             "one made more than one job from its own call: {found:?}"
+        );
+    }
+
+    // the owner's start is on the build's path, after its results, so it's a step of the build's
+    // own, released by what came before it, which the critical path and the verdict name.
+    #[test]
+    fn the_owner_s_start_is_a_step_of_the_build_s() {
+        let directory = tempfile::tempdir().unwrap();
+        let owner = owner_program(directory.path(), "true");
+        let generations = Generations::for_worktree(directory.path(), NonZeroUsize::MIN);
+        std::fs::create_dir_all(generations.dir()).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let trace = Trace::start();
+        let started = runtime.block_on(async {
+            let running = shikumi_engine::running(&generations).await.unwrap();
+            let handed = Handed {
+                running: running.into_file(),
+                keeps: &[],
+                sockets: Vec::new(),
+            };
+            start_owner(
+                owner.path(),
+                ingest_args(directory.path()),
+                directory.path().join("ingest.log"),
+                handed,
+                (&trace, &mut Chain::start()),
+            )
+            .await
+        });
+        assert!(started.is_ok(), "the owner didn't start: {started:?}");
+        let spans = trace.finish().unwrap().spans;
+        assert!(
+            spans.iter().any(|span| span.step() == Step::OwnerStart),
+            "the owner's start is no step of the build's: {spans:?}"
         );
     }
 
@@ -2328,6 +2605,7 @@ mod tests {
             ingest_args(directory.path()),
             directory.path().join("ingest.log"),
             handed,
+            (&Trace::start(), &mut Chain::start()),
         ));
         assert!(
             started.is_err(),
@@ -2410,9 +2688,12 @@ mod tests {
             ),
         );
         let lock_path = directory.path().join("key.lock");
-        let lock = shikumi_state::lock::take(&lock_path, |_| {}).unwrap();
+        let lock = shikumi_state::lock::take(&lock_path, |_| {})
+            .unwrap()
+            .into_file();
         let values = shikumi_engine::KeepArgs {
             lock: lock.into_raw_fd(),
+            keeping: None,
             at: directory.path().join(format!("{:064x}", 1)),
             sessions: directory.path().to_owned(),
             key: shikumi_derivation::Sha256::from_bytes([1; 32]),
@@ -2443,6 +2724,7 @@ mod tests {
                 ingest_args(directory.path()),
                 log.clone(),
                 handed,
+                (&Trace::start(), &mut Chain::start()),
             )
             .await
             .unwrap();
@@ -2525,6 +2807,7 @@ mod tests {
         let values: Vec<shikumi_engine::KeepArgs> = (0..count)
             .map(|at| shikumi_engine::KeepArgs {
                 lock: lock.try_clone().unwrap().into_raw_fd(),
+                keeping: None,
                 at: directory
                     .path()
                     .join(format!("{at:064x}{}", "s".repeat(LONG))),
@@ -2565,6 +2848,7 @@ mod tests {
                 ingest_args(directory.path()),
                 directory.path().join("ingest.log"),
                 handed,
+                (&Trace::start(), &mut Chain::start()),
             )
             .await
         });

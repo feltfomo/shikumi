@@ -178,6 +178,18 @@
           "additionalProperties": false,
           "default": null
         },
+        "cpu_pressure": {
+          "description": "the machine's stall on CPU since boot, from /proc/pressure/cpu: how long its runnable\ntasks waited for a CPU. null where the kernel keeps no pressure, and in a record before\n2.10, which is why it's additive.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Stall"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "cpus": {
           "type": "array",
           "items": {
@@ -497,7 +509,7 @@
         },
         "minor": {
           "type": "integer",
-          "maximum": 9,
+          "maximum": 10,
           "minimum": 0
         }
       },
@@ -519,6 +531,16 @@
         "cpu": {
           "type": "integer",
           "format": "uint32",
+          "minimum": 0
+        },
+        "interrupt_ticks": {
+          "description": "the irq and softirq ticks of `busy_ticks`, which the kernel samples at its timer tick;\nnull in a record from before samples said.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
           "minimum": 0
         },
         "run_ns": {
@@ -861,7 +883,7 @@
       ]
     },
     "ProcessIo": {
-      "description": "what one process did for its storage and its calls from its start, from /proc/<pid>/io.\n`read_bytes`, `write_bytes` and `cancelled_write_bytes` are what it had the block layer do,\nthe last what it truncated away before writeback. a write is charged to the task that dirtied\nthe page, whichever thread writes it back: `task_io_account_write` charges `current` (Linux\nv7.3, include/linux/task_io_accounting_ops.h), and mm/page-writeback.c calls it beside the\npage's dirtied counters (read on the kernel's default branch).",
+      "description": "what one process did for its storage and its calls from its start, from /proc/<pid>/io.\n`read_bytes` is what it had the block layer read, `write_bytes` what it dirtied for writeback,\nand `cancelled_write_bytes` what it truncated away before writeback. a write is charged to\nthe task that dirtied the page, whichever thread writes it back (Linux v7.3.1,\nmm/page-writeback.c, `folio_account_dirtied`).",
       "type": "object",
       "properties": {
         "cancelled_write_bytes": {

@@ -109,7 +109,7 @@ so there every unit runs as a derivation.
 Every per-path bind takes the kernel's global mount lock, so binding a run's whole closure for every
 run would serialize every slot's setup on its reach. A slot takes the lock only for what changed
 between its runs. A ready unit takes the free slot whose last closure differs least from its own,
-compared off the runtime's thread, so the binds and unmounts a run pays follow how far its closure is
+compared off the runtime's workers, so the binds and unmounts a run pays follow how far its closure is
 from one a slot already shows.
 
 The engine hands a slot a unit's closure as its entries, the difference from the closure the slot's

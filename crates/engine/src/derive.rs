@@ -1,10 +1,5 @@
 //! one derivation per unit as an executor: the action's derivation is added and built by the
-//! daemon in its sandbox, and its output re-addressed by content. the output is built unless one
-//! of the unit's inputs is asserted, or the build found one through the source-reads index, since
-//! a build from unconfirmed bytes is only as good as they are.
-//!
-//! everything a unit's build records goes in one write, after one path-info query: its output's
-//! record, its address's, and the action index's entry for its derivation.
+//! daemon in its sandbox, and its output re-addressed by content.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -53,7 +48,7 @@ pub(crate) struct Deriving<'a, 'p> {
 #[derive(Debug)]
 pub(crate) struct OptionsRead {
     options: ClientOptions,
-    span: SpanId,
+    span: Option<SpanId>,
     reader: std::sync::Weak<Trace>,
 }
 
@@ -87,11 +82,12 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             })
             .await?;
         let same = std::ptr::eq(read.reader.as_ptr(), Arc::as_ptr(trace));
-        Ok((read.options, same.then_some(read.span)))
+        Ok((read.options, read.span.filter(|_| same)))
     }
 
     /// builds `deriving`'s derivation, records its output and the action's entry, and
-    /// re-addresses it into `hold`. `within` runs in the same write, after the output's record
+    /// re-addresses it into `hold`, all in one write after one path-info query. `within` runs in
+    /// the same write, after the output's record
     /// and before the address carries one, as confirmation needs to compare what was asserted
     /// with what was built; what it returns comes back beside the build. `chain` is what released
     /// the build, and what releases a step that reads its output once it returns.
@@ -264,7 +260,8 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
 }
 
 /// records a derivation's output as its producer does: built in the action's family, unless an
-/// input is asserted or `rests` on a source-reads hit. an input with no record, such as a
+/// input is asserted or `rests` on a source-reads hit, since a build from unconfirmed bytes is only
+/// as good as they are. an input with no record, such as a
 /// toolchain, was never Shikumi's to vouch for and doesn't make it asserted.
 fn record_built(
     write: &Write<'_>,

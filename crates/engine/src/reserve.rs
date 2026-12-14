@@ -24,8 +24,8 @@ pub const MARGIN: u64 = 1 << 30;
 
 /// what each of a build's runs in memory is counted as still able to write there when another is
 /// placed: it decides how many runs a build places in memory before its readings have to hold the
-/// reserve. it doesn't bound what the runs write between two readings, which on a large crate's cold
-/// build has come to many runs' charge at once, as docs/bench/readings.md records under "The
+/// reserve. it doesn't bound what the runs write between two readings, which on a large crate's
+/// cold build has come to many runs' charge at once, as docs/bench/readings.md records under "The
 /// reserve's charge". [`MARGIN`] and the readings every [`EVERY`] hold such a burst, stopping the
 /// newest run whatever it was charged. it isn't a run's room, [`crate::owned::RUN_ROOM`], which
 /// bounds what one run may hold on a filesystem's free space.
@@ -62,7 +62,7 @@ pub(crate) struct Reserve {
     /// whether a reading found the machine unreadable, which drains the build as well.
     unread: AtomicBool,
     runs: Mutex<Runs>,
-    /// told when a run enters memory or leaves it.
+    /// told when a run's count starts or ends.
     changed: Notify,
 }
 
@@ -108,7 +108,7 @@ impl<'a> InMemory<'a> {
         &self.stop
     }
 
-    /// counts the run against the reserve, at its whole room, until what's returned is dropped.
+    /// counts the run against the reserve, at its charge, until what's returned is dropped.
     /// only a run's process writes, so its count runs from the build slot the process takes to
     /// its exit: a run admitted and waiting for a slot writes nothing, and counting it would
     /// drain a build whose machine has room.
@@ -195,7 +195,7 @@ impl Reserve {
     }
 
     /// whether a run placed now keeps the reserve, with [`MARGIN`] above it, while it and every
-    /// run in memory write their whole room, by `available`, the reading its placement took of
+    /// run counted in memory write their charge, by `available`, the reading its placement took of
     /// [`Self::to_read`]'s machine on the blocking pool. one that doesn't drains the build, and so
     /// does a machine that can't be read, since nothing then holds the reserve.
     pub(crate) fn admits(&self, available: Option<u64>) -> bool {
@@ -224,7 +224,7 @@ impl Reserve {
         }
     }
 
-    /// a run placed to write in memory, not counted until its process starts.
+    /// a run placed to write in memory, not counted until it's granted its build slot.
     pub(crate) fn enter(&self) -> InMemory<'_> {
         InMemory {
             reserve: self,
@@ -265,8 +265,8 @@ impl Reserve {
             .is_empty()
     }
 
-    /// reads the machine at each run's entry and end, and every [`EVERY`] while any run is in
-    /// memory, and on each reading under [`RESERVE`] and [`MARGIN`], or that fails, drains the
+    /// reads the machine as each run's count starts and ends, and every [`EVERY`] while any run is
+    /// in memory, and on each reading under [`RESERVE`] and [`MARGIN`], or that fails, drains the
     /// build and stops its newest run in memory. it never returns: the build drops it once its
     /// units are done. each reading is a file read on the blocking pool, never on the runtime's
     /// thread.
@@ -363,11 +363,9 @@ mod tests {
         );
     }
 
-    // a build's runs in memory are each charged what a run grows the memory filesystem by, not a
-    // run's whole room: with every one of 16 slots' runs writing there, a machine with 4 GiB
-    // available still keeps the reserve and its margin, since none of the runs measured grew the
-    // filesystem by more than a few MiB, and charging each one 256 MiB drained such a build with
-    // gigabytes left.
+    // a build's runs in memory are each charged [`RUN_CHARGE`], not a run's whole room: with every
+    // one of 16 slots' runs writing there, a machine with 4 GiB available still keeps the reserve
+    // and its margin.
     #[test]
     fn a_build_charges_each_run_in_memory_its_measured_growth() {
         let directory = tempfile::tempdir().unwrap();

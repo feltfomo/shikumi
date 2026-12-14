@@ -34,8 +34,8 @@ impl std::fmt::Display for Spent {
     }
 }
 
-/// one thread's window: its parts, each with its time and how many stretches made it, and the
-/// remainder, the time inside the window no record covers.
+/// one thread's window: its parts, each with its time and how many stretches made it, each part's
+/// longest stretch, and the remainder, the time inside the window no record covers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Window {
     pub tid: i64,
@@ -43,14 +43,24 @@ pub struct Window {
     pub comm: String,
     pub from_ns: u64,
     pub to_ns: u64,
-    pub parts: BTreeMap<Spent, (u64, u32)>,
+    pub parts: BTreeMap<Spent, PartTime>,
     pub remainder_ns: u64,
+}
+
+/// one part of a thread's window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartTime {
+    pub ns: u64,
+    pub stretches: u32,
+    /// its longest stretch, its start and end on the capture's clock, as clipped to the window;
+    /// the earliest of equal ones.
+    pub longest: (u64, u64),
 }
 
 impl Window {
     /// the parts' time and the remainder together, which is the window's whole length.
     pub fn accounted_ns(&self) -> u64 {
-        self.parts.values().map(|(ns, _)| ns).sum::<u64>() + self.remainder_ns
+        self.parts.values().map(|part| part.ns).sum::<u64>() + self.remainder_ns
     }
 }
 
@@ -82,7 +92,7 @@ struct Tracked {
     state: State,
     /// the kernel chain of its last context-switch sample since it came on its CPU.
     sampled: Option<Vec<String>>,
-    parts: BTreeMap<Spent, (u64, u32)>,
+    parts: BTreeMap<Spent, PartTime>,
     remainder_ns: u64,
 }
 
@@ -205,9 +215,16 @@ fn account(thread: &mut Tracked, at_ns: u64, from: u64, to: u64) {
     match &thread.state {
         State::Unknown => thread.remainder_ns += ns,
         State::Known(spent) if ns > 0 => {
-            let part = thread.parts.entry(spent.clone()).or_default();
-            part.0 += ns;
-            part.1 += 1;
+            let part = thread.parts.entry(spent.clone()).or_insert(PartTime {
+                ns: 0,
+                stretches: 0,
+                longest: (start, end),
+            });
+            part.ns += ns;
+            part.stretches += 1;
+            if ns > part.longest.1 - part.longest.0 {
+                part.longest = (start, end);
+            }
         }
         State::Known(_) => {}
     }
@@ -267,20 +284,27 @@ pub fn render_windows(windows: &[Window]) -> String {
             seconds(length)
         )
         .unwrap();
-        let mut parts: Vec<(&Spent, &(u64, u32))> = window.parts.iter().collect();
-        parts.sort_by_key(|(spent, (ns, _))| {
+        let mut parts: Vec<(&Spent, &PartTime)> = window.parts.iter().collect();
+        parts.sort_by_key(|(spent, part)| {
             let rank = match spent {
                 Spent::OnCpu => 0,
                 Spent::WaitingForCpu => 1,
                 Spent::Off(_) => 2,
                 Spent::OffUnsampled => 3,
             };
-            (rank, std::cmp::Reverse(*ns))
+            (rank, std::cmp::Reverse(part.ns))
         });
-        for (spent, (ns, stretches)) in parts {
+        for (spent, part) in parts {
+            let (ns, stretches, (from, to)) = (&part.ns, part.stretches, part.longest);
+            let longest = format!(
+                "; longest {:.6} s, {:.9} to {:.9}",
+                seconds(to - from),
+                seconds(from),
+                seconds(to)
+            );
             writeln!(
                 out,
-                "  {:>10.3} s  {stretches:>7} stretches  {spent}",
+                "  {:>10.3} s  {stretches:>7} stretches  {spent}{longest}",
                 seconds(*ns)
             )
             .unwrap();
@@ -299,6 +323,24 @@ pub fn render_windows(windows: &[Window]) -> String {
 mod tests {
     use super::*;
     use crate::late::script::scan_printed;
+
+    /// each part's time and stretches.
+    fn sums(window: &Window) -> BTreeMap<Spent, (u64, u32)> {
+        window
+            .parts
+            .iter()
+            .map(|(spent, part)| (spent.clone(), (part.ns, part.stretches)))
+            .collect()
+    }
+
+    /// each part's longest stretch.
+    fn longests(window: &Window) -> BTreeMap<Spent, (u64, u64)> {
+        window
+            .parts
+            .iter()
+            .map(|(spent, part)| (spent.clone(), part.longest))
+            .collect()
+    }
 
     fn read(text: &str, bounds: Bounds) -> Vec<Window> {
         let mut windows = Windows::new(bounds);
@@ -344,10 +386,10 @@ mod tests {
         "down_read",
     ];
 
-    // a planted window: 2.25 s on its CPU over seven stretches, 4 s off in a metadata read over two,
-    // 2 s in a lock wait, 0.25 s waiting for a CPU after a preemption, 0.5 s off with no sample,
-    // and 0.75 s after a loss, which is the remainder. another thread's records, between them,
-    // change nothing of it.
+    // a planted window: 2.25 s on its CPU over seven stretches, 4 s off in a metadata read over
+    // two, 2 s in a lock wait, 0.25 s waiting for a CPU after a preemption, 0.5 s off with no
+    // sample, and 0.75 s after a loss, which is the remainder. another thread's records, between
+    // them, change nothing of it.
     #[test]
     fn a_planted_window_comes_back_as_its_parts_and_its_remainder() {
         let text = [
@@ -386,7 +428,7 @@ mod tests {
         let read_chain = "bit_wait_io <- read_extent_buffer_pages <- btrfs_lookup_inode";
         let lock_chain = "rwsem_down_read_slowpath <- down_read";
         assert_eq!(
-            window.parts,
+            sums(window),
             BTreeMap::from([
                 (Spent::OnCpu, (2_250_000_000, 7)),
                 (Spent::Off(read_chain.to_owned()), (4_000_000_000, 2)),
@@ -401,6 +443,68 @@ mod tests {
             (10_000_000_000, 19_750_000_000)
         );
         assert_eq!(window.accounted_ns(), window.to_ns - window.from_ns);
+    }
+
+    // the same planted window names each part's longest stretch with its ends: on its CPU, the
+    // first of its two half seconds; in the metadata read, the first of its two two-second waits;
+    // the lock wait, the CPU wait and the unsampled stretch, their only one. the sums and counts
+    // stay as they were, and the printed line for a part only gains its longest at its end.
+    #[test]
+    fn a_planted_window_names_each_part_s_longest_stretch() {
+        let text = [
+            on(7, "10.0"),
+            sample(7, "10.5", READ),
+            out(7, "10.5", false),
+            on(7, "12.5"),
+            sample(7, "13.0", READ),
+            out(7, "13.0", false),
+            on(7, "15.0"),
+            sample(7, "15.25", LOCK),
+            out(7, "15.25", false),
+            on(7, "17.25"),
+            out(7, "17.5", true),
+            on(7, "17.75"),
+            out(7, "18.0", false),
+            on(7, "18.5"),
+            "t 1/7 18.75: PERF_RECORD_LOST lost 2\n".to_owned(),
+            on(7, "19.5"),
+            sample(7, "19.75", READ),
+            out(7, "19.75", false),
+        ]
+        .concat();
+        let windows = read(&text, ALL);
+        let window = &windows[0];
+        let read_chain = "bit_wait_io <- read_extent_buffer_pages <- btrfs_lookup_inode";
+        let lock_chain = "rwsem_down_read_slowpath <- down_read";
+        assert_eq!(
+            longests(window),
+            BTreeMap::from([
+                (Spent::OnCpu, (10_000_000_000, 10_500_000_000)),
+                (
+                    Spent::Off(read_chain.to_owned()),
+                    (10_500_000_000, 12_500_000_000)
+                ),
+                (
+                    Spent::Off(lock_chain.to_owned()),
+                    (15_250_000_000, 17_250_000_000)
+                ),
+                (Spent::WaitingForCpu, (17_500_000_000, 17_750_000_000)),
+                (Spent::OffUnsampled, (18_000_000_000, 18_500_000_000)),
+            ])
+        );
+        assert_eq!(
+            sums(window).get(&Spent::OnCpu),
+            Some(&(2_250_000_000, 7)),
+            "the sums and counts are as before"
+        );
+        let rendered = render_windows(&windows);
+        assert!(
+            rendered.contains(&format!(
+                "       4.000 s        2 stretches  off CPU in {read_chain}; longest 2.000000 s, \
+                 10.500000000 to 12.500000000\n"
+            )),
+            "{rendered}"
+        );
     }
 
     // a window bounded inside the records clips its stretches at its ends, and a window that
@@ -425,7 +529,7 @@ mod tests {
         )[0];
         let chain = "bit_wait_io <- read_extent_buffer_pages <- btrfs_lookup_inode";
         assert_eq!(
-            window.parts,
+            sums(window),
             BTreeMap::from([
                 (Spent::OnCpu, (500_000_000, 1)),
                 (Spent::Off(chain.to_owned()), (1_000_000_000, 1)),
@@ -443,7 +547,7 @@ mod tests {
         )[0];
         assert_eq!(window.remainder_ns, 2_000_000_000, "a second each side");
         assert_eq!(
-            window.parts.get(&Spent::Off("bit_wait_io".to_owned())),
+            sums(window).get(&Spent::Off("bit_wait_io".to_owned())),
             Some(&(2_000_000_000, 1)),
             "a chain cut to one frame past the scheduler's"
         );

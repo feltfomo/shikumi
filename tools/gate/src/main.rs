@@ -1,8 +1,7 @@
 //! the repository's gate: every output of the flake evaluated, then every check built, with its
 //! build slots and each build's cores sized from the machine this process runs on and the checks
 //! that declare memory admitted by what the machine has, its time against the last green gate's,
-//! the dependency builds a green gate keeps for the next, and what each run built. the gate's
-//! entry is built from no crate outside this repository, as `flake.nix` says.
+//! the dependency builds a green gate keeps for the next, and what each run built.
 
 mod added;
 mod admit;
@@ -108,7 +107,10 @@ fn main() -> ExitCode {
             let checks = evaluated
                 .into_inner()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match added::write(&tools, &root, &built, &checks) {
+            let written = env::current_exe()
+                .map_err(|error| format!("finding the gate's own program: {error}"))
+                .and_then(|entry| added::write(&tools, &root, &built, &checks, &entry));
+            match written {
                 Ok(line) => eprintln!("{line}"),
                 Err(error) => eprintln!("gate: naming what it built: {error}"),
             }
@@ -212,6 +214,7 @@ impl admit::Runner for Nix {
 /// core of its own anyway. a declared check's build holds one VM test, whose own cores are its
 /// VMs'.
 ///
+/// every build names derivations the listing evaluated once, so none evaluates the flake again.
 /// `--keep-going` so a red gate names every failing check rather than the first. internal-json
 /// so the gate can time each build. the caller's arguments, such as `--log-format
 /// internal-json`, come last, and Nix takes the last value a setting is given, so a caller can
@@ -434,8 +437,7 @@ mod tests {
     }
 
     // every build names the derivations the listing evaluated, so no build fetches and evaluates
-    // the flake again before its own build starts, which a declared check's Nix did on the gate's
-    // critical path.
+    // the flake again before its own build starts, on the gate's critical path.
     #[test]
     fn a_build_names_derivations_and_never_the_flake() {
         let declared = admit::Declared {

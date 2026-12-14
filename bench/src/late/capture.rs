@@ -2,6 +2,7 @@
 //! steps' windows, and its wakeups, each kept as far as a breakdown uses it, or why it couldn't be
 //! read.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -12,9 +13,9 @@ use super::wakes::Wakes;
 /// a system-wide perf capture a job kept, as far as a breakdown reads it.
 #[derive(Debug, Clone)]
 pub struct Capture {
-    /// every switch of a `shikumi` process's main thread inside the windows, the only threads read
-    /// as a runtime thread, with the CPU's sample before it, which is all a thread's stretches
-    /// need of the rest; or why the capture couldn't be read.
+    /// every switch of a build's workers inside the windows, as the system read keeps them,
+    /// with the CPU's sample before it, which is all a thread's stretches need of the rest; or
+    /// why the capture couldn't be read.
     pub switches: Result<Vec<Switch>, String>,
     /// the windows the capture was read within, on its clock, merged where they meet: two read
     /// windows that overlap are one stretch of read time.
@@ -42,27 +43,23 @@ pub struct Timing {
 #[derive(Debug, Clone)]
 pub struct CaptureFiles {
     pub switches: Option<PathBuf>,
-    /// on for some builds, it names what woke a runtime thread waiting off its CPU.
+    /// on for some builds, it names what woke a worker waiting off its CPU.
     pub wakes: Option<PathBuf>,
 }
 
-/// reads `files` within `windows`, by [`crate::perf_data`], its kernel frames named from this
-/// boot's symbols.
-pub fn read_capture(files: &CaptureFiles, windows: &[(u64, u64)]) -> Capture {
-    read_capture_named(files, windows, Path::new("/proc/kallsyms"))
-}
-
-/// [`read_capture`], its kernel frames named from `kallsyms`.
-pub(super) fn read_capture_named(
+/// reads `files` within `windows`, by [`crate::perf_data`], keeping the switches of `threads`
+/// beside the runtime's, its kernel frames named from `kallsyms`.
+pub(super) fn read_capture(
     files: &CaptureFiles,
     windows: &[(u64, u64)],
+    threads: &BTreeSet<i64>,
     kallsyms: &Path,
 ) -> Capture {
     let started = Instant::now();
     let switches = files
         .switches
         .as_deref()
-        .map(|file| system_switches(file, windows, kallsyms));
+        .map(|file| system_switches(file, windows, threads, kallsyms));
     let (switches, system) = match switches {
         None => (Ok(Vec::new()), None),
         Some(Ok((system, switches))) => (Ok(switches), Some(system)),

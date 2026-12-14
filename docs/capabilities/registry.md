@@ -59,9 +59,12 @@ Producing the document writes nothing in the checkout.
 The viewer prints the project list, one project's detail, the document, its findings, the
 declarations as Shikumi read them, the toolchain context, the schemas and the declarations reference.
 It runs from the repository root or is given `--root`. It refuses a document with a diagnostic the
-same way every consumer does, rendering each finding against the repository's files. Given
-`--trace <file>`, a view that composes writes the run's build trace there, as `shikumi build --trace`
-does, with a span for each evaluation and each step of placing its keyed copies.
+same way every consumer does, rendering each finding against the repository's files.
+
+Given `--trace <file>`, a view that composes writes the run's build trace there, as `shikumi build
+--trace` does. It has a span for each evaluation, each step of placing its keyed copies, and each step of
+setting up the store an evaluation reads. The keyed-copy stage's span also says its work by kind over
+its files, and how long its workers waited with no file in hand.
 
 ```fish
 shikumi registry list

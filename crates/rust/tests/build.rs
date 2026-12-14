@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use shikumi_derivation::{Sha256, StoreDir, StorePath};
 use shikumi_engine::{Choice, Plan};
-use shikumi_rust::{RustPlan, Selection, Toolchain};
+use shikumi_rust::{Caller, RustPlan, Selection, Toolchain};
 use shikumi_rust_builder::SOURCE_READS;
 use shikumi_testing::runtime;
 use shikumi_trace::Trace;
@@ -80,11 +80,20 @@ const WORKSPACE: &[(&str, &str)] = &[
 
 fn workspace(root: &Path) {
     write(root, WORKSPACE);
-    let locked = std::process::Command::new("cargo")
+    lock(root, None);
+}
+
+/// the workspace at `root`'s lockfile, written offline, by a Cargo run with `home` as its Cargo
+/// home where one is given.
+fn lock(root: &Path, home: Option<&Path>) {
+    let mut cargo = std::process::Command::new("cargo");
+    cargo
         .args(["generate-lockfile", "--offline"])
-        .current_dir(root)
-        .status()
-        .unwrap();
+        .current_dir(root);
+    if let Some(home) = home {
+        cargo.env("CARGO_HOME", home);
+    }
+    let locked = cargo.status().unwrap();
     assert!(
         locked.success(),
         "cargo couldn't write the workspace's lockfile"
@@ -117,6 +126,7 @@ impl World {
             &self.directory.path().join("ws/Cargo.toml"),
             selection,
             Choice::Edit,
+            &Caller::current().unwrap(),
             &Trace::start(),
         )
         .await
@@ -126,8 +136,8 @@ impl World {
 
 // planning's program starts, its reading of what Cargo printed and its read set's cover each run
 // off the runtime's thread, each a job from its own call: the reading and the cover are made once,
-// so a plan's trace has at most one job from each. the starts, which fork the whole process where
-// a limit is given back, are one job a program, as many as planning runs.
+// so a plan's trace has at most one job from each. the starts, each through shikumi-parallel's
+// process helper, are one job a program, as many as planning runs.
 #[test]
 fn planning_s_starts_and_readings_are_jobs_off_the_runtime_s_thread() {
     let world = World::new();
@@ -138,12 +148,28 @@ fn planning_s_starts_and_readings_are_jobs_off_the_runtime_s_thread() {
         &world.directory.path().join("ws/Cargo.toml"),
         Selection::Tests,
         Choice::Edit,
+        &Caller::current().unwrap(),
         &trace,
     )));
     planned.unwrap();
     let waits = trace.finish().unwrap().waits;
+    for (starts, call) in [
+        (
+            include_str!("../src/lib.rs"),
+            "shikumi_parallel::process::output(command)",
+        ),
+        (
+            include_str!("../src/metadata.rs"),
+            "let output = shikumi_parallel::process::output(command)",
+        ),
+        (
+            include_str!("../src/unit_graph.rs"),
+            "let output = shikumi_parallel::process::output(cargo)",
+        ),
+    ] {
+        shikumi_testing::job_line_of(starts, call);
+    }
     let source = include_str!("../src/ask.rs");
-    shikumi_testing::job_line_of(source, "let starting =");
     let mut over = Vec::new();
     for (what, call) in [
         ("the reading of what Cargo printed", "let reading ="),
@@ -555,9 +581,9 @@ fn cargo_profiled(root: &Path) -> Profiled {
 }
 
 // a profile's per-package overrides reach each unit as Cargo gives them: `"*"` to a package
-// outside the workspace, a member's own by its name, and a proc macro `prefer-dynamic`. jj's
-// `[profile.dev.package."*"] codegen-units = 1` reached Cargo's units and not Shikumi's, so the
-// two built different programs.
+// outside the workspace, a member's own by its name, and a proc macro `prefer-dynamic`, or the two
+// tools build different programs from one manifest, as jj v0.47.1's `[profile.dev.package."*"]`
+// would make them.
 #[test]
 fn a_profile_s_package_overrides_reach_each_unit_as_cargo_gives_them() {
     let world = World::new();
@@ -645,6 +671,7 @@ fn a_profile_setting_shikumi_doesn_t_apply_is_refused_by_name() {
         &root.join("Cargo.toml"),
         Selection::Default,
         Choice::Edit,
+        &Caller::current().unwrap(),
         &Trace::start(),
     ));
     let Err(refused) = planned else {
@@ -741,8 +768,8 @@ fn cargo_bin_names(root: &Path) -> BinNames {
 
 // Cargo names every compile of an executable target with `CARGO_BIN_NAME`: a binary built as
 // itself and as a test, and an example, which `cargo test` builds. an example whose source reads
-// `env!("CARGO_BIN_NAME")` builds under Cargo, so it has to under Shikumi; jj's examples were
-// given it by Cargo and not by Shikumi.
+// `env!("CARGO_BIN_NAME")` builds under Cargo, so it has to under Shikumi, as jj v0.47.1's examples
+// do.
 #[test]
 fn every_executable_s_compile_is_named_as_cargo_names_it() {
     let world = World::new();
@@ -1450,6 +1477,7 @@ fn a_change_two_levels_down_remakes_everything_above_it_and_nothing_beside() {
             &root.join("Cargo.toml"),
             Selection::Tests,
             Choice::Edit,
+            &Caller::current().unwrap(),
             &Trace::start(),
         ))
     };
@@ -1485,5 +1513,118 @@ fn a_change_two_levels_down_remakes_everything_above_it_and_nothing_beside() {
             .iter()
             .any(|(name, _)| name == "top-0.1.0-metadata-node"),
         "top reaches low only through mid, so its compile reads mid's node: {before:?}"
+    );
+}
+
+/// a registry crate, served from a directory in a Cargo home of the test's own, which each
+/// workspace's config puts in place of crates.io, so it resolves offline as a registry
+/// dependency: its source keeps crates.io's id and the lock its checksum, which is all its fetch
+/// is made from.
+const VENDORED: &[(&str, &str)] = &[
+    (
+        "vendor/tinydep/Cargo.toml",
+        "[package]\nname = \"tinydep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    ),
+    (
+        "vendor/tinydep/src/lib.rs",
+        "pub fn one() -> u32 {\n    1\n}\n",
+    ),
+    (
+        "vendor/tinydep/.cargo-checksum.json",
+        "{\"files\":{},\"package\":\"5f1f6c1fb1e8d4f3c7c2a3e5b1d7f9e2a4c6b8d0e2f4a6c8e0b2d4f6a8c0e2f4\"}",
+    ),
+];
+
+/// the workspace's members with one that depends on the registry crate.
+const REGISTRY: &[(&str, &str)] = &[
+    (
+        "Cargo.toml",
+        "[workspace]\nresolver = \"3\"\nmembers = [\"core\", \"derive\", \"app\", \"uses\"]\n",
+    ),
+    (
+        "uses/Cargo.toml",
+        "[package]\nname = \"uses\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ntinydep = \"0.1\"\n",
+    ),
+    (
+        "uses/src/lib.rs",
+        "pub fn two() -> u32 {\n    tinydep::one() + 1\n}\n",
+    ),
+];
+
+// a second worktree of the same workspace, at another path of another length, plans every unit
+// to the derivation the first did, a registry dependency's among them: a build in the second
+// reuses what the first built, unit by unit, only if nothing either worktree's path reaches goes
+// into a derivation.
+#[test]
+fn the_same_workspace_in_two_worktrees_plans_the_same_derivations() {
+    let directory = tempfile::tempdir().unwrap();
+    // a config above the workspaces replacing crates.io with a directory that holds nothing, as a
+    // Nix build's sandbox leaves one in its build directory (nixpkgs' `cargoSetupPostUnpackHook`
+    // writes /build/.cargo/config.toml): the workspaces' own replacement has to outrank it.
+    let empty = directory.path().join("empty-registry");
+    std::fs::create_dir_all(&empty).unwrap();
+    let above = format!(
+        "[source.crates-io]\nreplace-with = \"above\"\n\n[source.above]\ndirectory = \"{}\"\n",
+        empty.display()
+    );
+    write(directory.path(), &[(".cargo/config.toml", above.as_str())]);
+    // the Cargo home holds the registry's directory, and each workspace replaces crates.io with it
+    // in its own config, the deepest Cargo reads, which no directory above it outranks. the home
+    // reaches Cargo and planning through their inputs, never the process's environment.
+    let home = directory.path().join("cargo-home");
+    write(&home, VENDORED);
+    let replaced = format!(
+        "[source.crates-io]\nreplace-with = \"vendored\"\n\n[source.vendored]\ndirectory = \"{}\"\n",
+        home.join("vendor").display()
+    );
+    let caller = |root: &Path| {
+        Caller::current()
+            .unwrap()
+            .at(root)
+            .with_variable("CARGO_HOME", home.as_os_str())
+    };
+    let first = directory.path().join("ws");
+    let second = directory.path().join("worktrees/a-second-one/ws");
+    for root in [&first, &second] {
+        write(root, WORKSPACE);
+        write(root, REGISTRY);
+        write(root, &[(".cargo/config.toml", replaced.as_str())]);
+        lock(root, Some(&home));
+    }
+    let toolchain = toolchain();
+    let plan = |root: &Path| {
+        outputs(
+            &runtime()
+                .block_on(shikumi_rust::plan(
+                    &StoreDir::default(),
+                    &toolchain,
+                    &root.join("Cargo.toml"),
+                    Selection::Tests,
+                    Choice::Edit,
+                    &caller(root),
+                    &Trace::start(),
+                ))
+                .unwrap(),
+        )
+    };
+    let (in_first, in_second) = (plan(&first), plan(&second));
+    assert!(
+        in_first.iter().any(|(name, _)| name == "tinydep-0.1.0-src"),
+        "the registry dependency wasn't planned as a registry crate's fetch: {in_first:?}"
+    );
+    let differ: Vec<&str> = in_first
+        .iter()
+        .zip(&in_second)
+        .filter(|((_, a), (_, b))| a != b)
+        .map(|((name, _), _)| name.as_str())
+        .collect();
+    assert_eq!(
+        in_first.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        in_second.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        "the two worktrees planned different units"
+    );
+    assert!(
+        differ.is_empty(),
+        "these units' derivations differ between the worktrees: {differ:?}"
     );
 }

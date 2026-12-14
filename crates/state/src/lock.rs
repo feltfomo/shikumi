@@ -39,18 +39,40 @@ pub fn try_take(path: &Path) -> io::Result<Option<File>> {
 }
 
 /// what a taker does once it holds a lock: nothing, or what its `on_wait` returned to call, such
-/// as a trace's record of the take.
+/// as a trace's record of the take. what that call returns is kept with the lock and dropped just
+/// after the lock goes, so a trace's record of the hold ends at the release.
 pub trait Held {
-    fn held(self);
+    type Holding: Send + Sync + 'static;
+    fn held(self) -> Self::Holding;
 }
 
 impl Held for () {
+    type Holding = ();
     fn held(self) {}
 }
 
-impl<F: FnOnce()> Held for F {
-    fn held(self) {
+impl<F: FnOnce() -> R, R: Send + Sync + 'static> Held for F {
+    type Holding = R;
+    fn held(self) -> R {
         self()
+    }
+}
+
+/// a held lock: the open file it's on, and what its taker keeps beside it until it lets it go.
+#[derive(Debug)]
+pub struct Lock {
+    // fields drop in their order: the file closes, which lets the lock go, before what the taker
+    // kept is dropped.
+    file: File,
+    _holding: Box<dyn std::any::Any + Send + Sync>,
+}
+
+impl Lock {
+    /// the file the lock is on, for a holder that hands it to another process or keeps it where a
+    /// file is kept. what the taker kept goes now, so a trace's record of the hold ends here,
+    /// where this process lets the lock out of its hands.
+    pub fn into_file(self) -> File {
+        self.file
     }
 }
 
@@ -58,7 +80,7 @@ impl<F: FnOnce()> Held for F {
 /// starts, and what it returns once the lock is held, whether anyone held it or not: a take no one
 /// contends still costs its open and its lock, so a taker with a trace records every take, which
 /// lock and how long. it blocks, so async code calls it off the runtime's workers.
-pub fn take<H: Held>(path: &Path, on_wait: impl FnOnce(&Path) -> H) -> io::Result<File> {
+pub fn take<H: Held>(path: &Path, on_wait: impl FnOnce(&Path) -> H) -> io::Result<Lock> {
     let waiting = on_wait(path);
     let file = open(path)?;
     match file.try_lock() {
@@ -66,8 +88,10 @@ pub fn take<H: Held>(path: &Path, on_wait: impl FnOnce(&Path) -> H) -> io::Resul
         Err(std::fs::TryLockError::WouldBlock) => file.lock()?,
         Err(std::fs::TryLockError::Error(error)) => return Err(error),
     }
-    waiting.held();
-    Ok(file)
+    Ok(Lock {
+        file,
+        _holding: Box::new(waiting.held()),
+    })
 }
 
 /// the lock at `path` shared with every other shared holder, waiting while anyone holds it
@@ -124,6 +148,30 @@ mod tests {
         );
         drop(taker);
         assert!(try_take(&path).unwrap().is_some());
+    }
+
+    // what a taker kept beside a lock is dropped only once the lock is free, so a release it
+    // records comes no earlier than the lock's.
+    #[test]
+    fn what_a_taker_kept_goes_only_once_its_lock_has() {
+        struct Kept(std::path::PathBuf, std::sync::mpsc::Sender<bool>);
+        impl Drop for Kept {
+            fn drop(&mut self) {
+                let free = try_take(&self.0).unwrap().is_some();
+                self.1.send(free).unwrap();
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("lock");
+        let (said, freed) = std::sync::mpsc::channel();
+        let lock = take(&path, |at| {
+            let kept = Kept(at.to_owned(), said);
+            move || kept
+        })
+        .unwrap();
+        assert!(freed.try_recv().is_err(), "what the taker kept went early");
+        drop(lock);
+        assert_eq!(freed.try_recv(), Ok(true), "the lock was held as it went");
     }
 
     // shared holders hold together, and an exclusive taker waits for every one of them.

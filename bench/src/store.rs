@@ -2,13 +2,6 @@
 //! collecting garbage in it while a worktree's root generations keep part of a unit set alive.
 //! both delete or grow a store for good, so they run only where the store is declared disposable,
 //! by [`DISPOSABLE`], which the measurement VM's configuration creates and no other machine has.
-//!
-//! a collection is measured through the daemon a user who isn't trusted reaches, by
-//! `nix-store --gc`, the same command a user runs, so the number is the daemon's: it walks every
-//! root, marks the live closure and deletes the rest of the store. the same cell can instead free
-//! the store by one candidate-scoped delete, `nix store delete --skip-live --stdin`, naming what
-//! the worktree stopped rooting: the daemon keeps its authority over liveness, under the same lock
-//! and root scan, but deletes only what it's named.
 
 use std::collections::BTreeSet;
 use std::io::Cursor;
@@ -122,13 +115,14 @@ fn nix_store_delete(dir: &StoreDir, paths: &[StorePath]) -> Result<(), String> {
 
 /// removes a job's tree, whose roots keep what its builds added live, and what its builds put in
 /// the user's memory root, and frees everything they added where `added_to` says, once the job's
-/// records are written. the memory goes here because the job's last owners have run, so no owner is due to
-/// sweep it, and a job that left it would leave it on the machine.
+/// records are written. the memory goes here because the job's last owners have run, so no owner
+/// is due to sweep it, and a job that left it would leave it on the machine.
 ///
 /// the tree is moved aside first, which unroots what it roots as removing it would: a root a
 /// build registers is a link at a path in the tree, and the daemon takes one whose link is gone
-/// from that path for stale, as it does a removed one. so the walk that removes the tree, which
-/// takes seconds for a round's targets, runs beside the delete rather than before it.
+/// from that path for stale, as it does a removed one (CppNix 2.35.3, src/libstore/gc.cc; Lix
+/// 2.95.4, lix/libstore/gc.cc; each `LocalStore::findRoots`). so the walk that removes the tree,
+/// which takes seconds for a round's targets, runs beside the delete rather than before it.
 async fn clean(
     tree: &Path,
     added: Vec<String>,
@@ -144,16 +138,17 @@ async fn clean(
 }
 
 /// where the store paths a job's builds added go once its tree has gone: deleted then, or into
-/// a bar's [`Gathered`], which deletes every round's at once as the bar ends. every deleting call
-/// pays the daemon's sweep of the store's links whatever it deletes, so a bar pays it once, and
-/// once more for each flush its disk stop needs.
+/// a bar's [`Gathered`], which deletes every round's at once as the bar ends, or hands them to
+/// its job's one delete. every deleting call pays the daemon's sweep of the store's links whatever
+/// it deletes, so a job of bars that hand theirs over pays it once, and once more for each flush a
+/// disk stop needs.
 enum AddedTo<'a> {
     Delete,
     Gathered(&'a mut Gathered),
 }
 
 /// what a bar's rounds added to the store, each round's handed over as it ends, kept until
-/// [`Gathered::delete`] deletes them all in one call, or [`Gathered::flush`] those so far.
+/// [`Gathered::end`] deletes them all in one call, or [`Gathered::flush`] deletes those so far.
 #[derive(Debug, Default)]
 pub(crate) struct Gathered {
     added: Vec<String>,
@@ -165,12 +160,6 @@ impl Gathered {
         &self.added
     }
 
-    /// deletes everything gathered, in one call, as a clean's store delete is marked, and says how
-    /// many paths it confirmed gone.
-    pub(crate) async fn delete(self) -> Result<usize, String> {
-        delete_gathered(self.added, shikumi_cleanup::delete_command()).await
-    }
-
     /// deletes everything gathered so far, in one call, and says how many paths it confirmed gone,
     /// so the rounds after it gather afresh.
     pub(crate) async fn flush(&mut self) -> Result<usize, String> {
@@ -180,10 +169,17 @@ impl Gathered {
         )
         .await
     }
+
+    /// ends a bar: deletes everything gathered in one call, as a clean's store delete is marked,
+    /// confirming each path gone, and says how many there were.
+    pub(crate) async fn end(self) -> Result<usize, String> {
+        delete_gathered(self.added, shikumi_cleanup::delete_command()).await
+    }
 }
 
 /// deletes `added` with `command` and confirms every path is gone. the delete skips a path
-/// that's still live without a word (`--skip-live`), so a bar that took its exit for the paths'
+/// that's still live without a word (`--skip-live`; CppNix 2.35.3, src/nix/store-delete.cc, Lix
+/// 2.95.4, lix/nix/store-delete.cc, `CmdStoreDelete`), so a bar that took its exit for the paths'
 /// removal would say it freed what it left; each path still there fails it by name.
 async fn delete_gathered(added: Vec<String>, command: Command) -> Result<usize, String> {
     let _deleting = CleanPart::Delete.mark();
@@ -652,7 +648,14 @@ fn fixture(units: NonZeroU32) -> Fixture {
     }
 }
 
-/// measures `iterations` collections and hands each record to `write` as it's made.
+/// measures `iterations` collections and hands each record to `write` as it's made. a collection
+/// is measured through the daemon a user who isn't trusted reaches, by `nix-store --gc`, the same
+/// command a user runs, so the number is the daemon's: it walks every root, marks the live
+/// closure and deletes the rest of the store. the same cell can instead free the store by one
+/// candidate-scoped delete, `nix store delete --skip-live --stdin`, naming what the worktree
+/// stopped rooting: the daemon keeps its authority over liveness, under the same lock and root
+/// scan, but deletes only what it's named (CppNix 2.35.3 and Determinate 3.24.2,
+/// src/libstore/gc.cc; Lix 2.95.4, lix/libstore/gc.cc; each `LocalStore::collectGarbage`).
 pub async fn collect(
     session: &Session,
     collection: &Collection,
@@ -887,7 +890,9 @@ struct Prepared {
 /// adds `count` fresh units and the sentinel, writes the worktree's root generations over the
 /// units, and works out what a delete names. a one-path delete gets one more path of its own,
 /// unrooted and referred to by nothing, since a unit a dead manifest still refers to is kept by
-/// CppNix and Determinate and taken with its referrer by Lix: different work on each.
+/// CppNix and Determinate and taken with its referrer by Lix: different work on each (CppNix
+/// 2.35.3, src/libstore/gc.cc, `maybeDeleteReferrersClosure`; Lix 2.95.4, lix/libstore/gc.cc,
+/// `deleteReferrersClosure`).
 async fn prepare<T: StoreTransport>(
     store: &T,
     dir: &StoreDir,
@@ -1065,7 +1070,8 @@ mod tests {
 
     // a one-path delete measures the call's fixed cost only if its one path is the same work on
     // every implementation: CppNix and Determinate keep a candidate whose referrer wasn't named,
-    // and Lix deletes the referrer too. so the path it names has no referrer at all.
+    // and Lix deletes the referrer too, as `prepare`'s doc cites. so the path it names has no
+    // referrer at all.
     #[test]
     fn the_one_path_candidate_has_no_referrer() {
         let store = MemoryStore::default();
@@ -1105,18 +1111,7 @@ mod tests {
     }
 
     fn built(trace: &shikumi_trace::Trace) {
-        trace.build(shikumi_trace::BuildLine {
-            memory: None,
-            source_bytes_sent: 0,
-            output_bytes_sent: 0,
-            reused: None,
-            added: Vec::new(),
-            handed: None,
-            copied: None,
-            installed: None,
-            held: Vec::new(),
-            rooted: Vec::new(),
-        });
+        trace.build(shikumi_trace::BuildLine::default());
     }
 
     // a job that failed between a build and its gathering is cleaned of what the build's trace
@@ -1186,16 +1181,8 @@ mod tests {
         let state = shikumi_state::StateDir::in_state_home(&job.join("state"));
         std::fs::create_dir_all(state.root()).unwrap();
         let worktree = job.join("ws");
-        let sessions = worktree.join(".shikumi/roots/sessions");
-        drop(
-            place(
-                (Some(&root), root.building().unwrap()),
-                &state,
-                &sessions,
-                |_| {},
-            )
-            .unwrap(),
-        );
+        std::fs::create_dir_all(&worktree).unwrap();
+        drop(place((Some(&root), root.building().unwrap()), &state, |_| {}).unwrap());
         let trace = job.join("trace-0-cold.jsonl");
         // the path isn't in the store, so no daemon is asked to delete it.
         let gone = "/nix/store/0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-never-added";
@@ -1302,10 +1289,9 @@ mod tests {
         }
     }
 
-    // a round kept for reading can't leave the disk past the bar's stop, as one with a Cargo
-    // target and a state of 24 GB once did: with the disk at its stop, the kept round keeps its
-    // files, the state copies and the traces, and loses its directories, and its error says so.
-    // with the disk under its stop, it keeps everything.
+    // a round kept for reading can't leave the disk past the bar's stop: with the disk at its
+    // stop, the kept round keeps its files, the state copies and the traces, and loses its
+    // directories, and its error says so. with the disk under its stop, it keeps everything.
     #[test]
     fn a_kept_round_leaves_the_disk_under_the_bar_s_stop() {
         shikumi_testing::passes_with_memory(
@@ -1505,9 +1491,9 @@ mod tests {
     }
 
     // a gathered path the delete leaves, as `--skip-live` leaves one a root or a session still
-    // holds without a word, fails the bar's delete by name: a bar once said it had deleted a
-    // round's paths that were all still there. the stand-in delete reads the names and deletes
-    // nothing; the path it's given that doesn't exist is no failure.
+    // holds without a word, fails the bar's delete by name, so a bar never says it deleted paths
+    // that are still there. the stand-in delete reads the names and deletes nothing; the path
+    // it's given that doesn't exist is no failure.
     #[test]
     fn a_gathered_path_the_delete_leaves_fails_it_by_name() {
         let directory = tempfile::tempdir().unwrap();
@@ -1584,19 +1570,13 @@ mod tests {
         let root = Root::find().expect("the namespace mounts a memory filesystem");
         let state = shikumi_state::StateDir::in_state_home(&job.join("state"));
         std::fs::create_dir_all(state.root()).unwrap();
-        let sessions = job.join("ws/.shikumi/roots/sessions");
-        let placed = place(
-            (Some(&root), root.building().unwrap()),
-            &state,
-            &sessions,
-            |_| {},
-        )
-        .unwrap();
+        let placed = place((Some(&root), root.building().unwrap()), &state, |_| {}).unwrap();
         assert!(
             matches!(placed.work, Work::InMemory { .. }),
             "the job's worktree wasn't put in memory"
         );
-        std::fs::write(sessions.join("kept"), "x").unwrap();
+        std::fs::create_dir_all(job.join("ws")).unwrap();
+        std::fs::write(job.join("ws/kept"), "x").unwrap();
         drop(placed);
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1656,14 +1636,7 @@ mod tests {
         let round = directory.path().join("round-0");
         let state = shikumi_state::StateDir::in_state_home(&round.join("state"));
         std::fs::create_dir_all(state.root()).unwrap();
-        let sessions = round.join("ws/.shikumi/roots/sessions");
-        let placed = place(
-            (Some(&root), root.building().unwrap()),
-            &state,
-            &sessions,
-            |_| {},
-        )
-        .unwrap();
+        let placed = place((Some(&root), root.building().unwrap()), &state, |_| {}).unwrap();
         assert!(
             matches!(placed.work, Work::InMemory { .. }),
             "the round's worktree wasn't put in the test's own memory"

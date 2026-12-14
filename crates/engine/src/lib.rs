@@ -2,15 +2,10 @@
 //! one of two executors, the owned sandbox or one derivation per unit, behind the same action
 //! record. a unit starts as soon as its own inputs have outputs, never by graph level.
 //!
-//! the engine owns a build's concurrency and cancellation. one build-slot semaphore bounds how
-//! many units and confirmations run at once, across every build on the engine, whichever executor
-//! runs them, and every task belongs to the build that started it, so dropping a build's future
-//! stops everything it was doing; [`interruptible`] ties that to Ctrl-C. what a drop ends, in the
-//! sandbox and in the daemon, is in docs/architecture/execution.md and
-//! store-transport.md.
-//!
-//! every check whose answer decides what's reused or named holds what it found, in one hold for
-//! the whole build, which [`Built`] hands to the caller to keep until it has rooted the outputs.
+//! the engine owns a build's concurrency and cancellation: every task belongs to the build that
+//! started it, so dropping a build's future stops everything it was doing; [`interruptible`] ties
+//! that to Ctrl-C. what a drop ends, in the sandbox and in the daemon, is in
+//! docs/architecture/execution.md and store-transport.md.
 
 mod aside;
 mod cache;
@@ -25,10 +20,26 @@ mod plan;
 mod queue;
 mod reserve;
 mod schedule;
-mod slot_copy;
 mod upkeep;
 mod warm;
 mod workdir;
+
+// the engine's integration tests' shared modules, for its unit tests too, under the names those
+// tests give them, and the crate under its own name, so the modules read the same in both.
+#[cfg(test)]
+extern crate self as shikumi_engine;
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
+#[cfg(test)]
+#[path = "../tests/common/config.rs"]
+mod config;
+#[cfg(test)]
+#[path = "../tests/common/locks.rs"]
+mod locks;
+#[cfg(test)]
+#[path = "../tests/common/world.rs"]
+mod world;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -44,7 +55,7 @@ pub use shikumi_sandbox::WatchLimit;
 use shikumi_sandbox::{Availability, Cause, Sandbox, SandboxError};
 use shikumi_state::{Database, StateError};
 pub use shikumi_trace::Executor;
-use shikumi_trace::{Chain, Outcome, Trace};
+use shikumi_trace::{Chain, Outcome, Seed, Trace};
 use shikumi_transport::{StoreTransport, TransportError};
 
 pub use aside::{has_set_aside, remove_set_aside};
@@ -93,16 +104,15 @@ pub struct Config {
     pub work_dir: WorkPlace,
     /// how many units' processes run at once.
     pub slots: NonZeroUsize,
-    /// the cores the build may use: the jobserver's tokens, which each unit's share is told from,
-    /// and the warm store's publishes at once. the command's entry reads it once, from the machine
-    /// or the person, and hands it here, so nothing in the engine reads the machine for it.
+    /// the cores the build may use: the jobserver's tokens, which each unit's share is told from.
+    /// the command's entry reads it once, from the machine or the person, and hands it here, so
+    /// nothing in the engine reads the machine for it.
     pub cores: NonZeroUsize,
     pub choice: Choice,
     /// where the owned sandbox's outputs go once a build is done with them.
     pub cache: Cache,
     /// the worktree's own warm sessions, one per key, which the owned sandbox seeds from first and
-    /// keeps each finished run's in. without them, a run seeds only from a store snapshot and
-    /// keeps nothing locally.
+    /// keeps each finished run's in. without them, a run seeds from nothing and keeps nothing.
     pub sessions: Option<Sessions>,
     /// where the machine's available memory is read while the build's runs write in a work
     /// directory in memory: the memory root's, for a build placed in one. none reads nothing, as
@@ -110,22 +120,46 @@ pub struct Config {
     pub machine: Option<shikumi_state::memory::Machine>,
 }
 
-/// a worktree's warm sessions, as a build was placed.
+/// a worktree's warm sessions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sessions {
-    /// the worktree's sessions directory on disk, where its sessions rest between builds, one slot
-    /// per key, each under its key's lock there.
+    /// the worktree's sessions directory, where its sessions work and rest, one slot per key,
+    /// each under its key's lock there.
     pub dir: PathBuf,
-    /// the worktree's sessions directory in the user's memory root, wherever the build works: a
-    /// run in memory works on its key's session there, and a run on disk writes back what an
-    /// earlier build left there first. none where there's no memory root.
-    pub live: Option<PathBuf>,
+    /// the worktree's roots directory, which is gone once the worktree is: then its slots are
+    /// another worktree's to adopt.
+    pub worktree: PathBuf,
 }
 
 impl Sessions {
-    /// the sessions directory `dir`, with no memory root beside it.
-    pub fn on_disk(dir: PathBuf) -> Self {
-        Self { dir, live: None }
+    /// the sessions of the worktree whose roots directory is `worktree`, in `cache`'s sessions
+    /// directory under a name its path's hash gives, so no two worktrees share one and a
+    /// worktree's slots are on the filesystem of every other's.
+    pub fn of(cache: &shikumi_state::CacheDir, worktree: &std::path::Path) -> Self {
+        use std::os::unix::ffi::OsStrExt;
+        let hash = shikumi_derivation::Sha256::digest(worktree.as_os_str().as_bytes()).to_hex();
+        Self {
+            dir: cache.sessions().join(&hash[..32]),
+            worktree: worktree.to_owned(),
+        }
+    }
+
+    /// a sessions directory beside the worktree's roots, which no build writes and a build sets
+    /// aside for the remover where it finds one.
+    pub(crate) fn older(&self) -> PathBuf {
+        self.worktree.join("sessions")
+    }
+
+    /// the lock file of `key`'s slot, which a run holds from taking the slot until its session is
+    /// kept or given back.
+    pub fn key_lock(&self, key: &shikumi_derivation::Sha256) -> PathBuf {
+        crate::warm::key_lock(&self.dir, &key.to_hex())
+    }
+
+    /// the lock file a keep in flight holds beside `key`'s lock, which says the key's holder is a
+    /// keep, not a run.
+    pub fn keeping_lock(&self, key: &shikumi_derivation::Sha256) -> PathBuf {
+        crate::warm::keeping_lock(&self.dir, &key.to_hex())
     }
 }
 
@@ -498,13 +532,11 @@ pub enum Asked {
     Store(Option<Guard>),
 }
 
-/// a finished build: each unit's output, in plan order, the warm state's store snapshots it
-/// published, and the hold, the transport's own, that keeps all of them valid until the caller
-/// drops it, once it has rooted them.
+/// a finished build: each unit's output, in plan order, and the hold, the transport's own, that
+/// keeps all of them valid until the caller drops it, once it has rooted them.
 #[derive(Debug)]
 pub struct Built<H> {
     pub units: Vec<Produced>,
-    pub snapshots: BTreeSet<StorePath>,
     /// how the build learned what it could reuse.
     pub asked: Asked,
     /// the NAR bytes of the plan's inputs it sent to the store.
@@ -555,7 +587,7 @@ pub enum RootedBy {
     /// store part changed for the owner to write. its caller has to start the owner: until then
     /// only the build's hold keeps the store part.
     Owner {
-        /// the runs' keeps and publishes, each with its key's lock, for the owner to do.
+        /// the runs' keeps, each with its key's lock, for the owner to make.
         keeps: Vec<warm::HandedKeep>,
         /// the generation the build wrote itself, by files alone; none where it named one for
         /// the owner to write.
@@ -618,25 +650,22 @@ impl fmt::Debug for Spent {
     }
 }
 
-/// how many of a build's runs started from each kind of seed; the rest started empty.
+/// how many of a build's runs started from each kind of seed, by its place in [`Seed::ALL`]. a
+/// run that started empty seeded nothing, so it isn't counted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Seeds {
-    /// the worktree's own latest session for the unit's key.
-    pub own: usize,
-    /// a copy of it, for a run that leaves no session in its place.
-    pub own_copy: usize,
-    /// the store snapshot recorded for the key.
-    pub snapshot: usize,
+pub struct Seeds(pub(crate) [usize; Seed::ALL.len()]);
+
+impl Seeds {
+    /// how many of the build's runs started from `seed`.
+    pub fn of(&self, seed: Seed) -> usize {
+        self.0[seed.index()]
+    }
 }
 
 impl<H> Built<H> {
-    /// every unit's output and every snapshot the build published, for a root generation.
+    /// every unit's output, for a root generation.
     pub fn outputs(&self) -> BTreeSet<StorePath> {
-        self.units
-            .iter()
-            .map(|unit| unit.output.clone())
-            .chain(self.snapshots.iter().cloned())
-            .collect()
+        self.units.iter().map(|unit| unit.output.clone()).collect()
     }
 }
 
@@ -655,17 +684,17 @@ pub(crate) struct Core<T> {
     pub(crate) database: Database,
     pub(crate) owned: Option<Owned>,
     /// one permit per unit or confirmation allowed to run at once, whichever executor runs it,
-    /// each free one granted by [`queue::Priority`]: an earlier build's first, then the tallest
-    /// unit waiting.
+    /// each free one granted in [`queue::Priority`]'s order.
     pub(crate) slots: Arc<queue::Queue>,
     /// the room for units' work around their processes' runs, outside any build slot, granted in
     /// the slots' order: twice the slots, so a unit can be ready for each slot as another finishes
     /// with its own, while that work, which waits on disks and the daemon, can't queue without
     /// bound.
     pub(crate) units: Arc<queue::Queue>,
-    /// one permit per unit started and not yet past its process, granted in the slots' order
-    /// before a unit-work place: four times the slots. what it bounds is in
-    /// docs/architecture/scheduling.md, under Admission.
+    /// one permit per unit set up, or setting up, and not yet given its slot, granted in the
+    /// slots' order before a unit-work place: twice the slots, as many as the places, so a slot
+    /// that comes free finds a unit set up while the next sets up.
+    /// what it bounds is in docs/architecture/scheduling.md, under Admission.
     pub(crate) admission: Arc<queue::Queue>,
     /// how many builds and confirmations have started on the engine, which orders their claims on
     /// its slots.
@@ -682,6 +711,111 @@ pub(crate) struct Core<T> {
     pub(crate) options: tokio::sync::OnceCell<derive::OptionsRead>,
     pub(crate) closures: Closures,
     pub(crate) cache: Cache,
+    #[cfg(test)]
+    pub(crate) probe: Arc<Probe>,
+}
+
+/// what a test plants in the engine's builds.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct Probe {
+    /// nanoseconds a build's run set-up is held for, inside its RunSetup step, so a test can plant
+    /// a slow set-up.
+    pub(crate) set_up_delay_ns: std::sync::atomic::AtomicU64,
+    /// set, the build's end work and its run's set-up each wait until its set-aside's job has
+    /// started, so a test orders the set-aside before them rather than timing it: a set-aside that
+    /// waited on either would never start, and its test would hang to its deadline.
+    pub(crate) hold_for_set_aside: std::sync::atomic::AtomicBool,
+    /// set as a build's set-aside job starts, with the wake for whatever waits on it.
+    pub(crate) set_aside_started: (std::sync::atomic::AtomicBool, tokio::sync::Notify),
+    /// at the end of the run's poll that found its first units ready: how many it found, and how
+    /// many asks then waited in admission's queue, which a test reads the run's asking by.
+    pub(crate) first_poll: std::sync::Mutex<Option<(usize, usize)>>,
+    /// told once `first_poll` is set.
+    first_polled: tokio::sync::Notify,
+    /// whether the placing of the plan's inputs fails right after that poll, which stops the
+    /// run as any other part's failure does, so a test can stop a run with asks waiting.
+    pub(crate) stop_after_first_poll: std::sync::atomic::AtomicBool,
+    /// the unit that fails as its work begins after its admission, if one does, so a test can
+    /// fail a run whatever its store builds.
+    pub(crate) failing: std::sync::Mutex<Option<usize>>,
+}
+
+#[cfg(test)]
+impl Probe {
+    /// keeps what the run's first poll found ready, and how many asks then waited, and tells
+    /// whoever waits for it.
+    pub(crate) fn first_polled(&self, found: usize, waiting: usize) {
+        *self.first_poll.lock().expect("no panic holds the probe") = Some((found, waiting));
+        self.first_polled.notify_waiters();
+    }
+
+    /// what the run's first poll found, once it has polled.
+    pub(crate) async fn first_poll(&self) -> (usize, usize) {
+        loop {
+            let notified = std::pin::pin!(self.first_polled.notified());
+            let mut notified = notified;
+            notified.as_mut().enable();
+            if let Some(found) = *self.first_poll.lock().expect("no panic holds the probe") {
+                return found;
+            }
+            notified.await;
+        }
+    }
+
+    /// whether a test asked the placing to fail once the run has polled first.
+    pub(crate) fn stops_after_first_poll(&self) -> bool {
+        self.stop_after_first_poll
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// whether a test planted `unit`'s failure as its work begins.
+    pub(crate) fn fails(&self, unit: usize) -> bool {
+        *self.failing.lock().expect("no panic holds the probe") == Some(unit)
+    }
+
+    /// holds a run's set-up as a test asked: until its set-aside's job has started, then for
+    /// the planted delay.
+    pub(crate) async fn hold_set_up(&self) {
+        self.hold_for_set_aside().await;
+        let planted = self
+            .set_up_delay_ns
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if planted > 0 {
+            shikumi_parallel::sleep(std::time::Duration::from_nanos(planted)).await;
+        }
+    }
+
+    /// says the build's set-aside job has started.
+    pub(crate) fn set_aside_has_started(&self) {
+        self.set_aside_started
+            .0
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.set_aside_started.1.notify_waiters();
+    }
+
+    /// waits, where a test asked for the hold, until the build's set-aside job has started.
+    pub(crate) async fn hold_for_set_aside(&self) {
+        if !self
+            .hold_for_set_aside
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        loop {
+            let notified = std::pin::pin!(self.set_aside_started.1.notified());
+            let mut notified = notified;
+            notified.as_mut().enable();
+            if self
+                .set_aside_started
+                .0
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return;
+            }
+            notified.await;
+        }
+    }
 }
 
 impl<T> Core<T> {
@@ -718,11 +852,11 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
                 let sandbox = Sandbox::new(root);
                 match sandbox.probe().await {
                     Availability::Available => {
-                        let warm = warm::WarmStore::new(
-                            config.sessions.clone(),
-                            config.work_dir.dir.join("warm"),
-                            config.cores,
-                        );
+                        let records = config
+                            .sessions
+                            .clone()
+                            .map(|sessions| warm::Records::new(sessions, database.clone()));
+                        let warm = warm::WarmStore::new(records, config.work_dir.dir.join("warm"));
                         // the sweep of ended engines' leftovers is blocking file work.
                         let made = {
                             let (into, machine) = (config.work_dir.clone(), config.machine);
@@ -751,12 +885,14 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
             owned,
             slots: queue::Queue::new(config.slots.get()),
             units: queue::Queue::new(config.slots.get().saturating_mul(2)),
-            admission: queue::Queue::new(config.slots.get().saturating_mul(4)),
+            admission: queue::Queue::admission(config.slots.get()),
             started: std::sync::atomic::AtomicU64::new(0),
             cores,
             options: tokio::sync::OnceCell::new(),
             closures: Closures::default(),
             cache: config.cache,
+            #[cfg(test)]
+            probe: Arc::default(),
         };
         Ok((
             Self {
@@ -769,6 +905,11 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
     /// the executor this engine runs units with.
     pub fn executor(&self) -> Executor {
         self.core.executor()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn probe(&self) -> &Probe {
+        &self.core.probe
     }
 
     /// the cores each unit is told it may use, in the owned sandbox and in a derivation built on
@@ -917,8 +1058,8 @@ mod tests {
     }
 
     // what a build spent is freed off whichever thread lets go of it, however it's let go of:
-    // a caller that drops it on its runtime's thread mustn't hold every other task there for as
-    // long as the freeing takes, as a build's own walk records once held its gatherer.
+    // a caller that drops it on a runtime worker mustn't hold every other task there for as long
+    // as the freeing takes.
     #[test]
     fn spent_work_dropped_on_a_runtime_is_freed_off_its_thread() {
         let (told, telling) = std::sync::mpsc::channel();
@@ -955,7 +1096,6 @@ mod tests {
         };
         let row = |front: Option<&str>| shikumi_state::Cached {
             path: StorePath::from_base_name("00000000000000000000000000000000-out").unwrap(),
-            kind: shikumi_state::CachedKind::Output,
             nar_hash: shikumi_derivation::Sha256::from_bytes([1; 32]),
             bytes: 1,
             references: Vec::new(),

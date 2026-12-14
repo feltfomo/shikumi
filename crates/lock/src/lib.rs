@@ -7,12 +7,6 @@
 //! merge without a conflict, and each line is one artifact a person can find with grep. every line
 //! has to be written exactly as Shikumi writes it, its `\n` included, so a lock has one spelling
 //! and a review sees only real changes.
-//!
-//! the ecosystems are a closed set, and each entry is an object tagged with its ecosystem's name.
-//! an ecosystem added later is a new tag with a shape of its own, which leaves every existing line
-//! as it is.
-//!
-//! reading costs one pass over the tracked lock files, linear in the entries.
 
 pub mod cli;
 
@@ -41,7 +35,9 @@ const SHARD_EXTENSION: &str = "jsonl";
 pub const SOURCE_NAME: &str = "source";
 
 closed_set! {
-    /// a kind of artifact the lock pins: one shard directory and one entry shape each.
+    /// a kind of artifact the lock pins: one shard directory and one entry shape each, each entry
+    /// an object tagged with its ecosystem's name, so an ecosystem added later is a new tag with a
+    /// shape of its own, which leaves every existing line as it is.
     Ecosystem {
         Toolchain = "toolchain": "a source tree Shikumi's own Nix runs on: an unpacked tarball, by the NAR hash of its tree",
     }
@@ -60,13 +56,6 @@ impl Ecosystem {
             Self::Toolchain => PerPackage::One,
         }
     }
-
-    fn named(name: &str) -> Option<Self> {
-        Self::ALL
-            .iter()
-            .copied()
-            .find(|ecosystem| ecosystem.as_str() == name)
-    }
 }
 
 closed_set! {
@@ -80,17 +69,13 @@ closed_set! {
 impl ToolchainSource {
     /// the source named `name`, or why there's none, as the contract and the command line both
     /// say it.
-    pub fn named(name: &str) -> Result<Self, String> {
-        Self::ALL
-            .iter()
-            .copied()
-            .find(|source| source.as_str() == name)
-            .ok_or_else(|| {
-                format!(
-                    "{name:?} isn't a toolchain source; the lock pins {}",
-                    quoted(Self::ALL.iter().map(|source| source.as_str()))
-                )
-            })
+    pub fn pinned(name: &str) -> Result<Self, String> {
+        Self::named(name).ok_or_else(|| {
+            format!(
+                "{name:?} isn't a toolchain source; the lock pins {}",
+                quoted(Self::ALL.iter().map(|source| source.as_str()))
+            )
+        })
     }
 }
 
@@ -361,7 +346,8 @@ pub struct Lock {
 
 impl Lock {
     /// reads the lock from `files`, the tracked files under `DIRECTORY`, relative to `root`. an
-    /// untracked file isn't part of the repository, so it isn't part of the lock either.
+    /// untracked file isn't part of the repository, so it isn't part of the lock either. it's one
+    /// pass over the tracked lock files, linear in the entries.
     pub fn read<'a>(
         root: &Path,
         files: impl IntoIterator<Item = &'a str>,
@@ -638,7 +624,8 @@ mod tests {
         }
     }
 
-    // the base-64 digit before the padding carries four bits of the hash and two that have to be zero.
+    // the base-64 digit before the padding carries four bits of the hash and two that have to be
+    // zero.
     #[test]
     fn a_hash_with_bits_past_its_end_is_refused() {
         assert!(NarHash::parse(&HASH.replace("FU=", "FV=")).is_err());

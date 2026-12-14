@@ -1,8 +1,8 @@
 //! the units Cargo would build for a selection's command, such as `cargo build --workspace`, from
-//! its unit graph
-//! (`--unit-graph -Z unstable-options`, Cargo 0.100.0 `src/compiler/unit_graph.rs`): each unit's
-//! package, target, mode, profile, features and dependencies, with the host and target feature
-//! sets and the dev-dependency rules Cargo's own resolver applies. Cargo is asked only to plan.
+//! its unit graph (`--unit-graph -Z unstable-options`, Cargo 1.99.0
+//! `src/compiler/unit_graph.rs`): each unit's package, target, mode, profile, features and
+//! dependencies, with the host and target feature sets and the dev-dependency rules Cargo's own
+//! resolver applies. Cargo is asked only to plan.
 //!
 //! the graph is an unstable Cargo output, read as a contract at version 1: any other version, or a
 //! field missing, fails planning.
@@ -54,7 +54,7 @@ pub(crate) enum Mode {
 pub(crate) struct GraphTarget {
     pub(crate) kind: Vec<TargetKind>,
     /// what rustc makes of it, `bin` for an executable: an example's kind is `example` whether it's
-    /// an executable or a library (Cargo 0.100.0 `TargetKind`'s `Serialize`,
+    /// an executable or a library (Cargo 1.99.0 `TargetKind`'s `Serialize`,
     /// src/workspace/manifest.rs).
     pub(crate) crate_types: Vec<String>,
     pub(crate) name: String,
@@ -62,7 +62,8 @@ pub(crate) struct GraphTarget {
     pub(crate) edition: String,
 }
 
-/// a target's kind as Cargo names it; one Cargo adds later is `Other`, and refused where it matters.
+/// a target's kind as Cargo names it; one Cargo adds later is `Other`, and refused where it
+/// matters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum TargetKind {
@@ -226,7 +227,7 @@ fn command(cargo: impl std::fmt::Display, selection: Selection) -> String {
 /// Cargo's unit graph for the workspace at `manifest`, as it printed it, for [`parse`].
 ///
 /// the planning cargo always gets RUSTC_BOOTSTRAP, since a cargo released on the stable or beta
-/// channel refuses `-Z` without it, as it starts (Cargo 0.100.0 `src/workspace/features.rs`,
+/// channel refuses `-Z` without it, as it starts (Cargo 1.99.0 `src/workspace/features.rs`,
 /// `CliUnstable::parse`). a bootstrapped rustc reports cfg names a stable one doesn't, which
 /// would change the target-specific dependencies Cargo picks, so that cargo's rustc is the
 /// builder, which runs the real rustc without the variable.
@@ -243,7 +244,7 @@ pub(crate) async fn run(
         .env(BOOTSTRAP, "1")
         .env("RUSTC", toolchain.builder_program(dir))
         .env(shikumi_rust_builder::AS_RUSTC, toolchain.rustc_program(dir));
-    let output = crate::ask::output(cargo)
+    let output = shikumi_parallel::process::output(cargo)
         .await
         .map_err(|source| RustError::Tool {
             tool: command(toolchain.cargo.display(), selection),
@@ -286,11 +287,9 @@ pub(crate) fn parse(printed: &[u8]) -> Result<UnitGraph, String> {
 
 /// what `cargo --version` says, for an error to name, or the program when even that fails.
 async fn cargo_version(cargo: &Path) -> String {
-    match tokio::process::Command::from(shikumi_descriptors::command(cargo))
-        .arg("--version")
-        .output()
-        .await
-    {
+    let mut version = shikumi_descriptors::command(cargo);
+    version.arg("--version");
+    match shikumi_parallel::process::output(version).await {
         Ok(output) if output.status.success() => {
             String::from_utf8_lossy(&output.stdout).trim().to_owned()
         }

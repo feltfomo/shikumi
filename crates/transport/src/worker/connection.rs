@@ -14,15 +14,16 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 
 use shikumi_derivation::StoreDir;
+use shikumi_parallel::process::{Child, OnDrop};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
-use tokio::process::{Child, Command};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
+use super::served::{Opened, Opening, Openings};
 use super::wire::{
     Decoder, Encoder, MAGIC_ACCESS_DENIED, MAGIC_CLIENT, MAGIC_DAEMON, MINIMUM_MINOR,
     OFFERED_MINOR, RESULT_BUILD_LOG_LINE, STDERR_ERROR, STDERR_LAST, STDERR_NEXT, STDERR_READ,
@@ -285,6 +286,8 @@ pub(crate) struct Connection {
     /// what this connection last told its daemon, which keeps it for the connection's daemon
     /// process until it's told otherwise.
     pub(crate) told: Option<SetOptions>,
+    /// when it was opened, which its store keeps, and which says it's closed once it's dropped.
+    pub(crate) opening: Opened,
 }
 
 impl fmt::Debug for Connection {
@@ -302,6 +305,7 @@ impl Connection {
         endpoint: &Endpoint,
         label: Arc<str>,
     ) -> Result<(Self, Hello), TransportError> {
+        let began_ns = shikumi_parallel::monotonic_ns();
         let mut socket = None;
         let (read, write, child): (
             Box<dyn AsyncRead + Send + Unpin>,
@@ -328,7 +332,8 @@ impl Connection {
                 // no agent or X11 forwarding and no tty, and no prompt a program can't answer;
                 // the remote program is what Nix's own `ssh-ng` client runs. ssh's own messages
                 // go to this process's stderr, as Nix's do.
-                let mut child = Command::from(shikumi_descriptors::command("ssh"))
+                let mut command = shikumi_descriptors::command("ssh");
+                command
                     .args([
                         destination.as_str(),
                         "-x",
@@ -340,9 +345,9 @@ impl Connection {
                     .args(["--", "nix-daemon", "--stdio"])
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
-                    .stderr(Stdio::inherit())
-                    .kill_on_drop(true)
-                    .spawn()
+                    .stderr(Stdio::inherit());
+                let mut child = shikumi_parallel::process::spawn(command, OnDrop::Kill)
+                    .await
                     .map_err(|source| TransportError::Spawn {
                         program: "ssh".to_owned(),
                         source,
@@ -366,8 +371,23 @@ impl Connection {
             socket,
             minor: 0,
             told: None,
+            // a stand-in until the daemon answers, which no one reads: a connection's opening is
+            // kept only once it's greeted, as the one below.
+            opening: Opened(Arc::new(Opening {
+                began_ns,
+                connected_ns: began_ns,
+                greeted_ns: began_ns,
+                open: AtomicBool::new(true),
+            })),
         };
+        let connected_ns = shikumi_parallel::monotonic_ns();
         let hello = connection.handshake().await?;
+        connection.opening = Opened(Arc::new(Opening {
+            began_ns,
+            connected_ns,
+            greeted_ns: shikumi_parallel::monotonic_ns(),
+            open: AtomicBool::new(true),
+        }));
         connection.minor = hello.minor;
         Ok((connection, hello))
     }
@@ -479,6 +499,16 @@ pub(crate) struct Pool {
     filling: AtomicUsize,
     /// told whenever a connection goes idle or a fill's greet ends, opened or not.
     changed: Notify,
+    /// when each connection the store opened was opened, shared by its pools.
+    openings: Arc<Openings>,
+}
+
+/// what every pool of one store shares: what the daemon said of itself, from whichever connection
+/// opened first, and when each connection was opened.
+#[derive(Clone, Default)]
+pub(crate) struct Shared {
+    pub(crate) hello: Arc<OnceLock<Hello>>,
+    pub(crate) openings: Arc<Openings>,
 }
 
 impl Pool {
@@ -486,7 +516,7 @@ impl Pool {
         endpoint: Endpoint,
         dir: StoreDir,
         limit: NonZeroUsize,
-        hello: Arc<OnceLock<Hello>>,
+        Shared { hello, openings }: Shared,
     ) -> Self {
         Self {
             label: Arc::from(endpoint.to_string()),
@@ -498,6 +528,7 @@ impl Pool {
             hello,
             filling: AtomicUsize::new(0),
             changed: Notify::new(),
+            openings,
         }
     }
 
@@ -536,6 +567,7 @@ impl Pool {
     async fn connection(&self) -> Result<Connection, TransportError> {
         let (connection, hello) = Connection::open(&self.endpoint, self.label.clone()).await?;
         self.hello.get_or_init(|| hello);
+        self.openings.keep(connection.opening.0.clone());
         Ok(connection)
     }
 
@@ -547,7 +579,7 @@ impl Pool {
         self.limit
     }
 
-    /// how many operations slots no operation holds now.
+    /// how many operation slots no operation holds now.
     pub(crate) fn free_slots(&self) -> usize {
         self.slots.available_permits()
     }

@@ -160,11 +160,13 @@ impl Plan {
                         cpu: 0,
                         busy_ticks: cpu[0] - missed,
                         run_ns: run(cpu[0]),
+                        interrupt_ticks: None,
                     },
                     CpuBusy {
                         cpu: 1,
                         busy_ticks: cpu[1],
                         run_ns: run(cpu[1]),
+                        interrupt_ticks: None,
                     },
                 ],
                 processes,
@@ -257,12 +259,21 @@ pub(super) fn total(breakdown: &Breakdown) -> i128 {
     };
     let daemon = match &breakdown.daemon {
         Exact::Read(total) => {
-            assert_eq!(i128::from(total.job_ns), builds + total.remainder);
+            let placed = total
+                .during_steps
+                .iter()
+                .map(|during| during.ns)
+                .sum::<i128>()
+                + total.outside_steps;
+            assert_eq!(i128::from(total.job_ns), builds + placed + total.remainder);
             i128::from(total.job_ns + total.other_ns)
         }
         Exact::NotRecorded(_) => builds,
     };
-    job + daemon + i128::from(breakdown.moved_out.ns + breakdown.other.ns) + breakdown.remainder
+    job + daemon
+        + i128::from(breakdown.moved_out.ns + breakdown.other.ns)
+        + i128::from(breakdown.interrupts.unwrap_or(0))
+        + breakdown.remainder
 }
 
 pub(super) fn end_at(at_ms: u64) -> Line {
@@ -283,11 +294,13 @@ pub(super) fn busy(ticks: u64) -> Vec<CpuBusy> {
             cpu: 0,
             busy_ticks: ticks,
             run_ns: None,
+            interrupt_ticks: None,
         },
         CpuBusy {
             cpu: 1,
             busy_ticks: 0,
             run_ns: None,
+            interrupt_ticks: None,
         },
     ]
 }

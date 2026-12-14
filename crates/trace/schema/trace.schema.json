@@ -39,6 +39,16 @@
       "description": "one run of one step.",
       "type": "object",
       "properties": {
+        "copied_pages": {
+          "description": "the WAL's pages a checkpoint span copied into the database file; null on every other\nspan, and left out by a trace from before checkpoints said.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
         "end_ns": {
           "description": "when the run ended, in nanoseconds after the trace started.",
           "type": "integer",
@@ -57,10 +67,34 @@
           }
         },
         "runtime_thread": {
-          "description": "the build's runtime thread's counters, read on it beside the run's start and end; null for\na run whose start or end was read on another thread or in another process. a trace from\nbefore spans said leaves it out.",
+          "description": "the counters of the worker the run's start and end were read on, read beside them; null for\na run whose start or end was read on another thread or in another process. a trace from\nbefore spans said leaves it out.",
           "anyOf": [
             {
               "$ref": "#/$defs/Scheduling"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "spread": {
+          "description": "the work the run spread over a pool's threads, null for a run that spread none, and left\nout by a trace from before spans said.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Spread"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "staging": {
+          "description": "a keyed-stage span's work by kind over its files; null on every other span and on one\nits run recorded without them, and left out by a trace from before stages said.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Staging"
             },
             {
               "type": "null"
@@ -92,6 +126,16 @@
           "default": null,
           "minimum": 0
         },
+        "thread": {
+          "description": "the thread the run's start was read on, a runtime worker or any other, by its id. null for\na start given without one, and left out by a trace from before spans said.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
         "unit": {
           "description": "the unit the run was for; null for a step that serves the whole build.",
           "anyOf": [
@@ -102,6 +146,16 @@
               "type": "null"
             }
           ]
+        },
+        "wal_pages": {
+          "description": "the WAL's size in pages as SQLite's hook read it inside the commit this span is part of,\nor as a checkpoint span's checkpoint found it; null on every other span, and left out by a\ntrace from before commits said.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
         }
       },
       "additionalProperties": false,
@@ -118,6 +172,16 @@
       "description": "what happened to one unit.",
       "type": "object",
       "properties": {
+        "height": {
+          "description": "the height its build's queue ordered its claims by, the plan's guessed cost on the\ncostliest chain from it to the build's end: what says which of the units waiting for a\nbounded resource was the most urgent. null for a unit that claimed none, and absent from\nevery trace before 15.3.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
         "holds": {
           "description": "each bounded resource the unit held, from its grant to its release, in the order they were\ngiven back: what a step queued for the resource waited behind.",
           "type": "array",
@@ -142,6 +206,14 @@
           "type": "string",
           "const": "unit"
         },
+        "lookups": {
+          "description": "each lookup the build made of the unit, in the order they were made: the walk's, and the\nunit's own where the walk's didn't stand. empty for a unit nothing looked up, and left out\nby a trace from before lines said.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Lookup"
+          }
+        },
         "outcome": {
           "$ref": "#/$defs/Outcome"
         },
@@ -158,6 +230,18 @@
           "anyOf": [
             {
               "$ref": "#/$defs/RanOut"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "started": {
+          "description": "how the build's run started the unit's task, null where it didn't, and left out by a trace\nfrom before lines said.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Started"
             },
             {
               "type": "null"
@@ -199,8 +283,20 @@
             "type": "string"
           }
         },
+        "blocking_pool": {
+          "description": "the build's runtime's blocking pool as its units began and ended, which the trace fills\nfrom what its engine recorded; null for a build whose units didn't all run, and left out by\na trace from before builds said.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BlockingPool"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "copied": {
-          "description": "what an owner copied into the cache's disk tier, by the NAR bytes of the outputs and of\nthe session snapshots it landed; null for a build, which copies nothing there.",
+          "description": "what an owner copied into the cache's disk tier, by the NAR bytes of the outputs it\nlanded; null for a build, which copies nothing there.",
           "anyOf": [
             {
               "$ref": "#/$defs/Copied"
@@ -209,6 +305,18 @@
               "type": "null"
             }
           ]
+        },
+        "daemon": {
+          "description": "the connections the build's store opened to its daemon, read as the build ended; null for\na build whose store opens none of its own, and left out by a trace from before builds said.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Daemon"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "handed": {
           "description": "the outputs the build handed to Shikumi's cache, by the store paths they're addressed\nwith, as absolute paths in sorted order: in the cache, never in the store unless something\nasked the store for them. null for a build that handed none over.",
@@ -260,6 +368,18 @@
           "format": "uint64",
           "minimum": 0
         },
+        "records": {
+          "description": "when the records of the outputs the build handed over were committed; null for a build\nthat wrote none, such as one that made nothing, and left out by a trace from before builds\nsaid.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Committed"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "reused": {
           "description": "the work products in the sessions this run kept itself that rustc took from their seeds\nrather than made again, which is what shows a seed was used, not only given. a build that\nhands some runs' keeps to its worktree's owner counts the rest, and the owner's line counts\nthose, so the build reused the two counts' sum. null where this run keeps no sessions: a\nbuild that keeps none at all, and an owner handed no keeps.",
           "type": [
@@ -281,6 +401,18 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0
+        },
+        "threads": {
+          "description": "the threads the process started outside its pools while the build's units ran, and those\nrunning as they began and ended, which the trace fills from what its engine recorded; null\nwhere `blocking_pool` is, and left out by a trace from before 15.3.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Threads"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "additionalProperties": false,
@@ -320,7 +452,7 @@
       ]
     },
     {
-      "description": "a moment the build's runtime thread parked or came back, and what woke it, or its gatherer\ntook an input, in the order they happened, before the build or failed line.",
+      "description": "a moment one of the build's workers parked or came back, and what woke it, or its gatherer\ntook an input, in the order they happened, before the build or failed line.",
       "type": "object",
       "properties": {
         "at_ns": {
@@ -334,6 +466,18 @@
           "anyOf": [
             {
               "$ref": "#/$defs/WokenBy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "counters": {
+          "description": "the counters of the worker that parked or came back, read beside its time; null on a\nline no worker wrote. a trace from before wake lines carried them leaves it out.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Schedstat"
             },
             {
               "type": "null"
@@ -384,6 +528,30 @@
           "format": "uint64",
           "minimum": 0
         },
+        "counts": {
+          "description": "what the held poll's worker counted, and from when, on a held line whose kernel counts it;\nnull on every other line.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counts"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "cpu_wait": {
+          "description": "how long the held poll's worker waited for a CPU across it, on a held line whose worker\nhad a reading before the poll; null on every other line.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Bound"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "ended_ns": {
           "description": "when it ended, as asked_ns is.",
           "type": "integer",
@@ -397,6 +565,18 @@
         "on": {
           "description": "what was waited on; named apart from the line's own `kind`, which is `wait`.",
           "$ref": "#/$defs/WaitKind"
+        },
+        "on_cpu": {
+          "description": "how long the busy poll's own work, or the held poll, ran on its CPU, on a busy or held line\nwhose thread had a reading before the poll; null on every other line, and left out by a\ntrace from before lines of its kind said, whose lines say nothing of their CPU.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Bound"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "site": {
           "description": "the code the wait came from; null where nothing named it.",
@@ -419,6 +599,16 @@
           "default": null,
           "minimum": 0
         },
+        "thread": {
+          "description": "the runtime worker whose poll a held wait line held, by its thread id; null on every other\nline.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
         "what": {
           "description": "what was waited on, a lock file or a statement; null for a wait with no such name.",
           "anyOf": [
@@ -429,6 +619,16 @@
               "type": "null"
             }
           ]
+        },
+        "within": {
+          "description": "the outermost watched task whose poll polled `task`, where the wait's task is a future\npolled inside another's, which waits on it as its own; null where the task ran on its own,\nand left out by a trace from before lines said.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
         }
       },
       "additionalProperties": false,
@@ -443,61 +643,87 @@
       ]
     },
     {
-      "description": "a session's snapshot written into Shikumi's cache, in the order they were written, after\nthe wait lines.",
+      "description": "a lock file the build held, from its take to its release, in the order they were taken,\nafter the wait lines.",
       "type": "object",
       "properties": {
-        "by": {
-          "$ref": "#/$defs/Publisher"
+        "kind": {
+          "type": "string",
+          "const": "lock"
         },
-        "bytes": {
-          "description": "the snapshot's NAR bytes, written to a file of its own whether or not the cache held it.",
+        "path": {
+          "description": "the lock file, as its taker named it.",
+          "$ref": "#/$defs/Text"
+        },
+        "released_ns": {
+          "description": "when the lock was let go, as taken_ns is; null for a lock still held as the trace\nfinished.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "site": {
+          "description": "the code that asked for the take; null where nothing named it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WakeSite"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "step": {
+          "description": "the step of the shortest span of the take's task, or of no task for a take outside every\ntask, that covers the take; null where none does.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Step"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "taken_ns": {
+          "description": "when the take held the lock, in nanoseconds after the trace started.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0
         },
-        "kind": {
-          "type": "string",
-          "const": "publish"
-        },
-        "seed": {
-          "description": "what that run was seeded from.",
-          "$ref": "#/$defs/Seed"
-        },
-        "unit": {
-          "description": "the unit whose run left the session.",
-          "$ref": "#/$defs/Text"
-        },
-        "write": {
-          "description": "writing and hashing the NAR into that file, up to its last write. the file isn't synced:\nthe upkeep syncs it later.",
-          "$ref": "#/$defs/Interval"
+        "task": {
+          "description": "the watched task the take was made for, by the number the trace gave it; null where no\nwatched task ran it.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
         }
       },
       "additionalProperties": false,
       "required": [
-        "by",
-        "bytes",
         "kind",
-        "seed",
-        "unit",
-        "write"
+        "path",
+        "released_ns",
+        "site",
+        "step",
+        "taken_ns",
+        "task"
       ]
-    },
-    {
-      "description": "a batch of written snapshots named in the cache and recorded, in the order they landed,\nafter the publish lines.",
+    }
+  ],
+  "$defs": {
+    "BlockingPool": {
+      "description": "the threads a build's runtime's blocking pool had made, as its units began and as they ended.\nthe pool keeps every thread it makes, so the second is its most, and what it gained over the\nunits were jobs that found no thread idle and made one, holding the lock every job's start\ntakes.",
       "type": "object",
       "properties": {
-        "by": {
-          "$ref": "#/$defs/Publisher"
+        "threads_at_end": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
         },
-        "commit": {
-          "description": "the state database's transaction that recorded them.",
-          "$ref": "#/$defs/Interval"
-        },
-        "kind": {
-          "type": "string",
-          "const": "landing"
-        },
-        "snapshots": {
+        "threads_at_start": {
           "type": "integer",
           "format": "uint32",
           "minimum": 0
@@ -505,14 +731,50 @@
       },
       "additionalProperties": false,
       "required": [
-        "by",
-        "commit",
-        "kind",
-        "snapshots"
+        "threads_at_end",
+        "threads_at_start"
       ]
-    }
-  ],
-  "$defs": {
+    },
+    "Bound": {
+      "description": "a stretch of a thread's time known only as closely as its readings either side tell it: no less\nthan `least_ns` and no more than `most_ns`, which reading one checks.",
+      "type": "object",
+      "properties": {
+        "least_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "most_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "least_ns",
+        "most_ns"
+      ]
+    },
+    "Committed": {
+      "description": "when the build's records of the outputs it handed over were committed, in nanoseconds after\nthe trace started: when the write was queued for the database's committer, and the commit it\nrode in, from SQLite's commit's start to its end. every write grouped into one transaction\nshares that commit's stretch.",
+      "type": "object",
+      "properties": {
+        "commit": {
+          "$ref": "#/$defs/Interval"
+        },
+        "queued_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "commit",
+        "queued_ns"
+      ]
+    },
     "Copied": {
       "description": "what an owner landed in the cache's disk tier.",
       "type": "object",
@@ -521,17 +783,135 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0
-        },
-        "snapshot_bytes": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
         }
       },
       "additionalProperties": false,
       "required": [
-        "output_bytes",
-        "snapshot_bytes"
+        "output_bytes"
+      ]
+    },
+    "CountedSince": {
+      "description": "where a held line's counts begin.",
+      "type": "string",
+      "enum": [
+        "woke",
+        "poll"
+      ]
+    },
+    "Counts": {
+      "description": "what the kernel counted of a held poll's worker, and from when.",
+      "type": "object",
+      "properties": {
+        "since": {
+          "$ref": "#/$defs/CountedSince"
+        },
+        "usage": {
+          "$ref": "#/$defs/Usage"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "since",
+        "usage"
+      ]
+    },
+    "Daemon": {
+      "description": "the connections a build's store opened to its daemon, and the build's own scheduling class,\nnull where procfs didn't give it.",
+      "type": "object",
+      "properties": {
+        "class": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SchedClass"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "connections": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DaemonConnection"
+          }
+        },
+        "found": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "open": {
+          "description": "what the match of connections to the processes serving them had to go on at the build's\nend: the connections still open, the processes here serving the build read whole, and those\nfound serving it that couldn't be read whole. a connection is given its process only when\nthe first two agree and the third is none.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "other_form": {
+          "description": "the daemon processes found in none of the forms the reading takes, any client's: where\n`found` is none and this isn't, the daemon's form is one the reading doesn't know, not one\nthat served no connection. a trace from before builds said leaves it out.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 0,
+          "minimum": 0
+        },
+        "unread": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "unread_reads": {
+          "description": "each process found serving the build that couldn't be read whole: which read failed and\nwhat failed it. empty where every one was read, and left out by a trace from before\nbuilds said.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/UnreadRead"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "class",
+        "connections",
+        "found",
+        "open",
+        "unread"
+      ]
+    },
+    "DaemonConnection": {
+      "description": "one connection to the daemon, in nanoseconds from the trace's start: as its open began, once\nits socket or ssh process was connected, and once the daemon answered its greeting; and the\nprocess that served it, null where none here could be told apart from the others serving the\nbuild, or the connection had closed by the build's end.",
+      "type": "object",
+      "properties": {
+        "began_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "connected_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "greeted_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "served": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServingProcess"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "began_ns",
+        "connected_ns",
+        "greeted_ns",
+        "served"
       ]
     },
     "Executor": {
@@ -657,8 +1037,75 @@
         "checked"
       ]
     },
+    "Lookup": {
+      "description": "one lookup of a unit in the user's database: the derivation the unit was made into, null for\na node the build writes itself, which nothing is asked about; its source-reads key in hex, null\nwhere none was made; what the lookup found; and when its reads ran, in nanoseconds after the\ntrace started, the action index's by the derivation and the runs' by the key, each null where\nthat read wasn't made.",
+      "type": "object",
+      "properties": {
+        "by_derivation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Interval"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "by_key": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Interval"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "derivation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "found": {
+          "$ref": "#/$defs/LookupFound"
+        },
+        "key": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "by_derivation",
+        "by_key",
+        "derivation",
+        "found",
+        "key"
+      ]
+    },
+    "LookupFound": {
+      "description": "what a unit's lookup found.",
+      "type": "string",
+      "enum": [
+        "action",
+        "source-reads",
+        "written",
+        "missed"
+      ]
+    },
     "Memory": {
-      "description": "where a build's run directories, the sessions its runs worked on and the copies it handed\nthe cache were, and why.",
+      "description": "where a build's run directories and the copies it handed the cache were, and why.",
       "type": "string",
       "enum": [
         "used",
@@ -779,6 +1226,16 @@
         "end_ns"
       ]
     },
+    "ProcRead": {
+      "description": "which of a process's procfs reads failed, for the transport that reads a daemon process\nserving a connection and the build trace that reports it, both from this one definition.",
+      "type": "string",
+      "enum": [
+        "stat",
+        "task",
+        "schedstat",
+        "clock"
+      ]
+    },
     "Provenance": {
       "description": "whether a sandboxed derivation produced an output from its declared inputs. the state database\nrecords it per output and the build trace reports it per unit, both from this one definition.",
       "oneOf": [
@@ -794,16 +1251,8 @@
         }
       ]
     },
-    "Publisher": {
-      "description": "who wrote a snapshot into Shikumi's cache.",
-      "type": "string",
-      "enum": [
-        "build",
-        "owner"
-      ]
-    },
     "RanOut": {
-      "description": "what said a unit's run had no room in the memory root, for its run directory or the\nsession it worked on there, which sends it to run again on disk, once.",
+      "description": "what said a unit's run had no room in the memory root for its run directory, which sends\nit to run again on disk, once.",
       "type": "string",
       "enum": [
         "no-space",
@@ -884,7 +1333,7 @@
               "minimum": 0
             },
             "asked_runtime_thread": {
-              "description": "the build's runtime thread's counters read beside the ask, which a late stretch that\nends at the ask is split by; null for an ask made on another thread. a trace from\nbefore queues said leaves it out.",
+              "description": "the counters of the runtime worker that asked, read beside the ask, which a late\nstretch that ends at the ask is split by; null for an ask made on another thread. a\ntrace from before queues said leaves it out.",
               "anyOf": [
                 {
                   "$ref": "#/$defs/Schedstat"
@@ -901,7 +1350,7 @@
               "minimum": 0
             },
             "granted_runtime_thread": {
-              "description": "the same beside the grant, for a late stretch that begins there; null for a grant made\non another thread, such as a pool's thread taking up its job.",
+              "description": "the same beside the grant, one of its worker's readings; null for a grant made on\nanother thread, such as a pool's thread taking up its job.",
               "anyOf": [
                 {
                   "$ref": "#/$defs/Schedstat"
@@ -968,7 +1417,7 @@
       "description": "a bounded resource a step can queue for once the data it needs exists. these and data\nare the only reasons a step may wait.",
       "oneOf": [
         {
-          "description": "a thread of the data-parallel pool or the runtime's blocking pool.",
+          "description": "a thread of the data-parallel pool or the runtime's blocking pool, or the jobserver's\ntokens a unit's program runs on.",
           "type": "string",
           "const": "core"
         },
@@ -993,9 +1442,14 @@
           "const": "unit-work"
         },
         {
-          "description": "the engine's bound on outputs started and not yet past their processes, which a unit\ntakes before its unit-work place: one for a run's or a node's output, two for a fused\npair's.",
+          "description": "the engine's bound on units set up, or setting up, and not yet in a build slot, which a\nunit that runs a process takes before its unit-work place and gives back as its slot\nis granted.",
           "type": "string",
           "const": "admission"
+        },
+        {
+          "description": "an admission held on one of the lead places, which go only to a unit more urgent than\nthe least urgent holder of an open place; a step queues for it as for an admission,\nand a hold says which kind of place it was.",
+          "type": "string",
+          "const": "lead-admission"
         },
         {
           "description": "the build's quiet: while any of its units' processes runs, Shikumi does no file work of\nits own that can wait, so such work queues for the last one to end.",
@@ -1013,7 +1467,7 @@
           "const": "ingest"
         },
         {
-          "description": "the user's memory root's upkeep, which a build waits for one chunk of before it places its\nwork.",
+          "description": "the user's memory root's upkeep, which a build waits for one chunk of before it places\nits work.",
           "type": "string",
           "const": "memory-upkeep"
         }
@@ -1060,8 +1514,28 @@
         }
       ]
     },
+    "SchedClass": {
+      "description": "a process's scheduling policy, numbered as `sched_setscheduler` numbers it, and its nice value:\nwhat the store transport reads of a daemon process and the build trace writes.",
+      "type": "object",
+      "properties": {
+        "nice": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "policy": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "nice",
+        "policy"
+      ]
+    },
     "Schedstat": {
-      "description": "one reading of a thread's scheduler counters, as the kernel's schedstat for it gives them.",
+      "description": "one reading of a thread's scheduler counters, as the kernel's schedstat for it gives them, with\nthe thread it was read on: what shikumi-parallel reads and the build trace writes.",
       "type": "object",
       "properties": {
         "on_cpu_ns": {
@@ -1075,6 +1549,16 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0
+        },
+        "thread": {
+          "description": "the thread's id, so readings from two threads never subtract. a trace written before a\nbuild had more than one worker leaves it out, and its readings are all the one runtime\nthread's.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
         }
       },
       "additionalProperties": false,
@@ -1084,7 +1568,7 @@
       ]
     },
     "Scheduling": {
-      "description": "the build's runtime thread's counters at a span's start and at its end, read on that thread\nbeside the clock readings the span's times are. a counter only grows, so neither is lower at\nthe end, which reading one checks.",
+      "description": "a worker's counters at a span's start and at its end, read on that worker beside the clock\nreadings the span's times are. both are one thread's, and a counter only grows, so neither is\nlower at the end, which reading one checks.",
       "type": "object",
       "properties": {
         "end": {
@@ -1100,14 +1584,39 @@
         "start"
       ]
     },
-    "Seed": {
-      "description": "what a run's warm directory was seeded from.",
-      "type": "string",
-      "enum": [
-        "own",
-        "own-copy",
-        "snapshot",
-        "empty"
+    "ServingProcess": {
+      "description": "a daemon process as the build's end read it: the clock tick it started in, which is as near as\nprocfs gives a start, its threads' time on a CPU and waiting for one over its life to the\nbuild's end, and its scheduling class.",
+      "type": "object",
+      "properties": {
+        "class": {
+          "$ref": "#/$defs/SchedClass"
+        },
+        "on_cpu_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "pid": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "run_delay_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "started": {
+          "$ref": "#/$defs/Interval"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "class",
+        "on_cpu_ns",
+        "pid",
+        "run_delay_ns",
+        "started"
       ]
     },
     "SetupPart": {
@@ -1156,6 +1665,198 @@
       "format": "uint32",
       "minimum": 0
     },
+    "Spread": {
+      "description": "a step's work spread over a pool's threads, each part summed over the items it was done for:\nreading them, computing over what was read, and the threads' time on a CPU and waiting on a run\nqueue for one over each item, null where they weren't read for every item. the stat cache\ncounts its hashing in it and the build trace writes it.",
+      "type": "object",
+      "properties": {
+        "bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "computing_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "items": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "on_cpu_ns": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "reading_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "run_delay_ns": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "bytes",
+        "computing_ns",
+        "items",
+        "on_cpu_ns",
+        "reading_ns",
+        "run_delay_ns"
+      ]
+    },
+    "Staging": {
+      "description": "a keyed-copy stage's work over its files, each time summed over every file and every worker of\nthe pool it ran on, so the eight times add up to the workers' whole time in it: `threads` times\nthe stage's wall.",
+      "type": "object",
+      "properties": {
+        "creating_ns": {
+          "description": "making each copy's file.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "directories_ns": {
+          "description": "making each copy's parent directories.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "directory_calls": {
+          "description": "the calls that made a directory, or found it made, which `directories_ns` is the time of.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "files": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "hashing_ns": {
+          "description": "the copy's time less its reads and writes: the digest's work and the copy loop's own.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "idle_ns": {
+          "description": "the workers' time in the stage with no file in hand: `threads` times the wall less every\nfile's work.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "mode_ns": {
+          "description": "setting each copy's mode.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "other_ns": {
+          "description": "each file's work outside the kinds above.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "reading_ns": {
+          "description": "opening each source and reading it.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "threads": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "writing_ns": {
+          "description": "writing each copy and closing it.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "creating_ns",
+        "directories_ns",
+        "directory_calls",
+        "files",
+        "hashing_ns",
+        "idle_ns",
+        "mode_ns",
+        "other_ns",
+        "reading_ns",
+        "threads",
+        "writing_ns"
+      ]
+    },
+    "Started": {
+      "description": "how a build's run started a unit's task, in nanoseconds after the trace started: the poll of\nthe run's task that started it, with the units that poll started before it, and the run's work\nfor it, gathering what its inputs gave, wrapping its future to be watched and spawning its\ntask, then when the task was first polled.",
+      "type": "object",
+      "properties": {
+        "asked": {
+          "description": "for a unit the run asked admission for before making its task, the stretch from that ask\nto its grant, which its task was made at; null for every other unit, and left out by a\ntrace from before runs asked.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Interval"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "before": {
+          "description": "how many units that poll started before this one.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "gathering": {
+          "description": "the run's gathering, to its wrapping, or to its ask for a unit it asked admission for.",
+          "$ref": "#/$defs/Interval"
+        },
+        "poll": {
+          "description": "the poll of the run's task that started it, by the process's number for it: units with the\nsame number were started in one poll. null where the run wasn't polled under a watched\nfuture, which numbers no poll.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "polled_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "spawning": {
+          "$ref": "#/$defs/Interval"
+        },
+        "wrapping": {
+          "$ref": "#/$defs/Interval"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "before",
+        "gathering",
+        "poll",
+        "polled_ns",
+        "spawning",
+        "wrapping"
+      ]
+    },
     "Step": {
       "description": "a kind of step a build pays for. each is its own span in a trace and its own bucket in\na record, so a cost the product pays can't hide inside another step or outside the\ntimer.",
       "oneOf": [
@@ -1180,7 +1881,7 @@
           "const": "evaluation"
         },
         {
-          "description": "asking a language backend's own tools what to build, or checking the plan they gave last\ntime still holds: for Rust, Cargo's metadata and unit graph and rustc's host and cfg, each\na process of its own, or the plan cache's key.",
+          "description": "asking a language backend's own tools what to build, or checking the plan they gave\nlast time still holds: for Rust, Cargo's metadata and unit graph and rustc's host and\ncfg, each a process of its own, or the plan cache's key.",
           "type": "string",
           "const": "planning"
         },
@@ -1215,7 +1916,22 @@
           "const": "keyed-register"
         },
         {
-          "description": "holding paths from garbage collection and asking which are valid, where the answer decides\nwhat's reused, named or rooted.",
+          "description": "making the scratch store an evaluation reads through, with the copies it reads\nregistered in that store's database.",
+          "type": "string",
+          "const": "evaluation-store"
+        },
+        {
+          "description": "asking the evaluator whether it reads a store at its real location, which a run asks\nonce and keeps.",
+          "type": "string",
+          "const": "real-location"
+        },
+        {
+          "description": "linking the copies an evaluation reads into the twin store, for an evaluator that\nreads a store at its real location.",
+          "type": "string",
+          "const": "twin-mirror"
+        },
+        {
+          "description": "holding paths from garbage collection and asking which are valid, where the answer\ndecides what's reused, named or rooted.",
           "type": "string",
           "const": "hold"
         },
@@ -1290,9 +2006,74 @@
           "const": "unpack"
         },
         {
-          "description": "a unit's warm incremental state outside the compile: seeding the session it starts from\nand checking it, then keeping or publishing the one it leaves.",
+          "description": "a unit's warm incremental state outside the compile: seeding the session it starts from\nand checking it, then keeping the one it leaves.",
           "type": "string",
           "const": "incremental-state"
+        },
+        {
+          "description": "a run waiting for its worktree's owner to finish keeping the session the run seeds from,\nthat one key's keep and no other.",
+          "type": "string",
+          "const": "seed-wait"
+        },
+        {
+          "description": "a keep's walk of its session, statting each file.",
+          "type": "string",
+          "const": "keep-walk"
+        },
+        {
+          "description": "a keep hashing the files its run wrote.",
+          "type": "string",
+          "const": "keep-hash"
+        },
+        {
+          "description": "a keep's row waiting in the state database's committer queue until the transaction it\ngoes in begins.",
+          "type": "string",
+          "const": "keep-queue"
+        },
+        {
+          "description": "that transaction waiting for SQLite's write lock, which another command may hold.",
+          "type": "string",
+          "const": "keep-lock"
+        },
+        {
+          "description": "the other writes grouped in that transaction, run before and after the keep's rows.",
+          "type": "string",
+          "const": "keep-group"
+        },
+        {
+          "description": "a keep writing its session's row to the state database, beside the rows written in the\nsame transaction.",
+          "type": "string",
+          "const": "keep-record"
+        },
+        {
+          "description": "SQLite committing that transaction, writing its frames to the WAL.",
+          "type": "string",
+          "const": "keep-commit"
+        },
+        {
+          "description": "SQLite checkpointing the WAL into the database inside that commit, at its hook. the\ncommitter never checkpoints, so no writer makes this step; a reader takes it from the\ntraces of minors before 15.7, which split the commit around it.",
+          "type": "string",
+          "const": "keep-checkpoint"
+        },
+        {
+          "description": "syncing the database's WAL to the disk after that commit, where a write in it asked\nfor one.",
+          "type": "string",
+          "const": "keep-sync"
+        },
+        {
+          "description": "the state database's checkpointer copying the WAL into the database file with a\npassive checkpoint, in a worktree's owner after its upkeep, apart from every commit and\nevery build.",
+          "type": "string",
+          "const": "checkpoint"
+        },
+        {
+          "description": "a keep starting the writeback of the files it hashed.",
+          "type": "string",
+          "const": "keep-writeback"
+        },
+        {
+          "description": "a run marking its keep in flight as the run ends, which a look at its key waits on.",
+          "type": "string",
+          "const": "keep-mark"
         },
         {
           "description": "setting a build's run directories aside once its units are done, off every unit's path,\nfor the worktree's ingest owner to remove.",
@@ -1303,6 +2084,16 @@
           "description": "the build's own work on what it made, with nothing to wait for.",
           "type": "string",
           "const": "results"
+        },
+        {
+          "description": "starting the worktree's ingest owner detached, from opening its log to its exec, which\nthe build returns after.",
+          "type": "string",
+          "const": "owner-start"
+        },
+        {
+          "description": "reading the daemon processes that served the build's connections from /proc, for its\ntrace's build line, which only a build or an owner that keeps a trace makes.",
+          "type": "string",
+          "const": "daemon-read"
         },
         {
           "description": "writing the project model an editor reads, where the build was asked for one.",
@@ -1338,6 +2129,26 @@
           "description": "one step of keeping a cache in bounds beside its collection: evicting entries,\nsweeping what no run uses, pruning.",
           "type": "string",
           "const": "cache-upkeep"
+        },
+        {
+          "description": "an owner's upkeep removing what nothing uses from the user's memory root.",
+          "type": "string",
+          "const": "memory-sweep"
+        },
+        {
+          "description": "an owner's upkeep landing the cache's front-tier outputs in its disk tier.",
+          "type": "string",
+          "const": "landing"
+        },
+        {
+          "description": "an owner's upkeep removing what nothing uses from Shikumi's cache.",
+          "type": "string",
+          "const": "cache-sweep"
+        },
+        {
+          "description": "an owner's upkeep letting the cache's least recently used outputs go.",
+          "type": "string",
+          "const": "eviction"
         }
       ]
     },
@@ -1346,15 +2157,42 @@
       "type": "string",
       "pattern": "\\S"
     },
+    "Threads": {
+      "description": "the threads a process started outside its pools over a build's units: how many it started, and\nhow many were running as the units began and as they ended.",
+      "type": "object",
+      "properties": {
+        "live_at_end": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "live_at_start": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "started": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "live_at_end",
+        "live_at_start",
+        "started"
+      ]
+    },
     "TraceVersion": {
       "type": "object",
       "properties": {
         "major": {
-          "const": 14
+          "const": 15
         },
         "minor": {
           "type": "integer",
-          "maximum": 0,
+          "maximum": 8,
           "minimum": 0
         }
       },
@@ -1385,6 +2223,62 @@
         "entries"
       ]
     },
+    "UnreadRead": {
+      "description": "a daemon process found serving a build that couldn't be read whole: its id, the procfs read\nthat failed, and the error that failed it.",
+      "type": "object",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/Text"
+        },
+        "pid": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "read": {
+          "$ref": "#/$defs/ProcRead"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "error",
+        "pid",
+        "read"
+      ]
+    },
+    "Usage": {
+      "description": "what the kernel counted of one thread over a stretch: page faults, the major ones those that\nread from disk, and switches off its CPU, voluntary where the thread waited for something and\ninvoluntary where the scheduler took the CPU from it.",
+      "type": "object",
+      "properties": {
+        "involuntary_switches": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "major_faults": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "minor_faults": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "voluntary_switches": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "minor_faults",
+        "major_faults",
+        "voluntary_switches",
+        "involuntary_switches"
+      ]
+    },
     "WaitKind": {
       "description": "what a wait line waited on.",
       "type": "string",
@@ -1393,7 +2287,8 @@
         "lock",
         "database",
         "sleep",
-        "busy"
+        "busy",
+        "held"
       ]
     },
     "WakeSite": {
@@ -1417,7 +2312,7 @@
       ]
     },
     "WakeSource": {
-      "description": "what a wake line marks: the build's runtime thread parking and coming back, which its\nruntime's park and unpark hooks record, and which of the gatherer's inputs it took, which\nthe gatherer records as it takes one.",
+      "description": "what a wake line marks: one of the build's workers parking and coming back, which its\nruntime's park and unpark hooks record, and which of the gatherer's inputs it took, which\nthe gatherer records as it takes one.",
       "type": "string",
       "enum": [
         "park",
@@ -1431,7 +2326,7 @@
       ]
     },
     "WokenBy": {
-      "description": "what ended a park of the build's runtime thread: where a watched task's wake was fired,\nmarked as it's fired, or, with none, what the unpark hook finds of the rest.",
+      "description": "what ended a park of one of the build's workers: where a watched task's wake was fired,\nmarked as it's fired, or, with none, what the unpark hook finds of the rest.",
       "type": "string",
       "enum": [
         "thread",

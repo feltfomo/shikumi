@@ -163,7 +163,7 @@
           "const": "second-worktree-cold"
         },
         {
-          "description": "in a copy of its own, on a memory filesystem of its own, a build after a public\nsignature changed, which starts with less free there than the reserve while the copy's\nsessions are there: the sessions stay in memory and the runs' outputs go to disk.",
+          "description": "in a copy of its own, on a memory filesystem of its own, a build after a public\nsignature changed, which starts with less free there than the reserve: the runs and their\noutputs go to disk, and the copy's sessions rest in its cache as every build's do.",
           "type": "string",
           "const": "public-signature-short-memory"
         },

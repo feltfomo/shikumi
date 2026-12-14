@@ -22,7 +22,7 @@ use crate::fixture::overhead::{self, Shape, UnitGraph};
 use crate::steps::{Bucket, Step};
 use shikumi_fixtures::rust_workspace::{Edit, RustWorkspace, RustWorkspaceParams};
 
-contract_version!(RecordVersion, 18, 0);
+contract_version!(RecordVersion, 18, 6);
 
 shikumi_contract::closed_set! {
     /// a record's version the bench reads, named `major.minor` as its `schema_version` has it.
@@ -39,12 +39,18 @@ shikumi_contract::closed_set! {
         SeventeenThree = "17.3": "as 17.2, with the least memory available while each build ran",
         SeventeenFour = "17.4": "as 17.3, with the load a row near the reserve held on the machine's memory",
         Eighteen = "18.0": "as 17.4, with a short-memory row's sessions read as what they take at rest on disk and in the memory root, where a link to them and the root's record of them were",
+        EighteenOne = "18.1": "as 18.0, with a record able to name trace 14.1, whose late steps take their wait for a CPU from the worker that started them",
+        EighteenTwo = "18.2": "as 18.1, with a record able to name trace 15.0, whose sessions are kept where their runs work, and with a short-memory row's sessions read at rest alone",
+        EighteenThree = "18.3": "as 18.2, with a record able to name trace 15.2, and each poll of a build's that held its worker past the late bound",
+        EighteenFour = "18.4": "as 18.3, with a record able to name trace 15.3, whose unit lines say the heights their claims were ordered by",
+        EighteenFive = "18.5": "as 18.4, with a record able to name trace 15.4, whose held wait lines say their worker's faults and switches over the poll",
+        EighteenSix = "18.6": "as 18.5, with a record able to name traces 15.5 to 15.8, and a critical path's polled stretch: a busy poll's time past what its readings show its own work ran on its CPU",
     }
 }
 
 impl ReadRecord {
     /// the version the bench writes.
-    pub const CURRENT: Self = Self::Eighteen;
+    pub const CURRENT: Self = Self::EighteenSix;
 
     /// the version's major and minor numbers, read from its name in the set.
     pub fn numbers(self) -> (u32, u32) {
@@ -254,6 +260,32 @@ impl Stall {
             full_us: self.full_us.saturating_sub(earlier.full_us),
         }
     }
+
+    /// a reading's `some/full`, in `unit`, or that it wasn't read.
+    pub fn shown(stall: Option<Self>, unit: StallUnit) -> String {
+        stall.map_or_else(
+            || "not read".to_owned(),
+            |stall| {
+                let (per_us, places) = match unit {
+                    StallUnit::Milliseconds => (1e3, 1),
+                    StallUnit::Seconds => (1e6, 2),
+                };
+                format!(
+                    "{:.places$}/{:.places$}",
+                    stall.some_us as f64 / per_us,
+                    stall.full_us as f64 / per_us
+                )
+            },
+        )
+    }
+}
+
+/// how a reading shows a stall's two times: milliseconds to a tenth, for a wait's, or seconds to
+/// a hundredth, for a step's or a timer's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StallUnit {
+    Milliseconds,
+    Seconds,
 }
 
 /// the private memory filesystem a short-memory row's Shikumi build ran on, sized from the
@@ -277,15 +309,14 @@ pub struct ShortMemory {
     pub after: SessionsAfter,
 }
 
-/// a worktree's sessions as a command in a short-memory row's namespace reads them: what they
-/// take at rest on disk, and what the worktree's sessions directory in the user's memory root
-/// there takes.
+/// a short-memory row's worktree's sessions: what they take at rest on disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = shikumi_contract::require_all_properties)]
 pub struct SessionsAfter {
-    /// the blocks the worktree's sessions directory in the memory root takes, in bytes, at every
-    /// file once: what builds left there that no owner has written back yet.
+    /// the blocks the worktree's sessions take in the user's memory root, in bytes: none, since a
+    /// build works on its sessions at rest. records of 18.0 and 18.1 read them where an owner
+    /// hadn't written them back yet, and every record shares this shape.
     pub in_memory_bytes: u64,
     /// the blocks the sessions' files take at rest on disk, in bytes, counted at every path, as a
     /// hard-linked file is counted once for each of its names, and at every file once.
@@ -1113,8 +1144,8 @@ pub enum Scenario {
     /// before anything is published.
     SecondWorktreeCold,
     /// in a copy of its own, on a memory filesystem of its own, a build after a public
-    /// signature changed, which starts with less free there than the reserve while the copy's
-    /// sessions are there: the sessions stay in memory and the runs' outputs go to disk.
+    /// signature changed, which starts with less free there than the reserve: the runs and their
+    /// outputs go to disk, and the copy's sessions rest in its cache as every build's do.
     PublicSignatureShortMemory,
     /// in a copy of its own, a cold build with the machine held near the reserve by a load the
     /// bench holds across it, so the build's own growth drains its sessions to disk. it runs only
@@ -1276,14 +1307,14 @@ impl Scenario {
         }
     }
 
-    /// the edit whose file the scenario adds an item to twice in the round's own copy, timing
-    /// the second build straight after the first, if it's one of those.
     /// whether untimed builds of the worktree come before the row's timed one, whose owners it
     /// may start beside.
     pub fn led(self) -> bool {
         self.back_to_back().is_some() || self.own_copy().is_some()
     }
 
+    /// the edit whose file the scenario adds an item to twice in the round's own copy, timing
+    /// the second build straight after the first, if it's one of those.
     pub fn back_to_back(self) -> Option<Edit> {
         match self.kind() {
             Kind::BackToBack(edit) => Some(edit),
@@ -1442,9 +1473,46 @@ impl Scenario {
     }
 }
 
+/// a poll of a task on the build's runtime that held its worker past the late bound unless its
+/// worker's wait for a CPU brings it under, as [`shikumi_trace::held`] finds them in its trace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = shikumi_contract::require_all_properties)]
+pub struct HeldPoll {
+    /// where the polled task was spawned; null where the trace couldn't name it.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub site: Option<shikumi_trace::WakeSite>,
+    /// when the poll began, in nanoseconds after the build's trace started.
+    pub at_ns: u64,
+    /// how long the poll held its worker, in nanoseconds.
+    pub held_ns: u64,
+    /// how long its worker waited for a CPU across it, as the readings either side of it bound
+    /// it; null where its worker had no reading before it, and absent from a record written
+    /// before polls said, whose polls are judged whole.
+    #[serde(default)]
+    pub cpu_wait: Option<shikumi_trace::CpuWait>,
+}
+
+impl HeldPoll {
+    pub fn of(held: &shikumi_trace::HeldLine<'_>) -> Self {
+        Self {
+            site: held.line.site().cloned(),
+            at_ns: held.line.began_ns(),
+            held_ns: held.line.ended_ns() - held.line.began_ns(),
+            cpu_wait: held.cpu_wait,
+        }
+    }
+
+    /// whether it's past the bound for sure, by the trace's rule; none for a poll its wait for a
+    /// CPU brings under, which no record written since held lines carried that wait lists.
+    pub fn holding(&self) -> Option<shikumi_trace::Holding> {
+        shikumi_trace::holding(self.held_ns, self.cpu_wait)
+    }
+}
+
 /// a step of a build's trace that started, or asked, more than the late bound after its
-/// recorded reasons allow, by how much, and how much of that its runtime thread spent waiting for
-/// a CPU. [`LateStep::is_late`] judges it by the trace's late rule.
+/// recorded reasons allow, by how much, and how much of that its worker spent waiting for a CPU.
+/// [`LateStep::is_late`] judges it by the trace's late rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = shikumi_contract::require_all_properties)]
@@ -1457,9 +1525,10 @@ pub struct LateStep {
     pub what: shikumi_trace::Lateness,
     /// how long after its reasons allowed it started, or asked, in nanoseconds.
     pub by_ns: u64,
-    /// the runtime thread's time runnable and waiting for a CPU across that stretch, in
-    /// nanoseconds; null where its trace read no counters at both its ends, and absent from a
-    /// record written before steps said, whose steps are judged whole.
+    /// the least of the step's worker's time runnable and waiting for a CPU across that stretch
+    /// that its readings either side allow, which the late rule takes off, in nanoseconds; null
+    /// where its trace read no counters at both its ends, and absent from a record written
+    /// before steps said, whose steps are judged whole.
     #[serde(default)]
     pub cpu_wait_ns: Option<u64>,
 }
@@ -1475,17 +1544,17 @@ pub struct Stretch {
 }
 
 impl Stretch {
-    /// the critical path of a build whose trace has `spans` and `units`' lines, which started
-    /// `before_ns` into the build's `wall_ns`, with its end's moments where the harness timed
-    /// them, `tail`.
+    /// the critical path of a build whose trace has `spans`, `units`' lines and `waits`, which
+    /// started `before_ns` into the build's `wall_ns`, with its end's moments where the harness
+    /// timed them, `tail`.
     pub fn path(
         spans: &[shikumi_trace::Span],
         units: &[shikumi_trace::UnitLine],
-        before_ns: u64,
-        wall_ns: u64,
+        waits: &[shikumi_trace::WaitLine],
+        (before_ns, wall_ns): (u64, u64),
         tail: shikumi_trace::Tail,
     ) -> Vec<Self> {
-        shikumi_trace::critical(spans, units, before_ns, wall_ns, tail)
+        shikumi_trace::critical(spans, units, waits, before_ns, wall_ns, tail)
             .into_iter()
             .map(|(on, ns)| Self { on: on.into(), ns })
             .collect()
@@ -1533,13 +1602,22 @@ pub enum Outcome {
         warm: Option<Warm>,
         /// every step of the build's trace that started, or asked for a resource, more than the
         /// late bound after its recorded reasons allow, as [`shikumi_trace::past_bound`] finds
-        /// them. one still late once its runtime thread's wait for a CPU is taken off, by
+        /// them. one still late once its worker's wait for a CPU is taken off, by
         /// [`LateStep::is_late`], waited for something the build didn't say, which fails the
         /// build's row whatever its wall time. null for a build that keeps no trace, as Cargo's,
         /// and absent from a record taken before traces were checked, which a later campaign
         /// still reads as its baseline.
         #[serde(default)]
         late: Option<Vec<LateStep>>,
+        /// every poll of a task on the build's runtime that held its worker past the late bound,
+        /// as [`shikumi_trace::held`] finds them: a step queued behind that worker could wait the
+        /// poll out, so any fails the build's row as a late step does. null for a build that
+        /// keeps no trace, as Cargo's, and absent from a record taken before traces named them.
+        // the one field a writer leaves out: a record of a version from before it writes back as
+        // it was read, which the record tests hold.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("default" = null))]
+        held: Option<Vec<HeldPoll>>,
         /// the build's critical path, summed by what it was spent on, in the order of what it
         /// was spent on: the compiler's and the linker's own time on it is the floor its wall
         /// time is held to. null for a build that keeps no trace, as Cargo's, and absent as
@@ -1667,6 +1745,7 @@ impl Outcome {
                 // a late step fails its row, not the record: the build did what it claims, and its
                 // critical path is what its trace says.
                 late,
+                held: _,
                 critical_path: _,
                 owner_wait_ns: _,
                 trace_version,
@@ -2491,9 +2570,9 @@ pub(crate) mod tests {
         }
     }
 
-    // a record before 17.0 that names a step and a resource the trace no longer has, as part 2's
-    // campaigns' records name output-wait, eviction and output-room, reads with those names as
-    // written and round-trips; the same record at the current version is refused, naming one.
+    // a record before 17.0 that names a step and a resource the trace doesn't have, such as
+    // output-wait, eviction and output-room, reads with those names as written and round-trips;
+    // the same record at the current version is refused, naming one.
     #[test]
     fn retired_names_read_in_an_older_record_and_are_refused_in_a_current_one() {
         let mut line = valid();
@@ -2555,6 +2634,10 @@ pub(crate) mod tests {
             },
             Critical::Unasked,
             Critical::Between,
+            Critical::Waited {
+                on: shikumi_trace::WaitKind::Job,
+            },
+            Critical::Polled,
             Critical::Unrecorded,
             Critical::Ended,
             Critical::Written,
@@ -2571,6 +2654,8 @@ pub(crate) mod tests {
                 | Critical::Queued { .. }
                 | Critical::Unasked
                 | Critical::Between
+                | Critical::Waited { .. }
+                | Critical::Polled
                 | Critical::Unrecorded
                 | Critical::Ended
                 | Critical::Written

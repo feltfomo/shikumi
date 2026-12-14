@@ -1,14 +1,14 @@
 //! the guards a no-op build decides on without the daemon: when every one holds, what the build
 //! would root is what the worktree roots already, rooted in a way the next collection keeps, and
-//! the build opens no connection. when any fails, the build asks the store, as
-//! docs/architecture/scale.md says. every check reads files: the links, the
-//! generation's lists, the daemon's registration, the store's paths and the cache's copies, never
-//! the store's database.
+//! the build asks the store nothing. when any fails, the build asks the store, as
+//! docs/architecture/scale.md says. every check reads files: the links, the generation's lists,
+//! the daemon's registration, the store's paths and the cache's copies, never the store's
+//! database.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use shikumi_derivation::{StoreDir, StoreName, StorePath};
+use shikumi_derivation::{StoreDir, StorePath};
 use shikumi_parallel::rayon::prelude::*;
 use shikumi_transport::LocalRoots;
 
@@ -29,22 +29,16 @@ shikumi_contract::closed_set! {
 
 impl Generations {
     /// the newest generation, when every [`Guard`] holds for a build whose outputs are `outputs`,
-    /// none when a unit wasn't found, of units whose snapshots are named `names`, with a plan
-    /// that came from its cache when `cached`, `copies` saying where the cache holds each of them
-    /// it's home to; else the first guard that fails. such a build publishes no snapshot, so it
-    /// roots what [`Rooted::new`] keeps of the newest generation's. checked under the directory's
-    /// lock, so no writer moves a link meanwhile, `on_wait` called on a wait for it as
-    /// [`shikumi_state::lock::take`] calls it.
+    /// none when a unit wasn't found, with a plan that came from its cache when `cached`,
+    /// `copies` saying where the cache holds each of them it's home to; else the first guard that
+    /// fails. checked under the directory's lock, so no writer moves a link meanwhile, `on_wait`
+    /// called on a wait for it as [`shikumi_state::lock::take`] calls it.
     pub async fn rooted<H: shikumi_state::lock::Held>(
         &self,
         dir: &StoreDir,
         local: Option<LocalRoots>,
         cached: bool,
-        (outputs, names, copies): (
-            Option<BTreeSet<StorePath>>,
-            &BTreeSet<StoreName>,
-            &BTreeMap<StorePath, PathBuf>,
-        ),
+        (outputs, copies): (Option<BTreeSet<StorePath>>, &BTreeMap<StorePath, PathBuf>),
         on_wait: impl FnOnce(&std::path::Path) -> H + Send + 'static,
     ) -> Result<Generation, Guard> {
         let local = local.ok_or(Guard::Store)?;
@@ -67,16 +61,13 @@ impl Generations {
             return Err(Guard::Links);
         }
         let outputs = outputs.ok_or(Guard::Set)?;
-        let had = self.snapshots_of(newest.generation.number);
-        let rooted = Rooted::new(outputs, BTreeSet::new(), &had, names, |path| {
-            copies.contains_key(path)
-        });
+        let rooted = Rooted::new(outputs, |path| copies.contains_key(path));
         let (identity, listed) = self
             .identity_of(dir, &newest.generation)
             .ok_or(Guard::Set)?;
         let tree = Tree::of(dir, rooted.store_part()).await;
         if *tree.top() != top
-            || *Tree::of(dir, rooted.live()).await.top() != identity
+            || *Tree::of(dir, rooted.outputs().clone()).await.top() != identity
             || listed != *rooted.local()
         {
             return Err(Guard::Set);
@@ -178,7 +169,7 @@ mod tests {
                 self.store.dir(),
                 local,
                 cached,
-                (Some(self.live.clone()), &BTreeSet::new(), &BTreeMap::new()),
+                (Some(self.live.clone()), &BTreeMap::new()),
                 |_| {},
             ))
         }
@@ -238,7 +229,7 @@ mod tests {
                             world.store.dir(),
                             local.clone(),
                             cached,
-                            (Some(other), &BTreeSet::new(), &BTreeMap::new()),
+                            (Some(other), &BTreeMap::new()),
                             |_| {},
                         ));
                     assert_eq!(failed.unwrap_err(), guard);
@@ -247,7 +238,7 @@ mod tests {
                             world.store.dir(),
                             local.clone(),
                             cached,
-                            (None, &BTreeSet::new(), &BTreeMap::new()),
+                            (None, &BTreeMap::new()),
                             |_| {},
                         ));
                     assert_eq!(unfound.unwrap_err(), guard);
@@ -278,7 +269,7 @@ mod tests {
             world.store.dir(),
             Some(world.local()),
             true,
-            (Some(world.live.clone()), &BTreeSet::new(), &BTreeMap::new()),
+            (Some(world.live.clone()), &BTreeMap::new()),
             |_| {},
         ));
         assert_eq!(rooted.unwrap_err(), Guard::Registered);

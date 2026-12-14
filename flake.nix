@@ -45,8 +45,13 @@
           # the bench's tests hold each report's named sections to these pages' headings.
           ./docs/bench/readings.md
           ./docs/bench/bar.md
+          # the bench's tests hold the versions these pages name to the contracts' schemas.
+          ./docs/bench/README.md
+          ./docs/bench/fixtures.md
+          ./docs/bench/measurements.md
           ./nix/declarations/tests/fixtures
           ./.config/nextest.toml
+          ./.cargo/config.toml
           ./Cargo.toml
           ./Cargo.lock
           ./crates
@@ -55,12 +60,14 @@
         ];
       };
 
-      # the gate's entry builds from its own crate and the log reader it shares with the benchmark
-      # harness, so an edit to any other crate leaves it built.
+      # the gate's entry builds from its own crate, the log reader it shares with the benchmark
+      # harness and the crate every thread is started through, with every workspace crate those
+      # depend on, so an edit to any other crate leaves it built.
       gateEntry = import ./nix/stubbed.nix {
         inherit lib;
         root = ./.;
         own = [
+          "crates/parallel"
           "tools/nixlog"
           "tools/gate"
         ];
@@ -193,9 +200,9 @@
             ;
 
           # the gate's entry, built apart from the binaries above: `nix run .#gate` builds it at the
-          # host's own budget, before the gate states its own, so it's two small crates with no
-          # crate from outside the repository, and the binaries' compile happens inside the gate at
-          # the gate's budget.
+          # host's own budget, before the gate states its own, so it's its own crate, the log reader
+          # and shikumi-parallel with what they depend on, and the binaries' compile happens inside
+          # the gate at the gate's budget.
           gate = pkgs.rustPlatform.buildRustPackage {
             pname = "gate";
             version = "0.1.0";
@@ -274,6 +281,7 @@
                 statix
                 cargo
                 rustc
+                rust-analyzer
                 git
               ]
               # perf reads Linux's performance events, which no other kernel has.
@@ -381,6 +389,10 @@
               lint-sleeps = repoCheckRun {
                 name = "lint-sleeps";
                 subcommand = "sleeps";
+              };
+              lint-threads = repoCheckRun {
+                name = "lint-threads";
+                subcommand = "threads";
               };
               lint-manifests = repoCheckRun {
                 name = "lint-manifests";

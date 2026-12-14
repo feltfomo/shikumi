@@ -387,16 +387,22 @@ pub fn peak_rss() -> u64 {
 }
 
 /// the scheduler state of the process or thread whose /proc directory is `dir`, such as
-/// `/proc/<pid>` or `/proc/self/task/<tid>`: proc(5)'s third field in its `stat`, the first after
-/// the last `)`, since the name before it is in parentheses and may hold spaces and parentheses
-/// itself. `S` is asleep in a blocking call, `T` stopped.
+/// `/proc/<pid>` or `/proc/self/task/<tid>`: proc(5)'s third field in its `stat`. `S` is asleep in
+/// a blocking call, `T` stopped.
 pub fn scheduler_state(dir: impl AsRef<Path>) -> char {
     let path = dir.as_ref().join("stat");
-    let stat = std::fs::read_to_string(&path)
-        .unwrap_or_else(|error| panic!("reading {}: {error}", path.display()));
-    stat.rsplit_once(')')
-        .and_then(|(_, after)| after.trim_start().chars().next())
-        .unwrap_or_else(|| panic!("{} holds no state after its name: {stat}", path.display()))
+    let stat =
+        std::fs::read(&path).unwrap_or_else(|error| panic!("reading {}: {error}", path.display()));
+    shikumi_parallel::sched::stat_fields(&stat)
+        .and_then(|(_, mut fields)| fields.next()?.first().copied())
+        .map(char::from)
+        .unwrap_or_else(|| {
+            panic!(
+                "{} holds no state after its name: {}",
+                path.display(),
+                String::from_utf8_lossy(&stat)
+            )
+        })
 }
 
 /// the futex word the thread whose /proc directory is `dir` sleeps on, when it's in a futex wait:
@@ -429,9 +435,15 @@ pub fn line_of(source: &str, text: &str) -> u32 {
 pub fn job_line_of(source: &str, text: &str) -> u32 {
     let line = line_of(source, text);
     let starts = source.lines().nth(line as usize - 1).is_some_and(|code| {
-        ["shikumi_parallel::run(", "shikumi_parallel::blocking("]
-            .iter()
-            .any(|job| code.contains(job))
+        [
+            "shikumi_parallel::run(",
+            "shikumi_parallel::blocking(",
+            "shikumi_parallel::process::spawn(",
+            "shikumi_parallel::process::output(",
+            "shikumi_parallel::process::status(",
+        ]
+        .iter()
+        .any(|job| code.contains(job))
     });
     assert!(
         starts,
@@ -480,9 +492,6 @@ pub fn after(path: &Path, directory: &Path) {
 mod tests {
     use super::*;
 
-    // markers end in the test process's PID, and test runs share a machine: one whose PID is 123
-    // must not find a process that carries 1234's marker, or a run reports processes that outlived
-    // their owner when they belong to another run.
     // a thread parked in a blocking call reads as asleep however its name reads, one holding a
     // space and a `)` included: a parse that took the first `)` would read the name's tail.
     #[test]
@@ -511,6 +520,9 @@ mod tests {
         thread.join().unwrap();
     }
 
+    // markers end in the test process's PID, and test runs share a machine: one whose PID is 123
+    // must not find a process that carries 1234's marker, or a run reports processes that outlived
+    // their owner when they belong to another run.
     #[test]
     fn a_marker_matches_only_its_own_entry() {
         let environ = format!("PATH=/bin\0{MARKER}=owned-1234\0HOME=/home\0");

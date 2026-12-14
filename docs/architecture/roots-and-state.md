@@ -24,7 +24,7 @@ binary cache side is a target.
 Each build's generation is identified by one manifest path computed over its whole live set, the
 outputs the store is home to and those the cache is home to alike, which needs no store call. What's
 added to the store and rooted is a second tree over the store part only: the outputs whose home is the
-store and the snapshots that are store paths. The worktree roots it at `.shikumi/roots/`, beside a
+store. The worktree roots it at `.shikumi/roots/`, beside a
 bounded number of previous generations. A deleted worktree leaves a dangling root, which the next GC
 drops along with whatever only it held.
 
@@ -53,14 +53,14 @@ Anything else, a root a writer that died left behind included, gets a new genera
 
 ### A build's set
 
-A build's set is its outputs and its units' snapshots: the ones it published, and those the newest
-generation roots for a unit of its plan that published none. `Rooted` in `shikumi-outputs` is that one
-rule.
+A build's set is its units' outputs, each local where the cache is its home. `Rooted` in
+`shikumi-outputs` is that one rule.
 
-Each generation lists its snapshots in a file beside its link, and the generation's identity and the
-paths it holds locally in a second, both written before the link. So the next build, a no-op among
-them, finds them without the store; a generation without them roots none, and the next build lists
-them again. A dropped generation's lists go with its link, and what they listed stops being live.
+Each generation lists its identity and the paths it holds locally in a file beside its link, written
+before the link. So the next build, a no-op among them, finds them without the store; a generation
+without one holds nothing locally. A dropped generation's list goes with its link, and what it listed
+stops being live. A list of warm-state snapshots beside a generation is nothing's, and the next look
+under the directory's lock removes it.
 
 ### Writing by files alone
 
@@ -70,8 +70,9 @@ lists, and an older generation dropped by removing its link and its lists. Telli
 paths and two links read. The trace says which a write was, `rooting-files` or `rooting`.
 
 A write that changes the store part adds the store tree and registers the root. A build that leaves
-its runs' keeps to the worktree's ingest owner leaves that write to it too: it names its set beside
-the generations, and the owner writes it, with the snapshots it published for the build.
+its runs' keeps to the worktree's ingest owner leaves that write to it too, since it starts one
+anyway: it names its set beside the generations, and the owner writes it. A named set that lists
+snapshots between its outputs and its local paths reads that listing as nothing.
 `ingest.lock` keeps one writer at a time, as [execution](execution.md#the-generation) says.
 `PendingGeneration` in `shikumi-outputs` reads the named set.
 
@@ -90,8 +91,8 @@ when:
 - the plan came from its cache;
 - the generations' links and the root name manifests on disk, and the root names exactly the kept
   generations;
-- every unit was found, and their outputs with the snapshots `Rooted` keeps are the newest
-  generation's set, its identity and its local list included;
+- every unit was found, and their outputs are the newest generation's set, its identity and its local
+  list included;
 - the daemon's registration of the root points back at its link;
 - every path of that set is on disk, in the store or, for one the cache holds, at its copy.
 
@@ -161,15 +162,14 @@ public cache. They're current, in the same record as provenance.
 ## One owner for shared state
 
 Commands run concurrently: two builds in two worktrees, or a build beside a format. The action index,
-provenance records, the warm manifest with its last-used times, the memo table and the format cache
-live in one per-user state database that every command writes through transactions, so the database
+provenance records and the warm manifest with its last-used times live in one per-user state database that every command writes through transactions, so the database
 is their single owner. Each worktree's root generations are written by atomic rename under a
 per-worktree lock. The database's schema is versioned, with migrations, as
 [the contracts](contracts.md#the-state-database) explain.
 
 **Current:** `shikumi-state` owns the file, `state.sqlite` under `$XDG_STATE_HOME/shikumi`, and is the
 only code that opens it. It holds provenance records with each output's home, the local action index
-and source-reads index, the warm manifest's times, the snapshots of incremental sessions, Shikumi's
+and source-reads index, the warm manifest's times, the records of kept incremental sessions, Shikumi's
 cache's rows and the registry of the user's worktrees.
 
 ### Transactions
@@ -192,7 +192,8 @@ costs. `Kind` in `shikumi-state`'s `durability` module is the one list.
   holds a path, and of its landing: lost, a record would name the cache as a home whose copy no row
   says where to find, or a front-tier copy the owner already removed.
 - A commit of writes whose loss is a miss doesn't wait: the action index's entries, source reads,
-  snapshots, the warm manifest's times, the worktree registry, and the forgets and refreshes of each. The database runs `synchronous=NORMAL`, whose WAL keeps it whole and
+  kept sessions' records, the warm manifest's times, the worktree registry, and the forgets and
+  refreshes of each. The database runs `synchronous=NORMAL`, whose WAL keeps it whole and
   can lose only the last commits, and a durable commit syncs the WAL, which makes every earlier commit
   durable with it.
 - A group mixing both waits.
@@ -207,7 +208,9 @@ write queued for it into one transaction, each under a savepoint, and answers ea
 transaction has committed. A write that fails rolls back alone. A wide build's units finish by the
 thousand, so their records share a few commits rather than each paying an fsync in turn behind the
 lock, and the lock is only ever contended between processes. The queue is bounded, and the committer
-ends with the database, after answering what's queued.
+ends with the database, after answering what's queued. A caller that traces its write gets back when
+each part of it ran: its wait in the queue, the transaction's wait for the write lock, the group's
+other writes before and after its own, its own run, and the commit with any WAL sync.
 
 ### Reads
 

@@ -30,9 +30,7 @@ pub(super) fn read_wakes(
     kallsyms: &Path,
 ) -> Result<Wakes, String> {
     let (read, _) = crate::perf_data::read(file, windows)?;
-    let text = std::fs::read_to_string(kallsyms)
-        .map_err(|e| format!("reading {}: {e}", kallsyms.display()))?;
-    let symbols = Symbols::of(&text)?;
+    let symbols = Symbols::read(kallsyms)?;
     if !read.wakes.is_empty() {
         symbols.check(read.kernel_text)?;
     }
@@ -60,11 +58,7 @@ impl Wakes {
         };
         let mut wakes = Self::default();
         for wake in &read.wakes {
-            let frames: Vec<&str> = wake
-                .kernel
-                .iter()
-                .map(|ip| symbols.name(*ip).unwrap_or("[unknown]"))
-                .collect();
+            let frames: Vec<&str> = wake.kernel.iter().map(|ip| symbols.named(*ip)).collect();
             // a woken thread's own process is told apart from every other, so a part shows
             // whether the wait was on its own threads.
             let wakee_pid = process.get(&wake.wakee).copied().unwrap_or(wake.wakee);

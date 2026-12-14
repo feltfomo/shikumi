@@ -1,4 +1,4 @@
-//! what a record from before 17.0 names that the build trace no longer has: the build's room for
+//! what a record from before 17.0 names that the build trace doesn't: the build's room for
 //! the outputs it held, a unit's wait for it, and the build's removal of outputs to make it. the
 //! bench reads such a record with these names as it was written, and refuses them in a record of
 //! the current version, which no build of this trace can give.
@@ -61,16 +61,9 @@ impl RecordedStep {
 impl<'de> Deserialize<'de> for RecordedStep {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let name = String::deserialize(deserializer)?;
-        Step::ALL
-            .iter()
-            .find(|step| step.as_str() == name)
-            .map(|&step| Self::Current(step))
-            .or_else(|| {
-                RetiredStep::ALL
-                    .iter()
-                    .find(|step| step.as_str() == name)
-                    .map(|&step| Self::Retired(step))
-            })
+        Step::named(&name)
+            .map(Self::Current)
+            .or_else(|| RetiredStep::named(&name).map(Self::Retired))
             .ok_or_else(|| {
                 serde::de::Error::custom(format!(
                     "unknown variant `{name}`, expected a step the trace has, or one a record \

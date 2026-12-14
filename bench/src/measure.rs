@@ -204,12 +204,7 @@ pub fn machine_cpu() -> io::Result<CpuTime> {
 
 /// the kernel's clock ticks a second, which /proc's CPU times count in.
 pub(crate) fn ticks_per_second() -> io::Result<std::num::NonZeroU64> {
-    // SAFETY: sysconf only reads a configuration value.
-    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    u64::try_from(ticks)
-        .ok()
-        .and_then(std::num::NonZeroU64::new)
-        .ok_or_else(|| io::Error::other("sysconf gives no clock tick rate"))
+    shikumi_parallel::sched::ticks_per_second().map_err(|error| io::Error::other(error.to_string()))
 }
 
 /// a `/proc/stat` cpu line's busy ticks from its fields after the name, as user and system time:
@@ -350,7 +345,7 @@ const AVAILABLE_EVERY: std::time::Duration = std::time::Duration::from_millis(10
 #[derive(Debug)]
 pub struct LeastAvailable {
     stop: Option<std::sync::mpsc::Sender<()>>,
-    reading: Option<std::thread::JoinHandle<Option<u64>>>,
+    reading: Option<shikumi_parallel::thread::Dedicated<Option<u64>>>,
 }
 
 impl LeastAvailable {
@@ -368,19 +363,16 @@ impl LeastAvailable {
                 .ok()
                 .and_then(|text| available(&text))
         };
-        let reading = std::thread::Builder::new()
-            .name("least-available".to_owned())
-            .spawn(move || {
-                let mut least = read();
-                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
-                    stopped.recv_timeout(every)
-                {
-                    least = lower(least, read());
-                }
-                // the reading as the build ended, so a build shorter than one interval is read.
-                lower(least, read())
-            })
-            .ok();
+        let reading = shikumi_parallel::thread::dedicated("least-available", move || {
+            let mut least = read();
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(every)
+            {
+                least = lower(least, read());
+            }
+            // the reading as the build ended, so a build shorter than one interval is read.
+            lower(least, read())
+        })
+        .ok();
         Self {
             stop: Some(stop),
             reading,
@@ -394,7 +386,7 @@ impl LeastAvailable {
 
     fn end(&mut self) -> Option<u64> {
         drop(self.stop.take());
-        self.reading.take()?.join().ok().flatten()
+        self.reading.take()?.wait().ok().flatten()
     }
 }
 

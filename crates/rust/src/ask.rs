@@ -20,9 +20,9 @@ use crate::{Host, RustError, Selection, Toolchain, lock, metadata, unit_graph};
 pub use key::{InputKind, Unkeyed};
 
 /// where and with what environment a build runs, which every process planning runs gets, and
-/// which the key holds.
+/// which the key holds: the one input planning reads the caller's environment from.
 #[derive(Debug, Clone)]
-pub(crate) struct Caller {
+pub struct Caller {
     cwd: PathBuf,
     environment: Vec<(OsString, OsString)>,
     /// the running program's file, which the key holds by its stat.
@@ -31,7 +31,7 @@ pub(crate) struct Caller {
 
 impl Caller {
     /// this process's working directory, environment and program.
-    pub(crate) fn current() -> Result<Self, RustError> {
+    pub fn current() -> Result<Self, RustError> {
         Ok(Self {
             cwd: std::env::current_dir().map_err(RustError::io(Path::new(".")))?,
             environment: std::env::vars_os().collect(),
@@ -39,10 +39,26 @@ impl Caller {
         })
     }
 
+    /// the same caller working in `cwd`, which is where Cargo looks for its configs from, as a
+    /// user runs a build from the worktree it builds.
+    pub fn at(mut self, cwd: &Path) -> Self {
+        self.cwd = cwd.to_owned();
+        self
+    }
+
+    /// the same caller with `name` set to `value` in its environment, in place of any value it
+    /// had, as a test gives planning a Cargo home of its own without touching the process's.
+    pub fn with_variable(mut self, name: impl Into<OsString>, value: impl Into<OsString>) -> Self {
+        let name = name.into();
+        self.environment.retain(|(set, _)| *set != name);
+        self.environment.push((name, value.into()));
+        self
+    }
+
     /// a command that runs `program` where the caller is, with the caller's environment and
     /// nothing on its standard input.
-    pub(crate) fn command(&self, program: &Path) -> tokio::process::Command {
-        let mut command = tokio::process::Command::from(shikumi_descriptors::command(program));
+    pub(crate) fn command(&self, program: &Path) -> std::process::Command {
+        let mut command = shikumi_descriptors::command(program);
         command
             .env_clear()
             .envs(self.environment.iter().map(|(name, value)| (name, value)))
@@ -50,21 +66,6 @@ impl Caller {
             .stdin(std::process::Stdio::null());
         command
     }
-}
-
-/// runs `command`, made by [`Caller::command`], to its end, and gives back what it printed. a
-/// command with a limit to give back carries a hook between fork and exec, so std forks this
-/// whole process to start it, a copy of its page tables that takes milliseconds
-/// (crates/descriptors/src/lib.rs, `command`): the start runs on a blocking thread so the
-/// runtime's isn't held, and only the wait for the program is the task's.
-pub(crate) async fn output(
-    mut command: tokio::process::Command,
-) -> std::io::Result<std::process::Output> {
-    command
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let starting = shikumi_parallel::blocking(move || command.spawn());
-    starting.await?.wait_with_output().await
 }
 
 /// what Cargo and the compiler say of a workspace, which needs no store, so a command can ask it
@@ -232,7 +233,7 @@ pub(crate) async fn ask(
     selection: Selection,
     caller: &Caller,
     trace: &Trace,
-) -> Result<(Asked, Planned, SpanId), RustError> {
+) -> Result<(Asked, Planned, Option<SpanId>), RustError> {
     let checking = trace.now();
     let absolute = shikumi_rust_builder::normalize(&caller.cwd.join(manifest));
     let path = entry_path(&absolute, selection);
@@ -270,7 +271,7 @@ pub(crate) async fn ask(
             let asked_span = trace.record(
                 Step::Planning,
                 None,
-                &[Release::After { span: checked }],
+                &[Release::after(checked)],
                 asking,
                 trace.now(),
             );
@@ -310,7 +311,7 @@ pub(crate) async fn ask(
     let asked_span = trace.record(
         Step::Planning,
         None,
-        &[Release::After { span: checked }],
+        &[Release::after(checked)],
         asking,
         trace.now(),
     );

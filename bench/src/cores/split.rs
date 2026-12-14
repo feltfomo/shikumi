@@ -54,14 +54,15 @@ impl TimeSplit {
                 kept.push((a, b));
             }
         }
-        let mut all = [timed.as_slice(), owner_wait.as_slice(), lead.as_slice()].concat();
+        let all = [timed.as_slice(), owner_wait.as_slice(), lead.as_slice()].concat();
         let job_ns = to - from;
+        let covered = crate::perf_data::covered_ns;
         Self {
             job_ns,
-            timed_ns: covered(&mut timed),
-            owner_wait_ns: covered(&mut owner_wait),
-            lead_ns: covered(&mut lead),
-            rest_ns: job_ns - covered(&mut all),
+            timed_ns: covered(&timed),
+            owner_wait_ns: covered(&owner_wait),
+            lead_ns: covered(&lead),
+            rest_ns: job_ns - covered(&all),
         }
     }
 
@@ -72,19 +73,79 @@ impl TimeSplit {
     }
 }
 
-/// how long the union of `spans` lasts.
-fn covered(spans: &mut [(u64, u64)]) -> u64 {
-    spans.sort_unstable();
-    let mut total = 0;
-    let mut reached = 0;
-    for &(a, b) in spans.iter() {
-        let a = a.max(reached);
-        if b > a {
-            total += b - a;
-            reached = b;
+/// a job's everything else, as [`TimeSplit`] counts it, split by the deepest job step over each
+/// stretch of it, the earliest started where steps of one depth overlap; what no step covers is
+/// `unmarked_ns`. the parts, in the order their steps first started, and `unmarked_ns` add up to
+/// the split's `rest_ns`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestSplit {
+    pub parts: Vec<(String, u64)>,
+    pub unmarked_ns: u64,
+}
+
+impl RestSplit {
+    pub fn of(record: &Record) -> Self {
+        let (from, to) = (
+            record.header.started_at_ns,
+            record.end.at_ns.max(record.header.started_at_ns),
+        );
+        let clamped = |step: &JobStep| (step.from_ns.clamp(from, to), step.to_ns.clamp(from, to));
+        let steps = paired(record);
+        let (measured, others): (Vec<&JobStep>, Vec<&JobStep>) = steps
+            .iter()
+            .partition(|step| crate::bar::measured(&step.name).is_some());
+        let measured: Vec<(u64, u64)> = measured.into_iter().map(clamped).collect();
+        // every step's edges cut the job into stretches that each lie wholly inside or outside
+        // every step, so each goes to one part.
+        let mut edges: Vec<u64> = steps
+            .iter()
+            .flat_map(|step| {
+                let (a, b) = clamped(step);
+                [a, b]
+            })
+            .chain([from, to])
+            .collect();
+        edges.sort_unstable();
+        edges.dedup();
+        let mut parts: Vec<(String, u64)> = Vec::new();
+        let mut at: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        let mut unmarked_ns = 0;
+        for stretch in edges.windows(2) {
+            let (a, b) = (stretch[0], stretch[1]);
+            let inside = |(x, y): (u64, u64)| x <= a && b <= y;
+            if measured.iter().any(|&span| inside(span)) {
+                continue;
+            }
+            let owner = others
+                .iter()
+                .filter(|step| inside(clamped(step)))
+                .max_by_key(|step| (step.depth, std::cmp::Reverse(step.from_ns)));
+            match owner {
+                Some(step) => {
+                    let index = *at.entry(step.name.as_str()).or_insert_with(|| {
+                        parts.push((step.name.clone(), 0));
+                        parts.len() - 1
+                    });
+                    parts[index].1 += b - a;
+                }
+                None => unmarked_ns += b - a,
+            }
         }
+        Self { parts, unmarked_ns }
     }
-    total
+}
+
+impl fmt::Display for RestSplit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "everything else, by the deepest job step over each stretch of it:"
+        )?;
+        for (name, ns) in &self.parts {
+            writeln!(f, "  {:9.3} s  {name}", *ns as f64 / 1e9)?;
+        }
+        writeln!(f, "  {:9.3} s  in no step", self.unmarked_ns as f64 / 1e9)
+    }
 }
 
 impl fmt::Display for TimeSplit {
@@ -150,6 +211,63 @@ mod tests {
             plan.line(line);
         }
         TimeSplit::of(&plan.record())
+    }
+
+    // a job's everything else comes back by the deepest step over each stretch: in a 2.1 s job,
+    // a build from 50 to 1000 ms whose lead, timed build and owner wait take 100 to 400 and 500 to
+    // 1000, and a clean from 1000 to 1900 whose store delete, 1100 to 1800, sweeps the store's
+    // links from 1200 to 1700, inside a round to 2000. the round's own 150 ms, the build's 150
+    // outside its measured parts, the clean's 200, the delete's 200 outside its sweep, the
+    // sweep's 500 and the 100 after the round add up to the job's 1300 ms of everything else.
+    #[test]
+    fn a_job_s_everything_else_is_split_by_its_deepest_step() {
+        let mut plan = Plan::new(21);
+        plan.process(process(COMMAND, 1, ME, 0), 0, None, 0, |_| 1);
+        let build = "round 0 build cold cargo";
+        let delete = "clean: store delete";
+        for line in [
+            mark(0, Edge::Start, "round 0"),
+            mark(50, Edge::Start, build),
+            mark(100, Edge::Start, &format!("{build}: lead build")),
+            mark(400, Edge::End, &format!("{build}: lead build")),
+            mark(500, Edge::Start, &format!("{build}: timed build")),
+            mark(900, Edge::End, &format!("{build}: timed build")),
+            mark(900, Edge::Start, &format!("{build}: owner wait")),
+            mark(1000, Edge::End, &format!("{build}: owner wait")),
+            mark(1000, Edge::End, build),
+            mark(1000, Edge::Start, "round 0 clean"),
+            mark(1100, Edge::Start, delete),
+            mark(1200, Edge::Start, &format!("{delete}: links")),
+            mark(1700, Edge::End, &format!("{delete}: links")),
+            mark(1800, Edge::End, delete),
+            mark(1900, Edge::End, "round 0 clean"),
+            mark(2000, Edge::End, "round 0"),
+        ] {
+            plan.line(line);
+        }
+        let record = plan.record();
+        let rest = RestSplit::of(&record);
+        assert_eq!(
+            rest,
+            RestSplit {
+                parts: vec![
+                    ("round 0".to_owned(), 150 * MS),
+                    (build.to_owned(), 150 * MS),
+                    ("round 0 clean".to_owned(), 200 * MS),
+                    (delete.to_owned(), 200 * MS),
+                    (format!("{delete}: links"), 500 * MS),
+                ],
+                unmarked_ns: 100 * MS,
+            }
+        );
+        let sum: u64 = rest.parts.iter().map(|(_, ns)| ns).sum::<u64>() + rest.unmarked_ns;
+        assert_eq!(sum, TimeSplit::of(&record).rest_ns);
+        let shown = rest.to_string();
+        assert!(
+            shown.contains("      0.500 s  clean: store delete: links\n")
+                && shown.ends_with("      0.100 s  in no step\n"),
+            "{shown}"
+        );
     }
 
     // a job whose wall outside its timed builds, owner waits and lead builds outgrows all three

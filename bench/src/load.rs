@@ -2,7 +2,8 @@
 //! the build's own growth drains it: one memfd's pages, sized from one reading of the machine's
 //! available memory, written in full, held across the build's timer and given back on every path.
 //! the kernel frees a memfd's pages with its last descriptor, which only the bench holds, so a
-//! bench that ends however it ends gives them back.
+//! bench that ends however it ends gives them back (Linux v7.3.1, mm/memfd.c,
+//! `memfd_alloc_file`; mm/shmem.c, `shmem_evict_inode`).
 
 use std::os::fd::OwnedFd;
 use std::path::Path;
@@ -77,8 +78,8 @@ pub struct Sized {
 }
 
 /// the available memory a load leaves for a build of `slots`: the engine's own line, the reserve,
-/// the margin above it a reading drains at and a run's charge for each slot, so the first runs place
-/// in memory and the build's growth past them drains it while the machine is still over the
+/// the margin above it a reading drains at and a run's charge for each slot, so the first runs
+/// place in memory and the build's growth past them drains it while the machine is still over the
 /// reserve.
 pub fn target(slots: usize) -> u64 {
     shikumi_engine::near_reserve(slots)
@@ -165,7 +166,7 @@ pub struct Load {
     sized: Sized,
     available_after_bytes: u64,
     stop: Option<std::sync::mpsc::Sender<()>>,
-    watch: Option<std::thread::JoinHandle<Option<u64>>>,
+    watch: Option<shikumi_parallel::thread::Dedicated<Option<u64>>>,
 }
 
 impl Load {
@@ -178,25 +179,20 @@ impl Load {
         let available_after_bytes = machine.available().unwrap_or(0);
         let started = std::time::Instant::now();
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
-        let watch = std::thread::Builder::new()
-            .name("bench-load".to_owned())
-            .spawn(move || {
-                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
-                    stopped.recv_timeout(EVERY)
+        let watch = shikumi_parallel::thread::dedicated("bench-load", move || {
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(EVERY)
+            {
+                if machine
+                    .available()
+                    .is_some_and(|available| available < RESERVE)
                 {
-                    if machine
-                        .available()
-                        .is_some_and(|available| available < RESERVE)
-                    {
-                        let _ = rustix::fs::ftruncate(&fd, 0);
-                        return Some(
-                            u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                        );
-                    }
+                    let _ = rustix::fs::ftruncate(&fd, 0);
+                    return Some(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
                 }
-                drop(fd);
-                None
-            })?;
+            }
+            drop(fd);
+            None
+        })?;
         Ok(Self {
             sized,
             available_after_bytes,
@@ -226,7 +222,7 @@ impl Load {
     /// load early, if it did.
     fn end(&mut self) -> Option<u64> {
         drop(self.stop.take());
-        self.watch.take()?.join().ok().flatten()
+        self.watch.take()?.wait().ok().flatten()
     }
 }
 

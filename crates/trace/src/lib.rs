@@ -4,8 +4,11 @@
 //! [`Line`] is the contract's one definition: the schema is generated from it, and a trace is
 //! read back, and checked, through it.
 
+pub mod cost;
 mod handoff;
 mod idle;
+mod journal;
+mod parted;
 mod release;
 mod sched;
 mod stage;
@@ -17,31 +20,35 @@ use std::borrow::Cow;
 use std::fmt;
 use std::io;
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use schemars::{JsonSchema, Schema};
 use serde::{Deserialize, Serialize};
 use shikumi_contract::{ContractError, Text, contract_version};
 
-pub use handoff::{Handoff, Written, handoffs};
+pub use handoff::{Handoff, Inside, Written, handoffs, insides};
 pub use idle::{Idle, Waiting, idle};
-pub use release::{
-    Activity, Chain, Counted, Critical, Late, Lateness, Leg, Release, Resource,
-    SCHEDULING_BOUND_NS, SpanId, Tail, Unread, Wait, critical, is_late, late, past_bound, path,
-    ready_ns,
+pub use journal::{
+    JOURNAL_SCHEMA_PATH, JournalError, JournalLine, JournalVersion, journal_beside, journal_schema,
+    read_journal,
 };
-pub use sched::{Moment, Schedstat, Scheduling};
-pub use shikumi_contract::Provenance;
+pub use release::{
+    Activity, Chain, Counted, Critical, HeldLine, HeldStretch, Holding, Late, Lateness, Leg,
+    Release, Resource, SCHEDULING_BOUND_NS, SpanId, Tail, Unread, Wait, critical, held,
+    held_stretches, holding, is_late, late, past_bound, path, ready_ns,
+};
+pub use sched::{Moment, Scheduling};
+pub use shikumi_contract::{Provenance, SchedClass, Schedstat, Spread};
 pub use stage::{Stage, quiet_ns, stage};
 pub use step::Step;
-pub use timeline::{Cause, Placed, Timed, place, timeline};
-pub use wake::{BUSY, Waking, Watched, watch_wakes, watch_wakes_then};
+pub use timeline::{Cause, Placed, Timed, place, place_runs, place_uncovered, timeline};
+pub use wake::{BUSY, Waking, Watched, poll_number, watch_wakes, watch_wakes_then};
 
 contract_version!(
     /// the trace contract's version.
     TraceVersion,
-    14,
-    0,
+    15,
+    8,
     reads_minors_from = 0
 );
 
@@ -130,18 +137,15 @@ pub enum Line {
     /// the build failed, and what it added to the store before it stopped: a trace has this or a
     /// build line, never both.
     Failed(FailedLine),
-    /// a moment the build's runtime thread parked or came back, and what woke it, or its gatherer
+    /// a moment one of the build's workers parked or came back, and what woke it, or its gatherer
     /// took an input, in the order they happened, before the build or failed line.
     Wake(WakeLine),
     /// a stretch something on Shikumi's side waited, with what it waited on and where, in the
     /// order the waits ended, before the wake lines.
     Wait(WaitLine),
-    /// a session's snapshot written into Shikumi's cache, in the order they were written, after
-    /// the wait lines.
-    Publish(PublishLine),
-    /// a batch of written snapshots named in the cache and recorded, in the order they landed,
-    /// after the publish lines.
-    Landing(LandingLine),
+    /// a lock file the build held, from its take to its release, in the order they were taken,
+    /// after the wait lines.
+    Lock(LockLine),
 }
 
 shikumi_contract::closed_set! {
@@ -149,53 +153,17 @@ shikumi_contract::closed_set! {
     Seed {
         Own = "own": "the worktree's own latest session for the key, worked in where it's kept",
         OwnCopy = "own-copy": "a copy of the worktree's own session, for a run that leaves none to keep in its place",
-        Snapshot = "snapshot": "the snapshot the state database records for the key",
+        Linked = "linked": "another worktree's newest session for the key, linked into this worktree's slot",
+        Adopted = "adopted": "the newest session for the key of a worktree that's gone, renamed into this worktree's slot",
         Empty = "empty": "nothing: a first build, a new key, or a seed that didn't check out",
     }
 }
 
-shikumi_contract::closed_set! {
-    /// who wrote a snapshot into Shikumi's cache.
-    Publisher {
-        Build = "build": "the build whose run left the session, as the run finished",
-        Owner = "owner": "the worktree's ingest owner, after the build that handed it the session",
-    }
-}
-
-/// a session's snapshot written into Shikumi's cache.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(transform = shikumi_contract::require_all_properties)]
-pub struct PublishLine {
-    /// the unit whose run left the session.
-    pub unit: Text,
-    /// what that run was seeded from.
-    pub seed: Seed,
-    pub by: Publisher,
-    /// the snapshot's NAR bytes, written to a file of its own whether or not the cache held it.
-    pub bytes: u64,
-    /// writing and hashing the NAR into that file, up to its last write. the file isn't synced:
-    /// the upkeep syncs it later.
-    pub write: Interval,
-}
-
-/// a batch of written snapshots landed in Shikumi's cache: named for their hashes, then recorded
-/// in the state database in one transaction, unsynced, for the upkeep to sync.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(transform = shikumi_contract::require_all_properties)]
-pub struct LandingLine {
-    pub by: Publisher,
-    pub snapshots: u32,
-    /// the state database's transaction that recorded them.
-    pub commit: Interval,
-}
-
 impl Line {
     /// the wait the line says, where it's a wait line.
-    pub fn wait(&self) -> Option<WaitLine> {
+    pub fn wait(&self) -> Option<&WaitLine> {
         match self {
-            Self::Wait(wait) => Some(wait.clone()),
+            Self::Wait(wait) => Some(wait),
             _ => None,
         }
     }
@@ -208,7 +176,8 @@ shikumi_contract::closed_set! {
         Lock = "lock": "a lock file's take, from the ask to the hold, whether another holder had it or not",
         Database = "database": "the state database's busy handler retrying a statement another connection held up",
         Sleep = "sleep": "a wait the build makes on purpose: a sleep, or a look at a lock between steps",
-        Busy = "busy": "a poll of one of the build's tasks that held the runtime thread past the busy bound",
+        Busy = "busy": "a poll of one of the build's tasks that held its worker past the busy bound, the watched polls inside it taken off, with how long its own work ran on its CPU as its thread's readings bound it",
+        Held = "held": "a poll of any task on the build's runtime that held its worker past the late bound unless the worker's readings show it waited long enough for a CPU to bring it under, named by where the task was spawned",
     }
 }
 
@@ -220,11 +189,180 @@ shikumi_contract::closed_set! {
 pub struct WaitLine {
     kind: WaitKind,
     site: Option<WakeSite>,
-    what: Option<Text>,
     task: Option<u64>,
+    /// the runtime worker a held poll's line held, by its thread id.
+    thread: Option<u32>,
     asked_ns: u64,
     began_ns: u64,
     ended_ns: u64,
+    /// what only some lines carry, kept apart so every other line, a finished trace's most, is
+    /// that much smaller.
+    rare: Option<Box<Rare>>,
+}
+
+/// what only some waits carry, kept apart from the rest of a wait, pending or a line: a lock's or a
+/// statement's name, what a held poll's worker counted over the poll and how long it waited for a
+/// CPU across it, and how long a busy poll's own work, or a held poll, ran on its CPU.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Rare {
+    what: Option<Text>,
+    counts: Option<Counts>,
+    cpu_wait: Option<CpuWait>,
+    on_cpu: Option<OnCpu>,
+    /// the outermost watched task whose poll polled the wait's own task, where that task's future
+    /// ran inside another's.
+    within: Option<u64>,
+}
+
+impl Rare {
+    /// none where the wait carries none of it.
+    fn boxed(self) -> Option<Box<Self>> {
+        (self != Self::default()).then(|| Box::new(self))
+    }
+}
+
+/// what the kernel counted of one thread over a stretch: page faults, the major ones those that
+/// read from disk, and switches off its CPU, voluntary where the thread waited for something and
+/// involuntary where the scheduler took the CPU from it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Usage {
+    pub minor_faults: u64,
+    pub major_faults: u64,
+    pub voluntary_switches: u64,
+    pub involuntary_switches: u64,
+}
+
+shikumi_contract::closed_set! {
+    /// where a held line's counts begin.
+    CountedSince {
+        Woke = "woke": "the worker's last wake, read where its park hooks read: the counts cover every poll it made since, so a non-zero count may be an earlier poll's, and a zero is exact",
+        Poll = "poll": "the held poll's own start, read on every poll where the trace asks for it, as a test or a reading run does: the counts are the poll's alone",
+    }
+}
+
+/// what the kernel counted of a held poll's worker, and from when.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Counts {
+    pub since: CountedSince,
+    pub usage: Usage,
+}
+
+/// a stretch of a thread's time known only as closely as its readings either side tell it: no less
+/// than `least_ns` and no more than `most_ns`, which reading one checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "RawBound", into = "RawBound")]
+pub struct Bound {
+    least_ns: u64,
+    most_ns: u64,
+}
+
+/// how long a thread spent runnable and waiting for a CPU across a stretch.
+pub type CpuWait = Bound;
+
+/// how long a poll ran on its thread's CPU: a busy poll's own work, the poll less the watched
+/// polls inside it, or a held poll whole. the rest of that wall it was off its CPU.
+pub type OnCpu = Bound;
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "Bound")]
+struct RawBound {
+    least_ns: u64,
+    most_ns: u64,
+}
+
+impl TryFrom<RawBound> for Bound {
+    type Error = ContractError;
+
+    fn try_from(raw: RawBound) -> Result<Self, Self::Error> {
+        Self::new(raw.least_ns, raw.most_ns).ok_or_else(|| {
+            ContractError::new(format!(
+                "a bound of at least {} ns and at most {} ns",
+                raw.least_ns, raw.most_ns
+            ))
+        })
+    }
+}
+
+impl From<Bound> for RawBound {
+    fn from(bound: Bound) -> Self {
+        Self {
+            least_ns: bound.least_ns,
+            most_ns: bound.most_ns,
+        }
+    }
+}
+
+impl Bound {
+    /// a time of at least `least_ns` and at most `most_ns`, or none where the least passes the
+    /// most.
+    pub fn new(least_ns: u64, most_ns: u64) -> Option<Self> {
+        (least_ns <= most_ns).then_some(Self { least_ns, most_ns })
+    }
+
+    pub fn least_ns(self) -> u64 {
+        self.least_ns
+    }
+
+    pub fn most_ns(self) -> u64 {
+        self.most_ns
+    }
+
+    /// whether it fits inside a poll from `began_ns` to `ended_ns`.
+    fn fits(self, began_ns: u64, ended_ns: u64) -> bool {
+        self.most_ns <= ended_ns.saturating_sub(began_ns)
+    }
+
+    /// a poll's own work's time on its CPU, from its thread's readings `before` it began and
+    /// `after` it ended, each with its clock, its stretch from `from_ns` to `to_ns`, and
+    /// `inner_ns` of it spent in the watched polls inside it. a thread is either on its CPU or
+    /// off it as the clock runs, so the readings' time off it can't be the poll's own work, and
+    /// what they count on it can't be more than the poll's own wall. none where the readings
+    /// aren't one thread's, fall, or don't bracket the poll.
+    pub(crate) fn on_cpu_across(
+        (before_ns, before): (u64, Schedstat),
+        (from_ns, to_ns): (u64, u64),
+        inner_ns: u64,
+        (after_ns, after): (u64, Schedstat),
+    ) -> Option<Self> {
+        if before.thread != after.thread || before_ns > from_ns || to_ns > after_ns {
+            return None;
+        }
+        let on_ns = after.on_cpu_ns.checked_sub(before.on_cpu_ns)?;
+        let off_ns = (after_ns - before_ns).saturating_sub(on_ns);
+        let wall_ns = to_ns - from_ns;
+        let own_ns = wall_ns.saturating_sub(inner_ns);
+        let most_ns = on_ns.min(own_ns);
+        let least_ns = wall_ns
+            .saturating_sub(off_ns)
+            .saturating_sub(inner_ns)
+            .min(most_ns);
+        Self::new(least_ns, most_ns)
+    }
+}
+
+impl Usage {
+    /// what the thread counted from `earlier`, a reading of its own, to this one.
+    pub fn since(self, earlier: Self) -> Self {
+        Self {
+            minor_faults: self.minor_faults.saturating_sub(earlier.minor_faults),
+            major_faults: self.major_faults.saturating_sub(earlier.major_faults),
+            voluntary_switches: self
+                .voluntary_switches
+                .saturating_sub(earlier.voluntary_switches),
+            involuntary_switches: self
+                .involuntary_switches
+                .saturating_sub(earlier.involuntary_switches),
+        }
+    }
+}
+
+/// whether a wait line of `kind` may carry its poll's time on a CPU: a busy line its own work's,
+/// a held line the whole poll's.
+fn carries_on_cpu(kind: WaitKind) -> bool {
+    matches!(kind, WaitKind::Busy | WaitKind::Held)
 }
 
 impl WaitLine {
@@ -234,20 +372,190 @@ impl WaitLine {
         what: Option<Text>,
         (asked_ns, began_ns, ended_ns): (u64, u64, u64),
     ) -> Result<Self, ContractError> {
-        Self::try_from(RawWaitLine {
-            on: kind,
-            site,
-            what,
-            task: None,
+        Self::checked(
+            (kind, site, None, None),
+            Times {
+                asked_ns,
+                began_ns,
+                ended_ns,
+            },
+            Rare {
+                what,
+                ..Rare::default()
+            }
+            .boxed(),
+        )
+    }
+
+    /// the line of a wait of `kind` from `site`, made for `task` and held on `thread`, between
+    /// `times`, carrying `rare`, or the rule they break.
+    fn checked(
+        (kind, site, task, thread): (WaitKind, Option<WakeSite>, Option<u64>, Option<u32>),
+        times: Times,
+        rare: Option<Box<Rare>>,
+    ) -> Result<Self, ContractError> {
+        let Times {
             asked_ns,
             began_ns,
             ended_ns,
+        } = times;
+        let (counts, cpu_wait, on_cpu) = rare.as_deref().map_or((None, None, None), |rare| {
+            (rare.counts, rare.cpu_wait, rare.on_cpu)
+        });
+        if let Some(on_cpu) = on_cpu {
+            if !carries_on_cpu(kind) {
+                return Err(ContractError::new(format!(
+                    "a {kind} wait carries a time on a CPU, which only a busy or held poll's line \
+                     does"
+                )));
+            }
+            if !on_cpu.fits(began_ns, ended_ns) {
+                return Err(ContractError::new(format!(
+                    "a {kind} poll from {began_ns} ns to {ended_ns} ns ran on its CPU up to {} \
+                     ns, past its length",
+                    on_cpu.most_ns()
+                )));
+            }
+        }
+        if counts.is_some() && kind != WaitKind::Held {
+            return Err(ContractError::new(format!(
+                "a {kind} wait carries a thread's counts, which only a held poll's line does"
+            )));
+        }
+        if let Some(cpu_wait) = cpu_wait {
+            if kind != WaitKind::Held {
+                return Err(ContractError::new(format!(
+                    "a {kind} wait carries a wait for a CPU, which only a held poll's line does"
+                )));
+            }
+            if !cpu_wait.fits(began_ns, ended_ns) {
+                return Err(ContractError::new(format!(
+                    "a held poll from {began_ns} ns to {ended_ns} ns waited for a CPU up to {} \
+                     ns, past its length",
+                    cpu_wait.most_ns()
+                )));
+            }
+        }
+        if !(asked_ns <= began_ns && began_ns <= ended_ns) {
+            return Err(ContractError::new(format!(
+                "a {kind} wait was asked at {asked_ns} ns, began at {began_ns} ns and ended at \
+                 {ended_ns} ns, out of order"
+            )));
+        }
+        if kind != WaitKind::Job && began_ns != asked_ns {
+            return Err(ContractError::new(format!(
+                "a {kind} wait began at {began_ns} ns, after its ask at {asked_ns} ns, which only \
+                 a job's does"
+            )));
+        }
+        Ok(Self {
+            kind,
+            site,
+            task,
+            thread,
+            asked_ns,
+            began_ns,
+            ended_ns,
+            rare,
         })
+    }
+
+    /// what the line carries of the rare fields, none of them on most lines.
+    fn rare(&self) -> Rare {
+        self.rare.as_deref().cloned().unwrap_or_default()
+    }
+
+    /// the line, with what its worker's thread counted over the poll it held, and from when.
+    pub fn with_counts(self, counts: Option<Counts>) -> Self {
+        let rare = Rare {
+            counts,
+            ..self.rare()
+        }
+        .boxed();
+        Self { rare, ..self }
+    }
+
+    /// the line, with the outermost watched task whose poll polled its own task.
+    pub fn with_within(self, within: Option<u64>) -> Self {
+        let rare = Rare {
+            within,
+            ..self.rare()
+        }
+        .boxed();
+        Self { rare, ..self }
+    }
+
+    /// the outermost watched task whose poll polled the wait's task, which waits on it as its
+    /// own; none where the task ran on its own, and in a trace written before lines said.
+    pub fn within(&self) -> Option<u64> {
+        self.rare.as_deref().and_then(|rare| rare.within)
+    }
+
+    /// what the held poll's worker counted, and from when; none on every other line, and on a
+    /// held line whose kernel doesn't count it.
+    pub fn counts(&self) -> Option<Counts> {
+        self.rare.as_deref().and_then(|rare| rare.counts)
+    }
+
+    /// the line, with how long its worker waited for a CPU across the poll it held, or none
+    /// where that would make the line one no reader takes: on a line that isn't held, or past
+    /// the poll's own length.
+    pub fn with_cpu_wait(self, cpu_wait: Option<CpuWait>) -> Option<Self> {
+        let rare = Rare {
+            cpu_wait,
+            ..self.rare()
+        }
+        .boxed();
+        let times = self.times();
+        Self::checked((self.kind, self.site, self.task, self.thread), times, rare).ok()
+    }
+
+    /// how long the held poll's worker waited for a CPU across it, as its readings either side
+    /// tell; none on every other line, and on a held line whose worker had no reading before it.
+    pub fn cpu_wait(&self) -> Option<CpuWait> {
+        self.rare.as_deref().and_then(|rare| rare.cpu_wait)
+    }
+
+    /// the line, with how long its busy poll's own work ran on its CPU, or none where that would
+    /// make the line one no reader takes: on a line that isn't busy, or past the poll's own length.
+    pub fn with_on_cpu(self, on_cpu: Option<OnCpu>) -> Option<Self> {
+        let rare = Rare {
+            on_cpu,
+            ..self.rare()
+        }
+        .boxed();
+        let times = self.times();
+        Self::checked((self.kind, self.site, self.task, self.thread), times, rare).ok()
+    }
+
+    /// how long the busy poll's own work, or the held poll, ran on its CPU, as its thread's
+    /// readings either side tell; none on every other line, on a poll's line whose thread had no
+    /// reading before it, and on a line of a trace written before its kind said.
+    pub fn on_cpu(&self) -> Option<OnCpu> {
+        self.rare.as_deref().and_then(|rare| rare.on_cpu)
     }
 
     /// the line, made for the watched task numbered `task`.
     pub fn with_task(self, task: Option<u64>) -> Self {
         Self { task, ..self }
+    }
+
+    /// the line, held on the runtime worker whose thread id is `thread`.
+    pub fn with_thread(self, thread: Option<u32>) -> Self {
+        Self { thread, ..self }
+    }
+
+    /// the runtime worker a held line's poll held, by its thread id; none on every other line.
+    pub fn thread(&self) -> Option<u32> {
+        self.thread
+    }
+
+    fn times(&self) -> Times {
+        Times {
+            asked_ns: self.asked_ns,
+            began_ns: self.began_ns,
+            ended_ns: self.ended_ns,
+        }
     }
 
     pub fn kind(&self) -> WaitKind {
@@ -268,7 +576,7 @@ impl WaitLine {
 
     /// what was waited on, where it has a name: a lock file, or a database's statement.
     pub fn what(&self) -> Option<&Text> {
-        self.what.as_ref()
+        self.rare.as_deref().and_then(|rare| rare.what.as_ref())
     }
 
     pub fn asked_ns(&self) -> u64 {
@@ -302,65 +610,223 @@ struct RawWaitLine {
     /// watched task ran it.
     #[serde(default)]
     task: Option<u64>,
+    /// the runtime worker whose poll a held wait line held, by its thread id; null on every other
+    /// line.
+    #[serde(default)]
+    #[schemars(extend("default" = null))]
+    thread: Option<u32>,
     /// when it was asked, in nanoseconds after the trace started.
     asked_ns: u64,
     /// when it began, a job's take by a pool thread or every other wait's ask, as asked_ns is.
     began_ns: u64,
     /// when it ended, as asked_ns is.
     ended_ns: u64,
+    /// what the held poll's worker counted, and from when, on a held line whose kernel counts it;
+    /// null on every other line.
+    #[serde(default)]
+    #[schemars(extend("default" = null))]
+    counts: Option<Counts>,
+    /// how long the held poll's worker waited for a CPU across it, on a held line whose worker
+    /// had a reading before the poll; null on every other line.
+    #[serde(default)]
+    #[schemars(extend("default" = null))]
+    cpu_wait: Option<CpuWait>,
+    /// how long the busy poll's own work, or the held poll, ran on its CPU, on a busy or held line
+    /// whose thread had a reading before the poll; null on every other line, and left out by a
+    /// trace from before lines of its kind said, whose lines say nothing of their CPU.
+    #[serde(default)]
+    #[schemars(extend("default" = null))]
+    on_cpu: Option<OnCpu>,
+    /// the outermost watched task whose poll polled `task`, where the wait's task is a future
+    /// polled inside another's, which waits on it as its own; null where the task ran on its own,
+    /// and left out by a trace from before lines said.
+    #[serde(default)]
+    #[schemars(extend("default" = null))]
+    within: Option<u64>,
 }
 
 impl TryFrom<RawWaitLine> for WaitLine {
     type Error = ContractError;
 
     fn try_from(raw: RawWaitLine) -> Result<Self, Self::Error> {
-        if !(raw.asked_ns <= raw.began_ns && raw.began_ns <= raw.ended_ns) {
-            return Err(ContractError::new(format!(
-                "a {} wait was asked at {} ns, began at {} ns and ended at {} ns, out of order",
-                raw.on, raw.asked_ns, raw.began_ns, raw.ended_ns
-            )));
-        }
-        if raw.on != WaitKind::Job && raw.began_ns != raw.asked_ns {
-            return Err(ContractError::new(format!(
-                "a {} wait began at {} ns, after its ask at {} ns, which only a job's does",
-                raw.on, raw.began_ns, raw.asked_ns
-            )));
-        }
-        Ok(Self {
-            kind: raw.on,
-            site: raw.site,
-            what: raw.what,
-            task: raw.task,
-            asked_ns: raw.asked_ns,
-            began_ns: raw.began_ns,
-            ended_ns: raw.ended_ns,
-        })
+        Self::checked(
+            (raw.on, raw.site, raw.task, raw.thread),
+            Times {
+                asked_ns: raw.asked_ns,
+                began_ns: raw.began_ns,
+                ended_ns: raw.ended_ns,
+            },
+            Rare {
+                what: raw.what,
+                counts: raw.counts,
+                cpu_wait: raw.cpu_wait,
+                on_cpu: raw.on_cpu,
+                within: raw.within,
+            }
+            .boxed(),
+        )
     }
 }
 
 impl From<WaitLine> for RawWaitLine {
     fn from(line: WaitLine) -> Self {
+        let Rare {
+            what,
+            counts,
+            cpu_wait,
+            on_cpu,
+            within,
+        } = line.rare.map(|rare| *rare).unwrap_or_default();
         Self {
             on: line.kind,
             site: line.site,
-            what: line.what,
+            what,
             task: line.task,
+            thread: line.thread,
             asked_ns: line.asked_ns,
             began_ns: line.began_ns,
             ended_ns: line.ended_ns,
+            counts,
+            cpu_wait,
+            on_cpu,
+            within,
+        }
+    }
+}
+
+/// a lock line: a lock file the build held, from when its take held it to when it let it go, with
+/// where it was taken. a lock still held as the trace finished has no release, as a process that
+/// ends holding one leaves it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "RawLockLine", into = "RawLockLine")]
+pub struct LockLine {
+    path: Text,
+    site: Option<WakeSite>,
+    task: Option<u64>,
+    step: Option<Step>,
+    taken_ns: u64,
+    released_ns: Option<u64>,
+}
+
+impl LockLine {
+    /// the line, its release none for a lock still held as the trace finished, or the rule its
+    /// times break.
+    pub fn new(
+        path: Text,
+        (site, task, step): (Option<WakeSite>, Option<u64>, Option<Step>),
+        taken_ns: u64,
+        released_ns: Option<u64>,
+    ) -> Result<Self, ContractError> {
+        if let Some(released_ns) = released_ns
+            && released_ns < taken_ns
+        {
+            return Err(ContractError::new(format!(
+                "the lock {} was let go at {released_ns} ns, before its take at {taken_ns} ns",
+                path.as_str()
+            )));
+        }
+        Ok(Self {
+            path,
+            site,
+            task,
+            step,
+            taken_ns,
+            released_ns,
+        })
+    }
+
+    /// the lock file, as its taker named it.
+    pub fn path(&self) -> &Text {
+        &self.path
+    }
+
+    /// the code that asked for the take, where it's known.
+    pub fn site(&self) -> Option<&WakeSite> {
+        self.site.as_ref()
+    }
+
+    /// the watched task the take was made for; none where no watched task ran it.
+    pub fn task(&self) -> Option<u64> {
+        self.task
+    }
+
+    /// the step the take was made under: that of the shortest span of the take's task, or of no
+    /// task for a take outside every task, that covers the take. none where no such span does.
+    pub fn step(&self) -> Option<Step> {
+        self.step
+    }
+
+    pub fn taken_ns(&self) -> u64 {
+        self.taken_ns
+    }
+
+    /// none for a lock still held as the trace finished.
+    pub fn released_ns(&self) -> Option<u64> {
+        self.released_ns
+    }
+}
+
+/// a lock line as written, before its rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = shikumi_contract::require_all_properties)]
+struct RawLockLine {
+    /// the lock file, as its taker named it.
+    path: Text,
+    /// the code that asked for the take; null where nothing named it.
+    #[serde(deserialize_with = "Option::deserialize")]
+    site: Option<WakeSite>,
+    /// the watched task the take was made for, by the number the trace gave it; null where no
+    /// watched task ran it.
+    #[serde(deserialize_with = "Option::deserialize")]
+    task: Option<u64>,
+    /// the step of the shortest span of the take's task, or of no task for a take outside every
+    /// task, that covers the take; null where none does.
+    #[serde(deserialize_with = "Option::deserialize")]
+    step: Option<Step>,
+    /// when the take held the lock, in nanoseconds after the trace started.
+    taken_ns: u64,
+    /// when the lock was let go, as taken_ns is; null for a lock still held as the trace
+    /// finished.
+    #[serde(deserialize_with = "Option::deserialize")]
+    released_ns: Option<u64>,
+}
+
+impl TryFrom<RawLockLine> for LockLine {
+    type Error = ContractError;
+
+    fn try_from(raw: RawLockLine) -> Result<Self, Self::Error> {
+        Self::new(
+            raw.path,
+            (raw.site, raw.task, raw.step),
+            raw.taken_ns,
+            raw.released_ns,
+        )
+    }
+}
+
+impl From<LockLine> for RawLockLine {
+    fn from(line: LockLine) -> Self {
+        Self {
+            path: line.path,
+            site: line.site,
+            task: line.task,
+            step: line.step,
+            taken_ns: line.taken_ns,
+            released_ns: line.released_ns,
         }
     }
 }
 
 shikumi_contract::closed_set! {
-    /// what a wake line marks: the build's runtime thread parking and coming back, which its
+    /// what a wake line marks: one of the build's workers parking and coming back, which its
     /// runtime's park and unpark hooks record, and which of the gatherer's inputs it took, which
     /// the gatherer records as it takes one.
     WakeSource {
-        Park = "park": "the runtime thread is about to park, with no task it can run",
-        Woke = "woke": "the runtime thread came back from a park in which it blocked: the kernel counted a voluntary switch of the thread while it was parked",
-        Ready = "ready": "the runtime thread came back from a park without blocking: the runtime had work pending, or its driver had events ready at once",
-        Unmeasured = "unmeasured": "the runtime thread came back from a park, on a platform whose kernel doesn't say whether it blocked",
+        Park = "park": "the worker is about to park, with no task it can run",
+        Woke = "woke": "the worker came back from a park in which it blocked: the kernel counted a voluntary switch of the thread while it was parked",
+        Ready = "ready": "the worker came back from a park without blocking: the runtime had work pending, or its driver had events ready at once",
+        Unmeasured = "unmeasured": "the worker came back from a park, on a platform whose kernel doesn't say whether it blocked",
         GathererArrival = "gatherer-arrival": "the gatherer took owned outputs the units sent",
         GathererDone = "gatherer-done": "the gatherer took the units' end: every unit is done, so what it held for after the compilers goes to the cache",
         GathererNeed = "gatherer-need": "the gatherer took a derivation build's ask for the outputs it reads, which it publishes",
@@ -369,7 +835,7 @@ shikumi_contract::closed_set! {
 }
 
 impl WakeSource {
-    /// whether the line marks the runtime thread coming back from a park, which alone says what
+    /// whether the line marks a worker coming back from a park, which alone says what
     /// woke it.
     pub fn unparks(self) -> bool {
         match self {
@@ -384,15 +850,15 @@ impl WakeSource {
 }
 
 shikumi_contract::closed_set! {
-    /// what ended a park of the build's runtime thread: where a watched task's wake was fired,
+    /// what ended a park of one of the build's workers: where a watched task's wake was fired,
     /// marked as it's fired, or, with none, what the unpark hook finds of the rest.
     WokenBy {
         Thread = "thread": "a watched task was woken from a thread outside the runtime and the data-parallel pool, such as one of Shikumi's own, which names where it was started if Shikumi named it",
         Blocking = "blocking": "a watched task was woken from the runtime's blocking pool: a job given to it finished, or fired a wake as it ran",
         Pool = "pool": "a watched task was woken from the data-parallel pool: a batch handed to it finished, or fired a wake as it ran",
-        Driver = "driver": "a watched task was woken by the runtime's driver, on the runtime thread while it was parked: an I/O resource turned ready, a signal arrived or a timer fired, which the runtime doesn't say",
-        Unwatched = "unwatched": "no watched task was woken, and a task no wrapper watches waited in the runtime's queue for wakes from other threads",
-        Unseen = "unseen": "no watched task was woken, and no task waited in the runtime's queue for wakes from other threads: an unwatched task's driver wake, the driver's own wake as a timer or an I/O resource is registered, or a wake whose task had run before the park",
+        Driver = "driver": "a watched task was woken by the runtime's driver, on the worker while it was parked: an I/O resource turned ready, a signal arrived or a timer fired, which the runtime doesn't say",
+        Unwatched = "unwatched": "no watched wake was left for this unpark, and a task no wrapper watches waited in the runtime's queue for wakes from other threads",
+        Unseen = "unseen": "no watched wake was left for this unpark, and no task waited in the runtime's queue for wakes from other threads: an unwatched task's driver wake, the driver's own wake as a timer or an I/O resource is registered, a wake whose task had run before the park, a watched wake another worker's unpark named first, whose work spilled over to this one, or a watched wake the driver fired while a running worker polled it without parking",
     }
 }
 
@@ -417,6 +883,19 @@ pub struct WakeSite {
     pub line: NonZeroU32,
 }
 
+impl fmt::Display for WakeSite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.file, self.line)
+    }
+}
+
+impl WakeSite {
+    /// `site` as a reader names it: its `file:line`, or an unnamed call where there's none.
+    pub fn named(site: Option<&Self>) -> String {
+        site.map_or_else(|| "an unnamed call".to_owned(), ToString::to_string)
+    }
+}
+
 /// a wake line. only an unpark says what woke the thread, and only one woken by a pool's job
 /// where that job was started, which reading one checks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -431,6 +910,10 @@ pub struct WakeLine {
     /// where the job whose wake ended the park was started; none for a wake no job of
     /// shikumi-parallel's fired, and in a trace written before wakes said.
     pub site: Option<WakeSite>,
+    /// the counters of the worker that parked or came back, read beside its time: a late step's
+    /// wait for a CPU is read from its worker's readings, and a park is one. none for a line no
+    /// worker wrote, and in a trace written before wake lines carried them.
+    pub counters: Option<Schedstat>,
 }
 
 /// a wake line as written, before its rule.
@@ -449,6 +932,10 @@ struct RawWakeLine {
     /// before wakes said leaves it out.
     #[serde(default)]
     site: Option<WakeSite>,
+    /// the counters of the worker that parked or came back, read beside its time; null on a
+    /// line no worker wrote. a trace from before wake lines carried them leaves it out.
+    #[serde(default)]
+    counters: Option<Schedstat>,
 }
 
 impl TryFrom<RawWakeLine> for WakeLine {
@@ -477,6 +964,7 @@ impl TryFrom<RawWakeLine> for WakeLine {
                 at_ns: raw.at_ns,
                 by: raw.by,
                 site: raw.site,
+                counters: raw.counters,
             }),
         }
     }
@@ -489,6 +977,7 @@ impl From<WakeLine> for RawWakeLine {
             at_ns: line.at_ns,
             by: line.by,
             site: line.site,
+            counters: line.counters,
         }
     }
 }
@@ -499,18 +988,190 @@ impl From<WakeLine> for RawWakeLine {
 #[derive(Debug, Clone)]
 pub struct Waits {
     start_ns: u64,
-    log: Arc<Mutex<WaitLog>>,
+    log: Arc<parted::Parted<Pending>>,
+    /// each watched task whose future was first polled inside another's, by the task polling it:
+    /// one entry a nested future, made at its first poll, so a lock across a build's few is free.
+    /// a thread off its CPU while it adds one holds another thread's nested first poll, inside
+    /// that poll, once per nested future.
+    nested: Arc<std::sync::Mutex<std::collections::HashMap<u64, u64>>>,
+    /// a mutex, since a build takes a handful of locks and each take costs a system call anyway.
+    /// a thread off its CPU while it records a take or a release holds another thread's, once per
+    /// take and once per release.
+    locks: Arc<std::sync::Mutex<Locks>>,
 }
 
+/// the build's lock holds until the trace finishes.
 #[derive(Debug, Default)]
-struct WaitLog {
-    waits: Vec<WaitLine>,
-    closed: bool,
+struct Locks {
+    /// the number the next take gets, which its release finds it by.
+    next: u64,
+    /// held now, by their numbers.
+    open: std::collections::HashMap<u64, HeldLock>,
+    let_go: Vec<HeldLock>,
+    /// a take or a release once the trace finished isn't the build's.
+    finished: bool,
+}
+
+/// a lock's hold as its record keeps it until the trace finishes, its times offsets from the
+/// trace's start.
+#[derive(Debug)]
+struct HeldLock {
+    path: String,
+    site: Option<&'static std::panic::Location<'static>>,
+    task: Option<u64>,
+    taken: u64,
+    released: Option<u64>,
+}
+
+impl HeldLock {
+    /// the hold's line, its step that of the shortest of `spans` of its task that covers its
+    /// take, a take outside every task under a span recorded outside every task, as an owner's
+    /// are; none where its path can't be a line's.
+    fn line(self, spans: &[Span]) -> Option<LockLine> {
+        let step = spans
+            .iter()
+            .filter(|span| {
+                span.task() == self.task
+                    && span.start_ns() <= self.taken
+                    && self.taken <= span.end_ns()
+            })
+            .min_by_key(|span| span.end_ns() - span.start_ns())
+            .map(Span::step);
+        LockLine::new(
+            Text::new(self.path).ok()?,
+            (site_of(self.site), self.task, step),
+            self.taken,
+            self.released,
+        )
+        .ok()
+    }
+}
+
+/// a lock the trace saw taken: dropped as the lock goes, it records the release.
+#[derive(Debug)]
+pub struct LockHeld {
+    waits: Waits,
+    /// none for a take the trace left out.
+    number: Option<u64>,
+}
+
+impl Drop for LockHeld {
+    fn drop(&mut self) {
+        let Some(number) = self.number else {
+            return;
+        };
+        let released = monotonic_ns().saturating_sub(self.waits.start_ns);
+        // a poisoned mutex is a panic elsewhere; a release isn't worth a second one in a drop.
+        if let Ok(mut locks) = self.waits.locks.lock()
+            && let Some(mut holding) = locks.open.remove(&number)
+        {
+            holding.released = Some(released.max(holding.taken));
+            locks.let_go.push(holding);
+        }
+    }
+}
+
+/// a caller's location as a line's site; none for one whose line the compiler gave as 0.
+fn site_of(site: Option<&'static std::panic::Location<'static>>) -> Option<WakeSite> {
+    site.and_then(|site| {
+        Some(WakeSite {
+            file: Cow::Borrowed(site.file()),
+            line: NonZeroU32::new(site.line())?,
+        })
+    })
+}
+
+/// a wait as its record keeps it until the trace finishes, which makes its [`WaitLine`]: smaller
+/// than the line, as the size tests hold it, since every record writes its entry into memory its
+/// thread's part hasn't touched before, and each new page of that costs a fault. what only some
+/// waits carry is boxed apart, as the line keeps it.
+#[derive(Debug, Clone)]
+pub(crate) struct Pending {
+    /// offsets from the trace's start.
+    asked: u64,
+    began: u64,
+    ended: u64,
+    task: Option<u64>,
+    site: Option<&'static std::panic::Location<'static>>,
+    thread: Option<u32>,
+    kind: WaitKind,
+    rare: Option<Box<Rare>>,
+}
+
+/// the watched task a wait was made for, what a held poll's adds: the worker it held, by its
+/// thread id, what that worker counted over it, how long it waited for a CPU across it and how
+/// long it ran on one, and what a busy poll's adds: how long its own work ran on its CPU.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Tags {
+    pub(crate) task: Option<u64>,
+    pub(crate) thread: Option<u32>,
+    pub(crate) counts: Option<Counts>,
+    pub(crate) cpu_wait: Option<CpuWait>,
+    pub(crate) on_cpu: Option<OnCpu>,
+}
+
+/// a wait's three monotonic-clock readings, or offsets from a trace's start: its ask, its begin
+/// and its end.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Times {
+    pub(crate) asked_ns: u64,
+    pub(crate) began_ns: u64,
+    pub(crate) ended_ns: u64,
+}
+
+impl Pending {
+    /// the wait's line, or none where no reader would take it.
+    fn line(self) -> Option<WaitLine> {
+        let site = site_of(self.site);
+        let mut rare = self.rare;
+        // counts or a range a line of its kind can't carry, or a range the hook got wrong, would
+        // make the line one no reader takes, so it goes without them.
+        if let Some(rare) = rare.as_deref_mut() {
+            let held = self.kind == WaitKind::Held;
+            rare.counts = rare.counts.filter(|_| held);
+            rare.cpu_wait = rare
+                .cpu_wait
+                .filter(|cpu_wait| held && cpu_wait.fits(self.began, self.ended));
+            let polled = carries_on_cpu(self.kind);
+            rare.on_cpu = rare
+                .on_cpu
+                .filter(|on_cpu| polled && on_cpu.fits(self.began, self.ended));
+        }
+        let rare = rare.filter(|rare| **rare != Rare::default());
+        WaitLine::checked(
+            (self.kind, site, self.task, self.thread),
+            Times {
+                asked_ns: self.asked,
+                began_ns: self.began,
+                ended_ns: self.ended,
+            },
+            rare,
+        )
+        .ok()
+    }
 }
 
 impl Waits {
-    fn log(&self) -> std::sync::MutexGuard<'_, WaitLog> {
-        self.log.lock().expect("no panic holds a trace's waits")
+    /// records that the watched task `task`'s future was first polled inside `parent`'s poll.
+    pub(crate) fn nested(&self, task: u64, parent: u64) {
+        if let Ok(mut nested) = self.nested.lock() {
+            nested.entry(task).or_insert(parent);
+        }
+    }
+
+    /// the outermost task `task`'s future was polled inside, through every task between; none for
+    /// a task that ran on its own.
+    fn outermost(nested: &std::collections::HashMap<u64, u64>, task: u64) -> Option<u64> {
+        let mut at = *nested.get(&task)?;
+        // a chain of nested futures is as deep as a build's code nests them; the bound only stops
+        // a cycle a broken record could make.
+        for _ in 0..nested.len() {
+            match nested.get(&at) {
+                Some(&parent) => at = parent,
+                None => break,
+            }
+        }
+        Some(at)
     }
 
     /// records a wait of `kind` from `site` on `what`, made for the watched task `task`, between
@@ -525,6 +1186,68 @@ impl Waits {
         task: Option<u64>,
         (asked_ns, began_ns, ended_ns): (u64, u64, u64),
     ) {
+        let times = Times {
+            asked_ns,
+            began_ns,
+            ended_ns,
+        };
+        let tags = Tags {
+            task,
+            ..Tags::default()
+        };
+        self.record_on(kind, site, what, tags, times);
+    }
+
+    /// [`Waits::record`], with what `tags` adds of a held poll's.
+    pub(crate) fn record_on(
+        &self,
+        kind: WaitKind,
+        site: Option<&'static std::panic::Location<'static>>,
+        what: Option<&str>,
+        tags: Tags,
+        times: Times,
+    ) {
+        self.record_marking(kind, site, what, tags, times, &mut |_| {});
+    }
+
+    /// [`Waits::record_on`], passing `mark` each moment of the record it reaches, which the
+    /// cost module times the record's parts between.
+    pub(crate) fn record_marking(
+        &self,
+        kind: WaitKind,
+        site: Option<&'static std::panic::Location<'static>>,
+        what: Option<&str>,
+        tags: Tags,
+        times: Times,
+        mark: &mut impl FnMut(parted::Mark),
+    ) {
+        if let Some(pending) = self.pending(kind, site, what, tags, times) {
+            mark(parted::Mark::Made);
+            // its number orders it among the trace's lines, which the log keeps itself.
+            let _ = self.log.push_marking(pending, mark);
+        }
+    }
+
+    /// the wait a record appends, its times made offsets from the trace's start; none for a wait
+    /// from before it. whether a line holds its times is settled as the trace finishes.
+    pub(crate) fn pending(
+        &self,
+        kind: WaitKind,
+        site: Option<&'static std::panic::Location<'static>>,
+        what: Option<&str>,
+        Tags {
+            task,
+            thread,
+            counts,
+            cpu_wait,
+            on_cpu,
+        }: Tags,
+        Times {
+            asked_ns,
+            began_ns,
+            ended_ns,
+        }: Times,
+    ) -> Option<Pending> {
         let began_ns = began_ns.max(asked_ns);
         let ended_ns = ended_ns.max(began_ns);
         let (Some(asked), Some(began), Some(ended)) = (
@@ -532,49 +1255,99 @@ impl Waits {
             began_ns.checked_sub(self.start_ns),
             ended_ns.checked_sub(self.start_ns),
         ) else {
-            return;
+            return None;
         };
-        let site = site.and_then(|site| {
-            Some(WakeSite {
-                file: Cow::Borrowed(site.file()),
-                line: NonZeroU32::new(site.line())?,
-            })
-        });
-        let what = what.and_then(|what| Text::new(what).ok());
-        let Ok(line) = WaitLine::new(kind, site, what, (asked, began, ended)) else {
-            return;
-        };
-        let line = line.with_task(task);
-        let mut log = self.log();
-        if !log.closed {
-            log.waits.push(line);
+        let rare = Rare {
+            what: what.and_then(|what| Text::new(what).ok()),
+            counts,
+            cpu_wait,
+            on_cpu,
+            within: None,
         }
+        .boxed();
+        Some(Pending {
+            asked,
+            began,
+            ended,
+            task,
+            site,
+            thread,
+            kind,
+            rare,
+        })
     }
 
-    /// records a take of the lock file at `path`, between when its taker asked for it and when
-    /// it held it, whether another holder had it or not.
-    pub fn record_lock(&self, path: &std::path::Path, asked_ns: u64, held_ns: u64) {
+    /// records a take of the lock file at `path` from `site`, between when its taker asked for it
+    /// and when it held it, whether another holder had it or not, and starts its hold, which
+    /// lasts until what it returns is dropped.
+    pub fn record_lock(
+        &self,
+        path: &std::path::Path,
+        site: Option<&'static std::panic::Location<'static>>,
+        asked_ns: u64,
+        held_ns: u64,
+    ) -> LockHeld {
         let held_ns = held_ns.max(asked_ns);
+        let (path, task) = (path.to_string_lossy(), shikumi_parallel::owner());
         self.record(
             WaitKind::Lock,
-            None,
-            Some(&path.to_string_lossy()),
-            shikumi_parallel::owner(),
+            site,
+            Some(&path),
+            task,
             (asked_ns, asked_ns, held_ns),
         );
+        let number = held_ns.checked_sub(self.start_ns).and_then(|taken| {
+            let mut locks = self.locks.lock().ok()?;
+            if locks.finished {
+                return None;
+            }
+            let number = locks.next;
+            locks.next += 1;
+            locks.open.insert(
+                number,
+                HeldLock {
+                    path: path.into_owned(),
+                    site,
+                    task,
+                    taken,
+                    released: None,
+                },
+            );
+            Some(number)
+        });
+        LockHeld {
+            waits: self.clone(),
+            number,
+        }
     }
 
-    /// `shikumi_state::lock::take`'s `on_wait`, which records the take of the lock it's given: it
-    /// reads the clock as the take starts, and what it returns reads it again and records the
-    /// take once the lock is held. boxed, since a closure can't name the closure it returns.
+    /// `shikumi_state::lock::take`'s `on_wait`, which records the take of the lock it's given, as
+    /// taken at its own caller: it reads the clock as the take starts, and what it returns reads
+    /// it again and records the take once the lock is held, and the hold until the lock goes.
+    /// boxed, since a closure can't name the closure it returns.
+    #[track_caller]
     pub fn on_wait(
         &self,
-    ) -> impl FnOnce(&std::path::Path) -> Box<dyn FnOnce() + Send> + Clone + Send + 'static {
-        let waits = self.clone();
+    ) -> impl FnOnce(&std::path::Path) -> Box<dyn FnOnce() -> LockHeld + Send> + Clone + Send + 'static
+    {
+        let (waits, site) = (self.clone(), std::panic::Location::caller());
         move |path| {
             let (path, asked_ns) = (path.to_owned(), monotonic_ns());
-            Box::new(move || waits.record_lock(&path, asked_ns, monotonic_ns()))
+            Box::new(move || waits.record_lock(&path, Some(site), asked_ns, monotonic_ns()))
         }
+    }
+
+    /// every hold recorded, in the order taken, those still held without a release, and no take
+    /// or release after this is recorded.
+    fn finish_locks(&self) -> Vec<HeldLock> {
+        let Ok(mut locks) = self.locks.lock() else {
+            return Vec::new();
+        };
+        locks.finished = true;
+        let mut holds = std::mem::take(&mut locks.let_go);
+        holds.extend(locks.open.drain().map(|(_, holding)| holding));
+        holds.sort_by_key(|holding| holding.taken);
+        holds
     }
 }
 
@@ -606,6 +1379,84 @@ pub struct Span {
     runtime_thread: Option<Scheduling>,
     stopped: bool,
     task: Option<u64>,
+    thread: Option<u32>,
+    /// what only a few steps' spans carry, kept apart so every other span, a trace's most, is
+    /// that much smaller.
+    detail: Option<Box<SpanDetail>>,
+}
+
+/// a keyed-copy stage's work over its files, each time summed over every file and every worker of
+/// the pool it ran on, so the eight times add up to the workers' whole time in it: `threads` times
+/// the stage's wall.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = shikumi_contract::require_all_properties)]
+pub struct Staging {
+    pub files: u64,
+    pub threads: u32,
+    /// the calls that made a directory, or found it made, which `directories_ns` is the time of.
+    pub directory_calls: u64,
+    /// making each copy's parent directories.
+    pub directories_ns: u64,
+    /// opening each source and reading it.
+    pub reading_ns: u64,
+    /// making each copy's file.
+    pub creating_ns: u64,
+    /// writing each copy and closing it.
+    pub writing_ns: u64,
+    /// the copy's time less its reads and writes: the digest's work and the copy loop's own.
+    pub hashing_ns: u64,
+    /// setting each copy's mode.
+    pub mode_ns: u64,
+    /// each file's work outside the kinds above.
+    pub other_ns: u64,
+    /// the workers' time in the stage with no file in hand: `threads` times the wall less every
+    /// file's work.
+    pub idle_ns: u64,
+}
+
+/// one kind of a keyed-copy stage's time: what its workers were doing, and its time in a stage.
+pub type StagingKind = (&'static str, fn(&Staging) -> u64);
+
+impl Staging {
+    /// each kind of the stage's time, as what its workers were doing, which together are their
+    /// whole time in it.
+    pub const KINDS: [StagingKind; 8] = [
+        ("making directories", |staging| staging.directories_ns),
+        ("opening and reading sources", |staging| staging.reading_ns),
+        ("creating copies", |staging| staging.creating_ns),
+        ("writing and closing copies", |staging| staging.writing_ns),
+        ("hashing", |staging| staging.hashing_ns),
+        ("setting modes", |staging| staging.mode_ns),
+        ("on other work on a file", |staging| staging.other_ns),
+        ("with no file in hand", |staging| staging.idle_ns),
+    ];
+
+    /// every file's work: each kind but the workers' idle time.
+    pub fn work_ns(&self) -> u64 {
+        Self::KINDS.iter().map(|(_, kind)| kind(self)).sum::<u64>() - self.idle_ns
+    }
+}
+
+/// two stages' work by kind added, as one stage of both's files on the larger pool would have it.
+impl std::ops::Add for Staging {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            files: self.files + other.files,
+            threads: self.threads.max(other.threads),
+            directory_calls: self.directory_calls + other.directory_calls,
+            directories_ns: self.directories_ns + other.directories_ns,
+            reading_ns: self.reading_ns + other.reading_ns,
+            creating_ns: self.creating_ns + other.creating_ns,
+            writing_ns: self.writing_ns + other.writing_ns,
+            hashing_ns: self.hashing_ns + other.hashing_ns,
+            mode_ns: self.mode_ns + other.mode_ns,
+            other_ns: self.other_ns + other.other_ns,
+            idle_ns: self.idle_ns + other.idle_ns,
+        }
+    }
 }
 
 impl Span {
@@ -625,12 +1476,66 @@ impl Span {
             runtime_thread: None,
             stopped: false,
             task: None,
+            thread: None,
+            spread: None,
+            wal_pages: None,
+            copied_pages: None,
+            staging: None,
         })
+    }
+
+    /// the span, saying `detail` beyond its times, unchecked against its step: for a test's span.
+    pub fn with_detail(self, detail: SpanDetail) -> Self {
+        Self {
+            detail: detail.boxed(),
+            ..self
+        }
+    }
+
+    fn detail(&self) -> SpanDetail {
+        self.detail.as_deref().copied().unwrap_or_default()
+    }
+
+    /// a keyed-stage span's work by kind over its files; none on every other span, on a span its
+    /// run recorded without them, and in a trace written before stages said.
+    pub fn staging(&self) -> Option<Staging> {
+        self.detail().staging
+    }
+
+    /// the work the run spread over a pool's threads; none for a run that spread none, and in a
+    /// trace written before spans said.
+    pub fn spread(&self) -> Option<Spread> {
+        self.detail().spread
+    }
+
+    /// the WAL's size in pages as SQLite's hook read it inside the commit this span is part of, or
+    /// as a checkpoint span's checkpoint found it; none on every other span, and in a trace written
+    /// before commits said.
+    pub fn wal_pages(&self) -> Option<u32> {
+        self.detail().wal_pages
+    }
+
+    /// the WAL's pages a checkpoint span copied into the database file, which stop at the oldest
+    /// snapshot a reader held; none on every other span, and in a trace written before
+    /// checkpoints said.
+    pub fn copied_pages(&self) -> Option<u32> {
+        self.detail().copied_pages
     }
 
     /// the span, recorded for the watched task numbered `task`.
     pub fn with_task(self, task: Option<u64>) -> Self {
         Self { task, ..self }
+    }
+
+    /// the span, started on the thread numbered `thread`.
+    pub fn with_thread(self, thread: Option<u32>) -> Self {
+        Self { thread, ..self }
+    }
+
+    /// the thread the run's start was read on, a runtime worker or any other, by its id; none for
+    /// a start given without one, and in a trace written before spans said.
+    pub fn thread(&self) -> Option<u32> {
+        self.thread
     }
 
     /// the watched task the run was recorded for, by the number its trace gave it: the task being
@@ -651,7 +1556,7 @@ impl Span {
         self.stopped
     }
 
-    /// the span, with the build's runtime thread's counters at its start and end.
+    /// the span, with its worker's counters at its start and end.
     pub fn with_runtime_thread(self, runtime_thread: Option<Scheduling>) -> Self {
         Self {
             runtime_thread,
@@ -682,8 +1587,8 @@ impl Span {
         &self.released
     }
 
-    /// the build's runtime thread's counters at the run's start and end; none for a run whose
-    /// start or end wasn't read on that thread, and in a trace written before spans said.
+    /// the counters of the worker the run's start and end were read on; none for a run whose
+    /// start or end wasn't read on one worker, and in a trace written before spans said.
     pub fn runtime_thread(&self) -> Option<Scheduling> {
         self.runtime_thread
     }
@@ -712,7 +1617,7 @@ struct RawSpan {
     end_ns: u64,
     /// what let the run start.
     released: Vec<Release>,
-    /// the build's runtime thread's counters, read on it beside the run's start and end; null for
+    /// the counters of the worker the run's start and end were read on, read beside them; null for
     /// a run whose start or end was read on another thread or in another process. a trace from
     /// before spans said leaves it out.
     #[serde(default)]
@@ -726,6 +1631,32 @@ struct RawSpan {
     /// no watched task ran it. a trace from before spans said leaves it out.
     #[serde(default)]
     task: Option<u64>,
+    /// the thread the run's start was read on, a runtime worker or any other, by its id. null for
+    /// a start given without one, and left out by a trace from before spans said.
+    #[serde(default)]
+    #[schemars(extend("default" = null))]
+    thread: Option<u32>,
+    /// the work the run spread over a pool's threads, null for a run that spread none, and left
+    /// out by a trace from before spans said.
+    #[serde(default)]
+    #[schemars(extend("default" = null))]
+    spread: Option<Spread>,
+    /// the WAL's size in pages as SQLite's hook read it inside the commit this span is part of,
+    /// or as a checkpoint span's checkpoint found it; null on every other span, and left out by a
+    /// trace from before commits said.
+    #[serde(default)]
+    #[schemars(extend("default" = null))]
+    wal_pages: Option<u32>,
+    /// the WAL's pages a checkpoint span copied into the database file; null on every other
+    /// span, and left out by a trace from before checkpoints said.
+    #[serde(default)]
+    #[schemars(extend("default" = null))]
+    copied_pages: Option<u32>,
+    /// a keyed-stage span's work by kind over its files; null on every other span and on one
+    /// its run recorded without them, and left out by a trace from before stages said.
+    #[serde(default)]
+    #[schemars(extend("default" = null))]
+    staging: Option<Staging>,
 }
 
 impl TryFrom<RawSpan> for Span {
@@ -783,6 +1714,21 @@ impl TryFrom<RawSpan> for Span {
                 }
             }
         }
+        for (detail, present) in [
+            (Detail::Spread, raw.spread.is_some()),
+            (Detail::WalPages, raw.wal_pages.is_some()),
+            (Detail::CopiedPages, raw.copied_pages.is_some()),
+            (Detail::Staging, raw.staging.is_some()),
+        ] {
+            if present && !detail.carried_by(raw.step) {
+                return Err(ContractError::new(format!(
+                    "a {:?} span says {}, which only a {} span does",
+                    raw.step,
+                    detail.what(),
+                    detail.carriers()
+                )));
+            }
+        }
         Ok(Self {
             step: raw.step,
             unit: raw.unit,
@@ -792,12 +1738,26 @@ impl TryFrom<RawSpan> for Span {
             runtime_thread: raw.runtime_thread,
             stopped: raw.stopped,
             task: raw.task,
+            thread: raw.thread,
+            detail: SpanDetail {
+                spread: raw.spread,
+                wal_pages: raw.wal_pages,
+                copied_pages: raw.copied_pages,
+                staging: raw.staging,
+            }
+            .boxed(),
         })
     }
 }
 
 impl From<Span> for RawSpan {
     fn from(span: Span) -> Self {
+        let SpanDetail {
+            spread,
+            wal_pages,
+            copied_pages,
+            staging,
+        } = span.detail();
         Self {
             step: span.step,
             unit: span.unit,
@@ -807,6 +1767,11 @@ impl From<Span> for RawSpan {
             runtime_thread: span.runtime_thread,
             stopped: span.stopped,
             task: span.task,
+            thread: span.thread,
+            spread,
+            wal_pages,
+            copied_pages,
+            staging,
         }
     }
 }
@@ -841,6 +1806,92 @@ pub struct UnitLine {
     /// next. absent from every trace before 13.4.
     #[serde(default)]
     pub irreproducible: Option<Irreproducible>,
+    /// the height its build's queue ordered its claims by, the plan's guessed cost on the
+    /// costliest chain from it to the build's end: what says which of the units waiting for a
+    /// bounded resource was the most urgent. null for a unit that claimed none, and absent from
+    /// every trace before 15.3.
+    #[serde(default)]
+    pub height: Option<u32>,
+    /// how the build's run started the unit's task, null where it didn't, and left out by a trace
+    /// from before lines said.
+    #[serde(default)]
+    #[schemars(extend("default" = null))]
+    pub started: Option<Started>,
+    /// each lookup the build made of the unit, in the order they were made: the walk's, and the
+    /// unit's own where the walk's didn't stand. empty for a unit nothing looked up, and left out
+    /// by a trace from before lines said.
+    #[serde(default)]
+    pub lookups: Vec<Lookup>,
+}
+
+/// how a build's run started a unit's task, in nanoseconds after the trace started: the poll of
+/// the run's task that started it, with the units that poll started before it, and the run's work
+/// for it, gathering what its inputs gave, wrapping its future to be watched and spawning its
+/// task, then when the task was first polled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = shikumi_contract::require_all_properties)]
+pub struct Started {
+    /// the poll of the run's task that started it, by the process's number for it: units with the
+    /// same number were started in one poll. null where the run wasn't polled under a watched
+    /// future, which numbers no poll.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub poll: Option<u64>,
+    /// how many units that poll started before this one.
+    pub before: u32,
+    /// the run's gathering, to its wrapping, or to its ask for a unit it asked admission for.
+    pub gathering: Interval,
+    /// for a unit the run asked admission for before making its task, the stretch from that ask
+    /// to its grant, which its task was made at; null for every other unit, and left out by a
+    /// trace from before runs asked.
+    #[serde(default)]
+    #[schemars(extend("default" = null))]
+    pub asked: Option<Interval>,
+    pub wrapping: Interval,
+    pub spawning: Interval,
+    pub polled_ns: u64,
+}
+
+/// one lookup of a unit in the user's database: the derivation the unit was made into, null for
+/// a node the build writes itself, which nothing is asked about; its source-reads key in hex, null
+/// where none was made; what the lookup found; and when its reads ran, in nanoseconds after the
+/// trace started, the action index's by the derivation and the runs' by the key, each null where
+/// that read wasn't made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = shikumi_contract::require_all_properties)]
+pub struct Lookup {
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub derivation: Option<Text>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub key: Option<Text>,
+    pub found: LookupFound,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub by_derivation: Option<Interval>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub by_key: Option<Interval>,
+}
+
+shikumi_contract::closed_set! {
+    /// what a unit's lookup found.
+    LookupFound {
+        Action = "action": "the action index named an output for its derivation",
+        SourceReads = "source-reads": "a run under its source-reads key whose reads still hold",
+        Written = "written": "a node the build writes, whose address its inputs give",
+        Missed = "missed": "neither the action index nor a run under its key had an output",
+    }
+}
+
+/// when the build's records of the outputs it handed over were committed, in nanoseconds after
+/// the trace started: when the write was queued for the database's committer, and the commit it
+/// rode in, from SQLite's commit's start to its end. every write grouped into one transaction
+/// shares that commit's stretch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = shikumi_contract::require_all_properties)]
+pub struct Committed {
+    pub queued_ns: u64,
+    pub commit: Interval,
 }
 
 shikumi_contract::closed_set! {
@@ -852,8 +1903,8 @@ shikumi_contract::closed_set! {
 }
 
 shikumi_contract::closed_set! {
-    /// what said a unit's run had no room in the memory root, for its run directory or the
-    /// session it worked on there, which sends it to run again on disk, once.
+    /// what said a unit's run had no room in the memory root for its run directory, which sends
+    /// it to run again on disk, once.
     RanOut {
         NoSpace = "no-space": "the run's own error named the filesystem as full",
         FreeSpace = "free-space": "the memory filesystem had less free than a run's room when the run failed",
@@ -862,8 +1913,7 @@ shikumi_contract::closed_set! {
 }
 
 shikumi_contract::closed_set! {
-    /// where a build's run directories, the sessions its runs worked on and the copies it handed
-    /// the cache were, and why.
+    /// where a build's run directories and the copies it handed the cache were, and why.
     Memory {
         Used = "used": "in the user's memory root, the whole build",
         Filled = "filled": "in the user's memory root until it filled, then on disk",
@@ -1043,7 +2093,9 @@ pub struct Interval {
     pub end_ns: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// what a whole build sent and reused; its default says nothing of either, which a test's line
+/// fills in as far as it needs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = shikumi_contract::require_all_properties)]
 pub struct BuildLine {
@@ -1076,8 +2128,8 @@ pub struct BuildLine {
     /// asked the store for them. null for a build that handed none over.
     #[serde(deserialize_with = "Option::deserialize")]
     pub handed: Option<Handed>,
-    /// what an owner copied into the cache's disk tier, by the NAR bytes of the outputs and of
-    /// the session snapshots it landed; null for a build, which copies nothing there.
+    /// what an owner copied into the cache's disk tier, by the NAR bytes of the outputs it
+    /// landed; null for a build, which copies nothing there.
     #[serde(deserialize_with = "Option::deserialize")]
     pub copied: Option<Copied>,
     /// how the build placed its executables under the worktree's `bin`; null for one that placed
@@ -1088,6 +2140,124 @@ pub struct BuildLine {
     /// as one without a worktree.
     #[serde(deserialize_with = "Option::deserialize")]
     pub memory: Option<Memory>,
+    /// the build's runtime's blocking pool as its units began and ended, which the trace fills
+    /// from what its engine recorded; null for a build whose units didn't all run, and left out by
+    /// a trace from before builds said.
+    #[serde(default)]
+    #[schemars(extend("default" = null))]
+    pub blocking_pool: Option<BlockingPool>,
+    /// the threads the process started outside its pools while the build's units ran, and those
+    /// running as they began and ended, which the trace fills from what its engine recorded; null
+    /// where `blocking_pool` is, and left out by a trace from before 15.3.
+    #[serde(default)]
+    #[schemars(extend("default" = null))]
+    pub threads: Option<Threads>,
+    /// the connections the build's store opened to its daemon, read as the build ended; null for
+    /// a build whose store opens none of its own, and left out by a trace from before builds said.
+    // boxed, since a build line is most of the size of every trace's end.
+    #[serde(default)]
+    #[schemars(extend("default" = null))]
+    pub daemon: Option<Box<Daemon>>,
+    /// when the records of the outputs the build handed over were committed; null for a build
+    /// that wrote none, such as one that made nothing, and left out by a trace from before builds
+    /// said.
+    // boxed, as `daemon` is.
+    #[serde(default)]
+    #[schemars(extend("default" = null))]
+    pub records: Option<Box<Committed>>,
+}
+
+/// the connections a build's store opened to its daemon, and the build's own scheduling class,
+/// null where procfs didn't give it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = shikumi_contract::require_all_properties)]
+pub struct Daemon {
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub class: Option<SchedClass>,
+    pub connections: Vec<DaemonConnection>,
+    /// what the match of connections to the processes serving them had to go on at the build's
+    /// end: the connections still open, the processes here serving the build read whole, and those
+    /// found serving it that couldn't be read whole. a connection is given its process only when
+    /// the first two agree and the third is none.
+    pub open: u32,
+    pub found: u32,
+    pub unread: u32,
+    /// the daemon processes found in none of the forms the reading takes, any client's: where
+    /// `found` is none and this isn't, the daemon's form is one the reading doesn't know, not one
+    /// that served no connection. a trace from before builds said leaves it out.
+    #[serde(default)]
+    #[schemars(extend("default" = 0))]
+    pub other_form: u32,
+    /// each process found serving the build that couldn't be read whole: which read failed and
+    /// what failed it. empty where every one was read, and left out by a trace from before
+    /// builds said.
+    #[serde(default)]
+    #[schemars(extend("default" = []))]
+    pub unread_reads: Vec<UnreadRead>,
+}
+
+/// a daemon process found serving a build that couldn't be read whole: its id, the procfs read
+/// that failed, and the error that failed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = shikumi_contract::require_all_properties)]
+pub struct UnreadRead {
+    pub pid: u32,
+    pub read: shikumi_contract::ProcRead,
+    pub error: Text,
+}
+
+/// one connection to the daemon, in nanoseconds from the trace's start: as its open began, once
+/// its socket or ssh process was connected, and once the daemon answered its greeting; and the
+/// process that served it, null where none here could be told apart from the others serving the
+/// build, or the connection had closed by the build's end.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = shikumi_contract::require_all_properties)]
+pub struct DaemonConnection {
+    pub began_ns: u64,
+    pub connected_ns: u64,
+    pub greeted_ns: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub served: Option<ServingProcess>,
+}
+
+/// a daemon process as the build's end read it: the clock tick it started in, which is as near as
+/// procfs gives a start, its threads' time on a CPU and waiting for one over its life to the
+/// build's end, and its scheduling class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = shikumi_contract::require_all_properties)]
+pub struct ServingProcess {
+    pub pid: u32,
+    pub started: Interval,
+    pub on_cpu_ns: u64,
+    pub run_delay_ns: u64,
+    pub class: SchedClass,
+}
+
+/// the threads a process started outside its pools over a build's units: how many it started, and
+/// how many were running as the units began and as they ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = shikumi_contract::require_all_properties)]
+pub struct Threads {
+    pub started: u64,
+    pub live_at_start: u64,
+    pub live_at_end: u64,
+}
+
+/// the threads a build's runtime's blocking pool had made, as its units began and as they ended.
+/// the pool keeps every thread it makes, so the second is its most, and what it gained over the
+/// units were jobs that found no thread idle and made one, holding the lock every job's start
+/// takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = shikumi_contract::require_all_properties)]
+pub struct BlockingPool {
+    pub threads_at_start: u32,
+    pub threads_at_end: u32,
 }
 
 /// how a build placed its executables: each place is a link to its output's stable name, made now
@@ -1112,7 +2282,6 @@ pub struct Installed {
 #[serde(deny_unknown_fields)]
 pub struct Copied {
     pub output_bytes: u64,
-    pub snapshot_bytes: u64,
 }
 
 /// the outputs a build handed to the cache: at least one, as absolute paths in sorted order. a
@@ -1173,6 +2342,15 @@ pub struct FailedLine {
 /// the published schema of one trace line.
 pub fn line_schema() -> Schema {
     schemars::schema_for!(Line)
+}
+
+/// what a trace's lines say the whole build sent and reused, its build line; none for a trace
+/// with none, as a failed build's.
+pub fn build_line(lines: &[Line]) -> Option<&BuildLine> {
+    lines.iter().find_map(|line| match line {
+        Line::Build(build) => Some(build),
+        _ => None,
+    })
 }
 
 /// a trace's lines read back and checked against the rules that span lines: one header, first,
@@ -1334,28 +2512,62 @@ impl fmt::Display for TraceError {
 impl std::error::Error for TraceError {}
 
 /// collects a build's spans and unit outcomes from any thread, against a start instant on the
-/// monotonic clock. recording takes a lock for a push, so it costs a hot path little; nothing is
-/// written until the build ends. a step that started before the trace is kept as an error rather
-/// than clamped, since clamping it would hide exactly the bookkeeping a trace must not miss.
+/// monotonic clock. each record is appended to its thread's own part of a log, so it costs a hot
+/// path little and waits on another thread only where [`Waits`] and the log's parts say; nothing
+/// is written until the build ends. a step that started before the trace is kept as an error
+/// rather than clamped, since clamping it would hide exactly the bookkeeping a trace must not miss.
 #[derive(Debug)]
 pub struct Trace {
     start_ns: u64,
     started_at_unix_ms: u64,
-    recorded: Mutex<Recorded>,
-    /// apart from `recorded`, so marking a wake, on whichever thread fires it, takes no lock.
+    /// everything but the spans, wakes and waits, in the order recorded, which finishing the
+    /// trace replays into one [`Recorded`].
+    entries: Arc<parted::Parted<Entry>>,
+    /// marking a wake, on whichever thread fires it, takes no lock.
     woken: Arc<wake::Woken>,
-    /// apart from `recorded` too: the runtime thread records a wake at every park and unpark, and
-    /// a pool thread descheduled while it holds `recorded` for a hold or a span would hold the
-    /// runtime thread there with it.
-    wakes: Mutex<WakeLog>,
+    /// the runtime's hooks go on firing as the command ends, and the finished trace stays what it
+    /// was.
+    wakes: Arc<parted::Parted<WakeLine>>,
     waits: Waits,
     /// the number the next watched task gets, from 1, so a line names the task it was made for.
     tasks: std::sync::atomic::AtomicU64,
+    /// where each addition is appended as it's recorded, once [`Trace::journal_to`] names it.
+    journal: std::sync::OnceLock<journal::Journal>,
+    /// whether the poll hooks read the worker's counters at every poll's start, which
+    /// [`Trace::count_each_poll`] sets, rather than only where its park hooks read them.
+    each_poll: std::sync::atomic::AtomicBool,
+    /// whether the process writes the trace, which [`Trace::keep`] sets.
+    kept: std::sync::atomic::AtomicBool,
+    spans: Arc<parted::Parted<Recording>>,
 }
 
+/// one record of the trace's, other than a span, a wake or a wait, its times already offsets.
+#[derive(Debug)]
+enum Entry {
+    Unit(UnitName, Outcome),
+    Units(Vec<(UnitName, Outcome)>),
+    Tool(UnitName, Interval),
+    Part(UnitName, Part),
+    Hold(UnitName, Hold),
+    RanOut(UnitName, RanOut),
+    Irreproducible(UnitName, Irreproducible),
+    Height(UnitName, u32),
+    Started(UnitName, Started),
+    Lookup(UnitName, Lookup),
+    Committed(Committed),
+    Added(Vec<String>),
+    Held(Vec<String>),
+    Rooted(Vec<String>),
+    Build(BuildLine),
+    Threads(Threads),
+    BlockingPool(BlockingPool),
+    Failed,
+    BeforeStart(Step),
+}
+
+/// what a trace's entries add up to once it's finished.
 #[derive(Debug, Default)]
 struct Recorded {
-    spans: Vec<Recording>,
     units: Vec<(UnitName, Outcome)>,
     /// when each unit's tool ran, as its program said, its times already offsets.
     tools: Vec<(UnitName, Interval)>,
@@ -1366,23 +2578,58 @@ struct Recorded {
     /// each unit that ran again on disk once the memory root filled, and what said so.
     ran_out: Vec<(UnitName, RanOut)>,
     irreproducible: Vec<(UnitName, Irreproducible)>,
-    publishes: Vec<PublishLine>,
-    landings: Vec<LandingLine>,
+    /// each unit's height, as its first claim gave it.
+    heights: Vec<(UnitName, u32)>,
+    started: Vec<(UnitName, Started)>,
+    lookups: Vec<(UnitName, Lookup)>,
+    /// when the build's handed-over records committed, which the build line is given when the
+    /// trace finishes.
+    committed: Option<Committed>,
     build: Option<BuildLine>,
     failed: bool,
     added: std::collections::BTreeSet<String>,
     held: std::collections::BTreeSet<String>,
     rooted: std::collections::BTreeSet<String>,
+    /// the runtime's blocking pool as the build's units began and ended, which the build line is
+    /// given when the trace finishes.
+    blocking_pool: Option<BlockingPool>,
+    /// the threads started outside the pools over the build's units, given to the build line the
+    /// same way.
+    threads: Option<Threads>,
     before_start: Option<Step>,
 }
 
-#[derive(Debug, Default)]
-struct WakeLog {
-    /// each wake, its time already an offset, in the order recorded.
-    wakes: Vec<WakeLine>,
-    /// set once the trace is finished, after which a wake is no longer recorded: the runtime's hooks
-    /// go on firing as the command ends, and the written trace must stay what it was.
-    closed: bool,
+impl Recorded {
+    /// the entries, in the order they were recorded, added up.
+    fn of(entries: Vec<Entry>) -> Self {
+        let mut recorded = Self::default();
+        for entry in entries {
+            match entry {
+                Entry::Unit(unit, outcome) => recorded.units.push((unit, outcome)),
+                Entry::Units(units) => recorded.units.extend(units),
+                Entry::Tool(unit, interval) => recorded.tools.push((unit, interval)),
+                Entry::Part(unit, part) => recorded.parts.push((unit, part)),
+                Entry::Hold(unit, hold) => recorded.holds.push((unit, hold)),
+                Entry::RanOut(unit, why) => recorded.ran_out.push((unit, why)),
+                Entry::Irreproducible(unit, why) => recorded.irreproducible.push((unit, why)),
+                Entry::Height(unit, height) => recorded.heights.push((unit, height)),
+                Entry::Started(unit, started) => recorded.started.push((unit, started)),
+                Entry::Lookup(unit, lookup) => recorded.lookups.push((unit, lookup)),
+                Entry::Committed(committed) => recorded.committed = Some(committed),
+                Entry::Added(paths) => recorded.added.extend(paths),
+                Entry::Held(paths) => recorded.held.extend(paths),
+                Entry::Rooted(paths) => recorded.rooted.extend(paths),
+                Entry::Build(build) => recorded.build = Some(build),
+                Entry::Threads(threads) => recorded.threads = Some(threads),
+                Entry::BlockingPool(pool) => recorded.blocking_pool = Some(pool),
+                Entry::Failed => recorded.failed = true,
+                Entry::BeforeStart(step) => {
+                    recorded.before_start.get_or_insert(step);
+                }
+            }
+        }
+        recorded
+    }
 }
 
 /// one span as recorded, its times already offsets from the trace's start.
@@ -1396,6 +2643,70 @@ struct Recording {
     runtime_thread: Option<Scheduling>,
     stopped: bool,
     task: Option<u64>,
+    thread: Option<u32>,
+    detail: Option<Box<SpanDetail>>,
+}
+
+/// one of what a span may say beyond its times, each carried by its own steps alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Detail {
+    Spread,
+    WalPages,
+    CopiedPages,
+    Staging,
+}
+
+impl Detail {
+    /// whether a span of `step` carries it: the one rule a trace's writer follows and its reader
+    /// holds. a keep's checkpoint is read for the traces that wrote one.
+    pub fn carried_by(self, step: Step) -> bool {
+        match self {
+            Self::Spread => step == Step::KeepHash,
+            Self::WalPages => matches!(
+                step,
+                Step::KeepCommit | Step::KeepCheckpoint | Step::Checkpoint
+            ),
+            Self::CopiedPages => step == Step::Checkpoint,
+            Self::Staging => step == Step::KeyedStage,
+        }
+    }
+
+    fn what(self) -> &'static str {
+        match self {
+            Self::Spread => "work spread over a pool's threads",
+            Self::WalPages => "the WAL's size in pages",
+            Self::CopiedPages => "the pages a checkpoint copied",
+            Self::Staging => "a keyed-copy stage's work",
+        }
+    }
+
+    fn carriers(self) -> &'static str {
+        match self {
+            Self::Spread => "keep-hash",
+            Self::WalPages => "commit or checkpoint",
+            Self::CopiedPages => "checkpoint",
+            Self::Staging => "keyed-stage",
+        }
+    }
+}
+
+/// what a recorded span says beyond its times: the work it spread over a pool's threads, the
+/// WAL's size in pages its commit's hook or its checkpoint read, the pages a checkpoint copied,
+/// and a keyed-copy stage's work by kind, each none where [`Detail::carried_by`] says its step
+/// doesn't carry it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpanDetail {
+    pub spread: Option<Spread>,
+    pub wal_pages: Option<u32>,
+    pub copied_pages: Option<u32>,
+    pub staging: Option<Staging>,
+}
+
+impl SpanDetail {
+    /// none where the span says none of it.
+    fn boxed(self) -> Option<Box<Self>> {
+        (self != Self::default()).then(|| Box::new(self))
+    }
 }
 
 /// a unit's name as a trace records it: checked once, when the unit's handle is made, and shared
@@ -1437,8 +2748,7 @@ pub struct Finished {
     pub units: Vec<UnitLine>,
     pub wakes: Vec<WakeLine>,
     pub waits: Vec<WaitLine>,
-    pub publishes: Vec<PublishLine>,
-    pub landings: Vec<LandingLine>,
+    pub locks: Vec<LockLine>,
     /// none for a trace whose recorder had no whole build to say it of, such as an engine's own.
     pub end: Option<End>,
 }
@@ -1476,18 +2786,73 @@ impl Trace {
     /// starts the trace at a monotonic-clock reading taken earlier, such as the one a record's
     /// timer took.
     pub fn starting_at(start_ns: u64) -> Self {
+        // the logs close together: whichever a finish takes first, a record made after it is
+        // refused by every log, never kept by one the finish hasn't reached.
+        let closed = Arc::default();
         Self {
             start_ns,
             started_at_unix_ms: unix_ms(),
-            recorded: Mutex::default(),
+            entries: Arc::new(parted::Parted::closing_with(&closed)),
             woken: Arc::default(),
-            wakes: Mutex::default(),
+            wakes: Arc::new(parted::Parted::closing_with(&closed)),
             waits: Waits {
                 start_ns,
-                log: Arc::default(),
+                log: Arc::new(parted::Parted::closing_with(&closed)),
+                nested: Arc::default(),
+                locks: Arc::default(),
             },
             tasks: std::sync::atomic::AtomicU64::new(1),
+            journal: std::sync::OnceLock::new(),
+            each_poll: std::sync::atomic::AtomicBool::new(false),
+            kept: std::sync::atomic::AtomicBool::new(false),
+            spans: Arc::new(parted::Parted::closing_with(&closed)),
         }
+    }
+
+    /// marks the trace as one its process writes. a reading that costs something only to tell
+    /// the trace, such as a hash's counters or the daemon's processes, is taken only for a kept
+    /// trace, so a build that writes none pays for none of them.
+    pub fn keep(&self) {
+        self.kept.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// whether [`Trace::keep`] was asked for.
+    pub fn kept(&self) -> bool {
+        self.kept.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// has the poll hooks read the worker's counters at every poll's start, so a held line's
+    /// counts are its own poll's alone and its wait for a CPU is read from the poll's start, at two
+    /// system calls a poll: for a test or a reading run. a build's trace reads none at a poll's
+    /// start: its counts run from the worker's last wake, and its wait for a CPU from the latest
+    /// reading the worker took.
+    pub fn count_each_poll(&self) {
+        self.each_poll
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// whether [`Trace::count_each_poll`] was asked for.
+    pub(crate) fn counts_each_poll(&self) -> bool {
+        self.each_poll.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// appends every addition from now on to a journal at `path`, which it creates, so a build
+    /// ended before its trace is written still names what it added. a second journal is refused.
+    pub fn journal_to(&self, path: &std::path::Path) -> io::Result<()> {
+        let journal = journal::Journal::create(path)?;
+        self.journal
+            .set(journal)
+            .map_err(|_| io::Error::new(io::ErrorKind::AlreadyExists, "the trace has a journal"))
+    }
+
+    /// the first append to the journal that failed, if one did.
+    pub fn journal_failure(&self) -> Option<JournalError> {
+        self.journal.get().and_then(journal::Journal::failure)
+    }
+
+    /// removes the journal, once the trace that names its additions is written.
+    pub fn journal_done(&self) -> io::Result<()> {
+        self.journal.get().map_or(Ok(()), journal::Journal::remove)
     }
 
     /// where the build's waits are recorded from.
@@ -1495,25 +2860,19 @@ impl Trace {
         &self.waits
     }
 
-    fn recorded(&self) -> std::sync::MutexGuard<'_, Recorded> {
-        self.recorded.lock().expect("no panic holds a trace's lock")
-    }
-
-    /// the lock, for a record a `drop` makes, as a held resource's is: a drop runs while a panic
-    /// unwinds, where a second panic aborts the process with no cause named, so it takes the lines
-    /// even when a panic under the lock poisoned it. a line added then is no less whole than what
-    /// the panic left.
-    fn recorded_in_drop(&self) -> std::sync::MutexGuard<'_, Recorded> {
-        self.recorded
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// appends `entry` to the trace's record; one appended once the trace is finished isn't the
+    /// build's, so it's left out.
+    fn enter(&self, entry: Entry) {
+        let _ = self.entries.push(entry);
     }
 
     /// records one run of `step` between two readings, [`Trace::now`]'s or bare monotonic-clock
     /// ones, for `unit` or for the whole build, released by `released`, whose queued times are
     /// monotonic-clock readings too. a bare reading can come from another process on this
-    /// machine, since the clock is shared. the span keeps the runtime thread's counters where both
-    /// its readings were taken on it. its id is what a step its data releases names.
+    /// machine, since the clock is shared. the span keeps a worker's counters where both its
+    /// readings were taken on it. its id is what a step its data releases names; it has none
+    /// where the trace didn't keep it: a step from before the trace's start, which fails the
+    /// trace, or one recorded once the trace is finished, which isn't the build's.
     pub fn record(
         &self,
         step: Step,
@@ -1521,8 +2880,14 @@ impl Trace {
         released: &[Release],
         start: impl Into<Moment>,
         end: impl Into<Moment>,
-    ) -> SpanId {
-        self.push(step, unit, released, start.into(), end.into(), false)
+    ) -> Option<SpanId> {
+        self.push(
+            step,
+            unit,
+            released,
+            (start.into(), end.into()),
+            (false, SpanDetail::default()),
+        )
     }
 
     /// records a run of `step` that was stopped before its program's exit was read, as
@@ -1534,8 +2899,14 @@ impl Trace {
         released: &[Release],
         start: impl Into<Moment>,
         end: impl Into<Moment>,
-    ) -> SpanId {
-        self.push(step, unit, released, start.into(), end.into(), true)
+    ) -> Option<SpanId> {
+        self.push(
+            step,
+            unit,
+            released,
+            (start.into(), end.into()),
+            (true, SpanDetail::default()),
+        )
     }
 
     fn push(
@@ -1543,49 +2914,50 @@ impl Trace {
         step: Step,
         unit: Option<&UnitName>,
         released: &[Release],
-        start: Moment,
-        end: Moment,
-        stopped: bool,
-    ) -> SpanId {
-        let (start_ns, end_ns) = (start.ns(), end.ns());
+        (start, end): (Moment, Moment),
+        (stopped, detail): (bool, SpanDetail),
+    ) -> Option<SpanId> {
+        let (start_ns, end_ns, thread) = (start.ns(), end.ns(), start.thread());
         let runtime_thread = Moment::scheduling(start, end);
-        // made before the trace's lock is taken, which every step of the build shares.
-        let since = |at: u64| at.checked_sub(self.start_ns);
         let released: Option<Vec<Release>> = released
             .iter()
-            .map(|release| release.map_times(since))
+            .map(|release| release.map_times(|at| self.offset(at)))
             .collect();
-        let mut recorded = self.recorded();
-        let (Some(start), Some(released)) = (since(start_ns), released) else {
-            recorded.before_start.get_or_insert(step);
-            // never written: a trace with a step before its start finishes as an error.
-            return SpanId(u32::MAX);
+        let (Some(Interval { start_ns, end_ns }), Some(released)) =
+            (self.interval(start_ns, end_ns), released)
+        else {
+            self.enter(Entry::BeforeStart(step));
+            return None;
         };
-        let id = SpanId(u32::try_from(recorded.spans.len()).unwrap_or(u32::MAX));
-        recorded.spans.push(Recording {
+        // its number is its place among the spans, which is its id.
+        let at = self.spans.push(Recording {
             step,
             unit: unit.cloned(),
-            start_ns: start,
-            end_ns: end_ns.max(start_ns) - self.start_ns,
+            start_ns,
+            end_ns,
             released,
             runtime_thread,
             stopped,
             task: shikumi_parallel::owner(),
+            thread,
+            detail: detail.boxed(),
         });
-        id
+        // a trace of more spans than an id counts couldn't be written, so a span past it is
+        // refused like one recorded once the trace is finished.
+        at.and_then(|at| u32::try_from(at).ok()).map(SpanId)
     }
 
-    /// a monotonic-clock reading now, with the build's runtime thread's counters read just after
-    /// it when this is that thread: what a step on it is timed with. a span read on any other
-    /// thread carries no counters rather than its own, since its lateness is a wait of the
-    /// runtime thread, which another thread's counters don't measure, and two threads' counters
-    /// don't subtract.
+    /// a monotonic-clock reading now, with this worker's counters read just after it when this
+    /// is one of the build's runtime workers: what a step on it is timed with. a span read on any
+    /// other thread carries no counters rather than its own, since its lateness is a wait of the
+    /// worker that started it, which another thread's counters don't measure; it carries the
+    /// thread, which a capture of that thread's switches reads it on.
     pub fn now(&self) -> Moment {
         let ns = monotonic_ns();
         if wake::is_runtime_thread_of(self) {
             Moment::on_this_thread(ns)
         } else {
-            ns.into()
+            Moment::off_the_workers(ns)
         }
     }
 
@@ -1595,7 +2967,7 @@ impl Trace {
         step: Step,
         released: &[Release],
         run: impl FnOnce() -> T,
-    ) -> (T, SpanId) {
+    ) -> (T, Option<SpanId>) {
         let start = self.now();
         let value = run();
         let span = self.record(step, None, released, start, self.now());
@@ -1610,7 +2982,7 @@ impl Trace {
         unit: Option<&UnitName>,
         released: &[Release],
         run: impl Future<Output = T>,
-    ) -> (T, SpanId) {
+    ) -> (T, Option<SpanId>) {
         let start = self.now();
         let value = run.await;
         let span = self.record(step, unit, released, start, self.now());
@@ -1619,7 +2991,8 @@ impl Trace {
 
     /// records a step of `chain`'s sequence between two readings, [`Trace::now`]'s or a bare
     /// monotonic-clock reading's, released by what the chain says, and makes it the data the
-    /// chain's next step waits for.
+    /// chain's next step waits for. a step the trace didn't keep leaves the chain waiting for what
+    /// it waited for.
     pub fn step(
         &self,
         chain: &mut Chain,
@@ -1627,9 +3000,27 @@ impl Trace {
         unit: Option<&UnitName>,
         start: impl Into<Moment>,
         end: impl Into<Moment>,
-    ) -> SpanId {
+    ) -> Option<SpanId> {
         let span = self.record(step, unit, chain.released(), start, end);
-        chain.followed(span);
+        if let Some(span) = span {
+            chain.followed(span);
+        }
+        span
+    }
+
+    /// records a step of `chain`'s sequence as [`Trace::step`] does, with what its span says
+    /// beyond its times.
+    pub fn step_detailed(
+        &self,
+        chain: &mut Chain,
+        (step, unit): (Step, Option<&UnitName>),
+        (start, end): (Moment, Moment),
+        detail: SpanDetail,
+    ) -> Option<SpanId> {
+        let span = self.push(step, unit, chain.released(), (start, end), (false, detail));
+        if let Some(span) = span {
+            chain.followed(span);
+        }
         span
     }
 
@@ -1649,24 +3040,31 @@ impl Trace {
 
     /// records what happened to a unit.
     pub fn unit(&self, unit: &UnitName, outcome: Outcome) {
-        self.recorded().units.push((unit.clone(), outcome));
+        self.enter(Entry::Unit(unit.clone(), outcome));
     }
 
     /// records when `unit`'s tool ran, between two monotonic-clock readings its program took,
     /// for its unit's line. a reading from before the trace's start isn't one the trace can hold,
     /// so it's left out, and the unit says nothing of its tool.
     pub fn tool(&self, unit: &UnitName, start_ns: u64, end_ns: u64) {
-        let (Some(start), Some(end)) = (
-            start_ns.checked_sub(self.start_ns),
-            end_ns.max(start_ns).checked_sub(self.start_ns),
-        ) else {
-            return;
-        };
-        let interval = Interval {
-            start_ns: start,
-            end_ns: end,
-        };
-        self.recorded().tools.push((unit.clone(), interval));
+        if let Some(interval) = self.interval(start_ns, end_ns) {
+            self.enter(Entry::Tool(unit.clone(), interval));
+        }
+    }
+
+    /// a monotonic-clock reading as the trace's time; none for one from before the trace's start,
+    /// which the trace can't hold.
+    fn offset(&self, at_ns: u64) -> Option<u64> {
+        at_ns.checked_sub(self.start_ns)
+    }
+
+    /// two monotonic-clock readings as a stretch of the trace's time, ending no earlier than it
+    /// starts; none where it starts before the trace.
+    fn interval(&self, start_ns: u64, end_ns: u64) -> Option<Interval> {
+        Some(Interval {
+            start_ns: self.offset(start_ns)?,
+            end_ns: self.offset(end_ns.max(start_ns))?,
+        })
     }
 
     /// records a part of `unit`'s setup or its program's work around its tool, between two
@@ -1690,18 +3088,15 @@ impl Trace {
         end_ns: u64,
         unmounted: Option<Unmounted>,
     ) {
-        let (Some(start), Some(end)) = (
-            start_ns.checked_sub(self.start_ns),
-            end_ns.max(start_ns).checked_sub(self.start_ns),
-        ) else {
+        let Some(Interval { start_ns, end_ns }) = self.interval(start_ns, end_ns) else {
             return;
         };
-        self.recorded().parts.push((
+        self.enter(Entry::Part(
             unit.clone(),
             Part {
                 part,
-                start_ns: start,
-                end_ns: end,
+                start_ns,
+                end_ns,
                 unmounted,
             },
         ));
@@ -1710,22 +3105,20 @@ impl Trace {
     /// records that `unit` held `resource` between two monotonic-clock readings, its grant and its
     /// release, with the data-parallel pool's thread it's recorded on, if any, as the pool's work
     /// records its holds; a reading from before the trace's start is left out, as a tool's is. a
-    /// held resource records its hold from its `drop`, so this takes the lock as a drop does.
+    /// held resource records its hold from its `drop`, which runs while a panic unwinds too, where
+    /// a second panic aborts with no cause named; appending an entry never panics.
     pub fn hold(&self, unit: &UnitName, resource: Resource, start_ns: u64, end_ns: u64) {
-        let (Some(start), Some(end)) = (
-            start_ns.checked_sub(self.start_ns),
-            end_ns.max(start_ns).checked_sub(self.start_ns),
-        ) else {
+        let Some(Interval { start_ns, end_ns }) = self.interval(start_ns, end_ns) else {
             return;
         };
         let thread = shikumi_parallel::rayon::current_thread_index()
             .map(|index| u32::try_from(index).unwrap_or(u32::MAX));
-        self.recorded_in_drop().holds.push((
+        self.enter(Entry::Hold(
             unit.clone(),
             Hold {
                 resource,
-                start_ns: start,
-                end_ns: end,
+                start_ns,
+                end_ns,
                 thread,
             },
         ));
@@ -1738,194 +3131,300 @@ impl Trace {
     }
 
     fn record_wake(&self, source: WakeSource, by: Option<WokenBy>, site: Option<WakeSite>) {
-        let Some(at_ns) = monotonic_ns().checked_sub(self.start_ns) else {
+        let now = self.now();
+        let Some(at_ns) = self.offset(now.ns()) else {
             return;
         };
-        let mut log = self.wakes.lock().expect("no panic holds a trace's wakes");
-        if !log.closed {
-            log.wakes.push(WakeLine {
-                source,
-                at_ns,
-                by,
-                site,
-            });
-        }
+        let _ = self.wakes.push(WakeLine {
+            source,
+            at_ns,
+            by,
+            site,
+            counters: now.counters(),
+        });
     }
 
     /// records on `unit`'s line that its derivation gives different bytes from one build to the
     /// next, found as `why` says.
     pub fn irreproducible(&self, unit: &UnitName, why: Irreproducible) {
-        self.recorded().irreproducible.push((unit.clone(), why));
+        self.enter(Entry::Irreproducible(unit.clone(), why));
+    }
+
+    /// records on `unit`'s line the height its build's queue orders its claims by.
+    pub fn height(&self, unit: &UnitName, height: u32) {
+        self.enter(Entry::Height(unit.clone(), height));
+    }
+
+    /// records on `unit`'s line how the run started its task: the `poll` of the run's task that
+    /// started it and the units that poll started `before` it, then four monotonic-clock
+    /// readings, the start of its gathering, wrapping, spawning and that spawn's end, and its
+    /// task's first poll; and, for a unit the run asked admission for before making its task, its
+    /// ask and its grant, where its gathering ends and its wait for the task begins. one from
+    /// before the trace's start is left out, as a tool's is.
+    pub fn started(
+        &self,
+        unit: &UnitName,
+        (poll, before): (Option<u64>, u32),
+        [gathering, wrapping, spawning, spawned]: [u64; 4],
+        asked: Option<(u64, u64)>,
+        polled_ns: u64,
+    ) {
+        let asked = asked.and_then(|(ask, grant)| Some((ask, self.interval(ask, grant)?)));
+        let gathered = asked.map_or(wrapping, |(ask, _)| ask);
+        let (Some(gathering), Some(wrapping), Some(spawning), Some(polled_ns)) = (
+            self.interval(gathering, gathered),
+            self.interval(wrapping, spawning),
+            self.interval(spawning, spawned),
+            self.offset(polled_ns),
+        ) else {
+            return;
+        };
+        self.enter(Entry::Started(
+            unit.clone(),
+            Started {
+                poll,
+                before,
+                gathering,
+                asked: asked.map(|(_, asked)| asked),
+                wrapping,
+                spawning,
+                polled_ns,
+            },
+        ));
+    }
+
+    /// records on `unit`'s line one lookup of it: the derivation and the source-reads key it was
+    /// looked up by, what it found, and two pairs of monotonic-clock readings around its action
+    /// index's read and its runs' read, each none where that read wasn't made. a read from before
+    /// the trace's start is left out, as a tool's is.
+    pub fn lookup(
+        &self,
+        unit: &UnitName,
+        (derivation, key): (Option<&str>, Option<&str>),
+        found: LookupFound,
+        [by_derivation, by_key]: [Option<(u64, u64)>; 2],
+    ) {
+        let stretch = |read: Option<(u64, u64)>| {
+            let (start, end) = read?;
+            self.interval(start, end)
+        };
+        self.enter(Entry::Lookup(
+            unit.clone(),
+            Lookup {
+                derivation: derivation.and_then(|derivation| Text::new(derivation).ok()),
+                key: key.and_then(|key| Text::new(key).ok()),
+                found,
+                by_derivation: stretch(by_derivation),
+                by_key: stretch(by_key),
+            },
+        ));
+    }
+
+    /// records, for the build line, when the records of the outputs the build handed over were
+    /// committed: three monotonic-clock readings, as the write was queued and as the commit it
+    /// rode in began and ended. one from before the trace's start leaves it out, as a tool's is.
+    pub fn committed(&self, queued_ns: u64, (start, end): (u64, u64)) {
+        if let (Some(queued_ns), Some(commit)) = (self.offset(queued_ns), self.interval(start, end))
+        {
+            self.enter(Entry::Committed(Committed { queued_ns, commit }));
+        }
     }
 
     /// records that `unit` runs again on disk, for its unit's line, since its run failed for want
     /// of room in the memory root, as `why` says.
     pub fn ran_out(&self, unit: &UnitName, why: RanOut) {
-        self.recorded().ran_out.push((unit.clone(), why));
+        self.enter(Entry::RanOut(unit.clone(), why));
     }
 
-    /// records the snapshot of `unit`'s session, seeded from `seed`, that `by` wrote: `bytes` of
-    /// NAR, written between the two monotonic-clock readings of `write` and synced between those
-    /// of `sync`.
-    pub fn publish(
-        &self,
-        unit: &UnitName,
-        (seed, by, bytes): (Seed, Publisher, u64),
-        write: (u64, u64),
-    ) {
-        let Some(write) = self.interval(write) else {
-            self.recorded()
-                .before_start
-                .get_or_insert(Step::IncrementalState);
-            return;
-        };
-        self.recorded().publishes.push(PublishLine {
-            unit: Arc::unwrap_or_clone(unit.0.clone()),
-            seed,
-            by,
-            bytes,
-            write,
-        });
-    }
-
-    /// records `by`'s landing of `snapshots` written snapshots, the cache's names synced between
-    /// the two monotonic-clock readings of `names_sync` where any was named, and recorded between
-    /// those of `commit`.
-    pub fn landing(&self, (by, snapshots): (Publisher, u32), commit: (u64, u64)) {
-        let Some(commit) = self.interval(commit) else {
-            self.recorded().before_start.get_or_insert(Step::State);
-            return;
-        };
-        self.recorded().landings.push(LandingLine {
-            by,
-            snapshots,
-            commit,
-        });
-    }
-
-    /// two monotonic-clock readings as an interval of this trace's; none where the first is
-    /// before its start, which a trace finishes as an error rather than clamp.
-    fn interval(&self, (start, end): (u64, u64)) -> Option<Interval> {
-        let start_ns = start.checked_sub(self.start_ns)?;
-        Some(Interval {
-            start_ns,
-            end_ns: end.max(start) - self.start_ns,
-        })
-    }
-
-    /// records what happened to each of many units, taking the trace's lock once.
+    /// records what happened to each of many units, as one entry.
     pub fn units(&self, units: impl IntoIterator<Item = (UnitName, Outcome)>) {
-        self.recorded().units.extend(units);
+        self.enter(Entry::Units(units.into_iter().collect()));
     }
 
-    /// records store paths the build added, as absolute paths, for its build line.
+    /// records store paths the build added, as absolute paths, for its build line, and appends
+    /// them to the journal first, where there is one.
     pub fn added(&self, paths: impl IntoIterator<Item = String>) {
-        self.recorded().added.extend(paths);
+        let paths: Vec<String> = paths.into_iter().collect();
+        if let Some(journal) = self.journal.get() {
+            journal.append(&paths);
+        }
+        self.enter(Entry::Added(paths));
     }
 
     /// records store paths a hold of the build's own named: the one its walk makes for what it
     /// found and its inputs, which a unit's own hold isn't.
     pub fn held(&self, paths: impl IntoIterator<Item = String>) {
-        self.recorded().held.extend(paths);
+        self.enter(Entry::Held(paths.into_iter().collect()));
     }
 
     /// records store paths a generation write rooted: its store part, whoever writes it.
     pub fn rooted(&self, paths: impl IntoIterator<Item = String>) {
-        self.recorded().rooted.extend(paths);
+        self.enter(Entry::Rooted(paths.into_iter().collect()));
     }
 
     /// records what the whole build sent and reused.
     pub fn build(&self, build: BuildLine) {
-        self.recorded().build = Some(build);
+        self.enter(Entry::Build(build));
+    }
+
+    /// a monotonic-clock reading as the trace's time, which a reading from before the trace
+    /// started reads as its start.
+    pub fn since_start(&self, monotonic_ns: u64) -> u64 {
+        self.offset(monotonic_ns).unwrap_or(0)
+    }
+
+    /// records the threads started outside the pools over the build's units, which its build line
+    /// says.
+    pub fn threads(&self, threads: Threads) {
+        self.enter(Entry::Threads(threads));
+    }
+
+    /// records the runtime's blocking pool as the build's units began and ended, which its build
+    /// line says.
+    pub fn blocking_pool(&self, pool: BlockingPool) {
+        self.enter(Entry::BlockingPool(pool));
     }
 
     /// records that the build failed, so its trace ends with what it added rather than a build
     /// line.
     pub fn failed(&self) {
-        self.recorded().failed = true;
+        self.enter(Entry::Failed);
+    }
+
+    /// the trace's lines as [`Trace::finish`] gives them, or, where what was recorded breaks the
+    /// trace's rules, that error beside the header and a failed line naming every store path the
+    /// build added: those paths are in the store whatever the steps' record says, and only the
+    /// trace names them for whoever deletes them.
+    pub fn finish_naming_added(&self) -> Result<Finished, Box<(TraceError, Finished)>> {
+        self.finish_recorded(Recorded::of(self.entries.take()))
+            .map_err(|(error, added)| {
+                let named = Finished {
+                    header: self.header(),
+                    spans: Vec::new(),
+                    units: Vec::new(),
+                    wakes: Vec::new(),
+                    waits: Vec::new(),
+                    locks: Vec::new(),
+                    end: Some(End::Failed(FailedLine {
+                        added: added.into_iter().collect(),
+                    })),
+                };
+                Box::new((error, named))
+            })
     }
 
     /// the trace's lines, or the first step recorded as starting before it. it takes what was
     /// recorded, so a failed build's caller can finish it while a task it stopped still holds a
     /// handle.
     pub fn finish(&self) -> Result<Finished, TraceError> {
-        let recorded = std::mem::take(&mut *self.recorded());
-        let wakes = {
-            let mut log = self.wakes.lock().expect("no panic holds a trace's wakes");
-            log.closed = true;
-            std::mem::take(&mut log.wakes)
-        };
-        let waits = {
-            let mut log = self.waits.log();
-            log.closed = true;
-            std::mem::take(&mut log.waits)
-        };
-        if let Some(step) = recorded.before_start {
-            return Err(TraceError::BeforeStart(step));
+        self.finish_recorded(Recorded::of(self.entries.take()))
+            .map_err(|(error, _)| error)
+    }
+
+    /// the trace's header line.
+    fn header(&self) -> Header {
+        Header {
+            schema_version: TraceVersion,
+            started_at_unix_ms: self.started_at_unix_ms,
+            started_at_monotonic_ns: self.start_ns,
         }
-        let text = |name: UnitName| Arc::unwrap_or_clone(name.0);
-        let mut spans = Vec::with_capacity(recorded.spans.len());
-        for recording in recorded.spans {
-            let span = Span::new(
-                recording.step,
-                recording.unit.map(text),
-                recording.start_ns,
-                recording.end_ns,
-                recording.released,
+    }
+
+    /// [`Trace::finish`], from the entries it took, or the rule they break beside every store
+    /// path they say the build added.
+    fn finish_recorded(
+        &self,
+        recorded: Recorded,
+    ) -> Result<Finished, (TraceError, std::collections::BTreeSet<String>)> {
+        let wakes = self.wakes.take();
+        let nested = self
+            .waits
+            .nested
+            .lock()
+            .map(|nested| nested.clone())
+            .unwrap_or_default();
+        let waits: Vec<WaitLine> = self
+            .waits
+            .log
+            .take_with(Pending::line)
+            .into_iter()
+            .map(
+                |wait| match wait.task().and_then(|task| Waits::outermost(&nested, task)) {
+                    Some(within) => wait.with_within(Some(within)),
+                    None => wait,
+                },
             )
-            .map_err(TraceError::Span)?
-            .with_runtime_thread(recording.runtime_thread)
-            .with_stopped(recording.stopped)
-            .with_task(recording.task);
-            follows(&spans, &span).map_err(TraceError::Span)?;
-            spans.push(span);
-        }
-        partway(&spans.iter().collect::<Vec<_>>()).map_err(TraceError::Span)?;
-        let mut tools: std::collections::HashMap<Text, Interval> = recorded
-            .tools
-            .into_iter()
-            .map(|(unit, interval)| (text(unit), interval))
             .collect();
-        let mut parts: std::collections::HashMap<Text, Vec<Part>> =
-            std::collections::HashMap::new();
-        for (unit, part) in recorded.parts {
-            let part = Part::try_from(RawPart::from(part)).map_err(TraceError::Part)?;
-            part.check(Unmounts::Measured).map_err(TraceError::Part)?;
-            parts.entry(text(unit)).or_default().push(part);
+        let holds = self.waits.finish_locks();
+        let recordings = self.spans.take();
+        if let Some(step) = recorded.before_start {
+            return Err((TraceError::BeforeStart(step), recorded.added));
         }
-        let mut holds: std::collections::HashMap<Text, Vec<Hold>> =
-            std::collections::HashMap::new();
+        let spans = match spans_of(recordings) {
+            Ok(spans) => spans,
+            Err(error) => return Err((error, recorded.added)),
+        };
+        let locks = holds
+            .into_iter()
+            .filter_map(|holding| holding.line(&spans))
+            .collect();
+        let parts = match parts_of(recorded.parts) {
+            Ok(parts) => parts,
+            Err(error) => return Err((error, recorded.added)),
+        };
+        // each unit's extras gathered once, by its name; a unit's first height and start are
+        // its own.
+        let mut extras: std::collections::HashMap<Text, Extras> = std::collections::HashMap::new();
+        for (unit, parts) in parts {
+            extras.entry(unit).or_default().parts = parts;
+        }
+        for (unit, interval) in recorded.tools {
+            extras.entry(text(unit)).or_default().tool = Some(interval);
+        }
         for (unit, hold) in recorded.holds {
-            holds.entry(text(unit)).or_default().push(hold);
+            extras.entry(text(unit)).or_default().holds.push(hold);
         }
-        let mut run_out: std::collections::HashMap<Text, RanOut> = recorded
-            .ran_out
-            .into_iter()
-            .map(|(unit, why)| (text(unit), why))
-            .collect();
-        let mut irreproducible: std::collections::HashMap<Text, Irreproducible> = recorded
-            .irreproducible
-            .into_iter()
-            .map(|(unit, why)| (text(unit), why))
-            .collect();
+        for (unit, why) in recorded.ran_out {
+            extras.entry(text(unit)).or_default().ran_out = Some(why);
+        }
+        for (unit, why) in recorded.irreproducible {
+            extras.entry(text(unit)).or_default().irreproducible = Some(why);
+        }
+        for (unit, height) in recorded.heights {
+            extras
+                .entry(text(unit))
+                .or_default()
+                .height
+                .get_or_insert(height);
+        }
+        for (unit, start) in recorded.started {
+            extras
+                .entry(text(unit))
+                .or_default()
+                .started
+                .get_or_insert(start);
+        }
+        for (unit, lookup) in recorded.lookups {
+            extras.entry(text(unit)).or_default().lookups.push(lookup);
+        }
         Ok(Finished {
-            header: Header {
-                schema_version: TraceVersion,
-                started_at_unix_ms: self.started_at_unix_ms,
-                started_at_monotonic_ns: self.start_ns,
-            },
+            header: self.header(),
             spans,
             units: recorded
                 .units
                 .into_iter()
                 .map(|(unit, outcome)| {
                     let unit = text(unit);
+                    let extras = extras.remove(&unit).unwrap_or_default();
                     UnitLine {
-                        tool: tools.remove(&unit),
-                        parts: parts.remove(&unit).unwrap_or_default(),
-                        holds: holds.remove(&unit).unwrap_or_default(),
-                        ran_out: run_out.remove(&unit),
-                        irreproducible: irreproducible.remove(&unit),
+                        tool: extras.tool,
+                        parts: extras.parts,
+                        holds: extras.holds,
+                        ran_out: extras.ran_out,
+                        irreproducible: extras.irreproducible,
+                        height: extras.height,
+                        started: extras.started,
+                        lookups: extras.lookups,
                         unit,
                         outcome,
                     }
@@ -1933,8 +3432,7 @@ impl Trace {
                 .collect(),
             wakes,
             waits,
-            publishes: recorded.publishes,
-            landings: recorded.landings,
+            locks,
             end: match (recorded.failed, recorded.build) {
                 (true, _) => Some(End::Failed(FailedLine {
                     added: recorded.added.into_iter().collect(),
@@ -1943,6 +3441,9 @@ impl Trace {
                     added: recorded.added.into_iter().collect(),
                     held: recorded.held.into_iter().collect(),
                     rooted: recorded.rooted.into_iter().collect(),
+                    blocking_pool: build.blocking_pool.or(recorded.blocking_pool),
+                    threads: build.threads.or(recorded.threads),
+                    records: build.records.or(recorded.committed.map(Box::new)),
                     ..build
                 })),
                 (false, None) => None,
@@ -1951,9 +3452,74 @@ impl Trace {
     }
 }
 
+/// what a unit's line carries beside its outcome, as the trace recorded it by the unit's name.
+#[derive(Default)]
+struct Extras {
+    tool: Option<Interval>,
+    parts: Vec<Part>,
+    holds: Vec<Hold>,
+    ran_out: Option<RanOut>,
+    irreproducible: Option<Irreproducible>,
+    height: Option<u32>,
+    started: Option<Started>,
+    lookups: Vec<Lookup>,
+}
+
+/// a unit's name as its lines write it.
+fn text(name: UnitName) -> Text {
+    Arc::unwrap_or_clone(name.0)
+}
+
+/// the spans `recordings` make, in their order, or the first rule one breaks.
+fn spans_of(recordings: Vec<Recording>) -> Result<Vec<Span>, TraceError> {
+    let mut spans = Vec::with_capacity(recordings.len());
+    for recording in recordings {
+        let SpanDetail {
+            spread,
+            wal_pages,
+            copied_pages,
+            staging,
+        } = recording.detail.as_deref().copied().unwrap_or_default();
+        // as written, so a recording is held to every rule a reader holds a span to.
+        let span = Span::try_from(RawSpan {
+            step: recording.step,
+            unit: recording.unit.map(text),
+            start_ns: recording.start_ns,
+            end_ns: recording.end_ns,
+            released: recording.released,
+            runtime_thread: recording.runtime_thread,
+            stopped: recording.stopped,
+            task: recording.task,
+            thread: recording.thread,
+            spread,
+            wal_pages,
+            copied_pages,
+            staging,
+        })
+        .map_err(TraceError::Span)?;
+        follows(&spans, &span).map_err(TraceError::Span)?;
+        spans.push(span);
+    }
+    partway(&spans.iter().collect::<Vec<_>>()).map_err(TraceError::Span)?;
+    Ok(spans)
+}
+
+/// each unit's setup parts, or the first rule one breaks.
+fn parts_of(
+    recorded: Vec<(UnitName, Part)>,
+) -> Result<std::collections::HashMap<Text, Vec<Part>>, TraceError> {
+    let mut parts: std::collections::HashMap<Text, Vec<Part>> = std::collections::HashMap::new();
+    for (unit, part) in recorded {
+        let part = Part::try_from(RawPart::from(part)).map_err(TraceError::Part)?;
+        part.check(Unmounts::Measured).map_err(TraceError::Part)?;
+        parts.entry(text(unit)).or_default().push(part);
+    }
+    Ok(parts)
+}
+
 impl Finished {
-    /// writes the trace as JSON lines: the header, the spans, the units, the waits, the publishes,
-    /// the landings, the wakes, then the build's line, which a reader takes as the last.
+    /// writes the trace as JSON lines: the header, the spans, the units, the waits, the locks, the
+    /// wakes, then the build's line, which a reader takes as the last.
     /// a large build's spans and units are most of its trace, so they're serialized in chunks on
     /// the data-parallel pool and written in their order.
     pub fn write(&self, out: &mut impl io::Write) -> io::Result<()> {
@@ -1991,10 +3557,7 @@ impl Finished {
         for chunk in chunked(&self.waits, |wait| Line::Wait(wait.clone()))? {
             out.write_all(&chunk)?;
         }
-        for chunk in chunked(&self.publishes, |publish| Line::Publish(publish.clone()))? {
-            out.write_all(&chunk)?;
-        }
-        for chunk in chunked(&self.landings, |landing| Line::Landing(landing.clone()))? {
+        for chunk in chunked(&self.locks, |lock| Line::Lock(lock.clone()))? {
             out.write_all(&chunk)?;
         }
         for chunk in chunked(&self.wakes, |wake| Line::Wake(wake.clone()))? {
@@ -2026,36 +3589,58 @@ impl Finished {
     }
 }
 
+/// holds this thread on its CPU until it has run `held` there, however long the machine keeps it
+/// off one, for a test that needs work whose own time on a CPU is known: a spin timed by the wall
+/// would run less than that on a loaded machine.
+#[cfg(test)]
+pub(crate) fn on_cpu_for(held: std::time::Duration) {
+    let cpu_ns = || {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `now` is a valid timespec that lives across the call, which writes it, and
+        // CLOCK_THREAD_CPUTIME_ID is a clock the supported kernels all have.
+        let read = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+        assert_eq!(read, 0, "reading the thread's CPU clock");
+        u64::try_from(now.tv_sec).unwrap() * 1_000_000_000 + u64::try_from(now.tv_nsec).unwrap()
+    };
+    let until = cpu_ns() + u64::try_from(held.as_nanos()).unwrap();
+    while cpu_ns() < until {
+        std::hint::spin_loop();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     // a hold is recorded from a `drop`, which runs while a panic unwinds, where a second panic
-    // aborts with no cause named. so a hold recorded after a panic poisoned the trace's lock is
-    // recorded rather than panicking.
+    // aborts with no cause named. so a hold a drop records as its thread's panic unwinds is
+    // recorded, rather than lost or panicking again.
     #[test]
-    fn a_hold_is_recorded_after_a_panic_poisoned_the_trace() {
-        let trace = std::sync::Arc::new(Trace::start());
-        let poisoner = std::sync::Arc::clone(&trace);
-        let poisoned = std::thread::spawn(move || {
-            let _recorded = poisoner.recorded();
-            panic!("a panic under the trace's lock, on purpose");
-        })
-        .join();
-        assert!(poisoned.is_err() && trace.recorded.is_poisoned());
+    fn a_hold_is_recorded_from_a_drop_as_a_panic_unwinds() {
+        struct Held<'a>(&'a Trace, &'a UnitName);
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {
+                let now = monotonic_ns();
+                self.0.hold(self.1, Resource::Admission, now, now + 1);
+            }
+        }
+        let trace = Trace::start();
         let unit = UnitName::new("held").unwrap();
-        let now = monotonic_ns();
-        trace.hold(&unit, Resource::Admission, now, now + 1);
-        assert_eq!(
-            trace
-                .recorded
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .holds
-                .len(),
-            1,
-            "a hold recorded after the panic was lost"
-        );
+        trace.unit(&unit, Outcome::Reused);
+        let unwound = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _held = Held(&trace, &unit);
+                    panic!("a panic while a resource is held, on purpose");
+                })
+                .join()
+        });
+        assert!(unwound.is_err());
+        let units = trace.finish().unwrap().units;
+        assert_eq!(units[0].holds.len(), 1, "{units:?}");
     }
 
     /// one line of every kind, which the schema test walks: a kind added to [`Line`] without a
@@ -2068,6 +3653,18 @@ mod tests {
                 started_at_unix_ms: 1,
                 started_at_monotonic_ns: 1,
             }),
+            Line::Span(
+                Span::new(Step::KeyedStage, None, 0, 1, vec![Release::Start])
+                    .unwrap()
+                    .with_detail(SpanDetail {
+                        staging: Some(Staging {
+                            files: 2,
+                            threads: 1,
+                            ..Staging::default()
+                        }),
+                        ..SpanDetail::default()
+                    }),
+            ),
             Line::Span(
                 Span::new(
                     Step::Compile,
@@ -2091,10 +3688,12 @@ mod tests {
                         Schedstat {
                             on_cpu_ns: 1,
                             run_delay_ns: 2,
+                            thread: Some(9),
                         },
                         Schedstat {
                             on_cpu_ns: 3,
                             run_delay_ns: 4,
+                            thread: Some(9),
                         },
                     )
                     .unwrap(),
@@ -2133,6 +3732,9 @@ mod tests {
             Line::Unit(UnitLine {
                 ran_out: None,
                 irreproducible: None,
+                height: None,
+                started: None,
+                lookups: Vec::new(),
                 unit,
                 outcome: Outcome::Reused,
                 tool: Some(Interval {
@@ -2164,16 +3766,12 @@ mod tests {
                 }],
             }),
             Line::Build(BuildLine {
-                memory: None,
                 source_bytes_sent: 1,
                 output_bytes_sent: 2,
                 reused: Some(3),
                 added: vec!["/nix/store/00000000000000000000000000000000-a".to_owned()],
                 handed: Handed::of(["/nix/store/00000000000000000000000000000000-b".to_owned()]),
-                copied: None,
-                installed: None,
-                held: Vec::new(),
-                rooted: Vec::new(),
+                ..BuildLine::default()
             }),
             Line::Failed(FailedLine {
                 added: vec!["/nix/store/00000000000000000000000000000000-a".to_owned()],
@@ -2185,6 +3783,11 @@ mod tests {
                 site: Some(WakeSite {
                     file: "crates/a/src/lib.rs".into(),
                     line: NonZeroU32::MIN,
+                }),
+                counters: Some(Schedstat {
+                    on_cpu_ns: 5,
+                    run_delay_ns: 6,
+                    thread: Some(9),
                 }),
             }),
             Line::Wait(
@@ -2199,72 +3802,23 @@ mod tests {
                 )
                 .unwrap(),
             ),
-            Line::Publish(PublishLine {
-                unit: Text::new("u0000").unwrap(),
-                seed: Seed::Empty,
-                by: Publisher::Build,
-                bytes: 1,
-                write: Interval {
-                    start_ns: 2,
-                    end_ns: 3,
-                },
-            }),
-            Line::Landing(LandingLine {
-                by: Publisher::Owner,
-                snapshots: 1,
-                commit: Interval {
-                    start_ns: 4,
-                    end_ns: 5,
-                },
-            }),
+            Line::Lock(
+                LockLine::new(
+                    Text::new("/roots/lock").unwrap(),
+                    (
+                        Some(WakeSite {
+                            file: "crates/a/src/lib.rs".into(),
+                            line: NonZeroU32::MIN,
+                        }),
+                        Some(1),
+                        Some(Step::State),
+                    ),
+                    3,
+                    Some(5),
+                )
+                .unwrap(),
+            ),
         ]
-    }
-
-    // a publish and a landing recorded through the trace are written after its waits, their
-    // monotonic-clock readings made offsets from its start; one that started before the trace
-    // fails its finish rather than clamp.
-    #[test]
-    fn a_publish_and_a_landing_are_lines_of_their_own_from_the_trace_s_start() {
-        let trace = Trace::start();
-        let at = trace.start_ns;
-        let unit = UnitName::new("u0000").unwrap();
-        trace.publish(
-            &unit,
-            (Seed::Snapshot, Publisher::Owner, 7),
-            (at + 10, at + 20),
-        );
-        trace.landing((Publisher::Owner, 1), (at + 40, at + 41));
-        let finished = trace.finish().unwrap();
-        assert_eq!(
-            finished.publishes,
-            [PublishLine {
-                unit: Text::new("u0000").unwrap(),
-                seed: Seed::Snapshot,
-                by: Publisher::Owner,
-                bytes: 7,
-                write: Interval {
-                    start_ns: 10,
-                    end_ns: 20
-                },
-            }]
-        );
-        assert_eq!(finished.landings.len(), 1);
-        let mut bytes = Vec::new();
-        finished.write(&mut bytes).unwrap();
-        let lines = read(std::str::from_utf8(&bytes).unwrap()).unwrap();
-        assert!(matches!(lines[1], Line::Publish(_)), "{lines:?}");
-        assert!(matches!(lines[2], Line::Landing(_)), "{lines:?}");
-        let early = Trace::start();
-        let before = early.start_ns - 1;
-        early.publish(
-            &unit,
-            (Seed::Empty, Publisher::Build, 1),
-            (before, early.start_ns),
-        );
-        assert!(
-            early.finish().is_err(),
-            "a publish before the trace was clamped"
-        );
     }
 
     // a take recorded through `on_wait` names the lock it was given and runs from the hook's call
@@ -2284,7 +3838,7 @@ mod tests {
         let mut bytes = Vec::new();
         finished.write(&mut bytes).unwrap();
         let lines = read(std::str::from_utf8(&bytes).unwrap()).unwrap();
-        let waits: Vec<WaitLine> = lines.iter().filter_map(Line::wait).collect();
+        let waits: Vec<&WaitLine> = lines.iter().filter_map(Line::wait).collect();
         let [wait] = waits.as_slice() else {
             panic!("one wait was recorded: {waits:?}");
         };
@@ -2296,6 +3850,125 @@ mod tests {
                 && wait.ended_ns() <= after,
             "{wait:?} isn't the wait from {before} ns to {after} ns"
         );
+    }
+
+    // a take through `on_wait` writes a lock line in the taker's trace, from the take to the
+    // release. it names the lock, the line that asked for the hook, the task, and the step that
+    // task's span covered the take with. a lock still held as the trace finishes has no release.
+    // the take's wait line names the same line.
+    #[test]
+    fn a_lock_s_hold_is_written_from_its_take_to_its_release() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let trace = Trace::start();
+        let (kept, asked_at) = runtime.block_on(trace.watched(async {
+            let start = trace.now();
+            let (on_wait, asked_at) = (trace.waits().on_wait(), line!());
+            let holding = on_wait(std::path::Path::new("/roots/lock"))();
+            drop(holding);
+            let kept = (trace.waits().on_wait())(std::path::Path::new("/ingest/lock"))();
+            trace.step(
+                &mut Chain::of(vec![Release::Start]),
+                Step::State,
+                None,
+                start,
+                trace.now(),
+            );
+            (kept, asked_at)
+        }));
+        let mut bytes = Vec::new();
+        trace.finish().unwrap().write(&mut bytes).unwrap();
+        drop(kept);
+        let lines: Vec<serde_json::Value> = std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let site = serde_json::json!({"file": file!(), "line": asked_at});
+        let locks: Vec<&serde_json::Value> =
+            lines.iter().filter(|line| line["kind"] == "lock").collect();
+        let [released, still] = locks.as_slice() else {
+            panic!("two holds were written: {lines:?}");
+        };
+        assert_eq!(released["path"], "/roots/lock", "{released}");
+        assert_eq!(released["site"], site, "{released}");
+        assert_eq!(released["step"], "state", "{released}");
+        assert_eq!(released["task"], 1, "{released}");
+        assert!(
+            released["released_ns"].as_u64() >= released["taken_ns"].as_u64()
+                && released["taken_ns"].as_u64().is_some(),
+            "{released}"
+        );
+        assert_eq!(still["path"], "/ingest/lock", "{still}");
+        assert!(still["released_ns"].is_null(), "{still}");
+        let waits: Vec<&serde_json::Value> = lines
+            .iter()
+            .filter(|line| line["kind"] == "wait" && line["on"] == "lock")
+            .collect();
+        assert_eq!(waits.len(), 2, "{lines:?}");
+        assert_eq!(waits[0]["site"], site, "{}", waits[0]);
+    }
+
+    // an owner runs no watched task: a take outside every task is under the step of the shortest
+    // span recorded outside every task that covers it.
+    #[test]
+    fn a_take_outside_every_task_is_under_the_step_that_covers_it() {
+        let trace = Trace::start();
+        let start = trace.now();
+        let held = (trace.waits().on_wait())(std::path::Path::new("/roots/lock"))();
+        drop(held);
+        trace.step(
+            &mut Chain::of(vec![Release::Start]),
+            Step::Rooting,
+            None,
+            start,
+            trace.now(),
+        );
+        let locks = trace.finish().unwrap().locks;
+        let [lock] = locks.as_slice() else {
+            panic!("one hold was written: {locks:?}");
+        };
+        assert_eq!((lock.task(), lock.step()), (None, Some(Step::Rooting)));
+    }
+
+    // a wait made for a watched future that another watched future awaits inside its own poll, as
+    // a command's task awaits its rooted build, says the outer task: its line carries the task
+    // it was made for and the one whose poll polled that, and a wait of the outer task carries
+    // none.
+    #[test]
+    fn a_wait_of_a_future_awaited_inside_another_task_names_that_task() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let trace = Arc::new(Trace::start());
+        let record = |trace: &Trace| {
+            let at = monotonic_ns();
+            trace.waits().record(
+                WaitKind::Sleep,
+                None,
+                None,
+                shikumi_parallel::owner(),
+                (at, at, at + 1),
+            );
+        };
+        runtime.block_on(trace.watched(async {
+            // the outer poll's own work held past the busy bound, as load can make any poll: a
+            // busy line of its own, which the sleeps this test plants don't count.
+            let until = monotonic_ns() + 2 * wake::BUSY.as_nanos() as u64;
+            while monotonic_ns() < until {
+                std::hint::spin_loop();
+            }
+            record(&trace);
+            trace.watched(async { record(&trace) }).await;
+        }));
+        let waits = Arc::into_inner(trace).unwrap().finish().unwrap().waits;
+        let said: Vec<(Option<u64>, Option<u64>)> = waits
+            .iter()
+            .filter(|wait| wait.kind() == WaitKind::Sleep)
+            .map(|wait| (wait.task(), wait.within()))
+            .collect();
+        assert_eq!(said, [(Some(1), None), (Some(2), Some(1))]);
     }
 
     // a blocking job one of the build's watched tasks awaits is a job wait of its trace, named by
@@ -2342,6 +4015,371 @@ mod tests {
         assert!(WaitLine::new(WaitKind::Job, None, None, (5, 4, 9)).is_err());
         assert!(WaitLine::new(WaitKind::Lock, None, None, (2, 4, 9)).is_err());
         assert!(WaitLine::new(WaitKind::Sleep, None, None, (2, 2, 1)).is_err());
+    }
+
+    // a held poll's line carries what its thread counted and reads back with it; a line of any
+    // other kind that says it carries counts is refused, since nothing counts over one.
+    #[test]
+    fn only_a_held_line_carries_its_thread_s_counts() {
+        let counts = Counts {
+            since: CountedSince::Woke,
+            usage: Usage {
+                minor_faults: 1,
+                major_faults: 0,
+                voluntary_switches: 2,
+                involuntary_switches: 0,
+            },
+        };
+        let held = WaitLine::new(WaitKind::Held, None, None, (2, 2, 9))
+            .unwrap()
+            .with_counts(Some(counts));
+        let text = serde_json::to_string(&held).unwrap();
+        let read: WaitLine = serde_json::from_str(&text).unwrap();
+        assert_eq!(read.counts(), Some(counts));
+        let busy = text.replace("\"on\":\"held\"", "\"on\":\"busy\"");
+        assert!(
+            serde_json::from_str::<WaitLine>(&busy).is_err(),
+            "a busy line with counts was read: {busy}"
+        );
+    }
+
+    // each thread records its wait lines apart, and the trace gives them back in the order they
+    // were recorded, whichever thread recorded each; a line recorded once it's finished is left
+    // out.
+    #[test]
+    fn wait_lines_from_many_threads_come_back_in_their_order() {
+        let trace = Trace::start();
+        let record = |task: u64| {
+            let now = monotonic_ns();
+            trace
+                .waits()
+                .record(WaitKind::Sleep, None, None, Some(task), (now, now, now));
+        };
+        for task in 0..6 {
+            if task % 2 == 0 {
+                record(task);
+            } else {
+                std::thread::scope(|scope| {
+                    scope.spawn(|| record(task));
+                });
+            }
+        }
+        let waits = trace.finish().unwrap().waits;
+        assert_eq!(
+            waits.iter().map(WaitLine::task).collect::<Vec<_>>(),
+            (0..6).map(Some).collect::<Vec<_>>()
+        );
+        record(6);
+        assert!(trace.finish().unwrap().waits.is_empty());
+    }
+
+    // a wait line keeps what only a held poll's line carries apart from the line, so the common
+    // line, which a finished trace holds one of for every wait, takes 128 bytes or less.
+    #[test]
+    fn a_wait_line_takes_128_bytes_or_less() {
+        let size = std::mem::size_of::<WaitLine>();
+        assert!(size <= 128, "{size} bytes");
+    }
+
+    // a wait line, held or not, writes as its fields as written do and reads back as itself, so
+    // what a line keeps apart changes nothing in the trace's JSON.
+    #[test]
+    fn a_wait_line_writes_as_its_fields_and_reads_back() {
+        let counts = Counts {
+            since: CountedSince::Poll,
+            usage: Usage {
+                minor_faults: 1,
+                ..Usage::default()
+            },
+        };
+        let cpu_wait = CpuWait::new(2, 3).unwrap();
+        let held = WaitLine::new(WaitKind::Held, None, None, (10, 10, 20))
+            .unwrap()
+            .with_task(Some(4))
+            .with_thread(Some(5))
+            .with_counts(Some(counts))
+            .with_cpu_wait(Some(cpu_wait))
+            .unwrap();
+        let job = WaitLine::new(WaitKind::Job, None, None, (1, 2, 3))
+            .unwrap()
+            .with_task(Some(1));
+        let raw =
+            |line: &WaitLine, task, thread, times: (u64, u64, u64), counts, cpu_wait| RawWaitLine {
+                on: line.kind(),
+                site: None,
+                what: None,
+                task,
+                thread,
+                asked_ns: times.0,
+                began_ns: times.1,
+                ended_ns: times.2,
+                counts,
+                cpu_wait,
+                on_cpu: None,
+                within: None,
+            };
+        let written = [
+            (
+                raw(
+                    &held,
+                    Some(4),
+                    Some(5),
+                    (10, 10, 20),
+                    Some(counts),
+                    Some(cpu_wait),
+                ),
+                held,
+            ),
+            (raw(&job, Some(1), None, (1, 2, 3), None, None), job),
+        ];
+        for (raw, line) in written {
+            let text = serde_json::to_string(&line).unwrap();
+            assert_eq!(text, serde_json::to_string(&raw).unwrap());
+            assert_eq!(serde_json::from_str::<WaitLine>(&text).unwrap(), line);
+        }
+    }
+
+    // a span and its recording keep what only a few steps carry apart from them, so the common
+    // span, which a trace holds one of for every run, stays small; growing either is a change to
+    // what every span costs.
+    #[test]
+    fn a_span_and_its_recording_keep_their_size() {
+        assert_eq!(
+            (
+                std::mem::size_of::<Span>(),
+                std::mem::size_of::<Recording>()
+            ),
+            (152, 136)
+        );
+    }
+
+    // a record keeps its wait in 72 bytes until the trace finishes, so its thread's part writes
+    // little fresh memory per record; growing it is a change to what every record costs.
+    #[test]
+    fn a_kept_wait_takes_72_bytes() {
+        assert_eq!(std::mem::size_of::<Pending>(), 72);
+    }
+
+    // waits enough for their lines to be built in several pieces at once come back in the order
+    // they were recorded.
+    #[test]
+    fn many_waits_read_back_in_their_order() {
+        let trace = Trace::start();
+        let start = trace.waits().start_ns;
+        for at in 0..20_000u64 {
+            trace.waits().record(
+                WaitKind::Job,
+                None,
+                None,
+                Some(at),
+                (start + at, start + at, start + at + 1),
+            );
+        }
+        let tasks: Vec<Option<u64>> = trace
+            .finish()
+            .unwrap()
+            .waits
+            .iter()
+            .map(WaitLine::task)
+            .collect();
+        assert_eq!(tasks, (0..20_000).map(Some).collect::<Vec<_>>());
+    }
+
+    // a wait kept until the trace finishes reads back as the line its record would have made,
+    // with what a lock's and a held poll's carry, and one no line holds is left out.
+    #[test]
+    fn a_kept_wait_reads_back_as_its_line() {
+        let trace = Trace::start();
+        let start = trace.waits().start_ns;
+        let site = std::panic::Location::caller();
+        let counts = Counts {
+            since: CountedSince::Poll,
+            usage: Usage {
+                minor_faults: 1,
+                ..Usage::default()
+            },
+        };
+        let cpu_wait = CpuWait::new(2, 3).unwrap();
+        trace.waits().record_on(
+            WaitKind::Held,
+            Some(site),
+            None,
+            Tags {
+                task: Some(4),
+                thread: Some(5),
+                counts: Some(counts),
+                cpu_wait: Some(cpu_wait),
+                on_cpu: None,
+            },
+            Times {
+                asked_ns: start + 10,
+                began_ns: start + 10,
+                ended_ns: start + 20,
+            },
+        );
+        trace.waits().record(
+            WaitKind::Lock,
+            None,
+            Some("/state/ingest.lock"),
+            None,
+            (start + 30, start + 30, start + 31),
+        );
+        trace.waits().record_on(
+            WaitKind::Lock,
+            None,
+            None,
+            Tags {
+                counts: Some(counts),
+                ..Tags::default()
+            },
+            Times {
+                asked_ns: start + 40,
+                began_ns: start + 40,
+                ended_ns: start + 41,
+            },
+        );
+        // a lock's wait that began after its ask is no line's.
+        trace.waits().record(
+            WaitKind::Lock,
+            None,
+            None,
+            None,
+            (start + 50, start + 51, start + 52),
+        );
+        let waits = trace.finish().unwrap().waits;
+        let held = WaitLine::new(
+            WaitKind::Held,
+            Some(WakeSite {
+                file: Cow::Borrowed(site.file()),
+                line: NonZeroU32::new(site.line()).unwrap(),
+            }),
+            None,
+            (10, 10, 20),
+        )
+        .unwrap()
+        .with_task(Some(4))
+        .with_thread(Some(5))
+        .with_counts(Some(counts))
+        .with_cpu_wait(Some(cpu_wait))
+        .unwrap();
+        let lock = WaitLine::new(
+            WaitKind::Lock,
+            None,
+            Some(Text::new("/state/ingest.lock").unwrap()),
+            (30, 30, 31),
+        )
+        .unwrap();
+        assert_eq!(waits[..2], [held, lock]);
+        assert_eq!(waits.len(), 3, "{waits:?}");
+    }
+
+    // only a held line says its worker's wait for a CPU, as a range within the poll: a range on
+    // any other line, upside down, or past the poll's length is refused.
+    #[test]
+    fn only_a_held_line_carries_its_wait_for_a_cpu_within_its_length() {
+        let held = WaitLine::new(WaitKind::Held, None, None, (2, 2, 9)).unwrap();
+        let carried = held
+            .clone()
+            .with_cpu_wait(CpuWait::new(1, 7))
+            .expect("a range within the poll");
+        let text = serde_json::to_string(&carried).unwrap();
+        assert_eq!(
+            serde_json::from_str::<WaitLine>(&text).unwrap().cpu_wait(),
+            CpuWait::new(1, 7)
+        );
+        for refused in [
+            text.replace("\"on\":\"held\"", "\"on\":\"busy\""),
+            text.replace("\"most_ns\":7", "\"most_ns\":8"),
+            text.replace("\"least_ns\":1", "\"least_ns\":8"),
+        ] {
+            assert!(
+                serde_json::from_str::<WaitLine>(&refused).is_err(),
+                "read: {refused}"
+            );
+        }
+        assert_eq!(held.with_cpu_wait(CpuWait::new(0, 8)), None);
+    }
+
+    // a busy or held poll's time on its CPU is read back as written, and refused on any other
+    // line, past the poll's length, or with its least past its most; a trace from before lines
+    // said reads a busy line with none.
+    #[test]
+    fn only_a_busy_or_held_line_carries_its_time_on_a_cpu_within_its_length() {
+        let busy = WaitLine::new(WaitKind::Busy, None, None, (10, 10, 17))
+            .unwrap()
+            .with_on_cpu(OnCpu::new(1, 7))
+            .unwrap();
+        let text = serde_json::to_string(&busy).unwrap();
+        let held = text.replace("\"on\":\"busy\"", "\"on\":\"held\"");
+        for line in [&text, &held] {
+            assert_eq!(
+                serde_json::from_str::<WaitLine>(line).unwrap().on_cpu(),
+                OnCpu::new(1, 7),
+                "{line}"
+            );
+        }
+        for refused in [
+            text.replace("\"on\":\"busy\"", "\"on\":\"sleep\""),
+            text.replace("\"most_ns\":7", "\"most_ns\":8"),
+            text.replace("\"least_ns\":1", "\"least_ns\":8"),
+        ] {
+            assert!(
+                serde_json::from_str::<WaitLine>(&refused).is_err(),
+                "read: {refused}"
+            );
+        }
+        assert_eq!(busy.clone().with_on_cpu(OnCpu::new(0, 8)), None);
+        let older = text.replace(",\"on_cpu\":{\"least_ns\":1,\"most_ns\":7}", "");
+        assert_ne!(older, text, "the line wrote no time on a CPU: {text}");
+        assert_eq!(
+            serde_json::from_str::<WaitLine>(&older).unwrap().on_cpu(),
+            None
+        );
+    }
+
+    // a poll's own work on its CPU is bounded by its thread's readings either side: what they
+    // count off the CPU can't be its work, what they count on it can't pass its own wall, and the
+    // watched polls inside it aren't its own. readings of two threads, or that don't bracket the
+    // poll, bound nothing.
+    #[test]
+    fn a_poll_s_own_work_on_its_cpu_is_bounded_by_its_readings_either_side() {
+        let at = |on_cpu_ns| Schedstat {
+            on_cpu_ns,
+            run_delay_ns: 0,
+            thread: Some(1),
+        };
+        // readings at 0 and 100 around a poll from 10 to 90: 60 on its CPU, so 40 off it, which
+        // leaves at least 40 of the poll's 80, and at most 60, on it.
+        assert_eq!(
+            Bound::on_cpu_across((0, at(0)), (10, 90), 0, (100, at(60))),
+            OnCpu::new(40, 60)
+        );
+        // 30 of it inside other watched polls: its own wall is 50.
+        assert_eq!(
+            Bound::on_cpu_across((0, at(0)), (10, 90), 30, (100, at(60))),
+            OnCpu::new(10, 50)
+        );
+        // on its CPU the whole time: exact.
+        assert_eq!(
+            Bound::on_cpu_across((10, at(0)), (10, 90), 0, (90, at(80))),
+            OnCpu::new(80, 80)
+        );
+        let elsewhere = Schedstat {
+            thread: Some(2),
+            ..at(60)
+        };
+        assert_eq!(
+            Bound::on_cpu_across((0, at(0)), (10, 90), 0, (100, elsewhere)),
+            None
+        );
+        assert_eq!(
+            Bound::on_cpu_across((20, at(0)), (10, 90), 0, (100, at(60))),
+            None
+        );
+        assert_eq!(
+            Bound::on_cpu_across((0, at(70)), (10, 90), 0, (100, at(60))),
+            None
+        );
     }
 
     // a holder says whom a queue waited behind, so one beside no queue for its resource, or
@@ -2586,32 +4624,6 @@ mod tests {
         assert!(second.wakes.is_empty(), "{:?}", second.wakes);
     }
 
-    // the runtime thread records a wake at every park and unpark, and a pool thread holding the
-    // recorder's lock for a hold or a span, descheduled under a loaded machine, once kept it there
-    // 9.487 ms, which the bench then read as the build's own lateness.
-    #[test]
-    fn a_wake_is_recorded_while_another_thread_holds_the_recorders_lock() {
-        let trace = Arc::new(Trace::start());
-        let held = trace.recorded();
-        let (sent, received) = std::sync::mpsc::channel();
-        let waker = std::thread::spawn({
-            let trace = Arc::clone(&trace);
-            move || {
-                trace.wake(WakeSource::Park);
-                sent.send(()).unwrap();
-            }
-        });
-        let recorded = received.recv_timeout(std::time::Duration::from_secs(5));
-        drop(held);
-        waker.join().unwrap();
-        assert!(
-            recorded.is_ok(),
-            "a wake waited for the lock spans and holds are recorded under"
-        );
-        let wakes = trace.finish().unwrap().wakes;
-        assert_eq!(wakes.len(), 1, "{wakes:?}");
-    }
-
     // wake lines come before the build's line, which every reader takes as the trace's last, and
     // read back as written.
     #[test]
@@ -2620,18 +4632,7 @@ mod tests {
         let ((), _) = trace.time(Step::Connect, &[Release::Start], || ());
         trace.wake(WakeSource::Park);
         trace.wake(WakeSource::Woke);
-        trace.build(BuildLine {
-            source_bytes_sent: 0,
-            output_bytes_sent: 0,
-            reused: None,
-            added: Vec::new(),
-            handed: None,
-            copied: None,
-            installed: None,
-            held: Vec::new(),
-            rooted: Vec::new(),
-            memory: None,
-        });
+        trace.build(BuildLine::default());
         let mut bytes = Vec::new();
         trace.finish().unwrap().write(&mut bytes).unwrap();
         let lines = read(std::str::from_utf8(&bytes).unwrap()).unwrap();
@@ -2665,6 +4666,7 @@ mod tests {
     fn a_finished_trace_reads_back_as_written() {
         let trace = Trace::starting_at(monotonic_ns());
         let ((), connected) = trace.time(Step::Connect, &[Release::Start], || ());
+        let connected = connected.unwrap();
         let unit = UnitName::new("u0000").unwrap();
         let asked = monotonic_ns();
         let granted = monotonic_ns();
@@ -2710,16 +4712,8 @@ mod tests {
         // a build's line comes after its units, whatever was recorded first.
         let trace = Trace::start();
         let line = BuildLine {
-            memory: None,
             source_bytes_sent: 5,
-            output_bytes_sent: 0,
-            reused: None,
-            added: Vec::new(),
-            handed: None,
-            copied: None,
-            installed: None,
-            held: Vec::new(),
-            rooted: Vec::new(),
+            ..BuildLine::default()
         };
         trace.build(line.clone());
         trace.unit(&unit, Outcome::Reused);
@@ -2888,8 +4882,6 @@ mod tests {
         assert!(read(&failed).is_ok(), "{:?}", read(&failed));
     }
 
-    // a build that fails still says what it added, so whoever ran it can delete that, and says
-    // it failed rather than giving a build line, whatever it recorded of one.
     // a large trace's spans are serialized in chunks side by side, and read back in the order
     // they were recorded, each released by the one before.
     #[test]
@@ -2898,7 +4890,9 @@ mod tests {
         let mut released = vec![Release::Start];
         for n in 0..5000u64 {
             let span = trace.record(Step::State, None, &released, n * 10 + 1, n * 10 + 5);
-            released = vec![Release::After { span }];
+            released = vec![Release::After {
+                span: span.unwrap(),
+            }];
         }
         let finished = trace.finish().unwrap();
         let mut written = Vec::new();
@@ -2920,21 +4914,15 @@ mod tests {
         );
     }
 
+    // a build that fails still says what it added, so whoever ran it can delete that, and says
+    // it failed rather than giving a build line, whatever it recorded of one.
     #[test]
     fn a_failed_build_s_trace_ends_with_what_it_added() {
         let trace = Trace::start();
         trace.added(["/nix/store/b".to_owned(), "/nix/store/a".to_owned()]);
         trace.build(BuildLine {
-            memory: None,
             source_bytes_sent: 1,
-            output_bytes_sent: 0,
-            reused: None,
-            added: Vec::new(),
-            handed: None,
-            copied: None,
-            installed: None,
-            held: Vec::new(),
-            rooted: Vec::new(),
+            ..BuildLine::default()
         });
         trace.failed();
         let finished = trace.finish().unwrap();
@@ -3105,7 +5093,74 @@ mod tests {
         }
     }
 
-    // a span says the runtime thread's counters at its start and end, which never fall; one that
+    // a step's record never copies the spans its thread recorded before it, which would fault in
+    // fresh pages inside the poll that records it: the first span stays where it was put past
+    // thousands more, and the finished trace keeps every span, in order, under the id its record
+    // gave it.
+    #[test]
+    fn recording_a_span_moves_none_recorded_before_it() {
+        let trace = Trace::start();
+        let ids: Vec<Option<SpanId>> = (0..3000u64)
+            .map(|at| {
+                let first = trace.spans.first_here();
+                let id = trace.record(
+                    Step::State,
+                    None,
+                    &[Release::Start],
+                    trace.start_ns + at,
+                    trace.start_ns + at,
+                );
+                if let Some(first) = first {
+                    let now = trace.spans.first_here();
+                    assert_eq!(now, Some(first), "recording span {at} moved the first");
+                }
+                id
+            })
+            .collect();
+        let finished = trace.finish().unwrap();
+        assert_eq!(
+            ids,
+            (0..3000).map(|id| Some(SpanId(id))).collect::<Vec<_>>()
+        );
+        assert!(
+            finished
+                .spans
+                .iter()
+                .enumerate()
+                .all(|(at, span)| span.start_ns() == at as u64),
+            "the finished trace lost or reordered its spans"
+        );
+    }
+
+    // a step started on a thread that isn't one of the build's runtime workers, such as a pool's,
+    // names that thread, so a reader can read the step's lateness on it.
+    #[test]
+    fn a_step_started_off_the_workers_names_the_thread_that_started_it() {
+        let trace = Trace::start();
+        let thread = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let late = trace.start_ns + 2 * SCHEDULING_BOUND_NS;
+                    while monotonic_ns() < late {
+                        std::hint::spin_loop();
+                    }
+                    let start = trace.now();
+                    trace.record(Step::State, None, &[Release::Start], start, trace.now());
+                    crate::sched::read().and_then(|counters| counters.thread)
+                })
+                .join()
+                .unwrap()
+        });
+        let finished = trace.finish().unwrap();
+        let late = past_bound(&finished.spans, &[]);
+        assert!(thread.is_some(), "this kernel gives no thread counters");
+        assert!(
+            matches!(&late[..], [late] if late.worker == thread),
+            "{late:?}, started on {thread:?}"
+        );
+    }
+
+    // a span says its worker's counters at its start and end, which never fall; one that
     // says nothing of them reads with none, as does one whose writer read its start or end
     // elsewhere and wrote null.
     #[test]
@@ -3147,6 +5202,31 @@ mod tests {
         assert!(refused.contains("which one thread's never do"), "{refused}");
     }
 
+    // a span's details read back only on the steps that carry them: a hash's spread on a keep's
+    // hash, the WAL's pages on a commit or a checkpoint, the pages copied on the owner's
+    // checkpoint; the same detail on a step that never carries it is refused.
+    #[test]
+    fn a_span_s_details_are_read_only_on_the_steps_that_carry_them() {
+        let header = header();
+        let span = |step: &str, detail: &str| {
+            read(&format!(
+                r#"{header}
+{{"kind":"span","step":"{step}","unit":null,"start_ns":1,"end_ns":2,"released":[{{"kind":"start"}}],{detail}}}"#
+            ))
+        };
+        let spread = r#""spread":{"items":1,"bytes":1,"reading_ns":1,"computing_ns":1,"on_cpu_ns":null,"run_delay_ns":null}"#;
+        for (carried, detail) in [
+            ("keep-hash", spread),
+            ("keep-commit", r#""wal_pages":3"#),
+            ("checkpoint", r#""wal_pages":3"#),
+            ("checkpoint", r#""copied_pages":3"#),
+        ] {
+            assert!(span(carried, detail).is_ok(), "{carried} refused {detail}");
+            let refused = span("state", detail);
+            assert!(refused.is_err(), "a state span read {detail}");
+        }
+    }
+
     // a run stopped before its exit was read is recorded as stopped and reads back so.
     #[test]
     fn a_stopped_run_s_span_says_so() {
@@ -3167,7 +5247,7 @@ mod tests {
         assert_eq!(stopped, [true, false]);
     }
 
-    // a queue says the runtime thread's counters at its ask and its grant; one that says nothing
+    // a queue says its worker's counters at its ask and its grant; one that says nothing
     // of them reads with none, as does one whose writer asked or was granted elsewhere and wrote
     // null.
     #[test]
@@ -3200,7 +5280,8 @@ mod tests {
             (
                 Some(Schedstat {
                     on_cpu_ns: 1,
-                    run_delay_ns: 2
+                    run_delay_ns: 2,
+                    thread: None
                 }),
                 None
             )
@@ -3297,6 +5378,230 @@ mod tests {
         );
     }
 
+    // a record that lands while the trace finishes is the build's in every log or in none: once a
+    // unit's outcome is refused, a span recorded after it is refused too, rather than kept by a
+    // log the finish hasn't reached yet. the finish is held at the waits log, after it took the
+    // entries and before it took the spans.
+    #[test]
+    fn the_trace_s_logs_close_together() {
+        let trace = Arc::new(Trace::start());
+        let unit = UnitName::new("late").unwrap();
+        let finishing = Arc::clone(&trace);
+        let finisher = trace.waits.log.holding_parts(
+            |_| true,
+            || {
+                let finisher = std::thread::spawn(move || finishing.finish());
+                while !trace.entries.is_closed() {
+                    std::thread::yield_now();
+                }
+                trace.unit(&unit, Outcome::Reused);
+                let now = monotonic_ns();
+                trace.record(Step::Compile, Some(&unit), &[Release::Start], now, now);
+                finisher
+            },
+        );
+        let finished = finisher.join().unwrap().unwrap();
+        assert_eq!(
+            (finished.units.len(), finished.spans.len()),
+            (0, 0),
+            "the unit's outcome was refused and its span recorded after it was kept: {:?}",
+            finished.spans
+        );
+    }
+
+    /// records one entry of every kind on `trace`, and a span, a wake and a wait, so every log a
+    /// worker's poll writes to gets an item. the wake is pushed as its hook pushes it, since
+    /// [`Trace::wake`] reads the thread's counters, which nothing here should rest on.
+    fn record_one_of_each(trace: &Trace) {
+        let unit = UnitName::new("u0000").unwrap();
+        let at = trace.start_ns + 1;
+        trace.unit(&unit, Outcome::Reused);
+        trace.units([(unit.clone(), Outcome::Reused)]);
+        trace.tool(&unit, at, at);
+        trace.part(&unit, SetupPart::Closure, at, at);
+        let unmounted = Unmounted {
+            entries: 1,
+            cpu_ns: 1,
+        };
+        trace.unmounts(&unit, at, at, unmounted);
+        trace.hold(&unit, Resource::Admission, at, at);
+        trace.ran_out(&unit, RanOut::NoSpace);
+        trace.irreproducible(&unit, Irreproducible::Rebuilt);
+        trace.height(&unit, 1);
+        trace.started(&unit, (None, 0), [at; 4], None, at);
+        trace.lookup(&unit, (None, None), LookupFound::Action, [None, None]);
+        trace.committed(at, (at, at));
+        trace.added(["/nix/store/00000000000000000000000000000000-a".to_owned()]);
+        trace.held(["/nix/store/00000000000000000000000000000000-a".to_owned()]);
+        trace.rooted(["/nix/store/00000000000000000000000000000000-a".to_owned()]);
+        trace.build(BuildLine::default());
+        trace.threads(Threads {
+            started: 1,
+            live_at_start: 1,
+            live_at_end: 1,
+        });
+        trace.blocking_pool(BlockingPool {
+            threads_at_start: 1,
+            threads_at_end: 1,
+        });
+        trace.failed();
+        trace.record(Step::State, None, &[Release::Start], at, at);
+        // a span from before the trace's start is an entry too.
+        trace.record(Step::Readdress, None, &[Release::Start], at - 2, at);
+        let _ = trace.wakes.push(WakeLine {
+            source: WakeSource::Woke,
+            at_ns: 1,
+            by: None,
+            site: None,
+            counters: None,
+        });
+        trace
+            .waits()
+            .record(WaitKind::Sleep, None, None, None, (at, at, at));
+    }
+
+    /// which kind `entry` is, from 0 to [`ENTRY_KINDS`]: a kind added to [`Entry`] fails to build
+    /// here until [`record_one_of_each`]'s test counts it.
+    fn entry_kind(entry: &Entry) -> usize {
+        match entry {
+            Entry::Unit(..) => 0,
+            Entry::Units(..) => 1,
+            Entry::Tool(..) => 2,
+            Entry::Part(..) => 3,
+            Entry::Hold(..) => 4,
+            Entry::RanOut(..) => 5,
+            Entry::Irreproducible(..) => 6,
+            Entry::Height(..) => 7,
+            Entry::Started(..) => 8,
+            Entry::Lookup(..) => 9,
+            Entry::Committed(..) => 10,
+            Entry::Added(..) => 11,
+            Entry::Held(..) => 12,
+            Entry::Rooted(..) => 13,
+            Entry::Build(..) => 14,
+            Entry::Threads(..) => 15,
+            Entry::BlockingPool(..) => 16,
+            Entry::Failed => 17,
+            Entry::BeforeStart(..) => 18,
+        }
+    }
+
+    const ENTRY_KINDS: usize = 19;
+
+    // the records the appends below make are every kind the trace has: an entry of each kind, and
+    // a span, a wake and a wait.
+    #[test]
+    fn one_of_each_record_reaches_every_log_with_every_kind() {
+        let trace = Trace::starting_at(1_000);
+        record_one_of_each(&trace);
+        let mut seen = [false; ENTRY_KINDS];
+        for entry in trace.entries.take() {
+            seen[entry_kind(&entry)] = true;
+        }
+        assert_eq!(seen, [true; ENTRY_KINDS], "an entry kind went unrecorded");
+        assert_eq!(
+            (
+                trace.spans.take().len(),
+                trace.wakes.take().len(),
+                trace.waits.log.take().len()
+            ),
+            (1, 1, 1)
+        );
+    }
+
+    /// what the appending thread tells the check, in the order it happens.
+    enum Told {
+        /// its first appends are done.
+        Ready,
+        /// an append is about to wait on a lock another thread holds.
+        Waiting,
+        /// every append returned.
+        Returned,
+    }
+
+    /// whether every append `append` makes, on a thread of its own, returns while `hold` holds
+    /// what it holds, before the hold is let go. the thread appends once before the hold, since a
+    /// thread's first append to a log takes the list of parts, which another's first can hold.
+    /// an append that would wait calls the function it's given first, and the first thing the
+    /// thread tells the check under the hold decides: no clock, no counter of the kernel's.
+    fn appends_return_while_held(
+        hold: impl FnOnce(&mut dyn FnMut()),
+        append: impl Fn(&dyn Fn()) + Sync,
+    ) -> bool {
+        let (go, going) = std::sync::mpsc::channel::<()>();
+        let (tell, told) = std::sync::mpsc::channel();
+        let append = &append;
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                append(&|| {});
+                tell.send(Told::Ready).unwrap();
+                going.recv().unwrap();
+                append(&|| tell.send(Told::Waiting).unwrap());
+                tell.send(Told::Returned).unwrap();
+            });
+            assert!(matches!(told.recv().unwrap(), Told::Ready));
+            let mut first = None;
+            hold(&mut || {
+                go.send(()).unwrap();
+                first = Some(told.recv().unwrap());
+            });
+            matches!(first, Some(Told::Returned))
+        })
+    }
+
+    // a thread recording into the trace while another thread's part of every log is held, as a
+    // recorder off its CPU mid-record holds it, returns from every record: the logs' parts are
+    // never a lock a worker's poll waits on. it covers the parts alone. the three shared locks a
+    // record does take are outside it, each bounded where it lives: a thread's first item on a
+    // log (`Parted::add_part`), a nested watched future's first poll (`Waits::nested`), and a
+    // lock file's take and release (`Waits::locks`).
+    #[test]
+    fn every_record_returns_while_another_thread_s_part_of_every_log_is_held() {
+        let trace = Trace::starting_at(1_000);
+        // this thread's parts come first in every log, so they're the ones the hold takes.
+        record_one_of_each(&trace);
+        let first = |at: usize| at == 0;
+        let returned = appends_return_while_held(
+            |run| {
+                trace.entries.holding_parts(first, || {
+                    trace.spans.holding_parts(first, || {
+                        trace.wakes.holding_parts(first, || {
+                            trace.waits.log.holding_parts(first, run);
+                        });
+                    });
+                });
+            },
+            |_| record_one_of_each(&trace),
+        );
+        assert!(returned, "a record waited on another thread's part");
+    }
+
+    // the check's red: a log with one lock around every append, which a holder off its CPU would
+    // hold every appending thread on, fails it.
+    #[test]
+    fn a_log_with_one_lock_around_its_appends_fails_the_check() {
+        let log = std::sync::Mutex::new(Vec::new());
+        let append = |waiting: &dyn Fn()| {
+            let mut items = match log.try_lock() {
+                Ok(items) => items,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    waiting();
+                    log.lock().unwrap()
+                }
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            };
+            items.push(0u64);
+        };
+        let returned = appends_return_while_held(
+            |run| {
+                let _held = log.lock().unwrap();
+                run();
+            },
+            append,
+        );
+        assert!(!returned, "the check passed a log every append waits on");
+    }
+
     // a build that handed nothing over says null; an empty list is refused, as is an unsorted one.
     #[test]
     fn pending_paths_are_null_or_some_in_order() {
@@ -3306,5 +5611,52 @@ mod tests {
         assert!(refused(r#"["/nix/store/b", "/nix/store/a"]"#));
         let read: Handed = serde_json::from_str(r#"["/nix/store/a", "/nix/store/b"]"#).unwrap();
         assert_eq!(read.paths(), ["/nix/store/a", "/nix/store/b"]);
+    }
+
+    // a keyed-stage span carries its stage's work by kind through a written trace and back, and
+    // a reader refuses that work on a span of any other step.
+    #[test]
+    fn a_keyed_stage_span_alone_says_its_stage_s_work() {
+        let staging = Staging {
+            files: 3,
+            threads: 2,
+            directory_calls: 2,
+            directories_ns: 10,
+            reading_ns: 20,
+            creating_ns: 25,
+            writing_ns: 30,
+            hashing_ns: 40,
+            mode_ns: 5,
+            other_ns: 15,
+            idle_ns: 80,
+        };
+        let trace = Trace::start();
+        let mut chain = Chain::start();
+        let start = trace.now();
+        let end = trace.now();
+        trace.step_detailed(
+            &mut chain,
+            (Step::KeyedStage, None),
+            (start, end),
+            SpanDetail {
+                staging: Some(staging),
+                ..SpanDetail::default()
+            },
+        );
+        let mut written = Vec::new();
+        trace.finish().unwrap().write(&mut written).unwrap();
+        let text = String::from_utf8(written).unwrap();
+        let spans: Vec<Option<Staging>> = read(&text)
+            .unwrap()
+            .into_iter()
+            .filter_map(|line| match line {
+                Line::Span(span) => Some(span.staging()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(spans, [Some(staging)]);
+        let elsewhere = text.replace("\"keyed-stage\"", "\"keyed-place\"");
+        let refused = read(&elsewhere).unwrap_err().to_string();
+        assert!(refused.contains("only a keyed-stage span"), "{refused}");
     }
 }

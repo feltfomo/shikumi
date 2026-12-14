@@ -11,7 +11,7 @@ Reading a valid path's NAR is the one per-path operation, because both the CLI a
 one NAR at a time. A NAR is streamed both ways, so memory holds what's in flight rather than the batch,
 and a NAR reader opens nothing until it's read, so a batch of them holds one connection at a time. A
 NAR read from the store is held to the size and hash the daemon recorded, hashed a batch at a time on
-the data-parallel pool rather than on the runtime's thread that reads it.
+the data-parallel pool rather than on the runtime worker that reads it.
 
 ## Worker protocol
 
@@ -45,9 +45,27 @@ owns, while the build plans and walks, and ends when the store drops, closing ev
 was still greeting. An operation that finds no idle connection while that task still has greets
 pending waits for the next one to open rather than greeting its own. So none of the operations a
 build's ready units run at once, nor its hold, nor its first add or re-add, pays a handshake on the
-runtime thread that issues them, and the build waits on three handshakes, not the whole pool's.
+runtime worker that issues them, and the build waits on three handshakes, not the whole pool's.
 On Lix a handshake is a daemon process of its own on every platform (`daemonLoopForSocket` in Lix
 2.95.4 `lix/nix/daemon.cc` re-executes itself for each).
+
+A build that keeps its trace ends by reading which daemon process served each connection it opened,
+from the processes procfs lists, as the last step before its build line, a `daemon-read` step of
+its own. A build that keeps no trace reads nothing of procfs, and the worktree's ingest owner reads
+the same way, only for a trace of its own.
+
+A process serves the build when it's `nix-daemon` and names the build's own pid, in either form the
+pinned implementations give a connection's process. Lix 2.95.4 and 2.96.0 start it as
+`nix-daemon --for <pid>`, or rewrite a socket-activated instance's argument to `--for` and the pid
+(`lix/nix/daemon.cc`). CppNix 2.35.3 and Determinate 3.24.2 fork it and write the pid over its
+first argument, so it reads `nix-daemon <pid>` (`src/nix/unix/daemon.cc`).
+
+Each serving process is read for its start tick, its threads' time on a CPU and waiting for one, and
+its scheduling class. Connections are
+matched to processes by their order of opening and start only where the connections still open and
+the processes found agree in number and none was unreadable; otherwise each connection says it had
+no process told apart. A daemon process in none of these forms is counted apart, so a reading that
+found none says the daemon's form wasn't one it reads.
 
 A connection is reused only after an operation finished cleanly. An error, or a dropped future, closes
 it, and the daemon interrupts whatever it was doing for that connection, a running build included. A
@@ -55,7 +73,7 @@ daemon error comes back in the daemon's words with its last log lines.
 
 ## CLI
 
-`CliStore` always works and serves as the conformance oracle.
+`CliStore` always works and is the conformance oracle.
 
 - `.drv` files go through `nix derivation add` in the JSON dialect of the implementation on the PATH,
   each starting as soon as its own inputs are added, and each implementation checks the output paths
@@ -86,8 +104,8 @@ implementation refuses for an input-addressed one from an untrusted client; it a
 builds that. [The testing capability page](../capabilities/testing.md#what-each-daemon-answers-an-untrusted-user)
 lists each implementation's answers.
 
-Two things need the machine's admin, and the core detects and reports each instead of failing
-silently:
+Two things will need the machine's admin, and the design has the core detect and report each
+instead of failing silently; neither is built:
 
 - **Substitution** from a Shikumi cache needs the cache in `trusted-substituters` and its key in
   `trusted-public-keys`.

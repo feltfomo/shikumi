@@ -1,19 +1,20 @@
 //! the build trace versions the bench knows, which a record names as the version of the trace it
-//! read, and the reader that takes the one it reads: the trace crate's own, 14.0, alone, since
-//! every trace goes through that crate's reader. an older campaign's traces are read by the bench
-//! of the commit that measured them, while its records, naming their versions, still read here.
+//! read, and the reader that takes the ones it reads: the trace crate's own major, at the minors
+//! its reader takes, since every trace goes through that crate's reader. which traces and records
+//! an older campaign's reads here is in docs/architecture/bench.md, under Versions it reads.
 
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use shikumi_contract::VersionNumbers;
-use shikumi_trace::{Line, Unmounts};
+use shikumi_trace::{Line, TraceVersion, Unmounts};
 
 use crate::record::{Mechanism, Record};
 
 shikumi_contract::closed_set! {
     /// a released build trace version, named `major.minor` as its header has it: a version a
-    /// record may carry as the one its trace was read at. the bench reads 14.0 traces alone.
+    /// record may carry as the one its trace was read at; [`ReadVersion::reads`] says which the
+    /// bench reads.
     ReadVersion {
         Six = "6.0": "a unit waiting for its output's room keeps its unit-work place, no admission is named, and a build line's reuse count covers every session its build kept",
         Seven = "7.0": "a unit takes admission before its unit-work place, which it gives back to wait for its output's room, and a build line's reuse count covers every session its build kept",
@@ -39,12 +40,28 @@ shikumi_contract::closed_set! {
         ThirteenEight = "13.8": "as 13.7, with wait lines: each job, lock take, database retry, deliberate wait and long poll the build waited on, with where it came from, and a lock wait line read as a lock's wait",
         ThirteenNine = "13.9": "as 13.8, with a publish line for each session snapshot a build or an owner wrote, saying its run's seed and its write and sync, and a landing line for each batch, saying its names' sync and its commit",
         Fourteen = "14.0": "as 13.9, with a run's session worked on where its run is: no unit's line says its session ran out apart from its run, no build's memory reads bound, and no owner's line counts dropped sessions",
+        FourteenOne = "14.1": "as 14.0, with a build run on a worker per core: each counters reading names the worker's thread, and each wake line carries its worker's counters",
+        Fifteen = "15.0": "as 14.1, with each session kept where its run worked and recorded as it's kept: no publish or landing line, a seed linked from another worktree's session or adopted from a gone worktree's, and an owner's upkeep parts each a span of its own",
+        FifteenOne = "15.1": "as 15.0, with each part of an owner's keep a span of its own, and a run's wait for its worktree's owner to finish keeping the session it seeds from",
+        FifteenTwo = "15.2": "as 15.1, with a held wait line for each poll of a task on the build's runtime that held its worker past the late bound, naming its worker and its task, each run's mark of its keep in flight a span of its own, each span naming the thread its start was read on, and the build line saying its blocking pool's threads at its start and end",
+        FifteenThree = "15.3": "as 15.2, with each unit's line saying the height its build's queue ordered its claims by",
+        FifteenFour = "15.4": "as 15.3, with each held wait line saying its worker's page faults and its voluntary and involuntary switches over the poll, a wait line the outermost task its task ran within, each unit's line how its run started its task and each lookup of it, the build line the daemon processes that served it and when its handed records committed, a keep-hash span the work it spread over a pool's threads, a commit or checkpoint span the WAL's size in pages, and a checkpoint span the pages it copied",
+        FifteenFive = "15.5": "as 15.4, with a lock line for each lock file the build held, from its take to its release, naming the code that took it and the step its task was in, and each lock wait line naming that code too",
+        FifteenSix = "15.6": "as 15.5, with a registry run's keyed-stage span saying its work by kind over its files, and the evaluation store, the real-location question and the twin's mirror each a span of their own",
+        FifteenSeven = "15.7": "as 15.6, with each busy wait line saying how long its poll's own work ran on its CPU, as its thread's readings bound it, and the read of the daemon processes that served the build a daemon-read span of its own, made only for a trace that's kept, and a keep's commit one keep-commit span with no keep-checkpoint beside it",
+        FifteenEight = "15.8": "as 15.7, with each held wait line saying how long its poll ran on its CPU, as its worker's readings bound it",
     }
 }
 
 impl ReadVersion {
     /// the trace crate's own version.
-    pub const CURRENT: Self = Self::Fourteen;
+    pub const CURRENT: Self = Self::FifteenEight;
+
+    /// whether a trace of this version has a lock line for every lock its build held: one
+    /// without any held none it recorded, where an older one says nothing either way.
+    pub fn records_holds(self) -> bool {
+        self.numbers() >= Self::FifteenFive.numbers()
+    }
 
     /// the version's major and minor numbers, as a header writes them, read from its name in the
     /// set.
@@ -68,21 +85,52 @@ impl ReadVersion {
             .filter(|version| version.reads())
     }
 
-    /// whether the bench reads a trace of this version: the trace crate's own alone, since every
-    /// trace it reads goes through that crate's reader.
+    /// whether the bench reads a trace of this version: the minors of the trace crate's own major
+    /// that its reader takes, since every trace it reads goes through that crate's reader.
     pub fn reads(self) -> bool {
-        self == Self::CURRENT
+        let (major, minor) = self.numbers();
+        major == TraceVersion::MAJOR
+            && (TraceVersion::OLDEST_MINOR..=TraceVersion::MINOR).contains(&minor)
     }
 }
 
+/// a trace as the bench read it.
+#[derive(Debug)]
+pub struct Read {
+    pub version: ReadVersion,
+    /// when the trace started on the machine's monotonic clock, as its header says: what puts its
+    /// times on another process's clock.
+    pub started_ns: u64,
+    pub lines: Vec<Line>,
+}
+
+impl Read {
+    pub fn view(&self) -> Lines<'_> {
+        Lines {
+            started_ns: self.started_ns,
+            lines: &self.lines,
+        }
+    }
+}
+
+/// a read trace's lines with where it started on the monotonic clock, as its readers take them.
+#[derive(Debug, Clone, Copy)]
+pub struct Lines<'a> {
+    pub started_ns: u64,
+    pub lines: &'a [Line],
+}
+
 /// reads a trace in a version the bench takes, as the trace crate reads its own, and says which
-/// version it was.
-pub fn read(text: &str) -> Result<(ReadVersion, Vec<Line>), String> {
+/// version it was and where it started.
+pub fn read(text: &str) -> Result<Read, String> {
     let (header, _) = text.split_once('\n').unwrap_or((text, ""));
     let header: serde_json::Value =
         serde_json::from_str(header).map_err(|error| format!("line 1: {error}"))?;
     let numbers = VersionNumbers::deserialize(&header["schema_version"])
         .map_err(|error| format!("line 1: {error}"))?;
+    let started_ns = header["started_at_monotonic_ns"]
+        .as_u64()
+        .ok_or_else(|| "line 1: no header says where the trace started".to_owned())?;
     let version = ReadVersion::of(&numbers).ok_or_else(|| {
         let read: Vec<&str> = ReadVersion::ALL
             .iter()
@@ -97,35 +145,28 @@ pub fn read(text: &str) -> Result<(ReadVersion, Vec<Line>), String> {
         )
     })?;
     shikumi_trace::read_with(text, Unmounts::Measured)
-        .map(|lines| (version, lines))
+        .map(|lines| Read {
+            version,
+            started_ns,
+            lines,
+        })
         .map_err(|error| error.to_string())
 }
 
 /// the trace at `path`, read as [`read`] reads one, an error naming the file.
-pub(crate) fn read_file(path: &Path) -> Result<(ReadVersion, Vec<Line>), String> {
+pub(crate) fn read_file(path: &Path) -> Result<Read, String> {
     let text =
         std::fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
     read(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// a job's kept trace of one Shikumi build, read.
-#[derive(Debug)]
-pub(crate) struct Kept {
-    pub(crate) path: PathBuf,
-    pub(crate) candidate: String,
-    pub(crate) lines: Vec<Line>,
-}
-
-/// `record`'s trace as the job kept it in `traces`, or none for Cargo's record, one that built
-/// nothing, or one whose trace the job didn't keep.
-pub(crate) fn kept(record: &Record, traces: &Path) -> Result<Option<Kept>, String> {
+/// where the job kept `record`'s trace in `traces`, kept or not, with the candidate it names;
+/// none for Cargo's record or one that built nothing.
+fn kept_as(record: &Record, traces: &Path) -> Option<(PathBuf, String)> {
     if record.candidate().mechanism == Mechanism::Cargo {
-        return Ok(None);
+        return None;
     }
-    let Some(built) = record.built() else {
-        return Ok(None);
-    };
-    let candidate = crate::placement::candidate(built, record.placement());
+    let candidate = crate::placement::candidate(record.built()?, record.placement());
     let path = PathBuf::from(format!(
         "{}.jsonl",
         crate::bar::kept_as(
@@ -136,24 +177,107 @@ pub(crate) fn kept(record: &Record, traces: &Path) -> Result<Option<Kept>, Strin
             &candidate
         )
     ));
+    Some((path, candidate))
+}
+
+/// where the job kept `record`'s trace in `traces`, if it kept one, with the candidate it names.
+pub(crate) fn kept_path(record: &Record, traces: &Path) -> Option<(PathBuf, String)> {
+    kept_as(record, traces).filter(|(path, _)| path.exists())
+}
+
+/// a job's kept trace of one Shikumi build, read.
+#[derive(Debug)]
+pub(crate) struct Kept {
+    pub(crate) path: PathBuf,
+    pub(crate) candidate: String,
+    /// where the trace started on the monotonic clock, as its header says.
+    pub(crate) started_ns: u64,
+    pub(crate) lines: Vec<Line>,
+}
+
+impl Kept {
+    pub(crate) fn view(&self) -> Lines<'_> {
+        Lines {
+            started_ns: self.started_ns,
+            lines: &self.lines,
+        }
+    }
+}
+
+/// `record`'s trace as the job kept it in `traces`, or none for Cargo's record, one that built
+/// nothing, or one whose trace the job didn't keep.
+pub(crate) fn kept(record: &Record, traces: &Path) -> Result<Option<Kept>, String> {
+    let Some((path, candidate)) = kept_as(record, traces) else {
+        return Ok(None);
+    };
     if !path.exists() {
         return Ok(None);
     }
-    let (_, lines) = read_file(&path)?;
+    let Read {
+        started_ns, lines, ..
+    } = read_file(&path)?;
     Ok(Some(Kept {
         path,
         candidate,
+        started_ns,
         lines,
     }))
 }
 
+impl Kept {
+    /// the build the kept trace is of, as the readers name one: its round, its row and its
+    /// candidate.
+    pub(crate) fn build(&self, record: &Record) -> String {
+        format!(
+            "round {} {} {}",
+            record.iteration(),
+            record.scenario().name(),
+            self.candidate
+        )
+    }
+}
+
+/// what `each` makes of every record in `records` whose trace the job kept in `traces`, each
+/// record read on the pool, everything it gives in `records`' order; a record whose trace wasn't
+/// kept gives nothing.
+pub(crate) fn each_kept<R, T, I>(
+    records: &[R],
+    traces: &Path,
+    each: impl Fn(&Record, Kept) -> Result<I, String> + Sync,
+) -> Result<Vec<T>, String>
+where
+    R: std::borrow::Borrow<Record> + Sync,
+    T: Send,
+    I: IntoIterator<Item = T> + Send,
+{
+    use shikumi_parallel::rayon::prelude::*;
+    let read: Vec<Option<I>> = records
+        .par_iter()
+        .map(|record| record.borrow())
+        .map(|record| match kept(record, traces)? {
+            Some(kept) => each(record, kept).map(Some),
+            None => Ok(None),
+        })
+        .collect::<Result<_, String>>()?;
+    Ok(read.into_iter().flatten().flatten().collect())
+}
+
+/// `lines`, a test's trace whose first line is its header, written as the trace crate writes
+/// each line and read back as the bench reads a kept trace.
+#[cfg(test)]
+pub(crate) fn read_lines(lines: &[Line]) -> Read {
+    let text: String = lines
+        .iter()
+        .map(|line| serde_json::to_string(line).expect("a line serializes") + "\n")
+        .collect();
+    read(&text).unwrap_or_else(|error| panic!("the test's trace doesn't read back: {error}"))
+}
+
 #[cfg(test)]
 mod tests {
-    use shikumi_trace::TraceVersion;
-
     use super::*;
 
-    /// a park of the runtime thread and the unpark that ended it, as a build's hooks write them.
+    /// a park of a worker and the unpark that ended it, as a build's hooks write them.
     const WAKES: [&str; 2] = [
         r#"{"kind":"wake","source":"park","at_ns":1,"by":null,"site":null}"#,
         r#"{"kind":"wake","source":"woke","at_ns":2,"by":"blocking","site":{"file":"crates/a/src/lib.rs","line":3}}"#,
@@ -185,21 +309,16 @@ mod tests {
             now + 1,
             now + 2,
         );
-        trace
-            .waits()
-            .record_lock(std::path::Path::new("/state/ingest.lock"), now, now + 3);
+        trace.waits().record_lock(
+            std::path::Path::new("/state/ingest.lock"),
+            None,
+            now,
+            now + 3,
+        );
         trace.added(["/nix/store/0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-added".to_owned()]);
         trace.build(shikumi_trace::BuildLine {
-            memory: None,
-            source_bytes_sent: 0,
-            output_bytes_sent: 0,
             reused: Some(3),
-            added: Vec::new(),
-            handed: None,
-            copied: None,
-            installed: None,
-            held: Vec::new(),
-            rooted: Vec::new(),
+            ..shikumi_trace::BuildLine::default()
         });
         let mut text = Vec::new();
         trace.finish().unwrap().write(&mut text).unwrap();
@@ -226,13 +345,18 @@ mod tests {
         );
     }
 
-    // a trace the trace crate writes reads back as the current version, with every line.
+    // a trace the trace crate writes reads back as the current version, with every line and the
+    // start its header names.
     #[test]
     fn a_written_trace_reads_as_the_current_version() {
         let text = written();
-        let (version, lines) = read(&text).unwrap();
-        assert_eq!(version, ReadVersion::CURRENT);
-        assert_eq!(lines.len(), text.lines().count());
+        let read = read(&text).unwrap();
+        assert_eq!(read.version, ReadVersion::CURRENT);
+        assert_eq!(read.lines.len(), text.lines().count());
+        let Some(Line::Header(header)) = read.lines.first() else {
+            panic!("the trace reads without its header first: {:?}", read.lines);
+        };
+        assert_eq!(read.started_ns, header.started_at_monotonic_ns);
     }
 
     // a trace of any other version, the major before the trace crate's included, is refused

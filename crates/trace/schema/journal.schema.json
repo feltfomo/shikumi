@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "JournalLine",
+  "description": "one line of a journal. a writer borrows the path it appends; a reader owns what it reads.",
+  "oneOf": [
+    {
+      "description": "the first line, and only the first.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "header"
+        },
+        "schema_version": {
+          "$ref": "#/$defs/JournalVersion"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "schema_version"
+      ]
+    },
+    {
+      "description": "a store path the build added, as an absolute path.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "added"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "path"
+      ]
+    }
+  ],
+  "$defs": {
+    "JournalVersion": {
+      "type": "object",
+      "properties": {
+        "major": {
+          "const": 1
+        },
+        "minor": {
+          "const": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "major",
+        "minor"
+      ]
+    }
+  }
+}

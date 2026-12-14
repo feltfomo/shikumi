@@ -1,16 +1,6 @@
 //! roots against a real collection. every case adds the paths it expects kept or collected, roots
 //! some of them the way the core does, and after every connection is closed one whole-store
-//! collection decides them all:
-//!
-//! - `indirect-root`: live paths rooted through one manifest, with an unrooted control added the
-//!   same way in the same batch. the control going proves the collection ran and that nothing
-//!   else, such as a connection's temporary roots, held what was added.
-//! - `root-generations`: three generations written in one worktree that keeps two, so the oldest's
-//!   own paths are collected and the newer two's kept.
-//! - `worktree-removal`: a second worktree sharing a path with the first, deleted before the
-//!   collection. its dangling root has to go and take only what nothing else roots.
-//! - `warm-manifest`: two outputs hit, one hit again later, then the warm set refreshed past the
-//!   other's expiry: the refresh expires exactly one, the one hit again stays, the other goes.
+//! collection decides them all; each case says what it holds where it's made.
 
 use std::collections::BTreeSet;
 use std::io::Cursor;
@@ -131,7 +121,10 @@ pub(crate) async fn prepare<T: StoreTransport>(
     let expired = sources.add("warm-expired")?;
     store.add_sources(sources.batch).await?;
 
-    // indirect-root: tried first, so a transport that refuses roots refuses here.
+    // indirect-root: tried first, so a transport that refuses roots refuses here. live paths
+    // rooted through one manifest, with an unrooted control added the same way in the same batch:
+    // the control going proves the collection ran and that nothing else, such as a connection's
+    // temporary roots, held what was added.
     let live = BTreeSet::from([built.clone(), source.clone()]);
     let link = work_dir.join("roots").join(salt.as_str());
     let manifest = if rooting {
@@ -148,7 +141,10 @@ pub(crate) async fn prepare<T: StoreTransport>(
         rooted.expect(ROOT, format!("unrooted {}", path.name()), path, false);
     }
 
-    // root-generations and worktree-removal: two worktrees, the second deleted.
+    // root-generations and worktree-removal: two worktrees, the second deleted. the first writes
+    // three generations and keeps two, so the oldest's own paths are collected and the newer
+    // two's kept; the second shares a path with the first, and its dangling root has to go and
+    // take only what nothing else roots.
     let worktrees = work_dir.join(format!("worktrees-{}", salt.as_str()));
     let two = NonZeroUsize::new(2).expect("two isn't zero");
     let kept_tree = Generations::for_worktree(&worktrees.join("kept"), two);
@@ -210,7 +206,8 @@ pub(crate) async fn prepare<T: StoreTransport>(
     );
 
     // warm-manifest: both hit at 0 and rooted at 1 min, one hit again at 15 min, refreshed at
-    // 20 min with a 10 min expiry.
+    // 20 min with a 10 min expiry: the refresh expires exactly one, the one hit again stays, the
+    // other goes.
     const WARM: &str = "warm-manifest";
     let state = StateDir::new(work_dir.join(format!("state-{}", salt.as_str())));
     let database = Database::open(&state.database())?;
@@ -284,9 +281,9 @@ pub(crate) async fn check<T: StoreTransport>(
 /// isn't trusted would run. the answer to whether such a user may is recorded as a check, since
 /// the root cases depend on it.
 pub(crate) async fn collect(report: &mut Report) -> Result<(), HarnessError> {
-    let output = tokio::process::Command::new("nix-store")
-        .arg("--gc")
-        .output()
+    let mut collecting = std::process::Command::new("nix-store");
+    collecting.arg("--gc");
+    let output = shikumi_parallel::process::output(collecting)
         .await
         .map_err(|source| HarnessError::Usage(format!("can't run 'nix-store --gc': {source}")))?;
     let stderr = String::from_utf8_lossy(&output.stderr);

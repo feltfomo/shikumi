@@ -10,11 +10,14 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 
 use shikumi_action::{Action, Family, Piece, Program, Template, Work, Writes};
 use shikumi_derivation::{StoreDir, StoreName, StorePath};
-use shikumi_engine::{Choice, Config, Engine, Plan, Unit};
+use shikumi_engine::{Choice, Engine, Plan, Unit};
 use shikumi_state::Database;
 use shikumi_testing::runtime;
 use shikumi_trace::Trace;
 use shikumi_transport::MemoryStore;
+
+#[path = "common/config.rs"]
+mod config;
 
 /// the bytes allocated and not yet freed, across every thread, and the most there have been since
 /// the last reset.
@@ -114,16 +117,7 @@ fn an_output_is_addressed_and_handed_over_without_being_held_whole() {
         let (engine, fallback) = Engine::new(
             store.clone(),
             database,
-            Config {
-                dir,
-                work_dir: shikumi_engine::WorkPlace::on_disk(directory.path().join("work")),
-                slots: NonZeroUsize::MIN,
-                choice: Choice::Edit,
-                cache: cache_beside(directory.path()),
-                sessions: None,
-                machine: None,
-                cores: NonZeroUsize::new(4).unwrap(),
-            },
+            config::config(dir, directory.path(), NonZeroUsize::MIN, Choice::Edit),
         )
         .await
         .unwrap();
@@ -151,12 +145,4 @@ fn an_output_is_addressed_and_handed_over_without_being_held_whole() {
         above < (OUTPUT / 4) as isize,
         "building a {OUTPUT}-byte output held {above} bytes beyond the store's copy"
     );
-}
-
-/// a cache for an engine whose work directory is under `base`, beside it.
-fn cache_beside(base: &std::path::Path) -> shikumi_engine::Cache {
-    shikumi_engine::Cache {
-        dir: shikumi_state::CacheDir::new(base.join("cache")),
-        handed: shikumi_engine::WorkPlace::on_disk(base.join("handed")),
-    }
 }

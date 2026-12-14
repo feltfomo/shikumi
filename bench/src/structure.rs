@@ -1,7 +1,7 @@
 //! the structural reading of a job's Shikumi builds, from their records and their kept traces,
 //! their leads' and their owners': each of [`Check`]'s checks, and beside them whether an owner
-//! was at work as each led build started and each build's owners' landing of its sessions'
-//! snapshots, timed from the owners' own spans. each check reads only what a trace carries, and
+//! was at work as each led build started and each build's owners' keeps of its sessions, timed
+//! from the owners' own spans. each check reads only what a trace carries, and
 //! one a build's traces give nothing to judge by is said as not observed for it, never passed.
 
 use std::collections::BTreeSet;
@@ -42,66 +42,54 @@ pub struct Build {
     pub candidate: String,
     pub round: u32,
     pub verdicts: [Verdict; Check::ALL.len()],
-    /// what the build's owners landed of its sessions' snapshots, where its traces say.
-    pub snapshots: Option<Snapshots>,
+    /// what the build's owners kept of its sessions and landed of its outputs, where its traces
+    /// say.
+    pub keeps: Option<OwnerKeeps>,
     /// whether an owner of its worktree was at work as it started, for a build untimed builds
     /// came before, as its record says.
     pub beside_owner: Option<bool>,
 }
 
-/// an owner's landing of a build's sessions' snapshots in the cache's disk tier, from its trace:
-/// each kept session is a span of its unit's, and each publish, which copies the session's
-/// snapshot, a second span of the same unit's after every keep.
+/// an owner's keeps of a build's sessions and its landing of the build's outputs, from its trace:
+/// each kept session is a span of its unit's.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Snapshots {
-    /// what the owner's line says it copied of snapshots and of outputs, in bytes.
-    pub bytes: u64,
+pub struct OwnerKeeps {
+    /// what the owner's line says it copied of outputs, in bytes.
     pub output_bytes: u64,
-    pub published: u32,
-    /// each owner trace's window, from its first publish's start to its last one's end, summed
-    /// over the build's owner traces, and the publishes summed, which run side by side, in
-    /// nanoseconds.
+    pub kept: u32,
+    /// each owner trace's window, from its first keep's start to its last one's end, summed over
+    /// the build's owner traces, and the keeps summed, in nanoseconds.
     pub windows_ns: u64,
     pub summed_ns: u64,
 }
 
-impl Snapshots {
-    /// what an owner's trace `lines` say it landed; none for a trace with no owner's line.
+impl OwnerKeeps {
+    /// what an owner's trace `lines` say it kept and landed; none for a trace with no owner's
+    /// line.
     fn of(lines: &[Line]) -> Option<Self> {
-        let copied = lines.iter().find_map(|line| match line {
-            Line::Build(build) => build.copied,
-            _ => None,
-        })?;
-        // a unit's first span is its keep and its second, if it has one, its publish.
-        let mut seen = std::collections::BTreeSet::new();
-        let (mut first, mut last, mut summed, mut published) = (u64::MAX, 0, 0, 0);
+        let copied = shikumi_trace::build_line(lines)?.copied?;
+        let (mut first, mut last, mut summed, mut kept) = (u64::MAX, 0, 0, 0);
         for line in lines {
             let Line::Span(span) = line else { continue };
-            if span.step() != shikumi_trace::Step::IncrementalState {
+            if span.step() != shikumi_trace::Step::IncrementalState || span.unit().is_none() {
                 continue;
             }
-            let Some(unit) = span.unit() else { continue };
-            if seen.insert(unit.as_str().to_owned()) {
-                continue;
-            }
-            published += 1;
+            kept += 1;
             first = first.min(span.start_ns());
             last = last.max(span.end_ns());
             summed += span.end_ns() - span.start_ns();
         }
         Some(Self {
-            bytes: copied.snapshot_bytes,
             output_bytes: copied.output_bytes,
-            published,
+            kept,
             windows_ns: last.saturating_sub(first.min(last)),
             summed_ns: summed,
         })
     }
 
     fn add(&mut self, other: Self) {
-        self.bytes += other.bytes;
         self.output_bytes += other.output_bytes;
-        self.published += other.published;
+        self.kept += other.kept;
         self.windows_ns += other.windows_ns;
         self.summed_ns += other.summed_ns;
     }
@@ -123,7 +111,7 @@ struct Read {
     handed: Vec<String>,
     installed: Option<shikumi_trace::Installed>,
     memory: Option<shikumi_trace::Memory>,
-    snapshots: Option<Snapshots>,
+    keeps: Option<OwnerKeeps>,
     /// what the untimed builds that led to the build, kept as its leads, handed the cache.
     leads_handed: Vec<String>,
 }
@@ -133,24 +121,23 @@ impl Read {
     /// owner sends no output bytes of the build's, holds nothing of its walk's and places no
     /// executable.
     fn of(&mut self, lines: &[Line], owner: bool) {
-        for line in lines {
-            if let Line::Build(build) = line {
-                self.added.extend(build.added.iter().cloned());
-                self.rooted.extend(build.rooted.iter().cloned());
-                if owner {
-                    continue;
-                }
-                self.output_bytes_sent = Some(build.output_bytes_sent);
-                self.held.clone_from(&build.held);
-                self.handed = build
-                    .handed
-                    .as_ref()
-                    .map(|handed| handed.paths().to_vec())
-                    .unwrap_or_default();
-                self.installed = build.installed;
-                self.memory = build.memory;
-            }
+        let Some(build) = shikumi_trace::build_line(lines) else {
+            return;
+        };
+        self.added.extend(build.added.iter().cloned());
+        self.rooted.extend(build.rooted.iter().cloned());
+        if owner {
+            return;
         }
+        self.output_bytes_sent = Some(build.output_bytes_sent);
+        self.held.clone_from(&build.held);
+        self.handed = build
+            .handed
+            .as_ref()
+            .map(|handed| handed.paths().to_vec())
+            .unwrap_or_default();
+        self.installed = build.installed;
+        self.memory = build.memory;
     }
 }
 
@@ -262,7 +249,7 @@ pub fn read_job(records: &[Record], traces: &Path) -> Result<Vec<Build>, String>
                     ),
                 ),
                 beside_owner: record.beside_owner(),
-                snapshots: read.snapshots,
+                keeps: read.keeps,
             }
         })
         .collect())
@@ -271,7 +258,7 @@ pub fn read_job(records: &[Record], traces: &Path) -> Result<Vec<Build>, String>
 /// what a build's kept trace at `path`, whose lines are `lines`, says with its owners' traces
 /// beside it, and what its leads' kept traces say they handed the cache.
 fn read_build(path: &Path, lines: &[Line]) -> Result<Read, String> {
-    let read_at = |at: &Path| crate::traces::read_file(at).map(|(_, lines)| lines);
+    let read_at = |at: &Path| crate::traces::read_file(at).map(|read| read.lines);
     let mut read = Read::default();
     read.of(lines, false);
     for which in [
@@ -284,8 +271,8 @@ fn read_build(path: &Path, lines: &[Line]) -> Result<Read, String> {
         }
         let lines = read_at(&owner)?;
         read.of(&lines, true);
-        if let Some(landed) = Snapshots::of(&lines) {
-            read.snapshots.get_or_insert_default().add(landed);
+        if let Some(kept) = OwnerKeeps::of(&lines) {
+            read.keeps.get_or_insert_default().add(kept);
         }
     }
     let kept_at = path
@@ -297,12 +284,11 @@ fn read_build(path: &Path, lines: &[Line]) -> Result<Read, String> {
         if !lead.exists() {
             break;
         }
-        for line in read_at(&lead)? {
-            if let Line::Build(build) = line
-                && let Some(handed) = build.handed
-            {
-                read.leads_handed.extend(handed.paths().iter().cloned());
-            }
+        let lines = read_at(&lead)?;
+        if let Some(handed) =
+            shikumi_trace::build_line(&lines).and_then(|build| build.handed.as_ref())
+        {
+            read.leads_handed.extend(handed.paths().iter().cloned());
         }
     }
     Ok(read)
@@ -368,21 +354,21 @@ pub fn render(builds: &[Build]) -> String {
         ));
     }
     out.push_str(
-        "the owners' landing of each build's snapshots, and of its outputs, from their traces:\n",
+        "the owners' keeps of each build's sessions, and their landing of its outputs, from their \
+         traces:\n",
     );
     for build in builds {
-        match &build.snapshots {
-            Some(landed) => out.push_str(&format!(
-                "  {} {} round {}: {} snapshot bytes in {} publishes over {:.3} s of windows, {:.3} \
-                 s summed; {} output bytes\n",
+        match &build.keeps {
+            Some(kept) => out.push_str(&format!(
+                "  {} {} round {}: {} keeps over {:.3} s of windows, {:.3} s summed; {} output \
+                 bytes\n",
                 build.row,
                 build.candidate,
                 build.round,
-                landed.bytes,
-                landed.published,
-                landed.windows_ns as f64 / 1e9,
-                landed.summed_ns as f64 / 1e9,
-                landed.output_bytes
+                kept.kept,
+                kept.windows_ns as f64 / 1e9,
+                kept.summed_ns as f64 / 1e9,
+                kept.output_bytes
             )),
             None => out.push_str(&format!(
                 "  {} {} round {}: no owner's line in its traces\n",
@@ -423,7 +409,7 @@ mod tests {
             handed: Vec::new(),
             installed,
             memory: None,
-            snapshots: None,
+            keeps: None,
             ..Read::default()
         }
     }
@@ -529,8 +515,8 @@ mod tests {
     }
 
     // a short-memory build that worked on disk, its worktree's sessions at rest on disk once its
-    // owner was done, holds with two of its three units unseeded. sessions left in memory, or work
-    // in memory, break it by name, and any other row's build isn't judged.
+    // owner was done, holds with two of its three units unseeded. sessions not at rest, or work in
+    // memory, break it by name, and any other row's build isn't judged.
     #[test]
     fn a_short_memory_build_holds_on_disk_with_its_sessions_at_rest_however_its_units_seeded() {
         let unit = |name: &str, seeded: bool, tool: bool| {
@@ -545,16 +531,8 @@ mod tests {
         };
         let build = |memory: shikumi_trace::Memory| {
             Line::Build(shikumi_trace::BuildLine {
-                source_bytes_sent: 0,
-                output_bytes_sent: 0,
-                reused: None,
-                added: Vec::new(),
-                held: Vec::new(),
-                rooted: Vec::new(),
-                handed: None,
-                copied: None,
-                installed: None,
                 memory: Some(memory),
+                ..shikumi_trace::BuildLine::default()
             })
         };
         let cached = BTreeSet::new();
@@ -591,49 +569,37 @@ mod tests {
         assert!(matches!(checked(&drained, None), Verdict::NotObserved(_)));
     }
 
-    // an owner's publishes are each unit's second span, after its keep: their window runs from
-    // the first publish's start to the last one's end, and the bytes are the owner's line's.
+    // an owner's keeps are its units' spans: their window runs from the first keep's start to the
+    // last one's end, and the bytes are the owner's line's.
     #[test]
-    fn an_owner_s_snapshot_landing_is_each_unit_s_second_span() {
+    fn an_owner_s_keeps_are_its_units_spans() {
         let span = |unit: &str, start: u64, end: u64| {
-            let text = format!(
-                r#"{{"kind":"span","step":"incremental-state","unit":"{unit}","start_ns":{start},"end_ns":{end},"released":[{{"kind":"start"}}],"runtime_thread":null}}"#
-            );
-            serde_json::from_str::<Line>(&text).unwrap()
+            crate::trace_text::started(
+                shikumi_trace::Step::IncrementalState,
+                Some(unit),
+                (start, end),
+            )
         };
         let owner = Line::Build(shikumi_trace::BuildLine {
-            source_bytes_sent: 0,
-            output_bytes_sent: 0,
-            reused: None,
-            added: Vec::new(),
-            held: Vec::new(),
-            rooted: Vec::new(),
-            handed: None,
-            copied: Some(shikumi_trace::Copied {
-                output_bytes: 40,
-                snapshot_bytes: 90,
-            }),
-            installed: None,
-            memory: None,
+            copied: Some(shikumi_trace::Copied { output_bytes: 40 }),
+            ..shikumi_trace::BuildLine::default()
         });
         let lines = [
             span("a", 0, 10),
-            span("b", 10, 20),
-            span("a", 30, 70),
-            span("b", 35, 50),
+            span("b", 10, 25),
+            span("c", 30, 70),
             owner,
         ];
         assert_eq!(
-            Snapshots::of(&lines),
-            Some(Snapshots {
-                bytes: 90,
+            OwnerKeeps::of(&lines),
+            Some(OwnerKeeps {
                 output_bytes: 40,
-                published: 2,
-                windows_ns: 40,
-                summed_ns: 55,
+                kept: 3,
+                windows_ns: 70,
+                summed_ns: 65,
             })
         );
-        assert_eq!(Snapshots::of(&lines[..4]), None);
+        assert_eq!(OwnerKeeps::of(&lines[..3]), None);
     }
 
     // an owner's trace adds its adds and roots to its build's, and nothing else: an owner that
@@ -643,16 +609,9 @@ mod tests {
     fn an_owner_s_roots_count_with_its_build_s() {
         let line = |rooted: &[&str], sent: u64| {
             Line::Build(shikumi_trace::BuildLine {
-                source_bytes_sent: 0,
                 output_bytes_sent: sent,
-                reused: None,
-                added: Vec::new(),
-                held: Vec::new(),
                 rooted: rooted.iter().map(|path| (*path).to_owned()).collect(),
-                handed: None,
-                copied: None,
-                installed: None,
-                memory: None,
+                ..shikumi_trace::BuildLine::default()
             })
         };
         let mut read = Read::default();
@@ -679,16 +638,11 @@ mod tests {
         let build = |handed: Option<&str>, used: &[&str]| {
             let used: Vec<String> = used.iter().map(|path| (*path).to_owned()).collect();
             shikumi_trace::BuildLine {
-                source_bytes_sent: 0,
-                output_bytes_sent: 0,
-                reused: None,
                 added: used.clone(),
                 held: used.clone(),
                 rooted: used,
                 handed: handed.and_then(|path| shikumi_trace::Handed::of([path.to_owned()])),
-                copied: None,
-                installed: None,
-                memory: None,
+                ..shikumi_trace::BuildLine::default()
             }
         };
         let trace = |line: shikumi_trace::BuildLine| {

@@ -1,5 +1,5 @@
-//! a record's storage I/O: what each process had the block layer read and write between two of
-//! the record's samples, and over the whole run summed by where it ran and by its name, beside
+//! a record's storage I/O: what each process had read from storage and dirtied for it between two
+//! of the record's samples, and over the whole run summed by where it ran and by its name, beside
 //! the machine's stall on I/O over the same run.
 
 use std::collections::HashMap;
@@ -33,6 +33,7 @@ pub struct Io {
 }
 
 /// what one process did, from its first counted listing to its last.
+#[derive(Clone)]
 struct Followed {
     from: ProcessIo,
     to: ProcessIo,
@@ -53,20 +54,57 @@ pub struct Own {
     pub bytes: ProcessIo,
 }
 
-/// what each process did itself from the record's sample `first` to its sample `last`, by their
-/// places in the record, with every process that did nothing left out, and how many processes
+/// what each process did itself from sample `first` of `samples` to sample `last`, by their
+/// places there, with every process that did nothing left out, and how many processes
 /// listed there gave no I/O. a process listed at or before `first` was already running, so only
 /// what it did after its last listing there counts; one first listed after it started inside, so
-/// all of it counts, and one gone by `first` isn't in it. a process's /proc/<pid>/io counts what
-/// every child it reaped did too, whole (Linux v7.3, kernel/exit.c `wait_task_zombie`, which adds
-/// the child's counters to its parent's), so each child followed to its end is taken off its
-/// parent once the parent was listed after it went; a child that ran between two samples stays
-/// in its parent's row, which is the only place its bytes show.
-pub fn own_io(record: &Record, first: usize, last: usize) -> (Vec<Own>, usize) {
-    let mut followed: HashMap<ProcessKey, Followed> = HashMap::new();
-    let mut unread = std::collections::HashSet::new();
-    for (place, sample) in record.samples.iter().enumerate().take(last + 1) {
-        let started_before = place <= first;
+/// all of it counts, and one gone by `first` isn't in it. what a child did that no sample listed
+/// stays in the row of the parent that reaped it, the only place it shows: all of a child that
+/// ran between two samples, and what a listed child did after its last listing. so the rows'
+/// sum is exact, and the split between a child and its reaper isn't.
+pub fn own_io(samples: &[Sample], first: usize, last: usize) -> (Vec<Own>, usize) {
+    own_io_each(samples, &[(first, last)])
+        .pop()
+        .expect("one stretch gives one reading")
+}
+
+/// [`own_io`] for each of `stretches`, `(first, last)`, in their order. every sample at or before
+/// a stretch's first is read the same way whichever stretch it is, so the stretches, taken in
+/// order of their first, share one walk to there, and each walks only its own samples past it.
+pub fn own_io_each(samples: &[Sample], stretches: &[(usize, usize)]) -> Vec<(Vec<Own>, usize)> {
+    let mut order: Vec<usize> = (0..stretches.len()).collect();
+    order.sort_by_key(|&at| stretches[at].0);
+    let mut before = Walk::default();
+    let mut walked = 0;
+    let mut read: Vec<Option<(Vec<Own>, usize)>> = vec![None; stretches.len()];
+    for at in order {
+        let (first, last) = stretches[at];
+        while walked <= first && walked < samples.len() {
+            before.read(&samples[walked], true);
+            walked += 1;
+        }
+        let mut walk = before.clone();
+        for sample in samples.iter().take(last + 1).skip(first + 1) {
+            walk.read(sample, false);
+        }
+        read[at] = Some(walk.owns());
+    }
+    read.into_iter()
+        .map(|read| read.expect("every stretch is read once"))
+        .collect()
+}
+
+/// the processes a walk over a record's samples has followed, and those listed with no I/O.
+#[derive(Clone, Default)]
+struct Walk {
+    followed: HashMap<ProcessKey, Followed>,
+    unread: std::collections::HashSet<ProcessKey>,
+}
+
+impl Walk {
+    /// reads `sample`, one at or before the stretch's first where `started_before` says so.
+    fn read(&mut self, sample: &Sample, started_before: bool) {
+        let Self { followed, unread } = self;
         for key in &sample.gone {
             if started_before {
                 followed.remove(key);
@@ -108,6 +146,17 @@ pub fn own_io(record: &Record, first: usize, last: usize) -> (Vec<Own>, usize) {
                 });
         }
     }
+
+    /// what each process followed did itself, with every process that did nothing left out, and
+    /// how many were listed with no I/O.
+    fn owns(self) -> (Vec<Own>, usize) {
+        let Self { followed, unread } = self;
+        owns_of(followed, unread.len())
+    }
+}
+
+/// [`Walk::owns`], over what the walk followed.
+fn owns_of(followed: HashMap<ProcessKey, Followed>, unread: usize) -> (Vec<Own>, usize) {
     // each pid's processes by when they started, so a child's parent, the latest process with
     // its ppid that started no later than it, is a search rather than a scan.
     let mut by_pid: HashMap<u32, Vec<(u64, ProcessKey)>> = HashMap::new();
@@ -120,7 +169,10 @@ pub fn own_io(record: &Record, first: usize, last: usize) -> (Vec<Own>, usize) {
     for started in by_pid.values_mut() {
         started.sort_unstable_by_key(|(ticks, _)| *ticks);
     }
-    // what each parent took in from the children it reaped while the record watched, by its key.
+    // what each parent took in from the children it reaped while the record watched, by its key:
+    // a process's /proc/<pid>/io counts what every child it reaped did too, whole (Linux v7.3,
+    // kernel/exit.c `wait_task_zombie`, which adds the child's counters to its parent's), so each
+    // child followed to its end is taken off its parent once the parent was listed after it went.
     let mut reaped: HashMap<ProcessKey, ProcessIo> = HashMap::new();
     for (key, child) in &followed {
         let Some(gone_at) = child.gone_at else {
@@ -149,12 +201,12 @@ pub fn own_io(record: &Record, first: usize, last: usize) -> (Vec<Own>, usize) {
             })
         })
         .collect();
-    (owns, unread.len())
+    (owns, unread)
 }
 
 /// `record`'s storage I/O over the whole run, from its first sample to its last.
 pub fn io(record: &Record) -> Io {
-    let (owns, unread) = own_io(record, 0, record.samples.len().saturating_sub(1));
+    let (owns, unread) = own_io(&record.samples, 0, record.samples.len().saturating_sub(1));
     let mut by_placement = vec![ProcessIo::default(); Placement::ALL.len()];
     let mut named: HashMap<(Placement, Comm), (usize, ProcessIo)> = HashMap::new();
     for own in owns {
@@ -198,9 +250,7 @@ pub fn io(record: &Record) -> Io {
 /// how many names a reading lists before it sums the rest.
 const NAMES_SHOWN: usize = 25;
 
-fn mib(bytes: u64) -> f64 {
-    bytes as f64 / f64::from(1u32 << 20)
-}
+use crate::mib;
 
 /// one row of the reading's tables: written, read and cancelled block MiB, the MiB through
 /// write and read calls, then what's beside them.
@@ -236,7 +286,7 @@ pub fn render_io(io: &Io) -> String {
     .expect("writing to a String can't fail");
     writeln!(
         out,
-        "block MiB the block layer wrote and read for each, and the MiB each passed through write \
+        "block MiB each dirtied for writeback and read from storage, and the MiB each passed through write \
          and read calls, to files, pipes, sockets and the terminal alike, an upper bound beside \
          the block bytes that says nothing of where they went:"
     )
@@ -401,6 +451,54 @@ mod tests {
         assert_eq!(written("rustc"), Some(500));
         assert_eq!(written("cargo"), Some(30));
         assert_eq!(io.by_placement[Placement::Job.index()].write_bytes, 530);
+    }
+
+    // stretches read together, out of order and overlapping, each a child's going and a process
+    // started inside among them, give each what reading it alone gives, in their own order.
+    #[test]
+    fn stretches_read_together_each_read_as_alone() {
+        let cargo = placed(Placement::Job, 40, COMMAND, 0);
+        let rustc = placed(Placement::Job, 41, 40, 0);
+        let lines = vec![
+            Line::Header(with_job(header())),
+            Line::Sample(Sample {
+                processes: vec![with_io(cargo, 0, 5)],
+                ..job_sample(0, 0)
+            }),
+            Line::Sample(Sample {
+                processes: vec![with_io(cargo, 0, 10), with_io(rustc, 0, 500)],
+                ..job_sample(100, 1)
+            }),
+            Line::Sample(Sample {
+                processes: vec![with_io(cargo, 0, 530)],
+                gone: vec![rustc.key()],
+                ..job_sample(200, 2)
+            }),
+            Line::Sample(Sample {
+                processes: vec![with_io(cargo, 7, 600)],
+                ..job_sample(300, 3)
+            }),
+            end_at(400),
+        ];
+        let samples = Record::from_lines(lines).unwrap().samples;
+        let sorted = |(mut owns, unread): (Vec<Own>, usize)| {
+            owns.sort_by_key(|own| (own.key.pid, own.key.start_ticks));
+            (owns, unread)
+        };
+        let stretches = [(1, 3), (0, 2), (2, 3), (0, 1), (1, 2)];
+        let together: Vec<_> = own_io_each(&samples, &stretches)
+            .into_iter()
+            .map(sorted)
+            .collect();
+        let alone: Vec<_> = stretches
+            .iter()
+            .map(|&(first, last)| sorted(own_io(&samples, first, last)))
+            .collect();
+        assert_eq!(together, alone);
+        assert!(
+            together.iter().any(|(owns, _)| !owns.is_empty()),
+            "the stretches read nothing, so they can't differ"
+        );
     }
 
     // the first sample is the first by its place in the record: a second sample at the same

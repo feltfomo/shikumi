@@ -11,6 +11,7 @@ repository.workspace = true
 [dependencies]
 libc.workspace = true
 rustix = { workspace = true, features = ["mount", "thread"] }
+shikumi-parallel.workspace = true
 shikumi-state.workspace = true
 tokio = { workspace = true, features = ["time"] }
 

@@ -5,14 +5,24 @@ use std::collections::BTreeMap;
 use shikumi_trace::{Late, Lateness};
 
 use super::Build;
-use super::breakdown::{Broken, Part, UNNAMED};
+use super::breakdown::{Broken, Part, Stretch, UNNAMED};
 use super::capture::Capture;
 use super::cpu::{Cpu, Split, Unsplit};
+
+/// [`render`]'s breakdown of `builds` where there's anything to break down: a capture was given,
+/// or a build has a step past the bound or a poll that held its worker, which the trace's own
+/// lines name and break down without one; none otherwise.
+pub fn breakdown(builds: &[Build], capture: Option<&Capture>) -> Option<String> {
+    let found = builds
+        .iter()
+        .any(|build| !build.steps.is_empty() || !build.held.is_empty());
+    (capture.is_some() || found).then(|| render(builds, capture))
+}
 
 /// the breakdown as one table, read top to bottom: per row and candidate, then per kind of step,
 /// each group's steps past the bound and their lateness, every part with its share, and the
 /// remainder and the unnamed blocking-pool parks each on its own line, then the same lateness
-/// split by the runtime thread's scheduler counters, with the steps they don't split by why; then
+/// split by each step's worker's scheduler counters, with the steps they don't split by why; then
 /// the build slots over each build's critical-path waits for admission; then every step past the
 /// bound with its parts, marked where it isn't late once its wait for a CPU is taken off.
 pub fn render(builds: &[Build], capture: Option<&Capture>) -> String {
@@ -159,48 +169,122 @@ pub fn render(builds: &[Build], capture: Option<&Capture>) -> String {
         }
     }
     out.push_str(&admission(builds));
+    out.push_str(
+        "\nhow each build's run started its units, and its late asks split by their units' \
+         starts:\n\n",
+    );
+    for build in builds {
+        out.push_str(&format!(
+            "  {} {} round {}:\n{}",
+            build.row,
+            build.candidate,
+            build.round,
+            super::starts::render(&build.starts)
+        ));
+    }
     out.push_str("\nevery late step, by row, candidate and round:\n\n");
     for build in builds {
         for step in &build.steps {
-            let parts: Vec<String> = step
-                .parts
-                .iter()
-                .map(|(part, ns)| format!("{part} {:.3} ms", ms(*ns)))
-                .collect();
-            out.push_str(&format!(
-                "- {} {} round {}: {} {:.3} ms late: {}; remainder {:.3} ms",
-                build.row,
-                build.candidate,
-                build.round,
-                step.late,
-                ms(step.lateness_ns()),
-                parts.join("; "),
-                ms(step.remainder_ns)
-            ));
-            if step.unnamed_ns > 0 {
-                out.push_str(&format!(
-                    "; remainder {UNNAMED} {:.3} ms",
-                    ms(step.unnamed_ns)
-                ));
+            out.push_str(&broken_line(build, step, "late"));
+        }
+    }
+    if builds.iter().any(|build| !build.held.is_empty()) {
+        out.push_str(
+            "\nevery poll that held its worker past the late bound, by row, candidate and round, \
+             by where its task was spawned and the step it held under, broken down over that \
+             worker as a late step is:\n\n",
+        );
+        for build in builds {
+            for step in &build.held {
+                out.push_str(&broken_line(build, step, "held"));
             }
-            if !step.late.is_late() {
-                out.push_str("; not late once its wait for a CPU is taken off");
-            }
-            match step.cpu {
-                Cpu::Split(split) => out.push_str(&format!(
-                    "; scheduler: {ON_CPU} {:.3} ms, {WAITING} {:.3} ms, {PARKED} {:.3} ms, \
-                     remainder {OVER} {:.3} ms",
-                    ms(split.on_cpu_ns),
-                    ms(split.waiting_ns),
-                    ms(split.parked_ns),
-                    ms(split.over_ns)
-                )),
-                Cpu::NotRecorded(why) => out.push_str(&format!("; scheduler: not split: {why}")),
-            }
-            out.push('\n');
         }
     }
     out
+}
+
+/// one broken-down stretch of `build`'s, a late step or a held poll, as its line says it: `what`
+/// says which.
+fn broken_line<S: Stretch>(build: &Build, step: &Broken<S>, what: &str) -> String {
+    let ms = |ns: u64| ns as f64 / 1e6;
+    let parts: Vec<String> = step
+        .parts
+        .iter()
+        .map(|(part, ns)| format!("{part} {:.3} ms", ms(*ns)))
+        .collect();
+    let mut line = format!(
+        "- {} {} round {}: {} {:.3} ms {what}: {}; remainder {:.3} ms",
+        build.row,
+        build.candidate,
+        build.round,
+        step.late,
+        ms(step.lateness_ns()),
+        parts.join("; "),
+        ms(step.remainder_ns)
+    );
+    if step.unnamed_ns > 0 {
+        line.push_str(&format!(
+            "; remainder {UNNAMED} {:.3} ms",
+            ms(step.unnamed_ns)
+        ));
+    }
+    for site in &step.holders.looked_in {
+        if !step
+            .holders
+            .found
+            .iter()
+            .any(|holder| holder.inside == *site)
+        {
+            line.push_str(&format!("; no holder switched out inside {site}"));
+        }
+    }
+    for holder in &step.holders.found {
+        line.push_str(&format!(
+            "; held by thread {} inside {}, switched out at {:.3} ms in {}, called from {}",
+            holder.tid,
+            holder.inside,
+            ms(holder.at_ns),
+            holder.kernel,
+            holder.user
+        ));
+    }
+    if let Some(wait) = &step.park_wait
+        && let Some((from, to, named)) = &wait.parked
+    {
+        let not_parked: Vec<String> = wait.not_parked.iter().map(u32::to_string).collect();
+        line.push_str(&format!(
+            "; at ready, {:.3} ms, its worker {} was parked from {:.3} ms to {:.3} ms, woken by \
+             {named}; {} of {} other workers weren't parked: {}; which worker Tokio notified isn't \
+             recorded, nor when the kernel woke it",
+            ms(wait.ready_ns),
+            wait.worker,
+            ms(*from),
+            ms(*to),
+            wait.not_parked.len(),
+            wait.others,
+            if not_parked.is_empty() {
+                "none".to_owned()
+            } else {
+                not_parked.join(", ")
+            }
+        ));
+    }
+    if !step.late.is_late() {
+        line.push_str("; not late once its wait for a CPU is taken off");
+    }
+    match step.cpu {
+        Cpu::Split(split) => line.push_str(&format!(
+            "; scheduler: {ON_CPU} {:.3} ms, {WAITING} {:.3} ms, {PARKED} {:.3} ms, \
+             remainder {OVER} {:.3} ms",
+            ms(split.on_cpu_ns),
+            ms(split.waiting_ns),
+            ms(split.parked_ns),
+            ms(split.over_ns)
+        )),
+        Cpu::NotRecorded(why) => line.push_str(&format!("; scheduler: not split: {why}")),
+    }
+    line.push('\n');
+    line
 }
 
 /// how the scheduler split's parts are named wherever the breakdown prints them.

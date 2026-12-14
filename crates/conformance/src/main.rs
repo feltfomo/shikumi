@@ -23,6 +23,7 @@ mod stamp;
 mod store;
 mod watch;
 mod windows;
+mod worktree_paths;
 
 use std::fmt;
 use std::io::Write;
@@ -529,6 +530,8 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
                 stamp::run(engines.clone(), &context, &toolchain, report).await?;
                 watch::step("rust-clock");
                 clock::run(engines.clone(), &context, &toolchain, report).await?;
+                watch::step("rust-worktree-paths");
+                worktree_paths::run(engines.clone(), &context, &toolchain, report).await?;
             }
             watch::step("windows");
             windows::run(engines.clone(), &context, report).await?;

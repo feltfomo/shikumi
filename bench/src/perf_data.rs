@@ -2,11 +2,11 @@
 //! given windows, context switches with their kernel chains, faults with their addresses and
 //! scheduler wakeups, its tasks' COMM records, every region its processes mapped, its kernel map
 //! and where its ring buffers lost records, the data section's pieces walked side by side on the
-//! pool; a capture's records counted
-//! by type; and the kernel symbols that name a sample's addresses. why the bench decodes captures
-//! itself rather than through `perf script` is in docs/architecture/bench.md, under
-//! "Reading perf.data". the maintained reader, linux-perf-data 0.13, walks one cursor in time order
-//! (its `PerfRecordIter` in src/file_reader.rs), so it would read on one core as perf does.
+//! pool; a capture's records counted by type; and the kernel symbols that name a sample's
+//! addresses. why the bench decodes captures itself rather than through `perf script` is in
+//! docs/architecture/bench.md, under "Reading perf.data". the maintained reader, linux-perf-data
+//! 0.13.0, walks one cursor in time order (src/file_reader.rs, `PerfRecordIter::next_record`),
+//! so it would read on one core as perf does.
 //!
 //! the format is perf's own, as tools/perf/util/header.h and include/uapi/linux/perf_event.h have
 //! it at linux-7.3: a file header naming the attribute and data sections, then the data section's
@@ -138,6 +138,7 @@ const WAKING: &[&str] = &["sched_waking", "sched_wakeup", "sched_wakeup_new"];
 
 /// a callchain's markers of where its frames ran, as the kernel writes them among the addresses.
 const CONTEXT_KERNEL: u64 = -128i64 as u64;
+const CONTEXT_USER: u64 = -512i64 as u64;
 const CONTEXT_MAX: u64 = -4095i64 as u64;
 
 /// one sample of a capture's event, a context switch's or a fault's: the task, where and when,
@@ -149,6 +150,9 @@ pub struct Sample {
     pub cpu: u32,
     pub at_ns: u64,
     pub kernel: Vec<u64>,
+    /// its user frames' addresses, innermost first, where the capture records user chains; empty
+    /// in one recorded with `--kernel-callchains`.
+    pub user: Vec<u64>,
     /// the address the event names, for an event recorded with `-d`, such as a fault's.
     pub addr: Option<u64>,
 }
@@ -163,9 +167,16 @@ pub struct Mapping {
     pub len: u64,
     pub pgoff: u64,
     pub file: String,
-    /// the mapped file's device, its major and minor, from an MMAP2 record that carries them;
-    /// none from an MMAP record, or one carrying a build id in their place.
-    pub dev: Option<(u32, u32)>,
+    /// the mapped file's identity, from an MMAP2 record that carries it; none from an MMAP record,
+    /// or one carrying a build id in its place.
+    pub id: Option<FileId>,
+}
+
+/// a file as the kernel knows it while it's mapped: its device, major and minor, and its inode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileId {
+    pub dev: (u32, u32),
+    pub ino: u64,
 }
 
 /// one scheduler wakeup: the task that woke `wakee`, where and when, with its kernel frames'
@@ -189,9 +200,9 @@ pub struct Comm {
     pub comm: String,
 }
 
-/// what a read keeps: the samples and wakeups inside its windows, every main thread's COMM
-/// records, every thread's in a capture of wakeups, where the capture's kernel image was, which
-/// says which boot's symbols name its addresses, and where its ring buffers lost records.
+/// what a read keeps: the samples and wakeups inside its windows, every thread's COMM records,
+/// where the capture's kernel image was, which says which boot's symbols name its addresses, and
+/// where its ring buffers lost records.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Read {
     pub samples: Vec<Sample>,
@@ -257,13 +268,11 @@ impl Reach {
         let mut pairs: Vec<(u64, Option<u64>)> =
             losses.map(|loss| (loss.at_ns, loss.after_ns)).collect();
         pairs.sort_unstable();
-        let mut after_min = vec![None; pairs.len()];
-        let mut least: Option<Option<u64>> = None;
-        for (k, (_, after)) in pairs.iter().enumerate().rev() {
-            // `None` orders first, so a loss with no record before it reaches back to any time.
-            let next = least.map_or(*after, |least| least.min(*after));
-            after_min[k] = next;
-            least = Some(next);
+        // each loss's least `after` among it and every later one. `None` orders first, so a loss
+        // with no record before it reaches back to any time.
+        let mut after_min: Vec<Option<u64>> = pairs.iter().map(|(_, after)| *after).collect();
+        for k in (0..after_min.len().saturating_sub(1)).rev() {
+            after_min[k] = after_min[k].min(after_min[k + 1]);
         }
         Self {
             at: pairs.into_iter().map(|(at, _)| at).collect(),
@@ -915,11 +924,35 @@ fn waking_fields(tracing: &[u8]) -> Result<BTreeMap<u64, usize>, String> {
     Ok(waking)
 }
 
+/// how much time `windows` cover, each instant once.
+pub(crate) fn covered_ns(windows: &[(u64, u64)]) -> u64 {
+    merged(windows)
+        .iter()
+        .map(|&(from, to)| to.saturating_sub(from))
+        .sum()
+}
+
+/// the stretches of `[from, to)` none of `windows` covers, in order.
+pub(crate) fn uncovered(windows: &[(u64, u64)], (from, to): (u64, u64)) -> Vec<(u64, u64)> {
+    let mut gaps = Vec::new();
+    let mut at = from;
+    for (start, end) in merged(windows) {
+        if start > at && at < to {
+            gaps.push((at, start.min(to)));
+        }
+        at = at.max(end);
+    }
+    if at < to {
+        gaps.push((at, to));
+    }
+    gaps
+}
+
 /// `windows` sorted, with any that overlap or touch made one, so a time falls in at most one.
-pub(crate) fn merged(windows: &[(u64, u64)]) -> Vec<(u64, u64)> {
+pub(crate) fn merged<T: Ord + Copy>(windows: &[(T, T)]) -> Vec<(T, T)> {
     let mut sorted = windows.to_vec();
     sorted.sort_unstable();
-    let mut out: Vec<(u64, u64)> = Vec::with_capacity(sorted.len());
+    let mut out: Vec<(T, T)> = Vec::with_capacity(sorted.len());
     for (from, to) in sorted {
         match out.last_mut() {
             Some(last) if from <= last.1 => last.1 = last.1.max(to),
@@ -944,7 +977,8 @@ const CHECKED: usize = 64;
 /// the first FINISHED_ROUND record at or after `from`, checked by walking the records after it,
 /// or none before `end`. records start on 8-byte boundaries from the data section's start.
 fn round_after(file: &File, from: u64, end: u64, data_at: u64) -> Result<Option<u64>, String> {
-    // perf ends a round about every MiB of a busy capture, so most searches end in their first read.
+    // perf ends a round about every MiB of a busy capture, so most searches end in their first
+    // read.
     const READ_AHEAD: usize = 1 << 20;
     let mut offset = data_at + (from - data_at).div_ceil(8) * 8;
     let mut buffer = vec![0; READ_AHEAD];
@@ -1088,8 +1122,8 @@ fn walk(
 }
 
 /// the attribute a record's event id names. id 0 is the first event's, as perf reads it
-/// (`evlist__id2evsel` in tools/perf/util/evlist.c at linux-7.3): the records perf writes itself from
-/// /proc when a capture starts leave their id fields 0.
+/// (`evlist__id2evsel` in tools/perf/util/evlist.c at linux-7.3): the records perf writes itself
+/// from /proc when a capture starts leave their id fields 0.
 fn attr_of(attrs: &[Attr], id: Option<u64>) -> Result<&Attr, String> {
     match id {
         Some(0) => Ok(&attrs[0]),
@@ -1281,7 +1315,7 @@ fn sample(
         return Ok(Some((at_ns, cpu)));
     }
     skip(PERIOD, &mut at);
-    let mut kernel = Vec::new();
+    let (mut kernel, mut user) = (Vec::new(), Vec::new());
     if kind & CALLCHAIN != 0 {
         let frames = field(record, at)?;
         at += 8;
@@ -1295,15 +1329,19 @@ fn sample(
                 "a callchain of {frames} frames that doesn't fit its sample"
             ));
         }
-        let mut in_kernel = false;
+        // each marker says whose frames follow it, until the next: the kernel's, the user's, or
+        // a context neither names, such as a guest's.
+        let mut context = 0;
         for ip in record[at..at + frames as usize * 8].as_chunks::<8>().0 {
             let ip = u64::from_le_bytes(*ip);
             if ip >= CONTEXT_MAX {
-                in_kernel = ip == CONTEXT_KERNEL;
+                context = ip;
                 continue;
             }
-            if in_kernel {
-                kernel.push(ip);
+            match context {
+                CONTEXT_KERNEL => kernel.push(ip),
+                CONTEXT_USER => user.push(ip),
+                _ => {}
             }
         }
         at += frames as usize * 8;
@@ -1315,6 +1353,7 @@ fn sample(
             cpu,
             at_ns,
             kernel,
+            user,
             addr,
         });
         return Ok(Some((at_ns, cpu)));
@@ -1343,14 +1382,11 @@ fn sample(
     Ok(Some((at_ns, cpu)))
 }
 
-/// a COMM record of a main thread, or of any thread in a capture of wakeups, whose waker can be
-/// any thread, with its time from the sample id fields at its end; one whose event adds no time
-/// is passed over.
+/// a COMM record of any thread, since a runtime's workers and a wakeup's waker are threads that
+/// aren't their process's main one, with its time from the sample id fields at its end; one whose
+/// event adds no time is passed over.
 fn comm(record: &[u8], attrs: &[Attr], out: &mut Vec<Comm>) -> Result<(), String> {
     let (pid, tid) = ids(record, 0)?;
-    if pid != tid && attrs.iter().all(|attr| attr.waking.is_none()) {
-        return Ok(());
-    }
     let Some(SampleId {
         time: Some(at_ns),
         len,
@@ -1431,10 +1467,16 @@ fn mapping(
         Kind::Mmap2 => 32 + 24 + 4 + 4,
         _ => 32,
     };
-    // the device is its major and minor at 32 and 36, unless the record carries a build id there
-    // (include/uapi/linux/perf_event.h at linux-7.3.1, PERF_RECORD_MISC_MMAP_BUILD_ID).
-    let dev = (kind == Kind::Mmap2 && misc & MMAP_BUILD_ID == 0)
-        .then(|| (u32_at(record, 32), u32_at(record, 36)));
+    // the device is its major and minor at 32 and 36 and the inode at 40, unless the record
+    // carries a build id there (include/uapi/linux/perf_event.h at linux-7.3.1,
+    // PERF_RECORD_MISC_MMAP_BUILD_ID).
+    let id = match kind == Kind::Mmap2 && misc & MMAP_BUILD_ID == 0 {
+        true => Some(FileId {
+            dev: (u32_at(record, 32), u32_at(record, 36)),
+            ino: field(record, 40)?,
+        }),
+        false => None,
+    };
     let (pid, _) = ids(record, 0)?;
     let (at_ns, len) = match sample_id(record, attrs)? {
         Some(SampleId { time, len, .. }) => (time.unwrap_or(0), len),
@@ -1451,9 +1493,17 @@ fn mapping(
         len: field(record, 16)?,
         pgoff: field(record, 24)?,
         file: String::from_utf8_lossy(name).into_owned(),
-        dev,
+        id,
     });
     Ok(())
+}
+
+/// the stretch of `items`, sorted by `at`, inside the window from `from` to `to`: from its start
+/// up to but not including its end, so windows that meet never count an item twice.
+pub fn within<T>(items: &[T], at: impl Fn(&T) -> u64, (from, to): (u64, u64)) -> &[T] {
+    let first = items.partition_point(|item| at(item) < from);
+    let last = first + items[first..].partition_point(|item| at(item) < to);
+    &items[first..last]
 }
 
 /// the kernel's text symbols, from `/proc/kallsyms`, to name a sample's kernel addresses with.
@@ -1512,6 +1562,29 @@ impl Symbols {
     pub fn name(&self, address: u64) -> Option<&str> {
         let k = self.sorted.partition_point(|(start, _)| *start <= address);
         (k > 0).then(|| self.sorted[k - 1].1.as_str())
+    }
+
+    /// [`Symbols::name`] as a chain prints it: `[unknown]` where no symbol starts below it.
+    pub fn named(&self, address: u64) -> &str {
+        self.name(address).unwrap_or("[unknown]")
+    }
+
+    /// a kernel chain's first `frames` addresses, innermost first, named and joined as every
+    /// reading prints a chain.
+    pub fn chain(&self, addresses: &[u64], frames: usize) -> String {
+        addresses
+            .iter()
+            .take(frames)
+            .map(|address| self.named(*address))
+            .collect::<Vec<_>>()
+            .join(" <- ")
+    }
+
+    /// the symbols the file at `kallsyms` lists, as [`Symbols::of`] reads its text.
+    pub fn read(kallsyms: &std::path::Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(kallsyms)
+            .map_err(|e| format!("reading {}: {e}", kallsyms.display()))?;
+        Self::of(&text)
     }
 }
 
@@ -1600,7 +1673,7 @@ pub(crate) mod tests {
     }
 
     /// the sample type perf 7.3.1 gives both events of `perf record -a -e context-switches -c 1`,
-    /// the switch capture `bar faults` reads, as `perf evlist -v` printed it for R6's:
+    /// the switch capture `bar faults` reads, as `perf evlist -v` prints it for one:
     /// IP|TID|TIME|ID|CPU, with `ID` and no `IDENTIFIER`.
     const BARE_SWITCHES: u64 = IP | TID | TIME | ID | CPU;
 
@@ -1639,20 +1712,12 @@ pub(crate) mod tests {
         (start, len, pgoff): (u64, u64, u64),
         file: &str,
     ) -> (u32, Vec<u8>) {
-        let mut body = Vec::new();
-        body.extend(pid.to_le_bytes());
-        body.extend(pid.to_le_bytes());
-        body.extend(start.to_le_bytes());
-        body.extend(len.to_le_bytes());
-        body.extend(pgoff.to_le_bytes());
-        // the device R6's MMAP2 records named, major 0 and minor 37, then the inode, its
-        // generation, prot and flags.
-        body.extend(0u32.to_le_bytes());
-        body.extend(37u32.to_le_bytes());
-        body.extend([0u8; 16 + 4 + 4]);
-        let mut name = file.as_bytes().to_vec();
-        name.resize((file.len() + 1).div_ceil(8) * 8, 0);
-        body.extend(name);
+        // a device as a capture's MMAP2 records name it, major 0 and minor 37.
+        let id = FileId {
+            dev: (0, 37),
+            ino: 0,
+        };
+        let mut body = mmap2(pid, (start, len, pgoff), id, file);
         // the faults layout's sample id fields: tid, time, id (the dummy's) and cpu.
         body.extend(pid.to_le_bytes());
         body.extend(pid.to_le_bytes());
@@ -1660,6 +1725,44 @@ pub(crate) mod tests {
         body.extend(2u64.to_le_bytes());
         body.extend(0u64.to_le_bytes());
         (Kind::Mmap2.number(), body)
+    }
+
+    /// an MMAP2 record of process `pid` mapping the file `id` names, as a switch capture's dummy
+    /// event writes it, its sample id fields tid, time, cpu and identifier.
+    pub(crate) fn switch_region(
+        pid: u32,
+        at_ns: u64,
+        (start, len, pgoff): (u64, u64, u64),
+        id: FileId,
+        file: &str,
+    ) -> (u32, Vec<u8>) {
+        let mut body = mmap2(pid, (start, len, pgoff), id, file);
+        body.extend(pid.to_le_bytes());
+        body.extend(pid.to_le_bytes());
+        body.extend(at_ns.to_le_bytes());
+        body.extend(0u32.to_le_bytes());
+        body.extend(0u32.to_le_bytes());
+        body.extend(2u64.to_le_bytes());
+        (Kind::Mmap2.number(), body)
+    }
+
+    /// an MMAP2 record's fields before its sample id fields: the region, the file's device, major
+    /// then minor, its inode, the inode's generation, prot, flags and the file's name.
+    fn mmap2(pid: u32, (start, len, pgoff): (u64, u64, u64), id: FileId, file: &str) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend(pid.to_le_bytes());
+        body.extend(pid.to_le_bytes());
+        body.extend(start.to_le_bytes());
+        body.extend(len.to_le_bytes());
+        body.extend(pgoff.to_le_bytes());
+        body.extend(id.dev.0.to_le_bytes());
+        body.extend(id.dev.1.to_le_bytes());
+        body.extend(id.ino.to_le_bytes());
+        body.extend([0u8; 8 + 4 + 4]);
+        let mut name = file.as_bytes().to_vec();
+        name.resize((file.len() + 1).div_ceil(8) * 8, 0);
+        body.extend(name);
+        body
     }
 
     /// a perf.data file of `events`, each its type, config and sample type, with ids 1, 2 and on in
@@ -1809,26 +1912,48 @@ pub(crate) mod tests {
         (Kind::Sample.number(), body)
     }
 
-    /// a thread's COMM record, with its trailing tid, time, cpu and identifier.
+    /// a thread's COMM record, with its trailing pid and tid, time, cpu and identifier: the process
+    /// `pid` in both places, as perf writes a thread's rename.
     pub(crate) fn thread_named(pid: u32, tid: u32, at_ns: u64, name: &str) -> (u32, Vec<u8>) {
         let (kind, mut body) = named_as(tid, at_ns, name, 2);
         body[0..4].copy_from_slice(&pid.to_le_bytes());
+        let trailing = body.len() - 32;
+        body[trailing..trailing + 4].copy_from_slice(&pid.to_le_bytes());
         (kind, body)
     }
 
-    /// a context-switch sample's bytes: identifier, ip, pid and tid, time, cpu, callchain.
+    /// a main thread's context-switch sample's bytes: identifier, ip, pid and tid, time, cpu,
+    /// callchain.
     pub(crate) fn switch(tid: u32, cpu: u32, at_ns: u64, kernel: &[u64]) -> (u32, Vec<u8>) {
+        thread_switch(tid, tid, cpu, at_ns, (kernel, &[]))
+    }
+
+    /// [`switch`] of thread `tid` of process `pid`.
+    /// with `user` frames after the kernel's, each run of frames led by its context's marker, as a
+    /// capture recorded without `--kernel-callchains` writes them.
+    pub(crate) fn thread_switch(
+        pid: u32,
+        tid: u32,
+        cpu: u32,
+        at_ns: u64,
+        (kernel, user): (&[u64], &[u64]),
+    ) -> (u32, Vec<u8>) {
         let mut body = Vec::new();
         body.extend(1u64.to_le_bytes());
         body.extend(0u64.to_le_bytes());
-        body.extend(tid.to_le_bytes());
+        body.extend(pid.to_le_bytes());
         body.extend(tid.to_le_bytes());
         body.extend(at_ns.to_le_bytes());
         body.extend(cpu.to_le_bytes());
         body.extend(0u32.to_le_bytes());
-        body.extend(((kernel.len() + 1) as u64).to_le_bytes());
-        body.extend(CONTEXT_KERNEL.to_le_bytes());
-        for ip in kernel {
+        let mut chain = vec![CONTEXT_KERNEL];
+        chain.extend(kernel);
+        if !user.is_empty() {
+            chain.push(CONTEXT_USER);
+            chain.extend(user);
+        }
+        body.extend((chain.len() as u64).to_le_bytes());
+        for ip in chain {
             body.extend(ip.to_le_bytes());
         }
         (Kind::Sample.number(), body)
@@ -2160,6 +2285,7 @@ pub(crate) mod tests {
                 cpu: 3,
                 at_ns: 10,
                 kernel: Vec::new(),
+                user: Vec::new(),
                 addr: None,
             }]
         );
@@ -2191,6 +2317,7 @@ pub(crate) mod tests {
                 cpu: 0,
                 at_ns: 10,
                 kernel: Vec::new(),
+                user: Vec::new(),
                 addr: Some(0x1800),
             }]
         );
@@ -2203,12 +2330,16 @@ pub(crate) mod tests {
                 len: 0x2000,
                 pgoff: 0x3000,
                 file: "/nix/store/x-shikumi/bin/shikumi".to_owned(),
-                dev: Some((0, 37)),
+                id: Some(FileId {
+                    dev: (0, 37),
+                    ino: 0
+                }),
             }]
         );
     }
 
-    // only those inside the windows; a main thread's COMM comes back with its time.
+    // a planted capture's samples come back only inside the windows, and a main thread's COMM
+    // comes back with its time.
     #[test]
     fn a_planted_capture_reads_as_its_samples_inside_the_windows() {
         let (_directory, path) = written(&[
@@ -2228,6 +2359,7 @@ pub(crate) mod tests {
                     cpu: 0,
                     at_ns: 10,
                     kernel: vec![0xffff_0010, 0xffff_0020],
+                    user: Vec::new(),
                     addr: None,
                 },
                 Sample {
@@ -2236,6 +2368,7 @@ pub(crate) mod tests {
                     cpu: 1,
                     at_ns: 20,
                     kernel: vec![0xffff_0030],
+                    user: Vec::new(),
                     addr: None,
                 },
             ]
@@ -2358,9 +2491,8 @@ pub(crate) mod tests {
         assert!(error.contains("compressed records"), "{error}");
     }
 
-    // a sample naming an event its own capture doesn't have, as c20's system-wide capture held one
-    // of a per-thread capture's, is refused where it lies, as is a capture cut off inside a record;
-    // perf's `report -D` stopped at the first without a word, and the counts it left matched.
+    // a sample naming an event its own capture doesn't have, such as a per-thread capture's in a
+    // system-wide one, is refused where it lies, as is a capture cut off inside a record.
     #[test]
     fn a_capture_holding_another_capture_s_record_or_cut_mid_record_is_refused() {
         let mut stray = switch(7, 0, 12, &[0xffff_0000]);
@@ -2468,6 +2600,16 @@ pub(crate) mod tests {
         std::fs::write(&path, bytes).unwrap();
         let error = read_split(&path, &[(0, 50)], 1).unwrap_err();
         assert!(error.contains("no 4-byte pid field"), "{error}");
+    }
+
+    // a window takes the items from its start up to but not including its end, so of two windows
+    // that meet at 20, the item at 20 is the second's alone.
+    #[test]
+    fn a_window_takes_its_start_and_leaves_its_end_to_the_next() {
+        let at = [0u64, 10, 20, 30];
+        assert_eq!(within(&at, |at| *at, (10, 20)), [10]);
+        assert_eq!(within(&at, |at| *at, (20, 30)), [20]);
+        assert_eq!(within(&at, |at| *at, (31, 40)), [] as [u64; 0]);
     }
 
     // kernel symbols name an address by the function it falls in, and only for the boot whose

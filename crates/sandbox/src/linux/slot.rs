@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use indexmap::IndexMap;
 use rustix::fs::{IFlags, Timestamps, XattrFlags};
 use rustix::io::Errno;
+use shikumi_parallel::thread::Dedicated;
 use shikumi_tree::Keep;
 
 use super::{
@@ -434,7 +435,7 @@ struct Process {
     commands: OwnedFd,
     reports: tokio::net::unix::pipe::Receiver,
     /// the thread held for the process's life, handed to `ending` when the process is ended.
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Option<Dedicated<()>>,
     ending: Arc<Ending>,
 }
 
@@ -476,25 +477,27 @@ impl Drop for Live {
 /// every process of theirs. a process is ended wherever its `Process` is dropped, inside a run's
 /// future among other places, so its thread is kept here for the slot to wait for.
 #[derive(Debug, Default)]
-struct Ending(Mutex<Vec<std::thread::JoinHandle<()>>>);
+struct Ending(Mutex<Vec<Dedicated<()>>>);
 
 impl Ending {
-    fn threads(&self) -> std::sync::MutexGuard<'_, Vec<std::thread::JoinHandle<()>>> {
+    fn threads(&self) -> std::sync::MutexGuard<'_, Vec<Dedicated<()>>> {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn push(&self, thread: std::thread::JoinHandle<()>) {
+    fn push(&self, thread: Dedicated<()>) {
         let mut threads = self.threads();
-        threads.retain(|thread| !thread.is_finished());
+        for ended in threads.extract_if(.., |thread| thread.is_finished()) {
+            let _ = ended.wait();
+        }
         threads.push(thread);
     }
 
     /// waits for every thread handed over so far.
     fn join(&self) {
         for thread in std::mem::take(&mut *self.threads()) {
-            let _ = thread.join();
+            let _ = thread.wait();
         }
     }
 
@@ -1310,21 +1313,18 @@ impl Slot {
             // ends of the pipes, and comes back to be joined. it's a thread of its own, not the
             // runtime's blocking pool, whose shutdown waits for its threads: a slot dropped after
             // its runtime would wait for a runtime waiting for it.
-            std::thread::Builder::new()
-                .name("shikumi-slot".to_owned())
-                .spawn(move || {
-                    let _site = shikumi_parallel::thread_site();
-                    // a failure here has reported itself to the slot, or ended its process,
-                    // which closes the pipes the slot reads.
-                    let _ = spawn_and_wait(&shared.prepared, &life);
-                    #[cfg(test)]
-                    if let Some(hold) = hold {
-                        hold.wait();
-                    }
-                    drop(descriptors);
-                    drop(shared);
-                })
-                .map_err(SandboxError::Run)?
+            shikumi_parallel::thread::dedicated("slot", move || {
+                // a failure here has reported itself to the slot, or ended its process,
+                // which closes the pipes the slot reads.
+                let _ = spawn_and_wait(&shared.prepared, &life);
+                #[cfg(test)]
+                if let Some(hold) = hold {
+                    hold.wait();
+                }
+                drop(descriptors);
+                drop(shared);
+            })
+            .map_err(SandboxError::Run)?
         };
         let mut process = Process {
             life,

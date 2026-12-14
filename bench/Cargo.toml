@@ -13,7 +13,9 @@ default-run = "shikumi-bench"
 clap.workspace = true
 libc.workspace = true
 nixlog.workspace = true
+object.workspace = true
 rusqlite = { workspace = true, features = ["backup"] }
+rustc-demangle.workspace = true
 rustix = { workspace = true, features = ["fs", "thread"] }
 schemars.workspace = true
 serde.workspace = true
@@ -27,6 +29,7 @@ shikumi-engine.workspace = true
 shikumi-fixtures.workspace = true
 shikumi-outputs.workspace = true
 shikumi-parallel.workspace = true
+shikumi-registry.workspace = true
 shikumi-rust.workspace = true
 shikumi-sandbox.workspace = true
 shikumi-push.workspace = true

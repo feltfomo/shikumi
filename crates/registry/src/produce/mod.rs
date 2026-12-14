@@ -73,17 +73,32 @@ impl Producer {
         self
     }
 
+    /// whether a run's keyed-copy stage measures its work by kind, which only a traced run
+    /// records.
+    pub(crate) fn measures_stage(&self) -> bool {
+        self.trace.is_some()
+    }
+
     /// runs `run` as one span of `step` in the trace, where there is one, the next step of the
     /// run's one sequence: its steps run one after another, each on what the last one left.
     pub(crate) fn timed<T>(&self, step: shikumi_trace::Step, run: impl FnOnce() -> T) -> T {
+        self.timed_detailed(step, || (run(), shikumi_trace::SpanDetail::default()))
+    }
+
+    /// runs `run` as [`Producer::timed`] does, its span saying what `run` gives beside its value.
+    pub(crate) fn timed_detailed<T>(
+        &self,
+        step: shikumi_trace::Step,
+        run: impl FnOnce() -> (T, shikumi_trace::SpanDetail),
+    ) -> T {
         let Some((trace, chain)) = &self.trace else {
-            return run();
+            return run().0;
         };
         let start = trace.now();
-        let value = run();
+        let (value, detail) = run();
         let end = trace.now();
         let mut chain = chain.lock().expect("no step panics holding the chain");
-        trace.step(&mut chain, step, None, start, end);
+        trace.step_detailed(&mut chain, (step, None), (start, end), detail);
         value
     }
 

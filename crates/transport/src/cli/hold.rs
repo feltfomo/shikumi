@@ -16,15 +16,16 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 use shikumi_derivation::{StoreDir, StorePath};
+use shikumi_parallel::process::{Child, ChildStdin, ChildStdout, OnDrop};
 use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
 use crate::TransportError;
 use crate::worker::wire::{Decoder, Encoder};
 
 /// the serve protocol's greeting words (`SERVE_MAGIC_1` and `SERVE_MAGIC_2` in CppNix 2.35.3
-/// `src/libstore/include/nix/store/serve-protocol.hh` and Lix 2.95.4 `lix/libstore/serve-protocol.hh`).
+/// `src/libstore/include/nix/store/serve-protocol.hh` and Lix 2.95.4
+/// `lix/libstore/serve-protocol.hh`).
 const MAGIC_CLIENT: u64 = 0x390c_9deb;
 const MAGIC_SERVER: u64 = 0x5452_eecb;
 /// 2.5: every implementation's server speaks it or later (CppNix 2.8, Lix 2.7), and a query of
@@ -79,13 +80,14 @@ impl CliHold {
 
 impl Server {
     async fn start() -> Result<Self, TransportError> {
-        let mut child = Command::from(shikumi_descriptors::command("nix-store"))
+        let mut command = shikumi_descriptors::command("nix-store");
+        command
             .args(["--serve", "--write"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
+            .stderr(Stdio::null());
+        let mut child = shikumi_parallel::process::spawn(command, OnDrop::Kill)
+            .await
             .map_err(|source| TransportError::Spawn {
                 program: "nix-store".to_owned(),
                 source,

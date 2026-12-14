@@ -106,11 +106,34 @@ pub fn of_finished(finished: &Finished) -> Steps {
 }
 
 /// every step of a read trace late by [`shikumi_trace::late`]'s rule: it started, or asked for a
-/// resource, more than the bound after its recorded reasons allow once its runtime thread's wait
-/// for a CPU across that stretch is taken off. a build with any waited for something it didn't
-/// say, which fails its row whatever its wall time.
+/// resource, more than the bound after its recorded reasons allow once its worker's wait for a CPU
+/// across that stretch is taken off. a build with any waited for something it didn't say, which
+/// fails its row whatever its wall time.
 pub fn late(lines: &[Line]) -> Vec<Late> {
-    shikumi_trace::late(&spans(lines))
+    shikumi_trace::late(&spans(lines), &wakes(lines))
+}
+
+/// every poll of a read trace that held its worker past the late bound, by
+/// [`shikumi_trace::held`]: a step queued behind that worker could wait it out, so a build with
+/// any fails its row as one with a late step does.
+pub fn held(lines: &[Line]) -> Vec<crate::record::HeldPoll> {
+    let waits: Vec<shikumi_trace::WaitLine> =
+        lines.iter().filter_map(Line::wait).cloned().collect();
+    shikumi_trace::held(&spans(lines), &wakes(lines), &waits)
+        .iter()
+        .map(crate::record::HeldPoll::of)
+        .collect()
+}
+
+/// the wake lines of a read trace, in the order it wrote them.
+pub fn wakes(lines: &[Line]) -> Vec<shikumi_trace::WakeLine> {
+    lines
+        .iter()
+        .filter_map(|line| match line {
+            Line::Wake(wake) => Some(wake.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// the spans of a read trace, in the order it wrote them.

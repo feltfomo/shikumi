@@ -798,8 +798,10 @@ async fn fallback_child<H>(
         }
     };
     // SAFETY: the hook makes one system call, as a child may between the fork and the exec.
-    unsafe { command.pre_exec(unshare) };
-    let output = command.output().await.map_err(engine_error)?;
+    unsafe { std::os::unix::process::CommandExt::pre_exec(&mut command, unshare) };
+    let output = shikumi_parallel::process::output(command)
+        .await
+        .map_err(engine_error)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() {
         return Err(engine_error(format!(
@@ -850,17 +852,14 @@ pub(crate) fn child_command(
     mode: Child,
     salt: &Salt,
     work_dir: &Path,
-) -> Result<tokio::process::Command, HarnessError> {
+) -> Result<std::process::Command, HarnessError> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     args.extend([format!("--{CHILD}"), mode.name()]);
-    let mut command = tokio::process::Command::new(std::env::current_exe().map_err(engine_error)?);
-    command
-        .args(args)
-        .env(
-            "SHIKUMI_CONFORMANCE_CHILD_WORK",
-            work_dir.join(format!("child-{}-{}", mode.name(), salt.as_str())),
-        )
-        .kill_on_drop(true);
+    let mut command = std::process::Command::new(std::env::current_exe().map_err(engine_error)?);
+    command.args(args).env(
+        "SHIKUMI_CONFORMANCE_CHILD_WORK",
+        work_dir.join(format!("child-{}-{}", mode.name(), salt.as_str())),
+    );
     Ok(command)
 }
 
@@ -1008,7 +1007,10 @@ async fn interrupt_child(
     let marker = interrupt_marker(mode, salt);
     let mut command = child_command(mode, salt, work_dir)?;
     command.stdout(std::process::Stdio::piped());
-    let mut child = command.spawn().map_err(engine_error)?;
+    let mut child =
+        shikumi_parallel::process::spawn(command, shikumi_parallel::process::OnDrop::Kill)
+            .await
+            .map_err(engine_error)?;
     let mut stdout = tokio::io::BufReader::new(child.stdout.take().expect("stdout is piped"));
     let mut line = String::new();
     tokio::io::AsyncBufReadExt::read_line(&mut stdout, &mut line)
@@ -1112,9 +1114,9 @@ impl fmt::Display for Rooted {
 /// whether the daemon lists `path` as a root, as an untrusted user sees the list: a temporary
 /// root's name is censored, but the path it keeps is there.
 async fn rooted(path: &str) -> Result<Rooted, HarnessError> {
-    let output = tokio::process::Command::new("nix-store")
-        .args(["--gc", "--print-roots"])
-        .output()
+    let mut roots = std::process::Command::new("nix-store");
+    roots.args(["--gc", "--print-roots"]);
+    let output = shikumi_parallel::process::output(roots)
         .await
         .map_err(|source| {
             HarnessError::Usage(format!("can't run nix-store --gc --print-roots: {source}"))

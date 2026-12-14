@@ -606,23 +606,34 @@ impl<'p> Session<'p> {
             nar: copy.nar,
         });
         let nix_store = self.identity.nix_store();
-        let (scratch, store) =
-            self.cache
-                .evaluation_store(self.cache.store(), &nix_store, &registered)?;
+        let (scratch, store) = self
+            .producer
+            .timed(shikumi_trace::Step::EvaluationStore, || {
+                self.cache
+                    .evaluation_store(self.cache.store(), &nix_store, &registered)
+            })?;
         let inputs = Inputs {
             store,
             layer: stocked.layer.clone(),
             nixpkgs: stocked.nixpkgs.clone(),
             root: copied,
         };
-        let twin = if self.reads_at_real_location(&inputs)? {
+        let real = self.producer.timed(shikumi_trace::Step::RealLocation, || {
+            self.reads_at_real_location(&inputs)
+        })?;
+        let twin = if real {
             let twin = self.cache.twin();
             let paths =
                 [&inputs.layer.path, &inputs.nixpkgs.path, &inputs.root.path].map(String::as_str);
-            twin.mirror(self.cache.store(), &paths)?;
+            self.producer.timed(shikumi_trace::Step::TwinMirror, || {
+                twin.mirror(self.cache.store(), &paths)
+            })?;
             let (scratch, store) =
-                self.cache
-                    .evaluation_store(twin.root(), &nix_store, &registered)?;
+                self.producer
+                    .timed(shikumi_trace::Step::EvaluationStore, || {
+                        self.cache
+                            .evaluation_store(twin.root(), &nix_store, &registered)
+                    })?;
             Some(Twinned {
                 inputs: Inputs {
                     store,
@@ -644,7 +655,8 @@ impl<'p> Session<'p> {
     }
 
     /// whether this evaluator reads a store at its real location, so a declaration's `./.` is where
-    /// the copy lies on disk: asked of the evaluator once, with `inputs`, and kept with its identity.
+    /// the copy lies on disk: asked of the evaluator once, with `inputs`, and kept with its
+    /// identity.
     fn reads_at_real_location(&self, inputs: &Inputs) -> Result<bool, ProduceError> {
         let key = Fact::ReadsAtRealLocation {
             evaluator: &self.identity,
@@ -798,8 +810,8 @@ impl<'p> Session<'p> {
         Ok(())
     }
 
-    /// what a failed write into Shikumi's cache was: the cache's disk out of space, or otherwise the
-    /// write that failed and where.
+    /// what a failed write into Shikumi's cache was: the cache's disk out of space, or otherwise
+    /// the write that failed and where.
     fn writing(&self, action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> ProduceError {
         let cache = self.cache.dir().to_owned();
         let path = path.to_owned();
@@ -838,59 +850,25 @@ impl<'p> Session<'p> {
     /// ever whole in memory.
     fn stage(&self, part: &[(String, Seen)]) -> Result<(Scratch, Nar), ProduceError> {
         let scratch = self.cache.scratch("stage")?;
-        let staging = || {
-            part.par_iter()
-                .filter_map(|(file, seen)| match seen {
-                    Seen::File { digest, executable } => Some((file, digest, *executable)),
-                    Seen::Absent => None,
-                })
-                .try_for_each(|(file, digest, executable)| {
-                    let path = self.root.join(file);
-                    let mut from =
-                        std::fs::File::open(&path).map_err(|error| ProduceError::Read {
-                            path: path.clone(),
-                            error,
-                        })?;
-                    let copied =
-                        self.write_staged(&scratch.path().join(file), executable, &mut from)?;
-                    if copied != *digest {
-                        return Err(ProduceError::Changed(file.clone()));
-                    }
-                    Ok(())
-                })?;
-            self.write_staged(
-                &scratch.path().join(STORE_NAMES.root_marker),
-                false,
-                &mut b"./.\n".as_slice(),
-            )
-            .map(drop)
-        };
+        let measure = self.producer.measures_stage();
         self.producer
-            .timed(shikumi_trace::Step::KeyedStage, staging)?;
+            .timed_detailed(shikumi_trace::Step::KeyedStage, || {
+                let staged = stage_files(&self.root, scratch.path(), part, measure);
+                let detail = shikumi_trace::SpanDetail {
+                    staging: staged.as_ref().ok().copied().flatten(),
+                    ..shikumi_trace::SpanDetail::default()
+                };
+                (staged, detail)
+            })
+            .map_err(|failure| match failure {
+                StageFailure::Read { path, error } => ProduceError::Read { path, error },
+                StageFailure::Changed(file) => ProduceError::Changed(file),
+                StageFailure::Write { path, error } => self.writing("staging", &path)(error),
+            })?;
         let nar = self.producer.timed(shikumi_trace::Step::SourceScan, || {
             tree::directory(scratch.path()).map_err(self.writing("staging", scratch.path()))
         })?;
         Ok((scratch, nar))
-    }
-
-    /// writes what `from` reads to `path`, and returns its digest.
-    fn write_staged(
-        &self,
-        path: &Path,
-        executable: bool,
-        from: &mut impl io::Read,
-    ) -> Result<Sha256, ProduceError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(self.writing("staging", parent))?;
-        }
-        let file = std::fs::File::create(path).map_err(self.writing("staging", path))?;
-        let mut hashing = shikumi_derivation::Hashing::new(file);
-        io::copy(from, &mut hashing).map_err(self.writing("staging", path))?;
-        let (digest, _, _) = hashing.finish();
-        let mode = if executable { 0o755 } else { 0o644 };
-        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode))
-            .map_err(self.writing("staging", path))?;
-        Ok(digest)
     }
 
     /// runs the copying evaluation over `wanted`, which may read only their sources, and checks
@@ -1147,8 +1125,12 @@ impl Evaluate for Evaluator<'_> {
         let output = match &self.twin {
             None => self.run(&self.inputs, request)?,
             Some(twin) => {
-                let (here, there) = std::thread::scope(|scope| {
-                    let there = scope.spawn(|| self.run(&twin.inputs, request));
+                let (here, there) = shikumi_parallel::thread::beside(|scope| {
+                    // std's scoped spawn panicked on a thread that couldn't start, and this
+                    // keeps that: no evaluation error names it.
+                    let there = scope
+                        .start("twin", || self.run(&twin.inputs, request))
+                        .expect("the twin's evaluation gets a thread");
                     let here = self.run(&self.inputs, request);
                     (
                         here,
@@ -1193,6 +1175,196 @@ impl Evaluate for Evaluator<'_> {
             nixpkgs: &self.inputs.nixpkgs.path,
         }
     }
+}
+
+/// why staging a file failed, which the session turns into its own error.
+#[derive(Debug)]
+enum StageFailure {
+    Read { path: PathBuf, error: io::Error },
+    Changed(String),
+    Write { path: PathBuf, error: io::Error },
+}
+
+/// a staged file's work, its whole time from `began` on `clock` with what `staging`'s kinds don't
+/// name as its other work: one file's part of a stage's [`shikumi_trace::Staging`], all zero
+/// where the stage isn't measured.
+fn file_work(
+    staging: shikumi_trace::Staging,
+    (clock, began): (&Clock, Option<std::time::Instant>),
+) -> shikumi_trace::Staging {
+    let whole = clock.since(began);
+    shikumi_trace::Staging {
+        other_ns: whole.saturating_sub(staging.work_ns()),
+        ..staging
+    }
+}
+
+/// a clock that reads only where the stage is measured, so a stage that isn't pays for no read.
+struct Clock(bool);
+
+impl Clock {
+    fn now(&self) -> Option<std::time::Instant> {
+        self.0.then(std::time::Instant::now)
+    }
+
+    fn since(&self, from: Option<std::time::Instant>) -> u64 {
+        from.map_or(0, |from| nanos(from.elapsed()))
+    }
+}
+
+fn nanos(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// a reader or writer adding the time each call to it takes to `ns`.
+struct Timed<'c, T> {
+    inner: T,
+    clock: &'c Clock,
+    ns: u64,
+}
+
+impl<'c, T> Timed<'c, T> {
+    fn new(inner: T, clock: &'c Clock) -> Self {
+        Self {
+            inner,
+            clock,
+            ns: 0,
+        }
+    }
+}
+
+impl<T: io::Read> io::Read for Timed<'_, T> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let at = self.clock.now();
+        let read = self.inner.read(buf);
+        self.ns += self.clock.since(at);
+        read
+    }
+}
+
+impl<T: io::Write> io::Write for Timed<'_, T> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let at = self.clock.now();
+        let written = self.inner.write(buf);
+        self.ns += self.clock.since(at);
+        written
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// stages each of `part`'s files from `root` under `scratch`, each as the key hashed it, then
+/// the root marker, on the current pool. each file streams through a buffer into its copy and
+/// its digest, so none is ever whole in memory. with `measure`, the stage's work by kind over
+/// every file and every worker of the pool.
+fn stage_files(
+    root: &Path,
+    scratch: &Path,
+    part: &[(String, Seen)],
+    measure: bool,
+) -> Result<Option<shikumi_trace::Staging>, StageFailure> {
+    let clock = Clock(measure);
+    let started = clock.now();
+    let files = part
+        .par_iter()
+        .filter_map(|(file, seen)| match seen {
+            Seen::File { digest, executable } => Some((file, digest, *executable)),
+            Seen::Absent => None,
+        })
+        .map(|(file, digest, executable)| {
+            let began = clock.now();
+            let path = root.join(file);
+            let mut from = std::fs::File::open(&path).map_err(|error| StageFailure::Read {
+                path: path.clone(),
+                error,
+            })?;
+            let opening = clock.since(began);
+            let (copied, work) = write_staged(&scratch.join(file), executable, &mut from, &clock)?;
+            if copied != *digest {
+                return Err(StageFailure::Changed(file.clone()));
+            }
+            let work = shikumi_trace::Staging {
+                reading_ns: work.reading_ns + opening,
+                ..work
+            };
+            Ok(file_work(work, (&clock, began)))
+        })
+        .try_reduce(shikumi_trace::Staging::default, |a, b| Ok(a + b))?;
+    let began = clock.now();
+    let (_, marker) = write_staged(
+        &scratch.join(STORE_NAMES.root_marker),
+        false,
+        &mut b"./.\n".as_slice(),
+        &clock,
+    )?;
+    let marker = file_work(marker, (&clock, began));
+    let Some(started) = started else {
+        return Ok(None);
+    };
+    let wall = nanos(started.elapsed());
+    let threads = rayon::current_num_threads();
+    let work = files + marker;
+    Ok(Some(shikumi_trace::Staging {
+        threads: u32::try_from(threads).unwrap_or(u32::MAX),
+        idle_ns: (threads as u64 * wall).saturating_sub(work.work_ns()),
+        ..work
+    }))
+}
+
+/// writes what `from` reads to `path` and returns its digest, with its work by kind where
+/// `clock` is measuring: the parent's directories made, the copy's creation, its writes and its
+/// close, the source's reads, and its mode set. hashing is the copy's time less its reads and
+/// writes, which is the digest's work and the copy loop's own.
+fn write_staged(
+    path: &Path,
+    executable: bool,
+    from: &mut impl io::Read,
+    clock: &Clock,
+) -> Result<(Sha256, shikumi_trace::Staging), StageFailure> {
+    let write = |path: &Path| {
+        let path = path.to_owned();
+        move |error| StageFailure::Write { path, error }
+    };
+    let made = clock.now();
+    let mut directory_calls = 0;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(write(parent))?;
+        directory_calls = 1;
+    }
+    let directories = clock.since(made);
+    let created = clock.now();
+    let file = std::fs::File::create(path).map_err(write(path))?;
+    let creating = clock.since(created);
+    let mut from = Timed::new(from, clock);
+    let mut hashing = shikumi_derivation::Hashing::new(Timed::new(file, clock));
+    let copying = clock.now();
+    io::copy(&mut from, &mut hashing).map_err(write(path))?;
+    let copy = clock.since(copying);
+    let (digest, _, file) = hashing.finish();
+    let closing = clock.now();
+    let writes = file.ns;
+    drop(file);
+    let closed = clock.since(closing);
+    let set = clock.now();
+    let mode = if executable { 0o755 } else { 0o644 };
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode))
+        .map_err(write(path))?;
+    Ok((
+        digest,
+        shikumi_trace::Staging {
+            files: 1,
+            directory_calls,
+            directories_ns: directories,
+            reading_ns: from.ns,
+            creating_ns: creating,
+            writing_ns: writes + closed,
+            hashing_ns: copy.saturating_sub(from.ns + writes),
+            mode_ns: clock.since(set),
+            ..shikumi_trace::Staging::default()
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -1301,5 +1473,194 @@ mod tests {
         for top in [&walked, &listed] {
             shikumi_tree::remove_tree(top).unwrap();
         }
+    }
+
+    // an evaluator's setup is four spans of a traced run: its store, the real-location question,
+    // and, for an evaluator that reads the store at its real location, the twin's mirror and
+    // the twin's store. the run is planted: a repository with a manifest and a nixpkgs pin, an
+    // evaluator that answers it reads the cache's store, a `nix-store` beside it that takes the
+    // registrations, and the copies' trees in the cache's store.
+    #[test]
+    fn an_evaluator_s_setup_is_four_spans_of_a_traced_run() {
+        use crate::context::Homes;
+        use shikumi_trace::{Line, Step, Trace};
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = tempfile::tempdir().unwrap();
+        let repo = base.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::write(repo.join(MANIFEST.name), "{ }\n").unwrap();
+        shikumi_lock::pin(
+            &repo,
+            &shikumi_lock::Entry::Toolchain(ToolchainPin {
+                name: ToolchainSource::Nixpkgs,
+                url: shikumi_lock::Url::new("file:///nixpkgs").unwrap(),
+                nar_hash: shikumi_lock::NarHash::new(Sha256::from_bytes([1; 32])),
+            }),
+        )
+        .unwrap();
+        let git = shikumi_descriptors::command("git")
+            .args(["-c", "init.defaultBranch=main", "init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(git.success());
+        let added = shikumi_descriptors::command("git")
+            .args(["add", "-A"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(added.success());
+        let bin = base.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let program = |name: &str, text: &str| {
+            let path = bin.join(name);
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let nix_instantiate = program("nix-instantiate", "#!/bin/sh\nexit 1\n");
+        // the cache runs it with a PATH of its own, so it reads its input with the shell's own
+        // `read` rather than a program the PATH may not hold.
+        program("nix-store", "#!/bin/sh\nwhile read -r line; do :; done\n");
+        let homes = Homes {
+            cache: base.path().join("cache"),
+            temporary: base.path().join("tmp"),
+        };
+        std::fs::create_dir(&homes.temporary).unwrap();
+        let layer = base.path().join("layer");
+        std::fs::create_dir(&layer).unwrap();
+        std::fs::write(layer.join("layer.nix"), "{ }\n").unwrap();
+        let trace = std::sync::Arc::new(Trace::start());
+        let producer = Producer::new(nix_instantiate.clone(), base.path().join("layer"), homes)
+            .with_trace(trace.clone());
+        let mut session = Session::open(&producer, &repo).unwrap();
+        let store = store_directory(session.cache.store());
+        std::fs::create_dir_all(&store).unwrap();
+        let copy = |name: &str| {
+            let path = format!("/nix/store/{}-{name}", "a".repeat(32));
+            std::fs::create_dir(store.join(Path::new(&path).file_name().unwrap())).unwrap();
+            Copied {
+                path,
+                nar: Nar {
+                    hash: Sha256::from_bytes([2; 32]),
+                    size: 8,
+                },
+            }
+        };
+        session.stocked = Some(Stocked {
+            layer: copy("layer"),
+            nixpkgs: copy("nixpkgs"),
+        });
+        // the evaluator's answer to where it read a store, written once the cache's store is
+        // known; the identity the session keeps is the file it saw at open.
+        let located = format!("{}/x", utf8(session.cache.store()).unwrap());
+        std::fs::write(
+            &nix_instantiate,
+            format!("#!/bin/sh\nprintf '%s\\n' '\"{located}\"'\n"),
+        )
+        .unwrap();
+        let evaluator = session.evaluator(copy("root")).unwrap();
+        assert!(evaluator.twin.is_some());
+        drop(evaluator);
+        drop(session);
+        let mut lines = Vec::new();
+        trace.finish().unwrap().write(&mut lines).unwrap();
+        let steps: Vec<Step> = shikumi_trace::read(std::str::from_utf8(&lines).unwrap())
+            .unwrap()
+            .into_iter()
+            .filter_map(|line| match line {
+                Line::Span(span) => Some(span.step()),
+                _ => None,
+            })
+            .filter(|step| *step != Step::State)
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                Step::EvaluationStore,
+                Step::RealLocation,
+                Step::TwinMirror,
+                Step::EvaluationStore
+            ]
+        );
+    }
+
+    // a measured stage of six planted files, two in each of three project directories under two
+    // groups, and its root marker, on a pool of two workers, gets back its seven files and two
+    // threads with each kind of work it did counted, one directory call a file; an unmeasured
+    // stage stages the same and says nothing; a file that changed since its key is refused.
+    #[test]
+    fn a_measured_stage_gets_its_files_and_its_work_by_kind_back() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let digest = |bytes: &[u8]| {
+            let mut hashing = shikumi_derivation::Hashing::new(io::sink());
+            hashing.write_all(bytes).unwrap();
+            hashing.finish().0
+        };
+        let planted: Vec<(String, Seen)> = (0..6)
+            .map(|n| {
+                let project = n / 2;
+                let file = format!("group-{}/p{project}/f{n}.nix", project % 2);
+                let text = format!("{{ name = \"p{n}\"; }}\n");
+                let path = root.path().join(&file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, &text).unwrap();
+                let seen = Seen::File {
+                    digest: digest(text.as_bytes()),
+                    executable: n == 0,
+                };
+                (file, seen)
+            })
+            .chain([("absent.nix".to_owned(), Seen::Absent)])
+            .collect();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let stage = |measure: bool, part: &[(String, Seen)]| {
+            let scratch = tempfile::tempdir().unwrap();
+            let staged = pool.install(|| stage_files(root.path(), scratch.path(), part, measure));
+            (scratch, staged)
+        };
+        let (scratch, measured) = stage(true, &planted);
+        let staging = measured.unwrap().unwrap();
+        assert_eq!((staging.files, staging.threads), (7, 2), "{staging:?}");
+        assert_eq!(
+            staging.directory_calls, 7,
+            "one call to make its parent for each of six files and for the marker: {staging:?}"
+        );
+        for (kind, ns) in [
+            ("directories", staging.directories_ns),
+            ("reading", staging.reading_ns),
+            ("creating", staging.creating_ns),
+            ("writing", staging.writing_ns),
+            ("mode", staging.mode_ns),
+        ] {
+            assert!(ns > 0, "{kind} wasn't counted: {staging:?}");
+        }
+        let copy = scratch.path().join("group-0/p0/f0.nix");
+        assert_eq!(
+            std::fs::read_to_string(&copy).unwrap(),
+            "{ name = \"p0\"; }\n"
+        );
+        assert_eq!(
+            std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert!(scratch.path().join(STORE_NAMES.root_marker).exists());
+        let (_, unmeasured) = stage(false, &planted);
+        assert_eq!(unmeasured.unwrap(), None);
+        let mut changed = planted.clone();
+        changed[1].1 = Seen::File {
+            digest: digest(b"something else"),
+            executable: false,
+        };
+        let (_, refused) = stage(true, &changed);
+        assert!(
+            matches!(refused, Err(StageFailure::Changed(ref file)) if file == &changed[1].0),
+            "{refused:?}"
+        );
     }
 }

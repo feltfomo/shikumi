@@ -41,12 +41,20 @@ clap = { version = "4.6", features = ["derive", "env"] }
 # a build slot's entries by name, in the order its process reads their checks.
 indexmap = "2.14"
 libc = "0.2"
+# the shikumi binary's allocator, which never takes memory from the program break. `no_thp` stops it
+# advising its mappings for huge pages (libmimalloc-sys 0.1.49, prim/unix/prim.c, `MI_NO_THP`), so a
+# fault on the heap takes the host's default rather than compacting memory for a huge page; it
+# touches nothing of another process's, as the `allow_thp` option's process-wide prctl would.
+mimalloc = { version = "0.1.52", default-features = false, features = ["no_thp"] }
 nixlog = { path = "tools/nixlog" }
+# the bench's reading of an ELF file's symbol table and load segments, to name a capture's user frames.
+object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 # the one data-parallel pool for CPU-bound batch work, owned by shikumi-parallel.
 rayon = "1.11"
 # SQLite compiled into the binary, so the state database behaves the same whatever the host has.
 rusqlite = { version = "0.41", default-features = false, features = ["bundled", "cache"] }
+rustc-demangle = "0.1.28"
 schemars = "1.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

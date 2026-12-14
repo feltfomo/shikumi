@@ -102,9 +102,10 @@ const KEPT_ENV: &[&str] = &["PATH", "HOME", "TMPDIR"];
 /// own, flags and the target directory are overridden, and an ancestor of the work directory
 /// whose Cargo config sets what can't be overridden, such as a wrapper or a profile, is refused
 /// before anything is written. a config that replaces sources or names a linker, as the Nix build
-/// sandbox's does, is allowed. a wrapper isn't overridden with `--config`: any
-/// `build.rustc-wrapper` given there turns off Cargo's cache of `rustc -vV`, which makes every
-/// build pay probes plain Cargo doesn't.
+/// sandbox's does, is allowed. a wrapper isn't overridden with `--config`: an empty
+/// `build.rustc-wrapper`, the one value that would clear an ancestor's, turns off Cargo's cache
+/// of `rustc -vV`, which makes every build pay probes plain Cargo doesn't (Cargo 1.99.0,
+/// src/util/rustc.rs, `Cache::load`).
 #[derive(Debug, Clone)]
 pub(crate) struct Isolation {
     /// what a build takes from the environment the bench was started in.
@@ -157,8 +158,9 @@ impl Isolation {
             command.env("RUSTC", rustc);
         }
         // Cargo takes the first of `CARGO_ENCODED_RUSTFLAGS`, `RUSTFLAGS`, a target's rustflags
-        // and `build.rustflags` that's set, so an empty one here means no flags, whatever a
-        // config file says: nixpkgs' cargo setup hook, for one, gives every target
+        // and `build.rustflags` that's set (Cargo 1.99.0, src/compiler/build_context/
+        // target_info.rs, `extra_args`), so an empty one here means no flags, whatever a config
+        // file says: nixpkgs' cargo setup hook, for one, gives the host and cross targets
         // `-Cforce-frame-pointers=yes`.
         command.env("CARGO_ENCODED_RUSTFLAGS", "");
     }
@@ -440,6 +442,7 @@ impl Measured {
                 identity: Identity::Unreferenced,
                 warm: None,
                 late: None,
+                held: None,
                 critical_path: None,
                 owner_wait_ns: None,
                 trace_version: None,
@@ -455,7 +458,6 @@ impl Measured {
     }
 }
 
-/// builds and returns the measurement with the number of crates Cargo reported compiling.
 /// the Cargo command [`build`] runs.
 fn command(
     cargo: &Path,
@@ -500,6 +502,7 @@ pub(crate) fn traced(
     Ok(followed)
 }
 
+/// builds and returns the measurement with the number of crates Cargo reported compiling.
 pub(crate) fn build(
     cargo: &Path,
     dir: &Path,
@@ -597,9 +600,8 @@ mod tests {
     use std::num::NonZeroU32;
 
     // a Cargo row runs under a stated environment: a variable of the session that started the
-    // bench never reaches it, as an agent's own did, and showed in the per-unit comparison as a
-    // difference between the tools. the row still finds its programs and gets the home it's
-    // given.
+    // bench never reaches it, where it would show in the per-unit comparison as a difference
+    // between the tools. the row still finds its programs and gets the home it's given.
     #[test]
     fn a_cargo_row_takes_only_the_stated_environment() {
         let dir = tempfile::tempdir().unwrap();
@@ -733,8 +735,9 @@ mod tests {
     }
 
     // the Nix build sandbox vendors crates through a Cargo config in `/build/.cargo`, above every
-    // temporary directory there, which also names the target's linker and flags (nixpkgs' cargo
-    // setup hook); the baseline overrides the flags, and the rest changes nothing it measures.
+    // temporary directory there, which also names the target's linker and flags (nixpkgs
+    // f9a75f41, pkgs/build-support/rust/hooks/cargo-setup-hook.sh); the baseline overrides the
+    // flags, and the rest changes nothing it measures.
     #[test]
     fn a_vendoring_config_above_the_workspace_is_allowed() {
         let root = tempfile::tempdir().unwrap();

@@ -3,7 +3,6 @@
 
 use std::io::Write;
 use std::sync::mpsc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 /// how long a read runs before it says anything, and how often it says it after.
@@ -25,8 +24,9 @@ fn reading_to<T>(
 ) -> T {
     let started = Instant::now();
     let (done, finished) = mpsc::channel::<()>();
-    thread::scope(|scope| {
-        let ticker = scope.spawn(move || {
+    shikumi_parallel::thread::beside(|scope| {
+        // a ticker that can't start leaves the read to go on unannounced.
+        let ticker = scope.start("progress", move || {
             let mut wait = quiet;
             // a sink that's gone, such as a closed terminal, stops the progress, never the read.
             while let Err(mpsc::RecvTimeoutError::Timeout) = finished.recv_timeout(wait) {
@@ -44,7 +44,9 @@ fn reading_to<T>(
         });
         let read = read();
         let _ = done.send(());
-        let _ = ticker.join();
+        if let Ok(ticker) = ticker {
+            let _ = ticker.join();
+        }
         read
     })
 }
@@ -52,6 +54,7 @@ fn reading_to<T>(
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
+    use std::thread;
 
     use super::*;
 

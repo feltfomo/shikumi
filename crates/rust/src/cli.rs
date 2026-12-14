@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use clap::{Args, CommandFactory, ValueEnum};
 use shikumi_derivation::StoreDir;
 use shikumi_engine::{Choice, Executor};
+use shikumi_trace::Seed;
 
 use crate::{Report, Request, RustError, Selection, TOOLCHAIN_VARIABLE, Toolchain};
 
@@ -213,6 +214,8 @@ pub fn ingest(
     // as a build, before its runtime starts a thread.
     Room::make().say(err).map_err(RustError::Print)?;
     let (keeps, hold_sockets) = inherited(&args)?;
+    // one thread, not a build's workers: no step of an owner's trace is held to the late bound,
+    // which the bench reads in a build's trace alone.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -249,28 +252,34 @@ pub fn ingest(
         dir.clone(),
         connections,
     ));
-    let state = shikumi_state::StateDir::for_user().map_err(RustError::State)?;
-    let database = shikumi_state::Database::open(&state.database()).map_err(RustError::State)?;
-    let cache = shikumi_state::CacheDir::for_user().map_err(RustError::State)?;
     let trace = std::sync::Arc::new(Trace::start());
+    if args.trace.is_some() {
+        trace.keep();
+    }
+    let state = shikumi_state::StateDir::for_user().map_err(RustError::State)?;
+    // its keeps' records wait on the same write lock a build's writes take, so its trace names
+    // those waits as a build's does.
+    let database =
+        crate::build::traced_database(&state.database(), &trace).map_err(RustError::State)?;
+    let cache = shikumi_state::CacheDir::for_user().map_err(RustError::State)?;
     let handed_keeps = !keeps.is_empty();
-    let (ingested, kept) = runtime.block_on(async {
+    let (ingested, kept, mut chain) = runtime.block_on(async {
         let mut owner = shikumi_engine::Owner::hold(
             store.clone(),
             database.clone(),
             dir,
-            (generations.dir(), cache.clone()),
+            generations.dir(),
             shikumi_transport::WorkerHold::default(),
         )
         .await
         .map_err(RustError::Engine)?;
-        let kept = owner.keep_runs(keeps, memory.clone(), &trace).await;
+        let kept = owner.keep_runs(keeps, &trace).await;
         let mut chain = Chain::start();
         let ingested = owner
             .run(&trace, &mut chain)
             .await
             .map_err(RustError::Engine)?;
-        Ok::<_, RustError>((ingested, kept))
+        Ok::<_, RustError>((ingested, kept, chain))
     })?;
     // the owner's own hold has what the build's held, and has rooted it, so the build's
     // connections can go.
@@ -281,10 +290,9 @@ pub fn ingest(
     if handed_keeps {
         writeln!(out, "{} {HANDED_REUSE}", kept.reused).map_err(RustError::Print)?;
     }
-    let snapshot_bytes = ingested.snapshot_bytes;
     let running = ingested.into_running();
     remove_set_aside(&set_aside, err)?;
-    // what builds kept pending before Shikumi's cache goes where what builds set aside does.
+    // the pending directories nothing reads go where what builds set aside does.
     if let Err(error) = shikumi_state::memory::remove_retired(memory.as_ref(), &state) {
         writeln!(
             err,
@@ -318,13 +326,39 @@ pub fn ingest(
         handed: &handed,
         evicting: &evicting,
     };
-    let landed_bytes = keep_memory(memory, Some(caching), err)?;
+    let landed_bytes = keep_memory(memory, Some((caching, &trace)), err)?;
     say_upkeep(more, err)?;
+    // the owner leaves the WAL copied into the database as far as readers allow, so it doesn't
+    // grow across builds; a passive checkpoint waits for no reader, and the next one carries on.
+    match database.checkpoint() {
+        Ok(done) => {
+            let pages = |pages: u64| Some(u32::try_from(pages).unwrap_or(u32::MAX));
+            trace.step_detailed(
+                &mut Chain::start(),
+                (shikumi_trace::Step::Checkpoint, None),
+                (done.ran.0.into(), done.ran.1.into()),
+                shikumi_trace::SpanDetail {
+                    spread: None,
+                    wal_pages: pages(done.wal_frames),
+                    copied_pages: pages(done.copied),
+                    staging: None,
+                },
+            );
+        }
+        Err(error) => {
+            writeln!(err, "checkpointing the state database: {error}").map_err(RustError::Print)?;
+        }
+    }
     // written while the owner still has the worktree's running lock, so a wait for its owners
     // reads it whole.
     if let Some(path) = &args.trace {
         trace.build(BuildLine {
             memory: None,
+            blocking_pool: None,
+            threads: None,
+            daemon: runtime.block_on(crate::build::daemon_line(&trace, &mut chain, &store)),
+            // an owner hands nothing over, so it commits no records of a build's outputs.
+            records: None,
             source_bytes_sent: 0,
             output_bytes_sent: 0,
             reused: handed_keeps.then_some(kept.reused),
@@ -336,7 +370,6 @@ pub fn ingest(
             rooted: Vec::new(),
             copied: Some(shikumi_trace::Copied {
                 output_bytes: landed_bytes,
-                snapshot_bytes,
             }),
         });
         runtime.block_on(crate::build::write_trace(&trace, path))?;
@@ -384,10 +417,11 @@ fn inherited(
 }
 
 /// the runs' keeps a build hands the owner it starts, in an in-memory file rather than on the
-/// owner's command line, whose length `ARG_MAX` bounds, 2 MiB under an 8 MiB stack limit: a keep's
-/// values hold two paths, and a build of thousands of crates hands thousands of keeps. each
-/// value is ended by a NUL, which no path or other value holds, in the order
-/// [`shikumi_engine::HandedKeep::args`] gives them, keep after keep. the file is closed on exec,
+/// owner's command line, which Linux bounds at a quarter of the stack limit, 2 MiB under an 8 MiB
+/// one (Linux v7.3.1, fs/exec.c, `bprm_stack_limits`): a keep's values hold two paths, and a
+/// build of thousands of crates hands thousands of keeps. each value is ended by a NUL, which no
+/// path or other value holds, in the order [`shikumi_engine::HandedKeep::args`] gives them, keep
+/// after keep. the file is closed on exec,
 /// as the build's other descriptors are, until the owner's start clears that on it.
 pub(crate) fn keeps_file(values: &[OsString]) -> io::Result<std::os::fd::OwnedFd> {
     use std::os::unix::ffi::OsStrExt;
@@ -433,19 +467,19 @@ fn say_upkeep(more: &dyn Fn() -> Vec<String>, err: &mut impl Write) -> Result<()
 
 /// keeps the user's memory root `memory`, and lands and sweeps `caching`'s cache, as an owner's
 /// last work, while it still holds its worktree's running lock, so a wait for the worktree's
-/// owners waits for it too; what went wrong goes to `err` and fails nothing. returns the NAR
-/// bytes it landed.
+/// owners waits for it too; what went wrong goes to `err` and fails nothing, and each part is a
+/// span of `trace`'s where there's one to write. returns the NAR bytes it landed.
 fn keep_memory(
     memory: Option<shikumi_state::memory::Root>,
-    caching: Option<shikumi_engine::Caching<'_>>,
+    caching: Option<(shikumi_engine::Caching<'_>, &shikumi_trace::Trace)>,
     err: &mut impl Write,
 ) -> Result<u64, RustError> {
     let (warnings, landed) = match caching {
-        Some(caching) => {
-            let upkept = shikumi_engine::upkeep(memory, caching);
+        Some((caching, trace)) => {
+            let upkept = shikumi_engine::upkeep(memory, caching, trace);
             (upkept.warnings, upkept.landed_bytes)
         }
-        None => (shikumi_engine::upkeep_memory(memory), 0),
+        None => (shikumi_engine::upkeep_memory(memory, None), 0),
     };
     for warning in warnings {
         writeln!(err, "{warning}").map_err(RustError::Print)?;
@@ -634,15 +668,17 @@ pub fn run(args: BuildArgs, out: &mut impl Write, err: &mut impl Write) -> Resul
         owner: std::env::current_exe().ok(),
         interrupt: None,
     };
-    let report = runtime()?
-        .block_on(shikumi_engine::interruptible(|interrupt| {
+    let report = on_workers(
+        &runtime(cores)?,
+        shikumi_engine::interruptible(move |interrupt| {
             crate::build(Request {
                 interrupt: Some(interrupt),
                 ..request
             })
-        }))
-        .map_err(|_| RustError::Interrupted)?
-        .map_err(failed)?;
+        }),
+    )
+    .map_err(|_| RustError::Interrupted)?
+    .map_err(failed)?;
     let said = say(&report, out, err).map_err(RustError::Print);
     // the command ends once this returns, and the system takes back what the build spent whole:
     // freeing it first would cost about as long as making it did.
@@ -650,22 +686,41 @@ pub fn run(args: BuildArgs, out: &mut impl Write, err: &mut impl Write) -> Resul
     said
 }
 
-/// the runtime a build runs on: one thread, whose parks and unparks, and what woke each, go into
-/// the trace of the build it's running, through the hooks [`shikumi_trace::watch_wakes`] sets, and
-/// a blocking pool whose threads [`shikumi_parallel::runtime`] starts before the build does.
-pub fn runtime() -> Result<tokio::runtime::Runtime, RustError> {
-    runtime_then(|| {})
+/// the runtime a build runs on: a worker for each of the `cores` the build is given, whose parks
+/// and unparks, and what woke each, go into the trace of the build it's running, through the
+/// hooks [`shikumi_trace::watch_wakes`] sets, and a blocking pool whose threads
+/// [`shikumi_parallel::runtime`] starts before the build does.
+pub fn runtime(cores: NonZeroUsize) -> Result<tokio::runtime::Runtime, RustError> {
+    runtime_then(cores, || {})
 }
 
-/// [`runtime`], running `after_park` each time its thread's park has been recorded, so a test can
-/// act once the thread parks rather than guess when it has.
+/// [`runtime`], running `after_park` each time a worker's park has been recorded, so a test can
+/// act once a worker parks rather than guess when it has.
 pub fn runtime_then(
+    cores: NonZeroUsize,
     after_park: impl Fn() + Send + Sync + 'static,
 ) -> Result<tokio::runtime::Runtime, RustError> {
-    let mut builder = tokio::runtime::Builder::new_current_thread();
-    builder.enable_all();
-    shikumi_parallel::runtime(shikumi_trace::watch_wakes_then(&mut builder, after_park))
-        .map_err(|error| RustError::Start(format!("the async runtime: {error}")))
+    shikumi_parallel::runtime(cores, |builder| {
+        shikumi_trace::watch_wakes_then(builder, after_park, || {})
+    })
+    .map_err(|error| RustError::Start(format!("the async runtime: {error}")))
+}
+
+/// runs `work` to its end as a task on `runtime`'s workers: `block_on` would poll it on the
+/// calling thread, which no worker steals from, so every step the build's own future takes would
+/// wait for that one thread. a panic in it goes on unwinding here.
+pub fn on_workers<F>(runtime: &tokio::runtime::Runtime, work: F) -> F::Output
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    match runtime.block_on(runtime.spawn(work)) {
+        Ok(output) => output,
+        Err(error) => match error.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(error) => unreachable!("nothing cancels the build's task: {error}"),
+        },
+    }
 }
 
 fn say(report: &Report, out: &mut impl Write, err: &mut impl Write) -> io::Result<()> {
@@ -717,9 +772,14 @@ fn say(report: &Report, out: &mut impl Write, err: &mut impl Write) -> io::Resul
         };
         writeln!(
             err,
-            "incremental sessions seeded: {} from the worktree's own, {} copied from it, {} from \
-             store snapshots; {} work products reused from those the build kept{owner}",
-            seeds.own, seeds.own_copy, seeds.snapshot, report.reused
+            "incremental sessions seeded: {} from the worktree's own, {} copied from it, {} \
+             linked from another worktree's, {} adopted from a gone worktree's; {} work products \
+             reused from those the build kept{owner}",
+            seeds.of(Seed::Own),
+            seeds.of(Seed::OwnCopy),
+            seeds.of(Seed::Linked),
+            seeds.of(Seed::Adopted),
+            report.reused
         )?;
     }
     let executor = match report.executor {
@@ -939,10 +999,9 @@ mod tests {
     }
 
     // a build starts its worktree's owner, and the benchmark harness waits for one, through this
-    // command line, so each comes back from the parser as it was written.
-    // an owner's command line parses back to the arguments it was written from, whichever
-    // optional ones it gives, and names every argument `ingest` parses, so one added there
-    // without a way to give it fails here.
+    // command line: it parses back to the arguments it was written from, whichever optional ones
+    // it gives, and names every argument `ingest` parses, so one added there without a way to give
+    // it fails here.
     #[test]
     fn an_owner_s_invocation_parses_back_as_it_was_written() {
         for (trace, wait, set_aside_only, keeps, hold_sockets) in [

@@ -83,8 +83,8 @@ working.
   running process, which go to the unit heading the costliest chain.
 - [The memory root](architecture/memory-root.md): The file work around a compiler lands on whatever
   filesystem its directories are on, and a compiler beside it shares that filesystem's locks.
-- [Shikumi's cache](architecture/cache.md): The outputs the owned sandbox makes, and the session
-  snapshots its runs publish, live in a cache of Shikumi's own.
+- [Shikumi's cache](architecture/cache.md): The outputs the owned sandbox makes live in a cache of
+  Shikumi's own, and every worktree's warm sessions rest beside them.
 - [The store transport](architecture/store-transport.md): All daemon access goes through one trait,
   `StoreTransport` in `crates/transport/`, with two implementations.
 - [Language backends and the Rust backend](architecture/rust-backend.md): A backend is a Rust
@@ -99,6 +99,8 @@ working.
   changes only through a reviewed design change.
 - [The benchmark harness](architecture/bench.md): The benchmark harness is a maintained component,
   the `shikumi-bench` crate in `bench/`, and it's current.
+- [What the harnesses share](architecture/harnesses.md): The benchmark harness and the conformance
+  harness each build Shikumi's own fixtures and give back what those builds added to the store.
 - [Scale](architecture/scale.md): Shikumi is designed for repositories of 100k source files, a few
   thousand crates and many teams.
 - [Invariants](architecture/invariants.md): The philosophy holds the laws every part keeps, and these
@@ -114,6 +116,12 @@ working.
   through every Rust scenario in the same rounds.
 - [Reading a job](bench/readings.md): These readers take a job's `--records` and the traces it kept,
   and break its Shikumi builds down after the fact.
+- [A wait for admission](bench/admission.md): `shikumi-bench bar admission` reads each wait for
+  admission of 1 ms or more on a timed Shikumi build's critical path.
+- [The daemon's side of a job](bench/daemon.md): Two readings name what the Nix daemon did while
+  Shikumi waited on it, from a job's system-wide captures.
+- [The owners' side of a job](bench/owners.md): Two readings name what the worktree's ingest owners
+  did around a bar's timed builds.
 - [Other measurements](bench/measurements.md): Beside the bar, the harness times the Rust backend and
   the engine's overhead on their own, and breaks any run's CPU down by step.
 
@@ -139,3 +147,7 @@ working.
 - [Descriptor table](records/descriptor-table.md): How many descriptors `shikumi build` holds open at
   once, on the benchmark's generated Rust workspace at three sizes, cold, on one 16-core Linux
   machine.
+- [The context cache's collection, measured](records/context-cache-collection.md): What one
+  collection of a private store cost when a miss ran it before returning.
+- [The worker store's frame size, measured](records/frame-size.md): How long the worker store's add
+  of one source takes at each frame size.

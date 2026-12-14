@@ -21,10 +21,12 @@ use shikumi_trace::{Line, Outcome, Run, Step, Trace};
 use shikumi_transport::MemoryStore;
 
 mod common;
-#[path = "common/late.rs"]
-mod late;
+#[path = "common/config.rs"]
+mod config;
 #[path = "common/programs.rs"]
 mod programs;
+
+use config::{CORES, cache_beside, config};
 
 /// a plan of shell units over a world's store: each runs `script` with busybox, where `$out` is
 /// its output, `{bb}` busybox, `{input}` the output of its first input and `{store}` the store's
@@ -175,9 +177,6 @@ impl Shells {
 }
 
 const RELEASED: &str = "metadata written";
-
-/// the cores every engine here is given, whatever the machine has: the jobserver's tokens.
-const CORES: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
 /// the line a test's program prints to say its tool ran; the plan reads it as having run for the
 /// last millisecond, which is after the build's trace began.
@@ -404,16 +403,12 @@ impl World {
         let (engine, fallback) = Engine::new(
             self.store.shared(),
             self.database.clone(),
-            Config {
-                dir: self.store.dir().clone(),
-                work_dir: shikumi_engine::WorkPlace::on_disk(self.work()),
+            config(
+                self.store.dir().clone(),
+                self.directory.path(),
                 slots,
-                choice: Choice::Edit,
-                cache: cache_beside(self.directory.path()),
-                sessions: None,
-                machine: None,
-                cores: CORES,
-            },
+                Choice::Edit,
+            ),
         )
         .await
         .unwrap();
@@ -858,7 +853,7 @@ fn what_follows_a_build_waits_on_its_tidy() {
 // process's run, the token the engine took for its program inside that, the pool's threads its
 // action was made on before, by the build's walk or its own task, its place for the work around
 // the process twice, once before the slot and once after it, its admission from before the first
-// place to its process's exit, so not over the second, and the build's quiet for as long as its
+// place until its slot was granted, so not over its run, and the build's quiet for as long as its
 // task ran. a step queued for any of them waited behind these,
 // so a critical path can say what that wait was.
 #[test]
@@ -918,10 +913,13 @@ fn a_ran_unit_s_line_carries_what_it_held_and_when() {
             "a held its place for unit work across its slot {slot:?}: {places:?}"
         );
         within(before, admitted);
-        within(slot, admitted);
         assert!(
-            admitted.end_ns <= after.start_ns,
-            "a kept its admission {admitted:?} past its process into its place after it {after:?}"
+            admitted.start_ns <= slot.start_ns && slot.start_ns <= admitted.end_ns,
+            "a's admission {admitted:?} didn't last until its slot {slot:?} was granted"
+        );
+        assert!(
+            admitted.end_ns <= slot.end_ns,
+            "a kept its admission {admitted:?} past its process's run in its slot {slot:?}"
         );
         for room in [before, after] {
             within(room, quiet);
@@ -1362,9 +1360,38 @@ fn a_build_asked_to_stop_saves_what_it_finished() {
             "the build didn't stop and say so: {stopped:?}"
         );
         assert_all_gone(&marker);
-        // what it saved waited for its compilers to stop, which its trace says: no step starts
-        // later than its reasons allow by more than any scheduling noise, the saving included.
-        assert_eq!(late::far(&trace.finish().unwrap().spans), Vec::new());
+        // what it saved waited for its compilers to stop, which its trace says: the saving, the
+        // build's last state step, names a wait for the build's quiet, granted once the stopped
+        // unit's compile had started and no later than the saving began.
+        let finished = trace.finish().unwrap();
+        let compiling = finished
+            .spans
+            .iter()
+            .find(|span| {
+                span.step() == Step::Compile && span.unit().is_some_and(|unit| unit.as_str() == "c")
+            })
+            .map(|span| span.start_ns())
+            .expect("the stopped unit recorded its compile");
+        let saving = finished
+            .spans
+            .iter()
+            .rfind(|span| span.step() == Step::State && span.unit().is_none())
+            .expect("the stopped build saved nothing");
+        let quiet = saving.released().iter().any(|release| {
+            matches!(
+                *release,
+                shikumi_trace::Release::Queued {
+                    resource: shikumi_trace::Resource::Quiet,
+                    granted_ns,
+                    ..
+                } if compiling <= granted_ns && granted_ns <= saving.start_ns()
+            )
+        });
+        assert!(
+            quiet,
+            "the saving names no wait for the compilers to stop: {saving:?}, the compile started \
+             at {compiling} ns"
+        );
         let next = Arc::new(finished_two(&world, "echo c > $out"));
         let built = engine
             .build_rooted(
@@ -1465,10 +1492,20 @@ fn a_build_dropped_without_asking_saves_nothing_and_leaves_no_record_without_its
     });
 }
 
+/// a plan's units' costs, by unit, none of them zero.
+struct Costs(Vec<u32>);
+
+impl Costs {
+    fn of(&self, unit: usize) -> std::num::NonZeroU32 {
+        std::num::NonZeroU32::new(self.0[unit]).expect("no cost is zero")
+    }
+}
+
 /// a plan whose unit 0's warm state, which the engine asks for before its process runs, waits
 /// until a process carrying `marker` runs, and says whether one did.
 struct SeedsWhile {
     shells: Shells,
+    costs: Costs,
     marker: String,
     seen: std::sync::Mutex<Option<bool>>,
 }
@@ -1480,6 +1517,10 @@ impl Plan for SeedsWhile {
 
     fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {
         self.shells.action(unit, inputs)
+    }
+
+    fn cost(&self, unit: usize) -> std::num::NonZeroU32 {
+        self.costs.of(unit)
     }
 
     fn warm(
@@ -1502,7 +1543,8 @@ impl Plan for SeedsWhile {
 
 // a build slot is the process's alone: a unit working out its warm state, before its process,
 // holds none. with one slot, x waits in its warm hook until y's process runs, which it can only
-// while x holds no slot.
+// while x holds no slot. q, the tallest, runs first; y, taller than x, is ready once q ends, while
+// x holds the open admission, and sets up on a lead place.
 #[test]
 fn a_unit_preparing_its_run_holds_no_build_slot() {
     let world = World::new();
@@ -1510,12 +1552,14 @@ fn a_unit_preparing_its_run_holds_no_build_slot() {
     let plan = Arc::new(SeedsWhile {
         shells: world.shells(&[
             ("x", &[], "echo x > $out"),
+            ("q", &[], "echo q > $out"),
             (
                 "y",
-                &[],
+                &[1],
                 &format!("{}={marker} {{bb}} sleep 1000", shikumi_testing::MARKER),
             ),
         ]),
+        costs: Costs(vec![1, 10, 5]),
         marker: marker.clone(),
         seen: std::sync::Mutex::new(None),
     });
@@ -1535,11 +1579,12 @@ fn a_unit_preparing_its_run_holds_no_build_slot() {
 }
 
 /// a plan that records each unit that reached its warm state, which the engine asks for once the
-/// unit holds its place for unit work, before its sandbox's setup. unit 1 then waits there, holding
-/// its place, until the test lets it go, so it can't take the build slot before unit 0, the
-/// costliest and so first in every queue.
+/// unit holds its place for unit work, before its sandbox's setup. each `held` unit then waits
+/// there, holding its place, until the test lets it go.
 struct Warmed {
     shells: Shells,
+    costs: Costs,
+    held: Vec<bool>,
     go: std::sync::atomic::AtomicBool,
     warmed: std::sync::Mutex<BTreeSet<usize>>,
 }
@@ -1554,8 +1599,7 @@ impl Plan for Warmed {
     }
 
     fn cost(&self, unit: usize) -> std::num::NonZeroU32 {
-        let cost = if unit == 0 { 100 } else { 1 };
-        std::num::NonZeroU32::new(cost).expect("neither cost is zero")
+        self.costs.of(unit)
     }
 
     fn warm(
@@ -1567,7 +1611,7 @@ impl Plan for Warmed {
         _: &dyn Fn(&StorePath) -> PathBuf,
     ) -> Option<shikumi_engine::Warm> {
         self.warmed.lock().unwrap().insert(unit);
-        if unit == 1 {
+        if self.held[unit] {
             shikumi_testing::within(Duration::from_secs(10), || {
                 self.go.load(std::sync::atomic::Ordering::SeqCst)
             });
@@ -1576,11 +1620,369 @@ impl Plan for Warmed {
     }
 }
 
-// a unit's place for unit work covers its setup and its output, not its wait for a build slot or
-// its process: with one slot, and so places for two units' work, a takes the slot and never ends,
-// b is let go once a's process runs and waits for the slot, and c still sets up. a unit that kept
-// its place through its run, as a would, and through its wait for the slot, as b would, left c
-// none until a ended. whichever two units take the first places, c sets up once a has its slot.
+/// a plan whose units after the first each wait in their synthesis until `open` when `gated`
+/// says so, and that records every time a unit reached its warm state, which the engine asks for
+/// once the unit holds its place, before its sandbox's setup: a unit set up twice shows twice.
+struct Arriving {
+    shells: Shells,
+    costs: Costs,
+    gated: Vec<bool>,
+    open: std::sync::atomic::AtomicBool,
+    synthesized: std::sync::Mutex<BTreeSet<usize>>,
+    warmed: std::sync::Mutex<Vec<usize>>,
+}
+
+/// fails unless every unit `warmed` names reached its warm state once.
+fn assert_set_up_once(warmed: &[usize]) {
+    let mut once = warmed.to_vec();
+    once.sort_unstable();
+    once.dedup();
+    assert_eq!(once.len(), warmed.len(), "a unit set up twice: {warmed:?}");
+}
+
+impl Arriving {
+    /// units of `shells` costing `costs`, those `gated` waiting in their synthesis until the test
+    /// opens the gate, which starts open where none is.
+    fn new(shells: Shells, costs: &[u32], gated: Vec<bool>) -> Self {
+        Self {
+            shells,
+            costs: Costs(costs.to_vec()),
+            open: std::sync::atomic::AtomicBool::new(!gated.contains(&true)),
+            gated,
+            synthesized: std::sync::Mutex::new(BTreeSet::new()),
+            warmed: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl Plan for Arriving {
+    fn units(&self) -> &[Unit] {
+        self.shells.units()
+    }
+
+    fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {
+        if self.gated[unit] {
+            shikumi_testing::within(Duration::from_secs(10), || {
+                self.open.load(std::sync::atomic::Ordering::SeqCst)
+            });
+            self.synthesized.lock().unwrap().insert(unit);
+        }
+        self.shells.action(unit, inputs)
+    }
+
+    fn cost(&self, unit: usize) -> std::num::NonZeroU32 {
+        self.costs.of(unit)
+    }
+
+    fn warm(
+        &self,
+        unit: usize,
+        _: &[StorePath],
+        _: &Action,
+        _: &std::collections::BTreeMap<String, String>,
+        _: &dyn Fn(&StorePath) -> PathBuf,
+    ) -> Option<shikumi_engine::Warm> {
+        self.warmed.lock().unwrap().push(unit);
+        None
+    }
+}
+
+// a unit set up and waiting for its slot keeps its admission, however tall the units that arrive,
+// and a taller one sets up beside it on a lead place. one slot, so one open place and one lead;
+// after a first unit, three short units that never end are ready: one takes the slot, one sets up
+// on the open place, and the third waits, no taller than the line. a tall unit made ready then
+// takes the lead place and sets up while they wait, and no unit sets up twice.
+#[test]
+fn a_unit_set_up_and_waiting_keeps_its_admission_when_a_taller_one_arrives() {
+    let world = World::new();
+    let marker = format!("shikumi-engine-kept-{}", std::process::id());
+    let forever = format!("{}={marker} {{bb}} sleep 1000", shikumi_testing::MARKER);
+    let plan = Arc::new(Arriving::new(
+        world.shells(&[
+            ("g", &[], "echo g > $out"),
+            ("s1", &[0], &forever),
+            ("s2", &[0], &forever),
+            ("s3", &[0], &forever),
+            ("t", &[0], "echo t > $out"),
+        ]),
+        &[1, 1, 1, 1, 50],
+        vec![false, false, false, false, true],
+    ));
+    runtime().block_on(async {
+        let engine = world.engine_with(NonZeroUsize::MIN).await;
+        let trace = Arc::new(Trace::start());
+        let build = engine.build(plan.clone(), &trace, shikumi_trace::Chain::start());
+        tokio::pin!(build);
+        // how many of `units` have set up: whichever short unit takes the slot first.
+        let set_up = |plan: &Arriving, units: &[usize]| {
+            let warmed = plan.warmed.lock().unwrap();
+            units.iter().filter(|unit| warmed.contains(unit)).count()
+        };
+        // the build never ends by itself; it's dropped once the check is done.
+        let checked = tokio::time::timeout(Duration::from_secs(10), async {
+            while !(set_up(&plan, &[1, 2, 3]) >= 2 && !running(&marker).is_empty()) {
+                tokio::select! {
+                    ended = &mut build => panic!("the build ended by itself: {:?}", ended.map(|b| b.units)),
+                    () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+            }
+            plan.open.store(true, std::sync::atomic::Ordering::SeqCst);
+            while set_up(&plan, &[4]) == 0 {
+                tokio::select! {
+                    ended = &mut build => panic!("the build ended by itself: {:?}", ended.map(|b| b.units)),
+                    () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+            }
+        })
+        .await;
+        assert!(
+            checked.is_ok(),
+            "the tall unit didn't set up while the short ones waited: {:?}",
+            plan.warmed.lock().unwrap()
+        );
+    });
+    assert_all_gone(&marker);
+    assert_set_up_once(&plan.warmed.lock().unwrap());
+}
+
+// each unit's line names the height its claims were ordered by, the plan's costs summed along the
+// costliest chain from it to the build's end: what a reading of the build's admission waits sets
+// each holder's urgency against the waiter's by.
+#[test]
+fn a_unit_s_line_names_the_height_its_claims_were_ordered_by() {
+    let world = World::new();
+    let plan = Arc::new(Arriving::new(
+        world.shells(&[
+            ("g", &[], "echo g > $out"),
+            ("m", &[0], "echo m > $out"),
+            ("t", &[1], "echo t > $out"),
+            ("s", &[0], "echo s > $out"),
+        ]),
+        &[2, 3, 5, 1],
+        vec![false; 4],
+    ));
+    runtime().block_on(async {
+        let engine = world.engine_with(NonZeroUsize::MIN).await;
+        let trace = Arc::new(Trace::start());
+        engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await
+            .expect("the build failed");
+        let lines = lines(trace);
+        let heights: Vec<Option<u32>> = ["g", "m", "t", "s"]
+            .iter()
+            .map(|name| unit_line(&lines, name).height)
+            .collect();
+        assert_eq!(heights, [Some(10), Some(8), Some(5), Some(1)]);
+    });
+}
+
+// a unit's line says how the build's run started its task, the build watched as a command's is:
+// g, with no inputs, alone in the run's first poll; m and s, g's dependents, together in the poll
+// that took g's end, m before s; each start's parts following one another.
+#[test]
+fn a_unit_s_line_says_how_its_task_was_started() {
+    let world = World::new();
+    let plan = Arc::new(Arriving::new(
+        world.shells(&[
+            ("g", &[], "echo g > $out"),
+            ("m", &[0], "echo m > $out"),
+            ("t", &[1], "echo t > $out"),
+            ("s", &[0], "echo s > $out"),
+        ]),
+        &[2, 3, 5, 1],
+        vec![false; 4],
+    ));
+    runtime().block_on(async {
+        let engine = world.engine_with(NonZeroUsize::MIN).await;
+        let trace = Arc::new(Trace::start());
+        trace
+            .watched(engine.build(plan, &trace, shikumi_trace::Chain::start()))
+            .await
+            .expect("the build failed");
+        let lines = lines(trace);
+        let started = |name: &str| {
+            unit_line(&lines, name)
+                .started
+                .unwrap_or_else(|| panic!("{name}'s line doesn't say how it started"))
+        };
+        let (g, m, s) = (started("g"), started("m"), started("s"));
+        assert!(g.poll.is_some() && m.poll.is_some(), "{g:?} {m:?}");
+        assert_eq!(g.before, 0);
+        assert_ne!(g.poll, m.poll, "g's dependents started in g's own poll");
+        assert_eq!((m.poll, m.before, s.before), (s.poll, 0, 1));
+        for start in [g, m, s] {
+            assert!(
+                start.gathering.end_ns <= start.wrapping.start_ns
+                    && start.wrapping.end_ns <= start.spawning.start_ns
+                    && start.gathering.start_ns <= start.polled_ns,
+                "{start:?}"
+            );
+        }
+    });
+}
+
+// a cold build's unit lines say each lookup it made of them: by the derivation each was made
+// into, missed, read before the build's own records could exist; and its build line says when
+// the records of what it handed over committed, after every lookup.
+#[test]
+fn a_build_s_lines_say_each_unit_s_lookup_and_when_its_records_committed() {
+    let world = World::new();
+    let plan = Arc::new(Arriving::new(
+        world.shells(&[("g", &[], "echo g > $out"), ("m", &[0], "echo m > $out")]),
+        &[1, 1],
+        vec![false; 2],
+    ));
+    runtime().block_on(async {
+        let engine = world.engine_with(NonZeroUsize::MIN).await;
+        let trace = Arc::new(Trace::start());
+        trace
+            .watched(engine.build(plan, &trace, shikumi_trace::Chain::start()))
+            .await
+            .expect("the build failed");
+        // the engine leaves the build line to its backend, which the trace gives the commit to.
+        trace.build(shikumi_trace::BuildLine::default());
+        let lines = lines(trace);
+        let records = shikumi_trace::build_line(&lines)
+            .map(|build| build.records.as_deref().copied())
+            .expect("the build ended with its build line")
+            .expect("the build line doesn't say when its records committed");
+        assert!(
+            records.queued_ns <= records.commit.start_ns
+                && records.commit.start_ns <= records.commit.end_ns,
+            "{records:?}"
+        );
+        for name in ["g", "m"] {
+            let lookups = &unit_line(&lines, name).lookups;
+            let last = lookups
+                .last()
+                .unwrap_or_else(|| panic!("{name}'s line says no lookup"));
+            assert_eq!(last.found, shikumi_trace::LookupFound::Missed, "{last:?}");
+            assert!(
+                last.derivation
+                    .as_ref()
+                    .is_some_and(|drv| drv.as_str().ends_with(".drv")),
+                "{last:?}"
+            );
+            let read = last
+                .by_derivation
+                .unwrap_or_else(|| panic!("{name}'s lookup says no read of the index"));
+            assert!(
+                read.end_ns <= records.commit.start_ns,
+                "{read:?} {records:?}"
+            );
+        }
+    });
+}
+
+// a build never checkpoints the state database before it returns: a checkpoint is bookkeeping, and
+// one joined with the steps `results` waits on held `results` for its whole length. the WAL is left
+// to the worktree's owner, whose checkpoint is the only one.
+#[test]
+fn a_build_runs_no_checkpoint_before_it_returns() {
+    let world = World::new();
+    let plan = Arc::new(Arriving::new(
+        world.shells(&[("g", &[], "echo g > $out")]),
+        &[1],
+        vec![false],
+    ));
+    runtime().block_on(async {
+        let engine = world.engine_with(NonZeroUsize::MIN).await;
+        let trace = Arc::new(Trace::start());
+        trace
+            .watched(engine.build(plan, &trace, shikumi_trace::Chain::start()))
+            .await
+            .expect("the build failed");
+        let lines = lines(trace);
+        let checkpoints: Vec<&shikumi_trace::Span> = lines
+            .iter()
+            .filter_map(|line| match line {
+                Line::Span(span) if span.step() == Step::Checkpoint => Some(span),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(checkpoints, Vec::<&shikumi_trace::Span>::new());
+    });
+}
+
+// a taller unit made ready while the open place is a set-up unit's takes the lead place, sets up
+// beside it, and gets the next slot that comes free. one slot, one open place and one lead;
+// three short units of a second each, one running and one set up and waiting, then a tall unit
+// made ready. the processes start short, tall, short, short, and every unit sets up once.
+#[test]
+fn a_taller_unit_made_ready_while_every_admission_is_set_up_gets_the_slot_after_the_next() {
+    let world = World::new();
+    let plan = Arc::new(Arriving::new(
+        world.shells(&[
+            ("g", &[], "echo g > $out"),
+            ("s1", &[0], "{bb} sleep 1; echo s1 > $out"),
+            ("s2", &[0], "{bb} sleep 1; echo s2 > $out"),
+            ("s3", &[0], "{bb} sleep 1; echo s3 > $out"),
+            ("t", &[0], "echo t > $out"),
+        ]),
+        &[1, 1, 1, 1, 50],
+        vec![false, false, false, false, true],
+    ));
+    let trace = Arc::new(Trace::start());
+    runtime().block_on(async {
+        let engine = world.engine_with(NonZeroUsize::MIN).await;
+        let build = engine.build(plan.clone(), &trace, shikumi_trace::Chain::start());
+        tokio::pin!(build);
+        let built = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                // two short units set up, whichever took the slot first.
+                let set_up = {
+                    let warmed = plan.warmed.lock().unwrap();
+                    [1, 2, 3]
+                        .iter()
+                        .filter(|unit| warmed.contains(unit))
+                        .count()
+                        >= 2
+                };
+                if set_up {
+                    plan.open.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                tokio::select! {
+                    built = &mut build => return built,
+                    () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+            }
+        })
+        .await;
+        built.expect("the build ended").unwrap();
+    });
+    let lines = lines(trace);
+    let mut started: Vec<(u64, String)> = lines
+        .iter()
+        .filter_map(|line| match line {
+            Line::Span(span) if span.step() == Step::ProcessStart => {
+                Some((span.start_ns(), span.unit()?.as_str().to_owned()))
+            }
+            _ => None,
+        })
+        .collect();
+    started.sort();
+    let order: Vec<&str> = started
+        .iter()
+        .map(|(_, unit)| unit.as_str())
+        .filter(|unit| !unit.starts_with('g'))
+        .map(|unit| {
+            if unit.starts_with('s') {
+                "short"
+            } else {
+                "tall"
+            }
+        })
+        .collect();
+    assert_eq!(order, ["short", "tall", "short", "short"], "{started:?}");
+    assert_set_up_once(&plan.warmed.lock().unwrap());
+}
+
+// a unit's place for unit work covers its setup and its output, not its process: with two slots,
+// and so places for four units' work, a takes a slot and never ends, q runs and ends, and b1 and
+// b2, on the open places, hold theirs in their warm state. c1 and c2, taller and ready once q
+// ends, take the lead places and both set up while a runs, which they could only if a, in its
+// slot, held no place.
 #[test]
 fn a_unit_waiting_for_a_slot_or_running_holds_no_place_for_unit_work() {
     let world = World::new();
@@ -1592,41 +1994,46 @@ fn a_unit_waiting_for_a_slot_or_running_holds_no_place_for_unit_work() {
                 &[],
                 &format!("{}={marker} {{bb}} sleep 1000", shikumi_testing::MARKER),
             ),
-            ("b", &[], "echo b > $out"),
-            ("c", &[], "echo c > $out"),
+            ("q", &[], "echo q > $out"),
+            ("b1", &[], "echo b1 > $out"),
+            ("b2", &[], "echo b2 > $out"),
+            ("c1", &[1], "echo c1 > $out"),
+            ("c2", &[1], "echo c2 > $out"),
         ]),
+        costs: Costs(vec![100, 50, 1, 1, 10, 10]),
+        held: vec![false, false, true, true, false, false],
         go: std::sync::atomic::AtomicBool::new(false),
         warmed: std::sync::Mutex::new(BTreeSet::new()),
     });
     runtime().block_on(async {
         let engine = world
-            .engine_with(NonZeroUsize::MIN)
+            .engine_with(NonZeroUsize::new(2).expect("two isn't zero"))
             .await;
         let trace = Arc::new(Trace::start());
         let build = engine.build(plan.clone(), &trace, shikumi_trace::Chain::start());
         tokio::pin!(build);
-        // a never ends, so the build doesn't either; it's dropped once every unit has set up.
+        // a never ends, so the build doesn't either; it's dropped once the four have set up.
         let all_set_up = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 tokio::select! {
                     ended = &mut build => panic!("the build ended by itself: {:?}", ended.map(|b| b.units)),
                     () = tokio::time::sleep(Duration::from_millis(20)) => {}
                 }
-                let runs = !running(&marker).is_empty();
-                if runs {
-                    plan.go.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
-                if runs && plan.warmed.lock().unwrap().len() == 3 {
+                let set_up = {
+                    let warmed = plan.warmed.lock().unwrap();
+                    [2, 3, 4, 5].iter().all(|unit| warmed.contains(unit))
+                };
+                if !running(&marker).is_empty() && set_up {
                     break;
                 }
             }
         })
         .await;
+        plan.go.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(!running(&marker).is_empty(), "a ended before the check");
         assert!(
             all_set_up.is_ok(),
-            "only {:?} of the three units set up while a ran: a unit waiting for the slot or \
-             running kept its place for unit work",
+            "only {:?} set up while a ran: a unit in its slot kept its place for unit work",
             plan.warmed.lock().unwrap()
         );
     });
@@ -1933,8 +2340,7 @@ fn a_fused_pair_runs_one_process_and_releases_its_metadata_early() {
 // the slot saw the program end. here the runtime's one thread is held while the program says its
 // line and exits: the program waits for a signal the test sends only once it holds the thread, and
 // the hold lasts until the program is gone, so the line, the end of its output and its exit are
-// all there when the engine looks. timing the release by when the engine got to it put it after
-// the compile it names, and the build's trace no longer read.
+// all there when the engine looks, and the release still falls inside the compile it names.
 #[test]
 fn a_line_read_with_its_programs_exit_falls_inside_its_compile() {
     let world = World::new();
@@ -2351,16 +2757,12 @@ fn unmountable_view() {
         let (engine, fallback) = Engine::new(
             world.store.shared(),
             world.database.clone(),
-            Config {
-                dir: world.store.dir().clone(),
-                work_dir: shikumi_engine::WorkPlace::on_disk(world.work()),
-                slots: NonZeroUsize::new(2).unwrap(),
-                choice: Choice::Edit,
-                cache: cache_beside(world.directory.path()),
-                sessions: None,
-                machine: None,
-                cores: CORES,
-            },
+            config(
+                world.store.dir().clone(),
+                world.directory.path(),
+                NonZeroUsize::new(2).unwrap(),
+                Choice::Edit,
+            ),
         )
         .await
         .unwrap();
@@ -3285,7 +3687,7 @@ fn a_build_started_at_the_near_reserve_line_places_in_memory_then_drains_inside(
 }
 
 // a run counts against the reserve while its process runs, not while it waits for a build slot.
-// admission lets four times the slots' runs wait, and the machine here has room for both slots'
+// admission lets twice the slots' runs wait, four here, and the machine has room for both slots'
 // runs and one more being placed, so a build that counted the waiting ones would drain at its
 // fourth placement; one that counts what can write keeps every run in memory.
 #[test]
@@ -3478,14 +3880,6 @@ fn a_genuine_error_while_memory_is_low_fails_once_with_its_own_words_inside() {
         run_dirs(&work),
         run_dirs(&world.work())
     );
-}
-
-/// a cache for an engine whose work directory is under `base`, beside it.
-fn cache_beside(base: &std::path::Path) -> shikumi_engine::Cache {
-    shikumi_engine::Cache {
-        dir: shikumi_state::CacheDir::new(base.join("cache")),
-        handed: shikumi_engine::WorkPlace::on_disk(base.join("handed")),
-    }
 }
 
 /// a rooting in the world's worktree, which may leave an owner its runs' keeps.

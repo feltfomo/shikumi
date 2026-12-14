@@ -1,8 +1,8 @@
 # nix-unit tests of the dependency builds, run by the gate's `dependency-source` check: the
-# stubbed workspace they build from reads the manifests and the lock alone, and each dependency
-# build stays as it was across an edit to a member's source, whatever its own build is given
-# that's built from the workspace. each fixture beside this file is a one-member workspace, the
-# same but for the file its name says was edited.
+# stubbed workspace they build from reads the manifests, the lock and the Cargo config alone, and
+# each dependency build stays as it was across an edit to a member's source, whatever its own
+# build is given that's built from the workspace. each fixture beside this file is a one-member
+# workspace, the same but for the file its name says was edited.
 {
   nixpkgs,
   system,
@@ -81,6 +81,45 @@ in
   testNextestsDependenciesLeaveRepoCheckAndTheTestsEnvironment = {
     expr = sourceEdited.nextest;
     expected = base.nextest;
+  };
+
+  # a member kept whole builds against every workspace member it depends on, so each comes whole
+  # too, through the workspace's dependency table or a path of its own, and the rest stay stubs.
+  testAKeptMembersWorkspaceDependencyIsKeptWhole = {
+    expr =
+      let
+        kept = import stubbed {
+          inherit lib;
+          root = ./kept-depends;
+          own = [ "a" ];
+        };
+      in
+      {
+        inherit (kept) empty;
+        files = lib.sort lib.lessThan (files kept.source.outPath);
+      };
+    expected = {
+      empty = [ "c/src/lib.rs" ];
+      files = [
+        "Cargo.lock"
+        "Cargo.toml"
+        "a/Cargo.toml"
+        "a/src/lib.rs"
+        "b/Cargo.toml"
+        "b/src/lib.rs"
+        "c/Cargo.toml"
+      ];
+    };
+  };
+
+  testAKeptMembersPathBuildDependencyIsKeptWhole = {
+    expr =
+      (import stubbed {
+        inherit lib;
+        root = ./kept-depends;
+        own = [ "c" ];
+      }).empty;
+    expected = [ "a/src/lib.rs" ];
   };
 
   testAMembersTargetsAreStubbedAsCargoFindsThem = {

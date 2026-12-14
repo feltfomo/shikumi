@@ -254,51 +254,26 @@ fn render(dir: &StoreDir, named: Vec<&StorePath>) -> (SourceAddress, Vec<u8>) {
     (address, nar.bytes)
 }
 
-/// what a build roots: its units' outputs, and the warm state's snapshots it keeps live. a
-/// generation keeps which of its paths are snapshots beside its link, so the next build, a no-op
-/// among them, roots the same ones without asking the store which they are.
+/// what a build roots: its units' outputs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Rooted {
     outputs: BTreeSet<StorePath>,
-    snapshots: BTreeSet<StorePath>,
-    /// those of its outputs and snapshots whose home is Shikumi's own cache: listed beside the
-    /// generation, where eviction finds them and the guards stat them, and never held, added or
-    /// rooted in the store. always within [`Rooted::live`], which every way of making or
-    /// changing a set keeps.
+    /// those of its outputs whose home is Shikumi's own cache: listed beside the generation,
+    /// where eviction finds them and the guards stat them, and never held, added or rooted in the
+    /// store. always within [`Rooted::outputs`], which every way of making or changing a set keeps.
     local: BTreeSet<StorePath>,
 }
 
 impl Rooted {
-    /// what a build roots whose units made `outputs` and published the snapshots `published`, of
-    /// units whose snapshots are named `names`, when the newest generation rooted the snapshots
-    /// `had`: those, and each of `had` named for one of its units that published none. so a
-    /// unit's snapshot stays rooted until the unit publishes another or leaves the plan. each
-    /// path `in_cache` says is the cache's is local.
-    pub fn new(
-        outputs: BTreeSet<StorePath>,
-        published: BTreeSet<StorePath>,
-        had: &BTreeSet<StorePath>,
-        names: &BTreeSet<StoreName>,
-        in_cache: impl Fn(&StorePath) -> bool,
-    ) -> Self {
-        let names: BTreeSet<&str> = names.iter().map(StoreName::as_str).collect();
-        let replaced: BTreeSet<&str> = published.iter().map(StorePath::name).collect();
-        let kept: Vec<StorePath> = had
+    /// what a build roots whose units made `outputs`, each one `in_cache` says is the cache's
+    /// local.
+    pub fn new(outputs: BTreeSet<StorePath>, in_cache: impl Fn(&StorePath) -> bool) -> Self {
+        let local = outputs
             .iter()
-            .filter(|snapshot| {
-                names.contains(snapshot.name()) && !replaced.contains(snapshot.name())
-            })
+            .filter(|path| in_cache(path))
             .cloned()
             .collect();
-        let mut snapshots = published;
-        snapshots.extend(kept);
-        let mut rooted = Self {
-            outputs,
-            snapshots,
-            local: BTreeSet::new(),
-        };
-        rooted.local = rooted.live().into_iter().filter(in_cache).collect();
-        rooted
+        Self { outputs, local }
     }
 
     /// a set whose home is the store throughout: `outputs` alone.
@@ -310,28 +285,17 @@ impl Rooted {
     }
 
     /// a set as its lists read back, `local` cut to the paths it roots.
-    pub fn listed(
-        outputs: BTreeSet<StorePath>,
-        snapshots: BTreeSet<StorePath>,
-        local: BTreeSet<StorePath>,
-    ) -> Self {
+    pub fn listed(outputs: BTreeSet<StorePath>, local: BTreeSet<StorePath>) -> Self {
         let local = local
             .into_iter()
-            .filter(|path| outputs.contains(path) || snapshots.contains(path))
+            .filter(|path| outputs.contains(path))
             .collect();
-        Self {
-            outputs,
-            snapshots,
-            local,
-        }
+        Self { outputs, local }
     }
 
+    /// every path it keeps live, wherever its home is.
     pub fn outputs(&self) -> &BTreeSet<StorePath> {
         &self.outputs
-    }
-
-    pub fn snapshots(&self) -> &BTreeSet<StorePath> {
-        &self.snapshots
     }
 
     /// the paths it keeps live whose home is the cache.
@@ -339,31 +303,16 @@ impl Rooted {
         &self.local
     }
 
-    /// adds `snapshots`, whose home is the cache.
-    pub fn add_cached_snapshots(&mut self, snapshots: impl IntoIterator<Item = StorePath>) {
-        for snapshot in snapshots {
-            self.snapshots.insert(snapshot.clone());
-            self.local.insert(snapshot);
-        }
-    }
-
     /// keeps every local path and each other one `held` says the store still has.
     pub fn retain_held(&mut self, held: impl Fn(&StorePath) -> bool) {
         let local = &self.local;
         self.outputs
             .retain(|path| local.contains(path) || held(path));
-        self.snapshots
-            .retain(|path| local.contains(path) || held(path));
-    }
-
-    /// every path it keeps live, wherever its home is.
-    pub fn live(&self) -> BTreeSet<StorePath> {
-        self.outputs.union(&self.snapshots).cloned().collect()
     }
 
     /// the paths whose home is the store, which its store tree names and its root keeps.
     pub fn store_part(&self) -> BTreeSet<StorePath> {
-        self.live().difference(&self.local).cloned().collect()
+        self.outputs.difference(&self.local).cloned().collect()
     }
 }
 
@@ -429,7 +378,7 @@ pub struct Written {
 struct Linking {
     generation: Generation,
     dropped: Vec<PathBuf>,
-    lock: File,
+    lock: shikumi_state::lock::Lock,
 }
 
 impl Linking {
@@ -475,7 +424,7 @@ pub struct Generations {
 /// the directory's lock, and what the directory held when it was taken: the generations, oldest
 /// first, and the manifest `root` names, if it names one in the store directory.
 pub(crate) struct Held {
-    lock: File,
+    lock: shikumi_state::lock::Lock,
     pub(crate) generations: Vec<Linked>,
     pub(crate) root: Option<StorePath>,
 }
@@ -497,15 +446,14 @@ struct Scan {
 const PREFIX: &str = "generation-";
 const LOCK: &str = "lock";
 const ROOT: &str = "root";
-/// a generation's snapshots, by its number: their base names, a line each, written whole before
-/// its link, so a link names a generation whose list is there. a generation without one roots
-/// none.
-const SNAPSHOTS: &str = "snapshots-";
+/// what an older version listed each generation's warm-state snapshots in, by its number. no
+/// generation roots a snapshot any more, so nothing reads one, and a scan takes it as stale.
+const RETIRED_SNAPSHOTS: &str = "snapshots-";
 /// a generation's identity and local paths, by its number: the base name of the manifest path its
 /// whole set gives, store paths and local outputs alike, then a line for each of the set's paths
-/// whose home is the cache, written whole under the lock with its snapshot list. a generation
-/// without one is from before the cache, whose whole set was in the store, so its identity is its
-/// link's top and it has no local paths.
+/// whose home is the cache, written whole under the lock before its link, so a link names a
+/// generation whose list is there. a generation without one is from before the cache, whose whole
+/// set was in the store, so its identity is its link's top and it has no local paths.
 const LOCAL: &str = "local-";
 /// the links that root what a build printed for the person, a link per build, until the
 /// directory's next generation is written.
@@ -689,15 +637,6 @@ impl Generations {
             .generation)
     }
 
-    /// the snapshots the newest generation roots, read without the lock, as
-    /// [`Generations::rooting`] is.
-    pub fn snapshots(&self) -> BTreeSet<StorePath> {
-        self.scan()
-            .ok()
-            .and_then(|scan| scan.generations.last().map(|newest| newest.number))
-            .map_or_else(BTreeSet::new, |number| self.snapshots_of(number))
-    }
-
     /// the newest generation's identity, and the paths of its set whose home is the cache, read
     /// without the lock: what the no-op guards compare and stat. a generation from before the
     /// cache, with no list, is identified by its top and has no local paths.
@@ -760,16 +699,6 @@ impl Generations {
         Ok(Some((identity, listed(lines).map_err(drop)?)))
     }
 
-    /// the snapshots generation `number` roots, none where its list is missing or unreadable,
-    /// which a build then roots as if it had none, and lists again.
-    pub(crate) fn snapshots_of(&self, number: u64) -> BTreeSet<StorePath> {
-        let Ok(text) = std::fs::read_to_string(self.dir.join(format!("{SNAPSHOTS}{number}")))
-        else {
-            return BTreeSet::new();
-        };
-        listed(text.lines()).unwrap_or_default()
-    }
-
     /// the manifests the directory's links name now: each generation's top and what `root`
     /// names. a writer holds them before it decides whether the directory changes, so a caller
     /// that asks the store about other paths first can ask about these in the same query. read
@@ -800,7 +729,7 @@ impl Generations {
         // a build that roots what the newest generation roots adds nothing, which only the
         // directory, read under its lock, can say. so a changed build adds its tree with the lock
         // held, and another writer of the same directory waits through that hold and those adds.
-        let identity = Tree::of(dir, rooted.live()).await.top().clone();
+        let identity = Tree::of(dir, rooted.outputs().clone()).await.top().clone();
         let tree = Tree::of(dir, rooted.store_part()).await;
         let held = self.lock(dir, on_wait).await?;
         let unchanged = match &asking {
@@ -890,20 +819,13 @@ impl Generations {
                 let number = linked.generation.number;
                 [
                     linked.generation.link.clone(),
-                    self.dir.join(format!("{SNAPSHOTS}{number}")),
                     self.dir.join(format!("{LOCAL}{number}")),
                 ]
             })
             .collect();
-        let snapshots = self.dir.join(format!("{SNAPSHOTS}{number}"));
         let local = self.dir.join(format!("{LOCAL}{number}"));
-        let snapshot_text = list(&rooted.snapshots);
         let local_text = local_list(identity, &rooted.local);
-        shikumi_parallel::blocking(move || {
-            replace(&snapshots, snapshot_text.as_bytes())?;
-            replace(&local, local_text.as_bytes())
-        })
-        .await?;
+        shikumi_parallel::blocking(move || replace(&local, local_text.as_bytes())).await?;
         make_links(vec![(link.clone(), dir.display(top))]).await?;
         Ok(Linking {
             generation: Generation { number, link },
@@ -922,8 +844,7 @@ impl Generations {
     /// the newest generation, when writing a new one would change nothing the directory roots,
     /// with its root registered again if the daemon's registration doesn't point back at it, and
     /// whether finding that asked the store. a manifest's path is named for the set it lists, so
-    /// comparing paths compares sets, and a valid manifest's closure is whole in the store. a
-    /// build's snapshots are in its set beside its outputs.
+    /// comparing paths compares sets, and a valid manifest's closure is whole in the store.
     async fn unchanged<T: StoreTransport>(
         &self,
         store: &T,
@@ -1024,7 +945,8 @@ impl Generations {
                 stale,
             } = generations.scan()?;
             // a temporary beside a link can only be from a writer that died holding the lock,
-            // since links are made only under it.
+            // since links are made only under it, and an older version's snapshot list is no
+            // generation's.
             for path in stale {
                 remove(&path)?;
             }
@@ -1068,10 +990,11 @@ impl Generations {
                     number,
                     link: entry.path(),
                 });
-            } else if [PREFIX, ROOT, SNAPSHOTS, LOCAL]
-                .iter()
-                .any(|kind| name.starts_with(kind))
-                && is_temporary(name)
+            } else if name.starts_with(RETIRED_SNAPSHOTS)
+                || [PREFIX, ROOT, LOCAL]
+                    .iter()
+                    .any(|kind| name.starts_with(kind))
+                    && is_temporary(name)
             {
                 stale.push(entry.path());
             }
@@ -1208,31 +1131,21 @@ mod tests {
         NonZeroUsize::new(n).unwrap()
     }
 
-    // a build keeps rooting a unit's snapshot until the unit publishes another or leaves the
-    // plan, so the newest generation's snapshots never outnumber the plan's units.
+    // an older version wrote each generation's warm-state snapshots beside its link: the next
+    // look under the directory's lock takes the list as stale and removes it, and the generations
+    // read as they were.
     #[test]
-    fn a_snapshot_stays_rooted_until_its_unit_replaces_it_or_leaves() {
-        let path = |hash: char, name: &str| {
-            let base = format!("{}-{name}", hash.to_string().repeat(32));
-            StorePath::from_base_name(&base).unwrap()
-        };
-        let names: BTreeSet<StoreName> = ["a-session", "b-session"]
-            .map(|name| StoreName::new(name).unwrap())
-            .into();
-        let had = BTreeSet::from([
-            path('0', "a-session"),
-            path('0', "b-session"),
-            path('0', "gone-session"),
-        ]);
-        let outputs = BTreeSet::from([path('1', "a"), path('1', "b")]);
-        let published = BTreeSet::from([path('1', "b-session")]);
-        let rooted = Rooted::new(outputs.clone(), published, &had, &names, |_| false);
-        assert_eq!(
-            rooted.snapshots,
-            BTreeSet::from([path('0', "a-session"), path('1', "b-session")])
-        );
-        assert_eq!(rooted.live().len(), 4);
-        assert_eq!(rooted.outputs, outputs);
+    fn an_older_generation_s_snapshot_list_is_swept() {
+        let worktree = tempfile::tempdir().unwrap();
+        let generations = Generations::for_worktree(worktree.path(), keep(2));
+        std::fs::create_dir_all(generations.dir()).unwrap();
+        let list = generations.dir().join(format!("{RETIRED_SNAPSHOTS}1"));
+        std::fs::write(&list, "0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-out-session\n").unwrap();
+        let held = runtime()
+            .block_on(generations.lock(&StoreDir::default(), |_| {}))
+            .unwrap();
+        assert!(held.generations.is_empty());
+        assert!(!list.exists(), "an older generation's snapshot list stayed");
     }
 
     // what the conformance checks and the earlier one-manifest root rely on: a set that fits in
@@ -1385,11 +1298,7 @@ mod tests {
             output(&other, "local", seed)
         };
         let rooted = |local: BTreeSet<StorePath>| {
-            Rooted::listed(
-                stored.union(&local).cloned().collect(),
-                BTreeSet::new(),
-                local,
-            )
+            Rooted::listed(stored.union(&local).cloned().collect(), local)
         };
         let hold = MemoryHold::default();
         let none = BTreeSet::new();
