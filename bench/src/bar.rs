@@ -95,6 +95,9 @@ pub struct Bar {
     pub disk_stop: Option<DiskStop>,
     /// the memory filesystem the builds' memory root is on, which each round's end sweeps.
     pub memory: PathBuf,
+    /// the isolation every Cargo build of the bar runs under, made by the caller from the command
+    /// line.
+    pub isolation: Isolation,
 }
 
 /// the disk the bar stops on: no round starts that would take the filesystem `at` is on to
@@ -757,13 +760,7 @@ pub async fn measure(
             )
         }
     };
-    let isolation = Isolation::new(
-        &bar.work_dir,
-        shikumi[0].cargo_home.as_deref(),
-        std::env::vars_os(),
-    )
-    .map_err(|e| e.to_string())?
-    .with_tools(&bar.cargo);
+    let isolation = bar.isolation.clone().with_tools(&bar.cargo);
     let cargo =
         Candidate::cargo(baseline::cargo_version(&bar.cargo.cargo).map_err(|e| e.to_string())?);
     // each build plans with its own toolchain, so each locks its copy with its own session.

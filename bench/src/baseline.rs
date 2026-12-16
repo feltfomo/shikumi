@@ -108,7 +108,7 @@ const KEPT_ENV: &[&str] = &["PATH", "HOME", "TMPDIR"];
 /// build pay probes plain Cargo doesn't (Cargo 1.99.0 and 1.100.0, src/util/rustc.rs,
 /// `Cache::load`).
 #[derive(Debug, Clone)]
-pub(crate) struct Isolation {
+pub struct Isolation {
     /// what a build takes from the environment the bench was started in.
     launched: Vec<(OsString, OsString)>,
     /// the Cargo home every build shares, when the fixture brings one: a checkout's, which holds
@@ -123,7 +123,7 @@ pub(crate) struct Isolation {
 impl Isolation {
     /// a home's Cargo config is held to the same rules as one above the work directory, since
     /// every build reads it.
-    pub(crate) fn new(
+    pub fn new(
         work_dir: &Path,
         home: Option<&Path>,
         launching: impl IntoIterator<Item = (OsString, OsString)>,

@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 
 use shikumi_bench::bar::BarFixture;
-use shikumi_bench::baseline::{self, BaselineConfig, CargoTools};
+use shikumi_bench::baseline::{self, BaselineConfig, CargoTools, Isolation};
 use shikumi_bench::cargo_path::CargoPath;
 use shikumi_bench::counts::Counted;
 use shikumi_bench::fixture::checkout::{Checkout, Checkouts};
@@ -2243,20 +2243,30 @@ fn measurable() -> Result<shikumi_bench::cores::Marked, String> {
     Ok(setup)
 }
 
+/// the isolation the bar's Cargo builds run under. it refuses a work directory or a Cargo home
+/// whose config would configure Cargo's side. both come from the command line, so it's made
+/// before the bar reads the machine or evaluates and builds the checkout, and a refusal comes
+/// first.
+fn isolated(bar: &BarArgs, home: Option<&Path>) -> Result<Isolation, String> {
+    Isolation::new(&bar.shikumi.work_dir, home, std::env::vars_os()).map_err(|e| e.to_string())
+}
+
 fn bar(command: BarCommand) -> Result<(), String> {
     // a breakdown reads what a job kept, and measures nothing, so it needs none of a measured run's
     // conditions.
-    let (args, fixture, setup) = match command {
+    let (args, fixture, setup, isolation) = match command {
         BarCommand::RustWorkspace { bar, workspace } => {
+            let isolation = isolated(&bar, None)?;
             let setup = measurable()?;
             let workspace = workspace.generate()?;
             let fixture = BarFixture::RustWorkspace {
                 seed: workspace.seed(),
                 params: workspace.params().clone(),
             };
-            (bar, fixture, setup)
+            (bar, fixture, setup, isolation)
         }
         BarCommand::Checkout { bar, checkout } => {
+            let isolation = isolated(&bar, Some(&checkout.cargo_home))?;
             let setup = measurable()?;
             let fixture = BarFixture::Checkout {
                 checkout: Checkout::new(checkout.fixture),
@@ -2266,7 +2276,7 @@ fn bar(command: BarCommand) -> Result<(), String> {
                 salt: checkout.salt,
                 cargo_home: checkout.cargo_home,
             };
-            (bar, fixture, setup)
+            (bar, fixture, setup, isolation)
         }
         BarCommand::SeedWaits { job, cores } => {
             let records = job.records()?;
@@ -2508,6 +2518,7 @@ fn bar(command: BarCommand) -> Result<(), String> {
         rows: shikumi_bench::bar::rows_chosen(&args.rows)?,
         disk_stop: args.disk_stop,
         memory: memory(),
+        isolation,
     };
     drop(setup);
     let measure = |count: &mut dyn FnMut(&Counted) -> Result<(), String>,
@@ -2693,7 +2704,7 @@ fn schema(write: Option<PathBuf>) -> Result<(), String> {
 mod tests {
     use clap::{CommandFactory, Parser};
 
-    use super::{Cli, Command, Generate};
+    use super::{Cli, Command, Generate, bar};
 
     // every subcommand's arguments are well formed, two of one name among them included, which
     // clap would otherwise find only when the subcommand is run.
@@ -2725,5 +2736,65 @@ mod tests {
         assert!(large_crate(&all).unwrap());
         assert!(large_crate(&all[..2]).is_err());
         assert!(large_crate(&all[2..]).is_err());
+    }
+
+    // a work directory below a Cargo config that sets rustflags is refused from the command line
+    // alone, before the bar reads the machine, evaluates the checkout or builds anything. the
+    // checkout here doesn't exist, so any of those steps run first fails with its own error.
+    #[test]
+    fn a_bar_refuses_its_work_directory_before_it_evaluates_or_builds_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let cargo = dir.path().join(".cargo");
+        std::fs::create_dir_all(&cargo).unwrap();
+        std::fs::write(
+            cargo.join("config.toml"),
+            "[build]\nrustflags = [\"--cfg\", \"planted\"]\n",
+        )
+        .unwrap();
+        let path = |name: &str| dir.path().join(name).display().to_string();
+        let missing = path("no-checkout");
+        let args = [
+            "shikumi-bench",
+            "bar",
+            "checkout",
+            "--fixture",
+            &missing,
+            "--label",
+            "planted",
+            "--revision",
+            "HEAD",
+            "--salt",
+            "1",
+            "--cargo-home",
+            &path("cargo-home"),
+            "--commit",
+            "0000000000000000000000000000000000000000",
+            "--repetition",
+            "0",
+            "--nix-environment",
+            "host",
+            "--checkout",
+            &missing,
+            "--toolchain",
+            &missing,
+            "--work-dir",
+            &path("work"),
+            "--out",
+            &path("records.jsonl"),
+            "--counts",
+            &path("counts.jsonl"),
+        ];
+        let Command::Bar(command) = Cli::try_parse_from(args).unwrap().command else {
+            unreachable!("parsed a different command");
+        };
+        let error = bar(*command).unwrap_err();
+        assert!(
+            error.contains("would configure the baseline's Cargo"),
+            "the bar failed before it refused the work directory: {error}"
+        );
+        assert!(
+            !dir.path().join("work").exists(),
+            "the bar made its work directory before refusing it"
+        );
     }
 }
