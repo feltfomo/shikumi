@@ -12,7 +12,7 @@ use std::time::Duration;
 use shikumi_sandbox::count::{Followed, Operation};
 
 use crate::backend::{self, Session, Shikumi};
-use crate::baseline::{self, Isolation};
+use crate::baseline::{self, CargoTools, Isolation};
 use crate::record::Scenario;
 use shikumi_fixtures::rust_workspace::{Edit, Edits, RustWorkspace};
 
@@ -24,7 +24,8 @@ pub struct Comparing {
     pub edit: Edit,
     pub crate_name: String,
     pub shikumi: Shikumi,
-    pub cargo: PathBuf,
+    /// the Cargo and rustc Cargo's side builds with, the Shikumi build's toolchain's.
+    pub cargo: CargoTools,
     pub work_dir: PathBuf,
     /// the memory filesystem the builds' memory root is on, which the comparison's end sweeps.
     pub memory: PathBuf,
@@ -53,7 +54,9 @@ pub async fn compare(comparing: &Comparing) -> Result<String, String> {
     let shikumi_root = shikumi_parallel::blocking(move || std::fs::canonicalize(canonical))
         .await
         .map_err(|e| e.to_string())?;
-    let isolation = Isolation::new(dir, None, std::env::vars_os()).map_err(|e| e.to_string())?;
+    let isolation = Isolation::new(dir, None, std::env::vars_os())
+        .map_err(|e| e.to_string())?
+        .with_tools(&comparing.cargo);
     let selection = comparing.shikumi.selection;
     let state = dir.join("state");
     let (cold_trace, edit_trace) = (dir.join("cold.jsonl"), dir.join("edit.jsonl"));
@@ -65,7 +68,7 @@ pub async fn compare(comparing: &Comparing) -> Result<String, String> {
     let compared = async {
         {
             let (cargo, tree, isolation) = (
-                comparing.cargo.clone(),
+                comparing.cargo.cargo.clone(),
                 cargo_tree.clone(),
                 isolation.clone(),
             );
@@ -105,7 +108,7 @@ pub async fn compare(comparing: &Comparing) -> Result<String, String> {
         let follow = move |args: &[String]| picks(args, &name);
         let cargo = {
             let (cargo, tree, isolation, follow) = (
-                comparing.cargo.clone(),
+                comparing.cargo.cargo.clone(),
                 cargo_tree.clone(),
                 isolation.clone(),
                 follow.clone(),

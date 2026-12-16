@@ -119,6 +119,14 @@ impl World {
         self.plan_selected(Selection::Tests).await
     }
 
+    /// planning run from the workspace, as a user runs a build from the worktree it builds, so
+    /// the configs Cargo finds are the workspace's and not the test process's checkout's.
+    fn caller(&self) -> Caller {
+        Caller::current()
+            .unwrap()
+            .at(&self.directory.path().join("ws"))
+    }
+
     async fn plan_selected(&self, selection: Selection) -> RustPlan {
         shikumi_rust::plan(
             &StoreDir::default(),
@@ -126,7 +134,7 @@ impl World {
             &self.directory.path().join("ws/Cargo.toml"),
             selection,
             Choice::Edit,
-            &Caller::current().unwrap(),
+            &self.caller(),
             (&Trace::start(), &shikumi_stat::Boot::unknown()),
         )
         .await
@@ -148,7 +156,7 @@ fn planning_s_starts_and_readings_are_jobs_off_the_runtime_s_thread() {
         &world.directory.path().join("ws/Cargo.toml"),
         Selection::Tests,
         Choice::Edit,
-        &Caller::current().unwrap(),
+        &world.caller(),
         (&trace, &shikumi_stat::Boot::unknown()),
     )));
     planned.unwrap();
@@ -421,9 +429,9 @@ fn a_library_s_two_units_run_one_command_and_differ_only_in_their_stage() {
     }
 }
 
-// a workspace's lints reach every unit of each member that takes them, as Cargo 1.99.0 passes
-// them: after the codegen options and before the cfgs, so a crate Cargo refuses for a denied lint
-// is refused here too. the plan cache keeps them with the plan, and a lint changed in the root
+// a workspace's lints reach every unit of each member that takes them, as Cargo 1.99.0 and 1.100.0
+// pass them: after the codegen options and before the cfgs, so a crate Cargo refuses for a denied
+// lint is refused here too. the plan cache keeps them with the plan, and a lint changed in the root
 // manifest plans again rather than building with the cached flags.
 #[test]
 fn a_members_units_carry_the_workspace_lints_and_a_changed_lint_plans_again() {
@@ -479,9 +487,9 @@ fn a_members_units_carry_the_workspace_lints_and_a_changed_lint_plans_again() {
 
 /// the profile and harness flags of each compile, by its crate's name and whether it's a test, as
 /// one string each: `-C` values joined to their flag, sorted. what's read is what Cargo 1.99.0's
-/// `build_base_args` (src/compiler/mod.rs, rust-lang/rust b940084d7 `src/tools/cargo`) sets from a
-/// unit's profile and target: `prefer-dynamic`, `opt-level`, `codegen-units`, `debuginfo` and the
-/// assertion and overflow checks, `--test` and `--cfg test`.
+/// and 1.100.0's `build_base_args` (src/compiler/mod.rs, `src/tools/cargo` of rust-lang/rust
+/// b940084d7 and 0ef1bc386) sets from a unit's profile and target: `prefer-dynamic`, `opt-level`,
+/// `codegen-units`, `debuginfo` and the assertion and overflow checks, `--test` and `--cfg test`.
 type Profiled = BTreeMap<(String, bool), Vec<String>>;
 
 /// what's profiled of `args`, one rustc command line, Cargo's spelling (`-C x`) or Shikumi's
@@ -671,7 +679,7 @@ fn a_profile_setting_shikumi_doesn_t_apply_is_refused_by_name() {
         &root.join("Cargo.toml"),
         Selection::Default,
         Choice::Edit,
-        &Caller::current().unwrap(),
+        &world.caller(),
         (&Trace::start(), &shikumi_stat::Boot::unknown()),
     ));
     let Err(refused) = planned else {
@@ -813,8 +821,9 @@ fn every_executable_s_compile_is_named_as_cargo_names_it() {
 
 // a proc macro's test links std dynamically, as `-C prefer-dynamic` has it, so it runs only where
 // it finds the standard library's shared object: its rpath names the sysroot's library
-// directory, which Cargo puts on the path of every test of a proc macro's package it runs. a test
-// of any other package links std statically and isn't given it.
+// directory, which Cargo 1.99.0 and 1.100.0 put on the library path of every program they run,
+// outside `-Zbuild-std` (`fill_env`, src/compiler/compilation.rs). a test of any other package
+// links std statically, so it needs none.
 #[test]
 fn a_proc_macro_s_test_finds_the_standard_library_it_links() {
     let world = World::new();
@@ -851,6 +860,79 @@ fn a_proc_macro_s_test_finds_the_standard_library_it_links() {
 
 // RUSTC_BOOTSTRAP may reach the cargo that plans a build, never a unit: no action the plan makes
 // sets it, in its environment or as an argument.
+// the workspace's own config gives every unit's rustc its rustflags, last, as Cargo does, and
+// tells each build script's run of them; the flags are the unit's arguments, so they key it.
+#[test]
+fn a_workspace_config_s_rustflags_reach_every_unit() {
+    let world = World::new();
+    let ws = world.directory.path().join("ws");
+    write(
+        &ws,
+        &[(
+            ".cargo/config.toml",
+            "[target.'cfg(all())']\nrustflags = [\"--cfg\", \"planted\"]\n",
+        )],
+    );
+    let plan = runtime().block_on(world.plan());
+    let dir = StoreDir::default();
+    let (mut compiles, mut runs_told) = (0, 0);
+    for unit in (0..plan.units().len()).filter(|&unit| runs(&plan, unit)) {
+        let action = plan.action(unit, &built(&plan, unit)).unwrap();
+        let args = action.args("/out");
+        let name = &plan.units()[unit].name;
+        if args.iter().any(|arg| arg == "--crate-name") {
+            assert_eq!(
+                args[args.len() - 2..],
+                ["--cfg".to_owned(), "planted".to_owned()],
+                "{name} doesn't end with the config's flags"
+            );
+            compiles += 1;
+        }
+        if let Some(told) = action
+            .environment(&dir, "/out", 1)
+            .get("CARGO_ENCODED_RUSTFLAGS")
+        {
+            assert_eq!(told, "--cfg\u{1f}planted", "{name}");
+            runs_told += 1;
+        }
+    }
+    assert!(
+        compiles > 0 && runs_told > 0,
+        "{compiles} compiles, {runs_told} runs"
+    );
+}
+
+// a config above the workspace's repository that sets rustflags is refused, naming it, rather
+// than applied or dropped: the workspace here is in no Git repository, so it's its own.
+#[test]
+fn rustflags_in_a_config_above_the_repository_are_refused_by_name() {
+    let world = World::new();
+    let above = world.directory.path().join(".cargo/config.toml");
+    write(
+        world.directory.path(),
+        &[(
+            ".cargo/config.toml",
+            "[build]\nrustflags = [\"-Cdebuginfo=0\"]\n",
+        )],
+    );
+    let planned = runtime().block_on(shikumi_rust::plan(
+        &StoreDir::default(),
+        &world.toolchain,
+        &world.directory.path().join("ws/Cargo.toml"),
+        Selection::Tests,
+        Choice::Edit,
+        &world.caller(),
+        (&Trace::start(), &shikumi_stat::Boot::unknown()),
+    ));
+    let Err(refused) = planned else {
+        panic!("a plan took rustflags from {}", above.display());
+    };
+    assert!(
+        refused.to_string().contains(&above.display().to_string()),
+        "{refused}"
+    );
+}
+
 #[test]
 fn no_unit_is_given_rustc_bootstrap() {
     let world = World::new();
@@ -1164,7 +1246,7 @@ fn a_session_key_holds_across_a_build_script_s_rerun_with_the_same_result() {
 }
 
 // a build script that declares its inputs reruns on them and on nothing else, and one that
-// declares nothing reruns on any file of its package, as Cargo runs them (Cargo 0.100.0,
+// declares nothing reruns on any file of its package, as Cargo runs them (Cargo 1.99.0 and 1.100.0,
 // `custom_build.rs`). the script's run is a prost-shaped one: it reads a proto file it declares.
 #[test]
 fn a_build_script_reruns_on_what_it_declared() {
@@ -1477,7 +1559,7 @@ fn a_change_two_levels_down_remakes_everything_above_it_and_nothing_beside() {
             &root.join("Cargo.toml"),
             Selection::Tests,
             Choice::Edit,
-            &Caller::current().unwrap(),
+            &Caller::current().unwrap().at(&root),
             (&Trace::start(), &shikumi_stat::Boot::unknown()),
         ))
     };

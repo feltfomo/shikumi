@@ -20,10 +20,11 @@ scenario builds.
 ## What a measurement measures
 
 A measurement measures one checkout. The bench builds that checkout's own flake outputs, fetched as
-Git tracks the checkout: its `shikumi` package, built with the release profile, and its
-`rust-toolchain`, the builder every Rust unit runs among it. A `--shikumi` or `--toolchain` that isn't
-one of those store paths is refused, naming both, so no row measures a binary or a builder the checkout
-doesn't make. Every record and count of the run names them, with the digest of the checkout's diff
+Git tracks the checkout: its `shikumi` package, built with the release profile, and whichever of its
+Rust toolchains `--toolchain` names, `rust-toolchain` or a release's `rust-toolchain-<version>`, the
+builder every Rust unit runs among it. A `--shikumi` or `--toolchain` that isn't one of those store
+paths is refused, naming each the checkout builds, so no row measures a binary or a builder the
+checkout doesn't make. Cargo's side builds with that toolchain's own `cargo` and rustc. Every record and count of the run names them, with the digest of the checkout's diff
 from its commit, in a field earlier records omit, which is why it's additive.
 
 A diagnostic can place a Shikumi build's own directories elsewhere, one typed set of them the

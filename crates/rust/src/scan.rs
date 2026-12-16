@@ -4,16 +4,10 @@
 //! a file Git doesn't track enters a unit's source only when a source names it, so this is what
 //! puts a new module or a new included file in front of the compiler before Git knows it.
 //!
-//! a module's file depends on how rustc reached the declaring file, which bytes alone don't say,
-//! so what's kept for a file is where each declaration sits, and the source's layout resolves it
-//! for each way the file is read (rustc 1.99.0 `rustc_expand/src/module.rs`). a declaration at
-//! the top of a crate root, a `mod.rs` or a `#[path]` file names files beside it; one in any other
-//! `foo.rs` names files under `foo/`; an inline module adds its name, or its `#[path]`, as a
-//! directory; and a `#[path]` on a module without a body is relative to the declaring file's
-//! directory, under the inline modules around it. it doesn't evaluate `#[cfg]`, and names both of
-//! a module's places, since only files that exist are taken. a name a macro builds some other way
-//! isn't seen, and its file reaches the compiler only once Git tracks it. it reads the file
-//! through any buffer, a byte at a time, so a file is never needed whole in memory.
+//! it doesn't evaluate `#[cfg]`, and names both of a module's places, since only files that exist
+//! are taken. a name a macro builds some other way isn't seen, and its file reaches the compiler
+//! only once Git tracks it. it reads the file through any buffer, a byte at a time, so a file is
+//! never needed whole in memory.
 
 use std::collections::VecDeque;
 
@@ -450,6 +444,13 @@ impl Scanner {
         })
     }
 
+    /// a module's file depends on how rustc reached the declaring file, which bytes alone don't
+    /// say, so what's kept for a file is where each declaration sits, and the source's layout
+    /// resolves it for each way the file is read (rustc 1.99.0 and 1.100.0,
+    /// `rustc_expand/src/module.rs`): a declaration at the top of a crate root, a `mod.rs` or a
+    /// `#[path]` file names files beside it; one in any other `foo.rs` names files under `foo/`; an
+    /// inline module adds its name, or its `#[path]`, as a directory.
+    ///
     /// a module declared without a body: its file is `name.rs`, read as a `foo.rs`, or
     /// `name/mod.rs`, which owns its directory, where the scan is; with `#[path]`, the file it
     /// says, relative to the declaring file's directory under the inline modules around it.

@@ -1,7 +1,8 @@
 //! the source-reads index through the engine: a unit whose action exposes more than its program
 //! reads is found again, after what it doesn't read changes, by what it read; a pair is found that
 //! way only as one; and what a build runs on an output found that way is asserted, whichever
-//! executor runs it.
+//! executor runs it. beside it, a pair is reused only whole, from one compile, whichever index
+//! found it.
 
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
@@ -292,11 +293,11 @@ fn shell(
 const RELEASED: &str = "metadata written";
 
 /// a library's two units as a backend pairs them, each given `exposed`, which its program writes
-/// into the metadata both outputs hold, as rustc hashes a crate's view of its source into its
-/// crate hash, and `notes`, which neither reads; a dependent compiled against the metadata; and a
-/// binary linking the codegen unit's output with the dependent's. the metadata unit's runs say
-/// what they read, and the codegen unit's do only where `codegen_reads` says, as an rlib that
-/// names its source's store path doesn't.
+/// into the metadata both outputs hold, as rustc hashes what a crate makes of its source into its
+/// crate hash (its HIR at 1.99.0, its encoded metadata at 1.100.0), and `notes`, which neither
+/// reads; a dependent compiled against the metadata; and a binary linking the codegen unit's output
+/// with the dependent's. the metadata unit's runs say what they read, and the codegen unit's do
+/// only where `codegen_reads` says, as an rlib that names its source's store path doesn't.
 struct Paired {
     store: common::Store,
     units: Vec<Unit>,
@@ -304,6 +305,9 @@ struct Paired {
     exposed: Mutex<String>,
     notes: Mutex<String>,
     codegen_reads: bool,
+    /// whether each run writes a number of its own into the metadata, so two runs of one action
+    /// give two outputs, as two seeded compiles of one crate can.
+    salted: bool,
 }
 
 impl Paired {
@@ -329,6 +333,14 @@ impl Paired {
             exposed: Mutex::new("a".to_owned()),
             notes: Mutex::new("a".to_owned()),
             codegen_reads,
+            salted: false,
+        }
+    }
+
+    fn salted(self) -> Self {
+        Self {
+            salted: true,
+            ..self
         }
     }
 }
@@ -345,8 +357,10 @@ impl Plan for Paired {
     fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {
         let bb = self.store.busybox_program();
         let at = |input: usize| self.store.dir().display(&inputs[input]);
-        let metadata =
-            format!("{bb} mkdir $out; echo $EXPOSED > $out/lib.rmeta; echo read > $out/reads");
+        let salt = if self.salted { " $RANDOM$RANDOM" } else { "" };
+        let metadata = format!(
+            "{bb} mkdir $out; echo $EXPOSED{salt} > $out/lib.rmeta; echo read > $out/reads"
+        );
         let (script, env) = match unit {
             0 => (metadata, true),
             1 => (
@@ -426,8 +440,7 @@ fn a_pair_whose_one_side_is_found_by_its_reads_runs_as_one() {
 }
 
 // a pair both of whose units are found by their reads after a change to what neither reads is
-// reused whole once its two outputs agree on the files the pair shares, which are compared where
-// the cache holds them, since the owned sandbox's outputs aren't in the store.
+// reused whole, its codegen output's recorded partner being the metadata output found beside it.
 #[test]
 fn a_pair_both_of_whose_units_are_found_by_their_reads_is_reused() {
     runtime().block_on(async {
@@ -441,8 +454,114 @@ fn a_pair_both_of_whose_units_are_found_by_their_reads_is_reused() {
         assert_eq!(
             ran(&second),
             [false; 4],
-            "a pair found by its reads ran though its cached outputs agree"
+            "a pair found by its reads ran though its partner is recorded"
         );
+    });
+}
+
+/// the derivation of each of the pair's units, which take no inputs.
+fn pair_derivations(world: &World, plan: &Paired) -> [StorePath; 2] {
+    [0, 1].map(|unit| {
+        plan.action(unit, &[])
+            .unwrap()
+            .derivation(world.store.dir())
+            .unwrap()
+            .path()
+            .clone()
+    })
+}
+
+// two writers of one action's pair, as two worktrees building one crate at once can be: the
+// action index ends up naming the second run's metadata output and the first run's codegen
+// output, whose compile released other metadata, as two seeded compiles of one crate can give
+// other crate hashes. the pair isn't reused on that, since a dependent built on the one and a
+// link of the other would disagree, as E0460 refuses for Rust: it runs as one. the interleaving is
+// written into the index, so nothing here races.
+#[test]
+fn a_pair_the_index_names_from_two_runs_runs_as_one() {
+    runtime().block_on(async {
+        let world = World::new().await;
+        let plan = Arc::new(Paired::new(world.store.clone(), false).salted());
+        let [metadata, codegen] = pair_derivations(&world, &plan);
+        let first = world.build(&plan).await;
+        assert_eq!(ran(&first), [true; 4]);
+        let (first_metadata, first_codegen) =
+            (first.units[0].output.clone(), first.units[1].output.clone());
+        drop(first);
+        // the second writer runs the same action again, once its entries are gone.
+        let forgotten = [
+            (metadata.clone(), first_metadata.clone()),
+            (codegen.clone(), first_codegen.clone()),
+        ];
+        world
+            .database
+            .write_blocking(move |write| write.forget_actions(&forgotten))
+            .await
+            .unwrap();
+        let second = world.build(&plan).await;
+        assert_eq!(ran(&second)[..2], [true, true]);
+        assert_ne!(
+            second.units[0].output, first_metadata,
+            "the two runs gave one metadata output, so this test can't tell them apart"
+        );
+        drop(second);
+        // the first writer's codegen entry lands last.
+        let late = [(codegen, first_codegen)];
+        world
+            .database
+            .write_blocking(move |write| write.record_actions(&late))
+            .await
+            .unwrap();
+        let third = world.build(&plan).await;
+        assert_eq!(
+            ran(&third)[..2],
+            [true, true],
+            "the pair was reused with its two outputs from two runs"
+        );
+        for unit in [0, 1] {
+            assert!(
+                matches!(
+                    third.units[unit].outcome,
+                    Outcome::Ran {
+                        run: Run::OwnedSandbox { fused: true, .. },
+                        ..
+                    }
+                ),
+                "unit {unit} didn't run in its pair's one process"
+            );
+        }
+        drop(third);
+        // the pair it ran as one is its own partner, so the next build reuses it whole.
+        let fourth = world.build(&plan).await;
+        assert_eq!(ran(&fourth), [false; 4]);
+    });
+}
+
+// a database from before partners were recorded names no pair's partner, so a pair whose outputs
+// the index still names runs as one once, and is reused whole after.
+#[test]
+fn a_pair_with_no_recorded_partner_runs_as_one_once() {
+    runtime().block_on(async {
+        let world = World::new().await;
+        let plan = Arc::new(Paired::new(world.store.clone(), false));
+        let first = world.build(&plan).await;
+        assert_eq!(ran(&first), [true; 4]);
+        let codegen = [first.units[1].output.clone()];
+        drop(first);
+        world
+            .database
+            .write_blocking(move |write| write.forget_partners(&codegen))
+            .await
+            .unwrap();
+        let second = world.build(&plan).await;
+        assert_eq!(
+            ran(&second)[..2],
+            [true, true],
+            "a pair with no partner was reused"
+        );
+        drop(second);
+        let third = world.build(&plan).await;
+        assert_eq!(ran(&third), [false; 4]);
     });
 }
 

@@ -10,11 +10,11 @@ use std::time::Duration;
 
 use shikumi_action::{Action, Family, Program, Template, Work, Writes};
 use shikumi_derivation::{Sha256, StoreName, StorePath};
-use shikumi_engine::{Choice, Config, Engine, Plan, Rooting, Unit, Warm};
+use shikumi_engine::{Choice, Config, Engine, Input, Listed, Plan, Rooting, Unit, Warm};
 use shikumi_state::Database;
 use shikumi_testing::{runtime, within};
 use shikumi_trace::{Chain, Release, Resource, Step, Trace, monotonic_ns};
-use shikumi_transport::MemoryStore;
+use shikumi_transport::{MemoryStore, StoreTransport};
 
 mod common;
 #[path = "common/config.rs"]
@@ -135,6 +135,7 @@ impl Plan for Chained {
             key: Sha256::from_bytes([7; 32]),
             bound_at: PathBuf::from("/build/incremental"),
             reads: PathBuf::from("reads"),
+            work: None,
             env: env.clone(),
         })
     }
@@ -645,5 +646,235 @@ fn a_build_s_blocking_pool_is_started_ahead_for_its_units_and_makes_no_thread_du
         pool.is_some_and(|pool| pool.threads_at_start == pool.threads_at_end
             && pool.threads_at_start as usize >= in_flight),
         "the pool, {pool:?}, wasn't started ahead for {in_flight} jobs in flight"
+    );
+}
+
+/// units around two sources a program may list, as a registry crate's unpacked source and a path
+/// package's are: [`MAKER`] makes one, [`READER`] reads it and the plan's one input, the other,
+/// `other` compiles beside them reading neither, and [`COPIER`], which compiles nothing, reads
+/// nothing either.
+struct Lists {
+    units: Vec<Unit>,
+    scripts: Vec<String>,
+    inputs: Vec<Input>,
+    store: Store,
+}
+
+const MAKER: usize = 0;
+const READER: usize = 1;
+const COPIER: usize = 3;
+
+impl Lists {
+    /// the units, `scripts` in that order, with the listed input made from the directory `source`.
+    fn new(store: &Store, scripts: [String; 4], source: &std::path::Path) -> Self {
+        let nar = shikumi_derivation::dump(source).unwrap();
+        let address = store
+            .dir()
+            .source_address(
+                &StoreName::new("listed-input").unwrap(),
+                Sha256::digest(&nar),
+                shikumi_derivation::References::default(),
+            )
+            .unwrap();
+        let nar_size = u64::try_from(nar.len()).unwrap();
+        let nar = Arc::new(nar);
+        let input = Input::Added {
+            address,
+            nar_size,
+            nar: Arc::new(move || {
+                let nar = Arc::clone(&nar);
+                shikumi_transport::produced(move |out| out.write_all(&nar))
+            }),
+            tree: None,
+        };
+        let unit = |name: &str, inputs: &[usize]| Unit {
+            name: name.to_owned(),
+            inputs: inputs.to_vec(),
+        };
+        Self {
+            units: vec![
+                unit("maker", &[]),
+                unit("reader", &[MAKER]),
+                unit("other", &[]),
+                unit("copier", &[]),
+            ],
+            scripts: scripts.into(),
+            inputs: vec![input],
+            store: store.clone(),
+        }
+    }
+
+    fn source(&self) -> &StorePath {
+        match &self.inputs[0] {
+            Input::Added { address, .. } => address.path(),
+            Input::Fetched(_) => unreachable!("the plan's one input is added"),
+        }
+    }
+}
+
+impl Plan for Lists {
+    fn units(&self) -> &[Unit] {
+        &self.units
+    }
+
+    fn inputs(&self) -> &[Input] {
+        &self.inputs
+    }
+
+    fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {
+        let dir = self.store.dir();
+        let mut script = self.scripts[unit]
+            .replace("{bb}", &self.store.busybox_program())
+            .replace("{source}", &dir.display(self.source()));
+        if let Some(input) = inputs.first() {
+            script = script.replace("{input}", &dir.display(input));
+        }
+        let mut action = Action::new(
+            StoreName::new(self.units[unit].name.clone()).map_err(|e| e.to_string())?,
+            Family::new("test").map_err(|e| e.to_string())?,
+            Work::Compile,
+            Writes::Directory,
+            "x86_64-linux",
+            Program {
+                package: self.store.busybox.clone(),
+                path: "bin/busybox".to_owned(),
+            },
+        )
+        .arg("sh")
+        .arg("-c")
+        .arg(Template::text(self.store.in_directory(&script)));
+        for input in inputs {
+            action = action.input(input.clone());
+        }
+        if unit == READER {
+            action = action.input(self.source().clone());
+        }
+        Ok(action)
+    }
+
+    fn listed(&self) -> Listed {
+        Listed {
+            inputs: vec![0],
+            units: vec![MAKER],
+        }
+    }
+
+    fn compiles(&self, unit: usize) -> bool {
+        unit != COPIER
+    }
+}
+
+// a build script lists its source's directory, and only the store path lists as a derivation's
+// does whatever filesystem the build works on. so the sources a program may list go into the
+// store in one add before any compile starts, a unit's made source and an added input alike, and
+// a unit reads the made one at its store path. a unit that compiles nothing isn't held back for
+// it, and a compile beside them, reading neither, waits for the add as every compile does.
+#[test]
+fn listed_sources_land_in_one_add_before_the_first_compile_and_are_read_in_the_store() {
+    use std::os::unix::fs::MetadataExt;
+    let world = World::new();
+    let source = world.directory.path().join("listed-input");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("x"), "listed input\n").unwrap();
+    let (making, copying) = ("listed-source-held", "listed-copier-held");
+    let plan = Arc::new(Lists::new(
+        &world.store,
+        [
+            format!(
+                "{}{{bb}} mkdir $out; echo a > $out/a",
+                programs::waiting(making)
+            ),
+            "{bb} mkdir $out; {bb} stat -c %i {input} > $out/inode; {bb} cat {source}/x > $out/x"
+                .to_owned(),
+            "{bb} mkdir $out; echo other > $out/other".to_owned(),
+            format!(
+                "{}{{bb}} mkdir $out; echo copied > $out/copied",
+                programs::waiting(copying)
+            ),
+        ],
+        &source,
+    ));
+    let trace = Arc::new(Trace::start());
+    let built = std::thread::scope(|scope| {
+        let letting = scope.spawn(|| {
+            // the copier runs while the maker is still held, so it waits for no batch.
+            let both = within(Duration::from_secs(60), || {
+                programs::program(making).is_some() && programs::program(copying).is_some()
+            });
+            programs::let_go(copying);
+            programs::let_go(making);
+            both
+        });
+        let built = runtime().block_on(async {
+            let engine = world.engine(false).await;
+            engine
+                .build(plan.clone(), &trace, Chain::start())
+                .await
+                .unwrap()
+        });
+        assert!(
+            letting.join().unwrap(),
+            "the copier and the maker never ran at once: the copier waited for the batch"
+        );
+        built
+    });
+    let finished = Arc::into_inner(trace).unwrap().finish().unwrap();
+    let adds: Vec<u64> = finished
+        .spans
+        .iter()
+        .filter(|span| span.step() == Step::SourceAdd && span.unit().is_none())
+        .map(|span| span.end_ns())
+        .collect();
+    let [added] = adds[..] else {
+        panic!(
+            "the build added its sources in {} requests, not one",
+            adds.len()
+        );
+    };
+    for unit in ["reader", "other"] {
+        let started = finished
+            .spans
+            .iter()
+            .filter(|span| {
+                span.step() == Step::Compile
+                    && span.unit().map(|named| named.as_str()) == Some(unit)
+            })
+            .map(|span| span.start_ns())
+            .min()
+            .unwrap_or_else(|| panic!("{unit} never compiled"));
+        assert!(
+            started >= added,
+            "{unit} compiled from {started} ns, before the listed sources' add ended at {added} ns"
+        );
+    }
+    let listed = &built.units[MAKER].output;
+    let valid = runtime().block_on(
+        world
+            .store
+            .query_valid(&[listed.clone(), plan.source().clone()]),
+    );
+    assert_eq!(
+        valid.unwrap().len(),
+        2,
+        "the store lacks a listed source after the build"
+    );
+    let cache = shikumi_state::CacheDir::new(world.directory.path().join("cache"));
+    let read = built.cached[&built.units[READER].output].copy(&cache);
+    let inode: u64 = std::fs::read_to_string(read.join("inode"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let in_store = std::fs::metadata(world.store.dir().display(listed))
+        .unwrap()
+        .ino();
+    assert_eq!(
+        inode, in_store,
+        "the reader was shown another copy of the listed source than the store's"
+    );
+    assert_eq!(
+        std::fs::read_to_string(read.join("x")).unwrap(),
+        "listed input\n",
+        "the reader read the listed input"
     );
 }

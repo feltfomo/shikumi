@@ -110,51 +110,102 @@
             source = ./crates/rust-builder/src;
           };
 
-          # what `shikumi build` and the Rust backend's tests build with.
-          rustToolchain = toolchainWith {
-            name = "shikumi-rust-toolchain";
-            rustc = pkgs.rustc.unwrapped;
-          };
+          # every Rust release Shikumi builds with, the default first, which `shikumi build` builds
+          # with unless it's given another: the pinned nixpkgs' own, and each later one from
+          # rust-lang's release, which that nixpkgs doesn't carry.
+          rustReleases = [
+            {
+              version = "1.99";
+              release = {
+                rustc = pkgs.rustc.unwrapped;
+                inherit (pkgs) cargo;
+                inherit (pkgs.rustPlatform) rustLibSrc;
+              };
+            }
+            {
+              version = "1.100";
+              release = import ./nix/rust-release.nix {
+                inherit pkgs;
+                version = "1.100.0";
+                targets = {
+                  x86_64-unknown-linux-gnu = "5fb0a7fff979867975f375e23687d265254ffc4129325351bb611c209519cd0b";
+                  aarch64-unknown-linux-gnu = "95dabd6b3a6c7114646e067a36f512cbbf03eb09bec8b0dbef454aa2c721c364";
+                  aarch64-apple-darwin = "bff12b7c3f257e2b0ed6f3f22b6345ef8462762680b26b5ae0cd8e1ed4c1c135";
+                };
+                source = "f37ba90547b1075da3a0953742cab9f9e33b5c08bce747bb0ff8382537b2fa8c";
+              };
+            }
+          ];
+
+          # a toolchain directory for each release, by its version.
+          rustToolchains = lib.listToAttrs (
+            map (
+              { version, release }:
+              lib.nameValuePair version (toolchainWith {
+                name = "shikumi-rust-toolchain-${version}";
+                inherit release;
+              })
+            ) rustReleases
+          );
+
+          # each release's toolchain as a package, `rust-toolchain-<version>` with every `.` as `_`,
+          # beside `rust-toolchain`, the default's: the bench measures with any of them.
+          rustToolchainPackages = lib.mapAttrs' (
+            version: lib.nameValuePair "rust-toolchain-${lib.replaceStrings [ "." ] [ "_" ] version}"
+          ) rustToolchains;
+
+          rustDefault = (lib.head rustReleases).version;
+          rustToolchain = rustToolchains.${rustDefault};
+
+          # every toolchain, in the releases' order: the conformance checks build with each.
+          supportedToolchains = map ({ version, ... }: rustToolchains.${version}) rustReleases;
 
           # the toolchain the bench's per-unit comparison gives both tools: the one above with its
           # rustc's `bin/rustc` the bench's timer, copied, since it runs the `rustc.real` beside
           # where it runs from, and everything else the real rustc's own.
-          comparisonToolchain = toolchainWith {
-            name = "shikumi-comparison-toolchain";
-            rustc = pkgs.runCommand "rustc-timed" { } ''
-              set -euo pipefail
-              shopt -s inherit_errexit
-              mkdir -p $out/bin
-              for entry in ${pkgs.rustc.unwrapped}/*; do
-                if [ "$(basename "$entry")" != bin ]; then
-                  ln -s "$entry" "$out/"
-                fi
-              done
-              for program in ${pkgs.rustc.unwrapped}/bin/*; do
-                ln -s "$program" "$out/bin/"
-              done
-              rm "$out/bin/rustc"
-              ln -s ${pkgs.rustc.unwrapped}/bin/rustc "$out/bin/rustc.real"
-              cp ${bench}/bin/rustc-timer "$out/bin/rustc"
-            '';
-          };
+          comparisonToolchain =
+            let
+              real = (lib.head rustReleases).release;
+            in
+            toolchainWith {
+              name = "shikumi-comparison-toolchain";
+              release = real // {
+                rustc = pkgs.runCommand "rustc-timed" { } ''
+                  set -euo pipefail
+                  shopt -s inherit_errexit
+                  mkdir -p $out/bin
+                  for entry in ${real.rustc}/*; do
+                    if [ "$(basename "$entry")" != bin ]; then
+                      ln -s "$entry" "$out/"
+                    fi
+                  done
+                  for program in ${real.rustc}/bin/*; do
+                    ln -s "$program" "$out/bin/"
+                  done
+                  rm "$out/bin/rustc"
+                  ln -s ${real.rustc}/bin/rustc "$out/bin/rustc.real"
+                  cp ${bench}/bin/rustc-timer "$out/bin/rustc"
+                '';
+              };
+            };
 
-          # a toolchain around `rustc`: each tool linked by the name `TOOLCHAIN_LINKS` and
-          # `LLD_LINK` in crates/rust give it, and the references of everything they reach, which a
-          # test's store held in memory has to know to bind a unit's closure into the owned sandbox.
+          # a toolchain around a release's `rustc`, `cargo` and `rustLibSrc`: each tool linked by
+          # the name `TOOLCHAIN_LINKS` and `LLD_LINK` in crates/rust give it, and the references of
+          # everything they reach, which a test's store held in memory has to know to bind a unit's
+          # closure into the owned sandbox.
           toolchainWith =
-            { name, rustc }:
+            { name, release }:
             let
               tools =
                 (with pkgs; {
-                  inherit rustc;
+                  inherit (release) rustc cargo;
                   inherit (stdenv) cc;
                   bintools = stdenv.cc.bintools;
                   builder = rustBuilder;
                   curl = curl.bin;
                   tar = gnutar;
-                  rust-src = rustPlatform.rustLibSrc;
-                  inherit cacert gzip cargo;
+                  rust-src = release.rustLibSrc;
+                  inherit cacert gzip;
                 })
                 # LLVM's bintools wrapper, whose `ld.lld` sets the dynamic linker as the wrapped `ld`
                 # does, so a binary it links runs on the store's glibc. it's the linker on Linux.
@@ -177,7 +228,7 @@
                 cp closure $out/closure
                 ${lib.optionalString (tools ? lld) ''
                   bash ${./nix/link-rpath.sh} ${tools.rustc} ${tools.cc} ${tools.lld} ${tools.bintools} \
-                    $out/link-rpath
+                    $out/link-rpath $out/link-args
                 ''}
               '';
 
@@ -190,6 +241,7 @@
           inherit
             (import ./nix/dependency-builds.nix {
               inherit pkgs lib testEnv;
+              besideToolchains = lib.tail supportedToolchains;
               stubbed = ./nix/stubbed.nix;
               root = ./.;
               source = rustSource;
@@ -256,6 +308,7 @@
             comparison-toolchain = comparisonToolchain;
             inherit conformance shikumi;
           }
+          // rustToolchainPackages
           // lib.optionalAttrs (lib.hasSuffix "-linux" system) (
             import ./nix/measure.nix {
               inherit
@@ -274,6 +327,7 @@
               with pkgs;
               [
                 cargo-nextest
+                rust-analyzer
                 deadnix
                 rustfmt
                 clippy
@@ -281,7 +335,6 @@
                 statix
                 cargo
                 rustc
-                rust-analyzer
                 git
               ]
               # perf reads Linux's performance events, which no other kernel has.
@@ -297,7 +350,7 @@
                   pkgs
                   conformance
                   testBusybox
-                  rustToolchain
+                  supportedToolchains
                   ;
               }
             )

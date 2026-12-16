@@ -133,6 +133,14 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (sessions, key)
     ) STRICT, WITHOUT ROWID;
     CREATE INDEX sessions_by_key ON sessions (key, kept_ms);",
+    // which metadata output each codegen output's compile released, so a pair is reused only
+    // whole, from one compile. a codegen output holds the files its metadata output was made of,
+    // so a row is a fact about its codegen output and goes with that output's record. nothing was
+    // recorded before, so a pair built before runs once more and records its row.
+    "CREATE TABLE partners (
+        codegen TEXT PRIMARY KEY NOT NULL,
+        metadata TEXT NOT NULL
+    ) STRICT, WITHOUT ROWID;",
 ];
 
 /// the schema version this build of Shikumi writes.
@@ -471,6 +479,55 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(kinds, vec![0]);
+    }
+
+    // a pair recorded before partners were, from the version 6 fixture taken to version 10: its
+    // records and index entries stay, and it has no partner, so the engine runs it once more.
+    #[test]
+    fn a_pair_from_before_partners_keeps_its_entries_and_has_no_partner() {
+        let directory = tempfile::tempdir().unwrap();
+        let copy = directory.path().join("state.sqlite");
+        std::fs::copy(V6, &copy).unwrap();
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut connection = Connection::open(&copy).unwrap();
+        migrate_to(&mut connection, &copy, 10).unwrap();
+        let name = |what: &str| path(&format!("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-{what}"));
+        let (meta, code) = (name("meta"), name("code"));
+        for (derivation, output) in [(name("meta.drv"), &meta), (name("code.drv"), &code)] {
+            connection
+                .execute(
+                    "INSERT INTO actions (derivation, output) VALUES (?1, ?2)",
+                    [derivation.base_name(), output.base_name()],
+                )
+                .unwrap();
+        }
+        drop(connection);
+        let database = Database::open(&copy).unwrap();
+        let (actions, partners) = database
+            .read(|read| {
+                Ok((
+                    read.actions([&name("meta.drv"), &name("code.drv")])?,
+                    read.partners([&code])?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(actions.len(), 2);
+        assert!(partners.is_empty(), "{partners:?}");
+        let pair = [(code.clone(), meta.clone())];
+        database
+            .write(move |write| write.record_partners(&pair))
+            .unwrap();
+        let partners = database.read(|read| read.partners([&code])).unwrap();
+        assert_eq!(partners.get(&code), Some(&meta));
+        let evicted = [code.clone()];
+        database
+            .write(move |write| write.forget_outputs(&evicted))
+            .unwrap();
+        let partners = database.read(|read| read.partners([&code])).unwrap();
+        assert!(
+            partners.is_empty(),
+            "an evicted codegen output kept its partner"
+        );
     }
 
     // migrations 5 and 6 are released: the version 6 fixture is what they made.

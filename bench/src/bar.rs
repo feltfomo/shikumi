@@ -11,7 +11,7 @@ use shikumi_sandbox::count::Counts;
 use shikumi_trace::Executor;
 
 use crate::backend::{self, Job, Pending, RowError, Session, Shikumi};
-use crate::baseline::{self, BACK_TO_BACK, Isolation, Measured, SEQUENCE};
+use crate::baseline::{self, BACK_TO_BACK, CargoTools, Isolation, Measured, SEQUENCE};
 use crate::cargo_path::CargoPath;
 use crate::cores::say;
 use crate::counts::Counted;
@@ -72,10 +72,8 @@ pub struct Bar {
     /// rounds after the timed ones whose builds are counted rather than timed, each giving one
     /// [`Counted`] line per build.
     pub counted_rounds: u32,
-    pub cargo: PathBuf,
-    /// the rustc Cargo's builds are given, such as the per-unit comparison's timer in its
-    /// toolchain; without one, Cargo finds rustc as it would for a user.
-    pub cargo_rustc: Option<PathBuf>,
+    /// the Cargo and rustc Cargo's side builds with, the first Shikumi build's toolchain's.
+    pub cargo: CargoTools,
     pub work_dir: PathBuf,
     /// the Shikumi builds timed, at least one. every one builds the same selection with the same
     /// slots, so each is paired with the same Cargo build.
@@ -765,8 +763,9 @@ pub async fn measure(
         std::env::vars_os(),
     )
     .map_err(|e| e.to_string())?
-    .with_rustc(bar.cargo_rustc.clone());
-    let cargo = Candidate::cargo(baseline::cargo_version(&bar.cargo).map_err(|e| e.to_string())?);
+    .with_tools(&bar.cargo);
+    let cargo =
+        Candidate::cargo(baseline::cargo_version(&bar.cargo.cargo).map_err(|e| e.to_string())?);
     // each build plans with its own toolchain, so each locks its copy with its own session.
     let mut sessions = Vec::new();
     for one in &shikumi {
@@ -1012,7 +1011,7 @@ async fn write_round(
                 Some(graph) => &*graph,
                 None => &*prepared.graph.insert(
                     plan(
-                        &bar.cargo,
+                        &bar.cargo.cargo,
                         cargo_home,
                         &trees.cargo,
                         &workspace,
@@ -2913,7 +2912,7 @@ async fn lead_cargo(
     tree: &Path,
     scenario: Scenario,
 ) -> Result<(), String> {
-    let (cargo, tree, isolation) = (bar.cargo.clone(), tree.to_owned(), isolation.clone());
+    let (cargo, tree, isolation) = (bar.cargo.cargo.clone(), tree.to_owned(), isolation.clone());
     let selection = bar.shikumi[0].selection;
     shikumi_parallel::blocking(move || {
         baseline::build(&cargo, &tree, selection, true, scenario, &isolation, false).map(drop)
@@ -2930,7 +2929,7 @@ async fn cargo_timings(
     tree: &Path,
     scenario: Scenario,
 ) -> Result<(u64, String), String> {
-    let (cargo, tree, isolation) = (bar.cargo.clone(), tree.to_owned(), isolation.clone());
+    let (cargo, tree, isolation) = (bar.cargo.cargo.clone(), tree.to_owned(), isolation.clone());
     let selection = bar.shikumi[0].selection;
     shikumi_parallel::blocking(move || {
         baseline::timings(&cargo, &tree, selection, scenario, &isolation)
@@ -2950,7 +2949,7 @@ async fn cargo_row(
     counted: bool,
     parts: &mut Parts,
 ) -> Result<(crate::measure::Measurement, u32, Option<Counts>, String), String> {
-    let (cargo, tree, isolation) = (bar.cargo.clone(), tree.to_owned(), isolation.clone());
+    let (cargo, tree, isolation) = (bar.cargo.cargo.clone(), tree.to_owned(), isolation.clone());
     let selection = bar.shikumi[0].selection;
     parts.next(Part::Timed);
     shikumi_parallel::blocking(move || {

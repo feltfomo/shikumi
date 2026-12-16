@@ -1,5 +1,5 @@
 //! the units Cargo would build for a selection's command, such as `cargo build --workspace`, from
-//! its unit graph (`--unit-graph -Z unstable-options`, Cargo 1.99.0
+//! its unit graph (`--unit-graph -Z unstable-options`, Cargo 1.99.0 and 1.100.0
 //! `src/compiler/unit_graph.rs`): each unit's package, target, mode, profile, features and
 //! dependencies, with the host and target feature sets and the dev-dependency rules Cargo's own
 //! resolver applies. Cargo is asked only to plan.
@@ -54,7 +54,7 @@ pub(crate) enum Mode {
 pub(crate) struct GraphTarget {
     pub(crate) kind: Vec<TargetKind>,
     /// what rustc makes of it, `bin` for an executable: an example's kind is `example` whether it's
-    /// an executable or a library (Cargo 1.99.0 `TargetKind`'s `Serialize`,
+    /// an executable or a library (Cargo 1.99.0's and 1.100.0's `TargetKind` `Serialize`,
     /// src/workspace/manifest.rs).
     pub(crate) crate_types: Vec<String>,
     pub(crate) name: String,
@@ -79,9 +79,10 @@ pub(crate) enum TargetKind {
     Other,
 }
 
-/// a unit's profile, every setting Cargo 1.99.0 writes of it (`Profile` in
-/// src/workspace/profiles.rs) but its name and `incremental`: those a unit's command line takes,
-/// and those it doesn't, which [`Profile::unapplied`] names where they aren't Cargo's default.
+/// a unit's profile, every setting Cargo 1.99.0 and 1.100.0 write of it (`Profile` in
+/// src/workspace/profiles.rs, the same fields at both) but its name and `incremental`: those a
+/// unit's command line takes, and those it doesn't, which [`Profile::unapplied`] names where they
+/// aren't Cargo's default.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct Profile {
     pub(crate) opt_level: String,
@@ -104,7 +105,7 @@ pub(crate) struct Profile {
     #[serde(default)]
     rustflags: Option<serde_json::Value>,
     #[serde(default)]
-    trim_paths: Option<serde_json::Value>,
+    trim_paths: TrimPaths,
     #[serde(default)]
     hint_mostly_unused: Option<bool>,
 }
@@ -132,9 +133,9 @@ enum StripInner {
 }
 
 impl Profile {
-    /// each setting this profile has that a unit's command line doesn't take, as `key = value`
-    /// in the manifest's spelling: any but Cargo's default, which gives rustc no flag. on a host
-    /// whose triple names Apple, Cargo 1.99.0 defaults `split-debuginfo` to `"unpacked"` where
+    /// each setting this profile has that a unit's command line doesn't take, as `key = value` in
+    /// the manifest's spelling: any but Cargo's default, which gives rustc no flag. on a host whose
+    /// triple names Apple, Cargo 1.99.0 and 1.100.0 default `split-debuginfo` to `"unpacked"` where
     /// debug info is on (`get_profile` in src/workspace/profiles.rs), so that value is its default
     /// there.
     pub(crate) fn unapplied(&self, host: &str) -> Vec<String> {
@@ -167,13 +168,56 @@ impl Profile {
         if let Some(flags) = &self.rustflags {
             unapplied.push(format!("rustflags = {flags}"));
         }
-        if let Some(trim) = &self.trim_paths {
+        if let TrimPaths::Set(trim) = &self.trim_paths {
             unapplied.push(format!("trim-paths = {trim}"));
         }
         if let Some(hint) = self.hint_mostly_unused {
             unapplied.push(format!("hint-mostly-unused = {hint}"));
         }
         unapplied
+    }
+
+    /// what Cargo tells a build script it runs of the unit's trimming, for the trimming a plan
+    /// takes, none: Cargo 1.99.0 says the scope only where the profile names trimming, and
+    /// 1.100.0 says the scope and an empty remap for every unit (`build_work` in
+    /// src/compiler/custom_build.rs, and `TomlTrimPaths`'s display, at each).
+    pub(crate) fn trim_paths_env(&self) -> Vec<(&'static str, &'static str)> {
+        match &self.trim_paths {
+            TrimPaths::Unset | TrimPaths::Set(_) => Vec::new(),
+            TrimPaths::Listed => vec![("CARGO_TRIM_PATHS_SCOPE", "none")],
+            TrimPaths::Named => vec![
+                ("CARGO_TRIM_PATHS_SCOPE", "none"),
+                ("CARGO_TRIM_PATHS_REMAP", ""),
+            ],
+        }
+    }
+}
+
+/// a unit's trimming as Cargo writes it in the unit graph: Cargo 1.99.0 writes it only where a
+/// profile sets it, `[]` for none, and 1.100.0 writes it for every unit, `"none"` by default
+/// (`TomlTrimPaths`, crates/cargo-util-schemas/src/manifest/mod.rs, at each).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(from = "Option<serde_json::Value>")]
+enum TrimPaths {
+    /// not written.
+    #[default]
+    Unset,
+    /// none, as 1.99.0 writes it: `[]`.
+    Listed,
+    /// none, as 1.100.0 writes it: `"none"`.
+    Named,
+    /// any trimming, which a plan doesn't apply.
+    Set(serde_json::Value),
+}
+
+impl From<Option<serde_json::Value>> for TrimPaths {
+    fn from(value: Option<serde_json::Value>) -> Self {
+        match value {
+            None | Some(serde_json::Value::Null) => Self::Unset,
+            Some(serde_json::Value::Array(values)) if values.is_empty() => Self::Listed,
+            Some(serde_json::Value::String(value)) if value == "none" => Self::Named,
+            Some(value) => Self::Set(value),
+        }
     }
 }
 
@@ -227,10 +271,10 @@ fn command(cargo: impl std::fmt::Display, selection: Selection) -> String {
 /// Cargo's unit graph for the workspace at `manifest`, as it printed it, for [`parse`].
 ///
 /// the planning cargo always gets RUSTC_BOOTSTRAP, since a cargo released on the stable or beta
-/// channel refuses `-Z` without it, as it starts (Cargo 1.99.0 `src/workspace/features.rs`,
-/// `CliUnstable::parse`). a bootstrapped rustc reports cfg names a stable one doesn't, which
-/// would change the target-specific dependencies Cargo picks, so that cargo's rustc is the
-/// builder, which runs the real rustc without the variable.
+/// channel refuses `-Z` without it, as it starts (Cargo 1.99.0 and 1.100.0,
+/// `src/workspace/features.rs`, `CliUnstable::parse`). a bootstrapped rustc reports cfg names a
+/// stable one doesn't, which would change the target-specific dependencies Cargo picks, so that
+/// cargo's rustc is the builder, which runs the real rustc without the variable.
 pub(crate) async fn run(
     toolchain: &Toolchain,
     dir: &StoreDir,
@@ -396,7 +440,8 @@ mod tests {
         );
     }
 
-    /// a dev profile as Cargo 1.99.0 writes it, with `changed` over its defaults.
+    /// a dev profile as Cargo 1.99.0 writes it, which 1.100.0 writes with `trim_paths` too, with
+    /// `changed` over its defaults.
     fn profile(changed: serde_json::Value) -> Profile {
         let mut profile = serde_json::json!({
             "name": "dev", "opt_level": "0", "lto": "false", "codegen_backend": null,
@@ -410,6 +455,24 @@ mod tests {
         serde_json::from_value(profile).unwrap()
     }
 
+    // a build script sees what Cargo tells it of an untrimmed unit, which each version says
+    // differently.
+    #[test]
+    fn a_build_script_is_told_of_trimming_as_each_cargo_tells_it() {
+        assert!(profile(serde_json::json!({})).trim_paths_env().is_empty());
+        assert_eq!(
+            profile(serde_json::json!({ "trim_paths": [] })).trim_paths_env(),
+            [("CARGO_TRIM_PATHS_SCOPE", "none")]
+        );
+        assert_eq!(
+            profile(serde_json::json!({ "trim_paths": "none" })).trim_paths_env(),
+            [
+                ("CARGO_TRIM_PATHS_SCOPE", "none"),
+                ("CARGO_TRIM_PATHS_REMAP", "")
+            ]
+        );
+    }
+
     // Cargo's defaults give rustc no flag, so they're applied; every other value of a setting a
     // unit's command line doesn't take is named. `split-debuginfo = "unpacked"` is Cargo's own
     // default on an Apple host where debug info is on, and only there.
@@ -418,6 +481,11 @@ mod tests {
         let linux = "x86_64-unknown-linux-gnu";
         let apple = "aarch64-apple-darwin";
         assert!(profile(serde_json::json!({})).unapplied(linux).is_empty());
+        // Cargo 1.100.0 writes `"none"` for every unit, and 1.99.0 writes `[]`.
+        for untrimmed in [serde_json::json!("none"), serde_json::json!([])] {
+            let untrimmed = serde_json::json!({ "trim_paths": untrimmed });
+            assert!(profile(untrimmed).unapplied(linux).is_empty());
+        }
         let resolved_none = serde_json::json!({"strip": {"resolved": "None"}});
         assert!(profile(resolved_none).unapplied(linux).is_empty());
         let unpacked = serde_json::json!({"split_debuginfo": "unpacked"});

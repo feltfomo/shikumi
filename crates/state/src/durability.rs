@@ -44,6 +44,11 @@ kinds! {
     Reproducibility => Synchronous,
     /// action index entries whose output the store lost.
     ForgetActions => Lossy,
+    /// which metadata output each codegen output's compile released: lost, the pair runs once
+    /// more and records it again.
+    Partners => Lossy,
+    /// partner rows forgotten: lost, a pair whose row came back runs as it would have.
+    ForgetPartners => Lossy,
     /// a run's source reads.
     SourceReads => Lossy,
     /// a reused run's source reads made fresh again.
@@ -129,6 +134,8 @@ mod tests {
                 write.mark_irreproducible(&path("drv"), crate::Evidence::Rebuilt)
             }
             Kind::ForgetActions => write.forget_actions(&[(path("drv"), path("out"))]),
+            Kind::Partners => write.record_partners(&[(path("code"), path("meta"))]),
+            Kind::ForgetPartners => write.forget_partners(&[path("code")]),
             Kind::SourceReads => write.record_source_reads(&[(key, reads)], 1),
             Kind::RefreshSourceReads => write.refresh_source_reads(&[(key, path("out"))], 2),
             Kind::ForgetSourceReads => write.forget_source_reads(&[(key, path("out"))]),

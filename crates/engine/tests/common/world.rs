@@ -13,8 +13,7 @@ use shikumi_derivation::{Sha256, StoreName, StorePath};
 use shikumi_engine::{Built, Choice, Config, Engine, Plan, Unit, Warm};
 use shikumi_state::Database;
 use shikumi_trace::Trace;
-use shikumi_transport::{MemoryHold, MemoryStore, StoreTransport};
-use tokio::io::AsyncReadExt;
+use shikumi_transport::{MemoryHold, MemoryStore};
 
 use crate::common;
 
@@ -130,28 +129,11 @@ impl World {
     /// `path`'s NAR where its home keeps it: the cache's copy, read under a lease so the owner
     /// can't release it meanwhile, or else the store.
     pub(crate) async fn nar(&self, path: &StorePath) -> Vec<u8> {
-        let cache = self.cache();
-        let reading = shikumi_engine::Leasing::new(cache.clone());
-        let rows = reading
-            .read(&self.database, std::slice::from_ref(path))
+        let reading = shikumi_engine::Leasing::new(self.cache());
+        let at = reading
+            .located(&self.database, self.store.dir(), std::slice::from_ref(path))
             .unwrap();
-        if let Some(row) = rows.get(path) {
-            return shikumi_derivation::dump(&row.copy(&cache)).unwrap();
-        }
-        let info = self
-            .store
-            .query_path_info(std::slice::from_ref(path))
-            .await
-            .unwrap()
-            .pop()
-            .unwrap();
-        let mut bytes = Vec::new();
-        self.store
-            .read_nar(&info)
-            .read_to_end(&mut bytes)
-            .await
-            .unwrap();
-        bytes
+        shikumi_derivation::dump(&at[0]).unwrap()
     }
 }
 
@@ -252,12 +234,13 @@ impl Plan for Many {
             key: Sha256::from_bytes([self.keys[unit]; 32]),
             bound_at: PathBuf::from(BOUND_AT),
             reads: PathBuf::from("reads"),
+            work: None,
             env: env.clone(),
         })
     }
 }
 
-/// what each unit of a finished build of `plan` was seeded with.
+/// what each unit of `built` was seeded with.
 pub(crate) async fn seeds_of(world: &World, built: &Built<MemoryHold>) -> Vec<&'static str> {
     let mut seeds = Vec::new();
     for unit in &built.units {

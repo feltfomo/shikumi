@@ -172,6 +172,18 @@
       "description": "what happened to one unit.",
       "type": "object",
       "properties": {
+        "again": {
+          "description": "what the unit's run again on disk did, once its run in the memory root failed for want of\nroom: placed what that run's tool finished, or ran the tool again. null for a unit that\ndidn't run again, and for a fused pair's metadata unit, whose pair's codegen unit says it.\nabsent from every trace before 15.9.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Again"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "height": {
           "description": "the height its build's queue ordered its claims by, the plan's guessed cost on the\ncostliest chain from it to the build's end: what says which of the units waiting for a\nbounded resource was the most urgent. null for a unit that claimed none, and absent from\nevery trace before 15.3.",
           "type": [
@@ -226,7 +238,7 @@
           }
         },
         "ran_out": {
-          "description": "why the unit ran again on disk after its run in the memory root failed, null for a unit\nthat didn't: the build's memory filled, and the unit's spans before its run again are\nthat failed run's.",
+          "description": "why the unit ran again on disk after its run in the memory root failed, null for a unit\nthat didn't: the build's memory filled, and the unit's spans before its run again are\nthat failed run's. [`UnitLine::again`] says what the run again did.",
           "anyOf": [
             {
               "$ref": "#/$defs/RanOut"
@@ -250,7 +262,7 @@
           "default": null
         },
         "tool": {
-          "description": "when the tool the unit's program runs, such as the compiler the Rust builder starts, ran:\nfrom its start to its exit, as the program read the clock. null for a unit whose program\nsaid nothing of it, and absent from every trace before a program could say it, which is\nwhy it's additive.",
+          "description": "when the tool the unit's program runs, such as the compiler the Rust builder starts, ran:\nfrom its start to its exit, as the program read the clock. null for a unit whose program\nsaid nothing of it, and absent from every trace before a program could say it.",
           "anyOf": [
             {
               "$ref": "#/$defs/Interval"
@@ -714,6 +726,14 @@
     }
   ],
   "$defs": {
+    "Again": {
+      "description": "what a unit's run again on disk did, after its run in the memory root failed for want of\nroom.",
+      "type": "string",
+      "enum": [
+        "placed",
+        "ran"
+      ]
+    },
     "BlockingPool": {
       "description": "the threads a build's runtime's blocking pool had made, as its units began and as they ended.\nthe pool keeps every thread it makes, so the second is its most, and what it gained over the\nunits were jobs that found no thread idle and made one, holding the lock every job's start\ntakes.",
       "type": "object",
@@ -2192,7 +2212,7 @@
         },
         "minor": {
           "type": "integer",
-          "maximum": 8,
+          "maximum": 9,
           "minimum": 0
         }
       },

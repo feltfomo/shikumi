@@ -191,8 +191,8 @@ costs. `Kind` in `shikumi-state`'s `durability` module is the one list.
 - An eviction waits too, since it changes provenance records. So does a write of where the cache
   holds a path, and of its landing: lost, a record would name the cache as a home whose copy no row
   says where to find, or a front-tier copy the owner already removed.
-- A commit of writes whose loss is a miss doesn't wait: the action index's entries, source reads,
-  kept sessions' records, the warm manifest's times, the worktree registry, and the forgets and
+- A commit of writes whose loss is a miss doesn't wait: the action index's entries, a pair's
+  recorded partner, source reads, kept sessions' records, the warm manifest's times, the worktree registry, and the forgets and
   refreshes of each. The database runs `synchronous=NORMAL`, whose WAL keeps it whole and
   can lose only the last commits, and a durable commit syncs the WAL, which makes every earlier commit
   durable with it.

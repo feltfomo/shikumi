@@ -37,7 +37,7 @@ pub(crate) enum Unharnessed {
 
 impl Member {
     /// whether `target` is built with the test harness when it's built as a test, which Cargo
-    /// 1.99.0 takes from the target's own table, `true` by default (`configure` in
+    /// 1.99.0 and 1.100.0 take from the target's own table, `true` by default (`configure` in
     /// src/workspace/parser/targets.rs).
     pub(crate) fn harness(&self, target: &GraphTarget) -> bool {
         let named = |kind: TargetKind| target.is(kind).then_some(target.name.as_str());
@@ -228,8 +228,7 @@ mod tests {
     }
 
     // the root's table is read once for a workspace whose every member inherits it, and so is a
-    // root that's a member itself: reading it once per member made planning grow with members
-    // times the largest manifest.
+    // root that's a member itself.
     #[test]
     fn every_manifest_is_read_once_however_many_members_inherit_the_root() {
         let root = Path::new("/w/Cargo.toml");

@@ -72,9 +72,9 @@ impl Jobserver {
         format!("-j --jobserver-auth=fifo:{IN_SANDBOX}")
     }
 
-    /// waits for a token, for a program about to start: each running program holds one, as each
-    /// of Cargo's jobs does (Cargo 0.100.0 `src/compiler/job_queue/mod.rs`), and rustc takes one
-    /// more for each codegen thread beyond its own (rustc 1.99.0
+    /// waits for a token, for a program about to start: each running program holds one, as each of
+    /// Cargo's jobs does (Cargo 1.99.0 and 1.100.0 `src/compiler/job_queue/mod.rs`), and rustc
+    /// takes one more for each codegen thread beyond its own (rustc 1.99.0 and 1.100.0
     /// `rustc_codegen_ssa/src/back/write.rs`).
     pub(crate) async fn take(&self) -> std::io::Result<Tokens<'_>> {
         self.take_many(1).await

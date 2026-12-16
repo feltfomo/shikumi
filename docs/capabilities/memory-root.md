@@ -41,6 +41,7 @@ whichever worktree's owner runs it.
 | the machine restarts | what was in memory is gone: an output not yet landed runs again, and every session is on disk as it was kept |
 
 A build's trace says where its work was, and why, in its build line's `memory`. A unit that ran again
-on disk says why in its `ran_out`. The reserve holds against the build's own writes; another program
+on disk says why in its `ran_out`, and whether its run again placed what the failed run's compiler
+finished or compiled again, in its `again`. The reserve holds against the build's own writes; another program
 that takes memory faster than a tenth of a second's readings can still carry the machine under it.
 The memory filesystem's presence, size and limits are verified on NixOS only.

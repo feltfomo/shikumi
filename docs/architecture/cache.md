@@ -158,7 +158,8 @@ generations alone keep past the bound is said by name, and fails nothing.
 ## Publishing
 
 The store is filled when something asks it for a store path, and only with what it asked for: a unit
-built as a derivation, for its inputs, and a confirmation, for its derivation's input sources. Each is
+built as a derivation, for its inputs, a source a program may list, before the first compile, as
+[cutoff](cutoff.md) says, and a confirmation, for its derivation's input sources. Each is
 published from its copy with what it refers to, every path after those it refers to, under a lease
 while it's read. The push path uploads built outputs only, so it needs nothing asserted.
 

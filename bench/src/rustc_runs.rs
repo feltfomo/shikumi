@@ -1,16 +1,16 @@
 //! the compiler runs the per-unit comparison reads: the line `rustc-timer` writes as each run of
 //! the rustc it stands in for ends, read back from either tool's stderr, the unit each run was for,
 //! and its command line and environment with what differs between two tools' builds of the same
-//! unit for reasons other than the unit cut away. the line starts with a mark that isn't `{`, so
-//! the Rust builder (crates/rust-builder/src/main.rs, its rustc message loop) and Cargo 1.99.0
-//! (`on_stderr_line_inner` in src/cargo/core/compiler/mod.rs) each pass it through as text rather
-//! than reading it as rustc's JSON.
+//! unit for reasons other than the unit cut away.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-/// what starts each line `rustc-timer` writes; what follows it is a [`RustcRun`] as JSON.
+/// what starts each line `rustc-timer` writes; what follows it is a [`RustcRun`] as JSON. it isn't
+/// `{`, so the Rust builder (crates/rust-builder/src/main.rs, its rustc message loop) and Cargo
+/// 1.99.0 and 1.100.0 (`on_stderr_line_inner` in src/cargo/core/compiler/mod.rs) each pass the line
+/// through as text rather than reading it as rustc's JSON.
 pub const MARK: &str = "shikumi-bench rustc ran: ";
 
 /// one run of rustc as the timer saw it from outside: its arguments and the environment it was
@@ -84,9 +84,9 @@ impl std::fmt::Display for Unit {
 /// through each `--extern`, of the build of each crate it links, so two builds of one crate with
 /// other features, or linking other builds of a dependency, are two units, and the same build is
 /// the same unit under either tool. a run links the run that made what an `--extern` names: under
-/// Cargo the one whose `-C extra-filename` is in the file's name, under Shikumi the one whose `out`
-/// is the extern's directory with `-codegen` for `-metadata`. an extern no run made, such as the
-/// sysroot's, counts by its crate's name alone.
+/// Cargo 1.99.0 and 1.100.0 the one whose `-C extra-filename` is in the file's name, under Shikumi
+/// the one whose `out` is the extern's directory with `-codegen` for `-metadata`. an extern no run
+/// made, such as the sysroot's, counts by its crate's name alone.
 pub fn joined_units(runs: &[RustcRun]) -> Vec<Option<Unit>> {
     let mut made: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (index, run) in runs.iter().enumerate() {
@@ -303,12 +303,13 @@ impl RustcRun {
 /// path under Shikumi and from a checkout or registry directory under Cargo.
 const LOCATING: &[&str] = &["CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH"];
 
-/// normalized `-C` arguments with each that says what rustc would do without it left out, so a
-/// tool that spells a default out reads the same as one that doesn't. rustc 1.99.0's defaults,
-/// from `src/doc/rustc/src/codegen-options/index.md` and `compiler/rustc_session/src/config.rs`
-/// (`cg.debug_assertions.unwrap_or(opt_level == OptLevel::No)`): `opt-level` is 0, `-O` is
-/// `opt-level=3`, debug assertions are on exactly at opt-level 0, and overflow checks follow debug
-/// assertions. a switch's value is on unless it's `n`, `no`, `off` or `false`.
+/// normalized `-C` arguments with each that says what rustc would do without it left out, so a tool
+/// that spells a default out reads the same as one that doesn't. rustc 1.99.0's and 1.100.0's
+/// defaults, from `src/doc/rustc/src/codegen-options/index.md` and
+/// `compiler/rustc_session/src/config.rs` (`cg.debug_assertions.unwrap_or(opt_level ==
+/// OptLevel::No)`): `opt-level` is 0, `-O` is `opt-level=3`, debug assertions are on exactly at
+/// opt-level 0, and overflow checks follow debug assertions. a switch's value is on unless it's
+/// `n`, `no`, `off` or `false`.
 fn without_defaults(args: Vec<String>) -> Vec<String> {
     fn setting(arg: &str) -> Option<(&str, &str)> {
         let value = arg.strip_prefix("-C ")?;
@@ -535,8 +536,8 @@ mod tests {
         assert_ne!(script("serde").unit(), script("libc").unit());
     }
 
-    // a build script's probe compiles from stdin under a name of its own each build, as autocfg's
-    // do; it's no unit of the workspace's, as `rustc -vV` isn't.
+    // a build script's probe compiles from stdin under a name of its own each build, as autocfg
+    // 1.5.1's do (`new_crate_name`); it's no unit of the workspace's, as `rustc -vV` isn't.
     #[test]
     fn a_probe_compiled_from_stdin_is_no_unit() {
         let probe = run(&["--crate-name", "autocfg_1a2b_0", "--crate-type=lib", "-"]);

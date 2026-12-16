@@ -119,7 +119,7 @@ impl std::fmt::Display for Missed {
 
 /// the entry's format, which only this one reads: any change to what an entry holds or how its
 /// key is made changes it.
-const FORMAT: u32 = 4;
+const FORMAT: u32 = 5;
 
 /// an entry's first line: its format, and how many bytes each section after the line holds, the
 /// key, what was [`Told`], the metadata and the unit graph, in that order. an entry is that large
@@ -153,8 +153,7 @@ struct Printed {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Told {
-    rustc_version: String,
-    rustc_cfg: String,
+    rustc: crate::Probed,
     lock: String,
     /// what each workspace member's manifest gives its units, by package id, since nothing Cargo
     /// prints carries it.
@@ -185,7 +184,7 @@ fn read(told: &Told, metadata: &[u8], graph: &[u8]) -> Result<Asked, Unreadable>
     let ((host, lock), (metadata, graph)) = rayon::join(
         || {
             (
-                Host::read(told.rustc_version.clone(), &told.rustc_cfg),
+                Host::read(told.rustc.clone()),
                 lock::Lock::parse(&told.lock),
             )
         },
@@ -419,14 +418,42 @@ async fn fresh(
     selection: Selection,
     caller: &Caller,
 ) -> Result<(Printed, Asked), RustError> {
-    // each of the three is a process of its own that needs nothing another says, so planning
-    // waits for the slowest rather than their sum.
-    let ((rustc_version, rustc_cfg), printed_metadata, printed_graph) = tokio::try_join!(
-        Host::probe(dir, toolchain, caller),
+    // Cargo's two are processes of their own that need nothing another says, so planning waits
+    // for the slower rather than their sum. rustc's needs the configs' flags, and so the
+    // workspace's root, which the metadata names.
+    let (printed_metadata, printed_graph) = tokio::try_join!(
         metadata::run(&toolchain.cargo, manifest, caller),
         unit_graph::run(toolchain, dir, manifest, selection, caller),
     )?;
     let root = metadata::root(&printed_metadata)?;
+    let configs = {
+        let (cwd, repository) = (caller.cwd.clone(), crate::rustflags::repository(&root));
+        let home = discover::cargo_home(caller).ok_or_else(|| {
+            RustError::Workspace(
+                "neither CARGO_HOME nor HOME is set, so Cargo's home can't be found".to_owned(),
+            )
+        })?;
+        let environment: Vec<(String, String)> = caller
+            .environment
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.to_string_lossy().into_owned(),
+                    value.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        shikumi_parallel::blocking(move || {
+            crate::rustflags::Configs::read(
+                &cwd,
+                &home,
+                &repository,
+                environment.iter().map(|(n, v)| (n.as_str(), v.as_str())),
+            )
+        })
+        .await?
+    };
+    let rustc = Host::probe(dir, toolchain, caller, &configs).await?;
     let lock_path = root.join("Cargo.lock");
     let lock = shikumi_parallel::blocking({
         let lock_path = lock_path.clone();
@@ -448,8 +475,7 @@ async fn fresh(
         };
         let printed = Printed {
             told: Told {
-                rustc_version,
-                rustc_cfg,
+                rustc,
                 lock,
                 members: BTreeMap::new(),
             },
@@ -976,10 +1002,15 @@ mod tests {
         ));
         let dir = StoreDir::default();
         let probe = |caller: &Caller| {
-            let (version, cfg) = runtime()
-                .block_on(Host::probe(&dir, &world.toolchain, caller))
+            let probed = runtime()
+                .block_on(Host::probe(
+                    &dir,
+                    &world.toolchain,
+                    caller,
+                    &crate::rustflags::Configs::default(),
+                ))
                 .unwrap();
-            Host::read(version, &cfg).unwrap()
+            Host::read(probed).unwrap()
         };
         let (plain, planted) = (probe(&world.caller), probe(&overridden));
         assert_eq!(

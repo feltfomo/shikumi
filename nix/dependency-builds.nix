@@ -11,6 +11,9 @@
   source,
   # the tests' environment, which names programs built from the workspace.
   testEnv,
+  # the toolchains beside the one the tests' environment names: the tests of the Rust backend and
+  # of every crate that depends on it run again with each.
+  besideToolchains ? [ ],
 }:
 let
   cargoDeps = pkgs.rustPlatform.importCargoLock { lockFile = root + "/Cargo.lock"; };
@@ -47,8 +50,8 @@ let
     );
 
   # a build that starts from `dependencies`' target directory, and fails if it compiled any of
-  # them again. Cargo takes an output as current while nothing it was built from is newer than
-  # it, so the times are set in three bands:
+  # them again. Cargo 1.99.0 and 1.100.0 take an output as current while nothing it was built from
+  # is newer than it, so the times are set in three bands:
   # - the vendored sources, copied in as the build unpacks, carry that moment;
   # - every output of the copy then gets one time, a whole second after it. the store gives an
   #   output's files the same old time, older than those sources, and `cp`'s own times, in
@@ -95,6 +98,9 @@ let
       dependencies,
       dependencyTools ? [ ],
       env ? { },
+      # shell both builds run before Cargo, so the dependency build compiles under the flags the
+      # check's own build does, or the check builds every dependency again.
+      setup ? "",
     }:
     let
       check =
@@ -114,6 +120,7 @@ let
             ])
             ++ tools;
           buildPhase = ''
+            ${setup}
             runHook preBuild
             ${command}
             runHook postBuild
@@ -182,9 +189,9 @@ in
       name = "nextest";
       # the Rust backend's sources are what Git tracks, which its tests make repositories to show.
       tools = [
+        (named "repo-check")
         pkgs.cargo-nextest
         pkgs.git
-        (named "repo-check")
       ];
       # the tests get cache, state and config directories of their own, and fail the check,
       # named, by writing in the source tree or the memory filesystem: what's writable here that
@@ -194,9 +201,30 @@ in
         repo-check writes --scratch "$NIX_BUILD_TOP/scratch-home" \
           --watch "$PWD" --watch /dev/shm --skip "$PWD/target" \
           -- cargo nextest run --offline --workspace --no-tests fail
-      '';
+      ''
+      + lib.concatMapStrings (toolchain: ''
+        SHIKUMI_RUST_TOOLCHAIN=${toolchain} repo-check writes \
+          --scratch "$NIX_BUILD_TOP/scratch-home-${toolchain.name}" \
+          --watch "$PWD" --watch /dev/shm --skip "$PWD/target" \
+          -- cargo nextest run --offline --workspace --no-tests fail -E 'rdeps(shikumi-rust)'
+      '') besideToolchains;
       # the build nextest runs before its tests, with no tests to run over the stubs.
       dependencies = "cargo test --offline --workspace --no-run";
+      # nixpkgs' cargo setup hook (f9a75f41, pkgs/build-support/rust/hooks/cargo-setup-hook.sh
+      # and default.nix) appends to $NIX_BUILD_TOP/.cargo/config.toml, above every test's
+      # temporary workspace, its vendoring `[source]` tables and a `[target."<host>"]` table
+      # naming a linker and rustflags. Shikumi refuses rustflags from a config outside a
+      # workspace's repository, so the tests run without the target tables, as on a machine
+      # without that config, and keep the vendoring.
+      setup = ''
+        config="$NIX_BUILD_TOP/.cargo/config.toml"
+        awk '/^[[:space:]]*\[/ { skip = /^[[:space:]]*\[target[.]/ } !skip' "$config" > "$config.kept"
+        mv "$config.kept" "$config"
+        if grep -F rustflags "$config"; then
+          echo "the cargo setup hook's rustflags are still in $config" >&2
+          exit 1
+        fi
+      '';
       env = testEnv;
     };
   };

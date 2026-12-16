@@ -168,7 +168,10 @@ pub fn member_sources(
         .enable_all()
         .build()
         .map_err(|e| format!("starting a runtime: {e}"))?;
-    let caller = shikumi_rust::Caller::current().map_err(|e| e.to_string())?;
+    // planned from the workspace, as `shikumi build` is run from it.
+    let caller = shikumi_rust::Caller::current()
+        .map_err(|e| e.to_string())?
+        .at(manifest.parent().unwrap_or(Path::new("/")));
     let plan = runtime
         .block_on(shikumi_rust::plan(
             &dir,

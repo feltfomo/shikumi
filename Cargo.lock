@@ -754,6 +754,7 @@ dependencies = [
  "shikumi-push",
  "shikumi-registry",
  "shikumi-rust",
+ "shikumi-rust-builder",
  "shikumi-sandbox",
  "shikumi-state",
  "shikumi-testing",

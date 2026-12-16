@@ -12,9 +12,7 @@ use std::time::Duration;
 use shikumi_action::{Action, Family, Program, Template, Work, Writes};
 use shikumi_derivation::{StoreName, StorePath};
 use shikumi_engine::layout::{ENGINES, JOBSERVER, LOCK, STAGING};
-use shikumi_engine::{
-    Choice, Config, Engine, EngineError, Executor, Input, Node, Pair, Plan, Unit,
-};
+use shikumi_engine::{Choice, Engine, EngineError, Executor, Input, Node, Pair, Plan, Unit};
 use shikumi_state::{Database, Provenance};
 use shikumi_testing::{assert_all_gone, running, runtime};
 use shikumi_trace::{Line, Outcome, Run, Step, Trace};
@@ -23,6 +21,8 @@ use shikumi_transport::MemoryStore;
 mod common;
 #[path = "common/config.rs"]
 mod config;
+#[path = "common/memory.rs"]
+mod memory;
 #[path = "common/programs.rs"]
 mod programs;
 
@@ -178,8 +178,8 @@ impl Shells {
 
 const RELEASED: &str = "metadata written";
 
-/// the line a test's program prints to say its tool ran; the plan reads it as having run for the
-/// last millisecond, which is after the build's trace began.
+/// the line a test's program prints to say its tool ran and finished; the plan reads it as having
+/// run for the last millisecond, which is after the build's trace began.
 const TOOL_RAN: &str = "tool ran";
 
 impl Plan for Shells {
@@ -194,6 +194,7 @@ impl Plan for Shells {
             end_ns: now,
             steps: Vec::new(),
             release: None,
+            finished: true,
         })
     }
 
@@ -344,15 +345,15 @@ impl World {
     /// from under the dump, or else from the store's path.
     fn nar_of(&self, output: &StorePath) -> Vec<u8> {
         let cache = cache_beside(self.directory.path()).dir;
-        let reading = shikumi_engine::Leasing::new(cache.clone());
-        let rows = reading
-            .read(&self.database, std::slice::from_ref(output))
+        let reading = shikumi_engine::Leasing::new(cache);
+        let at = reading
+            .located(
+                &self.database,
+                self.store.dir(),
+                std::slice::from_ref(output),
+            )
             .unwrap();
-        let at = match rows.get(output) {
-            Some(row) => row.copy(&cache),
-            None => PathBuf::from(self.store.dir().display(output)),
-        };
-        shikumi_derivation::dump(&at).unwrap()
+        shikumi_derivation::dump(&at[0]).unwrap()
     }
 
     async fn engine(&self) -> Engine<MemoryStore> {
@@ -368,35 +369,12 @@ impl World {
     /// [`World::engine_in_memory`], its runs in memory reading the machine's memory from
     /// `machine`, a file of the test's own written as `/proc/meminfo`, where there's one.
     async fn engine_reading(&self, work: &Path, machine: Option<&Path>) -> Engine<MemoryStore> {
-        let (engine, fallback) = Engine::new(
-            self.store.shared(),
-            self.database.clone(),
-            Config {
-                dir: self.store.dir().clone(),
-                work_dir: shikumi_engine::WorkPlace {
-                    dir: work.to_owned(),
-                    disk: Some(self.work()),
-                },
-                slots: NonZeroUsize::new(2).unwrap(),
-                choice: Choice::Edit,
-                // the front tier is beside the work directory on each filesystem, as a placed
-                // build's is, so a build's directory moves there by a rename.
-                cache: shikumi_engine::Cache {
-                    dir: shikumi_state::CacheDir::new(self.directory.path().join("cache")),
-                    handed: shikumi_engine::WorkPlace {
-                        dir: work.with_file_name("handed"),
-                        disk: Some(self.directory.path().join("handed")),
-                    },
-                },
-                sessions: None,
-                machine: machine.map(shikumi_state::memory::Machine::at),
-                cores: CORES,
-            },
+        memory::engine_in_memory(
+            (&self.store, &self.database),
+            (work, &self.work(), self.directory.path()),
+            (None, machine),
         )
         .await
-        .unwrap();
-        assert_eq!(fallback, None, "the owned sandbox can't start here");
-        engine
     }
 
     async fn engine_with(&self, slots: NonZeroUsize) -> Engine<MemoryStore> {
@@ -854,8 +832,8 @@ fn what_follows_a_build_waits_on_its_tidy() {
 // action was made on before, by the build's walk or its own task, its place for the work around
 // the process twice, once before the slot and once after it, its admission from before the first
 // place until its slot was granted, so not over its run, and the build's quiet for as long as its
-// task ran. a step queued for any of them waited behind these,
-// so a critical path can say what that wait was.
+// task ran. a step queued for any of them waited behind these, so a critical path can say what
+// that wait was.
 #[test]
 fn a_ran_unit_s_line_carries_what_it_held_and_when() {
     use shikumi_trace::{Hold, Resource};

@@ -64,7 +64,7 @@ pub use ingest::{
     Ingested, KeptRuns, Owner, Running, adopt, running, running_lock, wait as wait_for_owner,
 };
 pub use owned::NO_SPACE;
-pub use plan::{Input, Node, Pair, Plan, ToolRun, Tree, Unit, Warm};
+pub use plan::{Input, Listed, Node, Pair, Plan, ToolRun, Tree, Unit, Warm, WarmWork};
 pub use reserve::{Drained, MARGIN, RUN_CHARGE, near_reserve};
 pub use shikumi_state::Confirmation;
 pub use upkeep::{Caching, Upkept, sweep_memory, upkeep, upkeep_memory};

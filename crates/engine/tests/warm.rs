@@ -1,7 +1,5 @@
-//! the owned sandbox's warm state, against a store held in memory that keeps its paths on disk: a
-//! unit is seeded from its worktree's own session first and another worktree's after, never from
-//! one that changed since it was kept, never across keys, and every kept session is another
-//! worktree's to seed from, whatever came after its keep.
+//! the owned sandbox's warm state, against a store held in memory that keeps its paths on disk;
+//! each test says what it holds.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
@@ -14,7 +12,7 @@ use shikumi_engine::{Asked, Choice, Config, Engine, Guard, Pair, Plan, Rooting, 
 use shikumi_outputs::Generations;
 use shikumi_state::Database;
 use shikumi_testing::{running, runtime};
-use shikumi_trace::{Seed, Trace};
+use shikumi_trace::{Outcome, Run, Seed, Trace};
 use shikumi_transport::{MemoryStore, Operation};
 
 mod common;
@@ -22,6 +20,8 @@ mod common;
 mod config;
 #[path = "common/locks.rs"]
 mod locks;
+#[path = "common/memory.rs"]
+mod memory;
 #[path = "common/world.rs"]
 mod world;
 
@@ -29,7 +29,9 @@ use world::{AT, BOUND_AT, Many, World, in_session, seeded_with, seeds_of};
 
 /// inside the warm directory, the session before the one a finished run leaves, which the next
 /// run removes, as rustc 1.99.0 deletes every finished session but its own and the most recent
-/// other (compiler/rustc_incremental/src/persist/fs.rs, `garbage_collect_session_directories`).
+/// other, and 1.100.0 every one but its own (compiler/rustc_incremental/src/persist/fs.rs,
+/// `garbage_collect_session_directories`): either way, a session holding links to the kept one's
+/// work products goes inside the run.
 const PREVIOUS: &str = "previous";
 
 /// one unit that writes what its warm directory held when it started, then leaves `tag` there,
@@ -104,7 +106,8 @@ impl Plan for Warmed {
         };
         let end = if self.fails {
             // a failed compile works in a session of its own beside the one it was given, as
-            // rustc 1.99.0 does (`rustc_incremental/src/persist/fs.rs`), and finishes none of it.
+            // rustc 1.99.0 and 1.100.0 do (`rustc_incremental/src/persist/fs.rs`), and finishes
+            // none of it.
             format!(
                 "{bb} mkdir {AT}/s-working; echo {tag} > {AT}/s-working/state; exit 1",
                 tag = self.tag
@@ -183,6 +186,7 @@ impl Plan for Warmed {
             key: self.key,
             bound_at: PathBuf::from(BOUND_AT),
             reads: PathBuf::from("reads"),
+            work: None,
             env: env.clone(),
         })
     }
@@ -1194,16 +1198,71 @@ fn a_reads_file_that_cant_be_read_warns_and_gives_the_seed_back() {
     });
 }
 
-/// a library's two units as one paired plan: the codegen unit writes the metadata, says so, and
-/// leaves its warm directory; the metadata unit run alone writes the metadata and stops, as rustc
-/// stopped at its `.rmeta` does. `tag` is in the metadata unit's script alone, so changing it runs
-/// the metadata unit alone while the codegen unit's output is reused.
+/// a library's two units as one paired plan: the codegen unit writes the metadata from its warm
+/// directory, says so, and leaves the directory; the metadata unit, run as its own process, writes
+/// `alone` as its metadata, which no release of the codegen unit's ever holds. `tag` is in both
+/// units' scripts, so changing it runs the pair again; `fills` says what the codegen unit fills
+/// memory with.
 struct Paired {
     units: Vec<Unit>,
     pairs: Vec<Pair>,
     tag: String,
+    fills: Fills,
     store: common::Store,
 }
+
+/// what a [`Paired`] codegen unit fills a small memory filesystem with, which has no room for
+/// 16 MiB, and the disk does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fills {
+    /// nothing.
+    Nothing,
+    /// 16 MiB written into its output before it says its metadata is written.
+    BeforeRelease,
+    /// its tool writes a token of its own run into its work in the warm directory and releases
+    /// the metadata from there, says it finished, and then places 16 MiB and the work; told to
+    /// place, it places the work alone.
+    Placing,
+}
+
+/// a test unit's tool's run, read from the line it says it finished in.
+fn finished_tool(line: &str) -> Option<shikumi_engine::ToolRun> {
+    let now = shikumi_trace::monotonic_ns();
+    (line == TOOL_FINISHED).then(|| shikumi_engine::ToolRun {
+        start_ns: now - 1_000_000,
+        end_ns: now,
+        finished: true,
+        ..shikumi_engine::ToolRun::default()
+    })
+}
+
+/// the work a test unit keeps in its warm directory, and the variable that tells it to place.
+fn test_work() -> shikumi_engine::WarmWork {
+    shikumi_engine::WarmWork {
+        path: PathBuf::from("work"),
+        place: TEST_PLACE.to_owned(),
+    }
+}
+
+/// a test unit's script that, told to place, places what `placed` copies of its work and stops;
+/// otherwise its tool writes its work in the warm directory with `tool`, says it finished, and
+/// then fills memory with 16 MiB before `placed_after` puts the work in its output.
+fn tool_then_place(bb: &str, (placed, tool, placed_after): (&str, &str, &str)) -> String {
+    format!(
+        "if [ -n \"${{{TEST_PLACE}+x}}\" ]; then {bb} mkdir -p $out; {placed}; \
+         {bb} rm -r {AT}/work; exit 0; fi; \
+         {bb} rm -f {AT}/reads; {bb} rm -rf {AT}/work; {bb} mkdir -p {AT}/work; {tool}; \
+         echo '{TOOL_FINISHED}' >&2; echo finished > {AT}/reads; {bb} mkdir -p $out; \
+         {bb} dd if=/dev/zero of=$out/fill bs=1M count=16 || exit 1; {placed_after}; \
+         {bb} rm -r {AT}/work"
+    )
+}
+
+/// the line a test unit's tool says it finished in.
+const TOOL_FINISHED: &str = "tool finished";
+
+/// the variable that tells a test unit to place what its tool finished.
+const TEST_PLACE: &str = "TEST_PLACE";
 
 impl Paired {
     fn new(store: &common::Store, tag: &str) -> Self {
@@ -1225,14 +1284,23 @@ impl Paired {
                 files: vec!["lib.rmeta".to_owned()],
             }],
             tag: tag.to_owned(),
+            fills: Fills::Nothing,
             store: store.clone(),
         }
+    }
+
+    fn filling(self, fills: Fills) -> Self {
+        Self { fills, ..self }
     }
 }
 
 impl Plan for Paired {
     fn units(&self) -> &[Unit] {
         &self.units
+    }
+
+    fn tool_ran(&self, line: &str) -> Option<shikumi_engine::ToolRun> {
+        finished_tool(line)
     }
 
     fn pairs(&self) -> &[Pair] {
@@ -1244,11 +1312,31 @@ impl Plan for Paired {
         let metadata = format!(
             "{bb} mkdir -p $out; {{ {bb} cat {AT}/state 2>/dev/null || echo none; }} > $out/lib.rmeta"
         );
+        let tag = &self.tag;
         let script = if unit == 0 {
-            format!("{metadata}; : {}", self.tag)
+            format!("{bb} mkdir -p $out; echo alone > $out/lib.rmeta; : {tag}")
+        } else if self.fills == Fills::Placing {
+            let work = format!("{AT}/work");
+            let placed = format!(
+                "{bb} cp {work}/lib.rmeta $out/lib.rmeta; echo 'metadata written'; \
+                 {bb} cp {work}/lib.rlib $out/lib.rlib"
+            );
+            let tool = format!(
+                "token=token:$({bb} od -An -N8 -tx8 /dev/urandom | {bb} tr -d ' '); \
+                 echo $token > {work}/lib.rmeta; echo $token > {work}/lib.rlib; : {tag}; \
+                 {bb} mkdir -p $out; {bb} cp {work}/lib.rmeta $out/lib.rmeta; \
+                 echo 'metadata written'"
+            );
+            let placed_after = format!("{bb} cp {work}/lib.rlib $out/lib.rlib");
+            tool_then_place(&bb, (&placed, &tool, &placed_after))
         } else {
+            let fills = if self.fills == Fills::BeforeRelease {
+                format!("{bb} dd if=/dev/zero of=$out/fill bs=1M count=16 || exit 1; ")
+            } else {
+                String::new()
+            };
             format!(
-                "{bb} rm -f {AT}/reads; {metadata}; echo 'metadata written'; \
+                "{bb} rm -f {AT}/reads; {metadata}; {fills}echo 'metadata written'; : {tag}; \
                  echo first > {AT}/state.new; {bb} mv {AT}/state.new {AT}/state; \
                  echo finished > {AT}/reads"
             )
@@ -1281,39 +1369,331 @@ impl Plan for Paired {
             key: Sha256::from_bytes([7; 32]),
             bound_at: PathBuf::from(BOUND_AT),
             reads: PathBuf::from("reads"),
+            work: Some(test_work()),
             env: env.clone(),
         })
     }
 }
 
-// a metadata unit run alone stops before it has a session to keep, so it seeds from a copy of
-// its worktree's session, leaves that session as it was, and keeps and publishes nothing.
+/// one unit with no pair whose program works in `work` inside its warm directory, which it names
+/// as its work, doing as its [`Doing`] says.
+struct Leaves {
+    units: Vec<Unit>,
+    tag: String,
+    doing: Doing,
+    store: common::Store,
+}
+
+/// what a [`Leaves`] unit's program does.
+#[derive(Clone, Copy)]
+enum Doing {
+    /// lists what it finds in its work into its output.
+    Lists,
+    /// stops part way, as a stopped compiler does, with a directory and a file left in its work,
+    /// and fails.
+    Stops,
+    /// its tool writes its work, says it finished, and the program places 16 MiB and the work in
+    /// its output; told to place, it places the work alone.
+    Places,
+}
+
+impl Leaves {
+    fn new(store: &common::Store, tag: &str, doing: Doing) -> Self {
+        Self {
+            units: vec![Unit {
+                name: "l".to_owned(),
+                inputs: vec![],
+            }],
+            tag: tag.to_owned(),
+            doing,
+            store: store.clone(),
+        }
+    }
+}
+
+impl Plan for Leaves {
+    fn units(&self) -> &[Unit] {
+        &self.units
+    }
+
+    fn action(&self, unit: usize, _inputs: &[StorePath]) -> Result<Action, String> {
+        let bb = self.store.busybox_program();
+        let tag = &self.tag;
+        let script = match self.doing {
+            Doing::Stops => format!(
+                "{bb} rm -f {AT}/reads; {bb} mkdir -p {AT}/work/left; \
+                 echo partial > {AT}/work/left/x; echo partial > {AT}/work/part; : {tag}; exit 1"
+            ),
+            Doing::Lists => format!(
+                "{bb} rm -f {AT}/reads; {bb} mkdir -p $out; \
+                 {{ {bb} ls -R {AT}/work 2>/dev/null; echo listed; }} > $out/listing; : {tag}; \
+                 echo finished > {AT}/reads"
+            ),
+            Doing::Places => {
+                let placed = format!("{bb} cp {AT}/work/lib $out/lib");
+                let tool = format!("echo {tag} > {AT}/work/lib");
+                tool_then_place(&bb, (&placed, &tool, &placed))
+            }
+        };
+        Ok(Action::new(
+            StoreName::new(self.units[unit].name.clone()).map_err(|e| e.to_string())?,
+            Family::new("test").map_err(|e| e.to_string())?,
+            Work::Compile,
+            Writes::Directory,
+            "x86_64-linux",
+            Program {
+                package: self.store.busybox.clone(),
+                path: "bin/busybox".to_owned(),
+            },
+        )
+        .arg("sh")
+        .arg("-c")
+        .arg(Template::text(in_session(&self.store, &script))))
+    }
+
+    fn warm(
+        &self,
+        _unit: usize,
+        _inputs: &[StorePath],
+        _action: &Action,
+        env: &BTreeMap<String, String>,
+        _on_disk: &dyn Fn(&StorePath) -> PathBuf,
+    ) -> Option<Warm> {
+        Some(Warm {
+            key: Sha256::from_bytes([9; 32]),
+            bound_at: PathBuf::from(BOUND_AT),
+            reads: PathBuf::from("reads"),
+            work: Some(test_work()),
+            env: env.clone(),
+        })
+    }
+
+    fn tool_ran(&self, line: &str) -> Option<shikumi_engine::ToolRun> {
+        finished_tool(line)
+    }
+}
+
+// a seeded unit with no pair whose tool finished, and whose placing then failed in memory for want
+// of room, runs again on disk placing that tool's work from the warm directory it kept, and runs
+// no tool: its line says its run again placed, and its output is what the tool wrote.
 #[test]
-fn a_lone_metadata_unit_seeds_from_a_copy_and_keeps_nothing() {
+fn a_lone_unit_whose_placing_fills_memory_places_on_disk() {
+    shikumi_testing::passes_with_memory(
+        "a_lone_unit_whose_placing_fills_memory_places_on_disk_inside",
+        8 << 20,
+    );
+}
+
+#[test]
+#[ignore = "run in a namespace of its own by a_lone_unit_whose_placing_fills_memory_places_on_disk"]
+fn a_lone_unit_whose_placing_fills_memory_places_on_disk_inside() {
+    shikumi_testing::in_memory_of_its_own();
+    let world = World::new();
+    runtime().block_on(async {
+        let sessions = world.sessions("a");
+        let engine = world.engine(Some(sessions.clone())).await;
+        world
+            .built(&engine, Leaves::new(&world.store, "one", Doing::Places))
+            .await;
+        let in_memory = engine_in_memory(&world, sessions.clone()).await;
+        let trace = Arc::new(Trace::start());
+        let built = in_memory
+            .build(
+                Arc::new(Leaves::new(&world.store, "two", Doing::Places)),
+                &trace,
+                shikumi_trace::Chain::start(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            built.filled,
+            "the unit's placing didn't fill the memory filesystem"
+        );
+        assert!(
+            matches!(
+                built.units[0].outcome,
+                Outcome::Ran {
+                    run: Run::OwnedSandbox { seeded: true, .. },
+                    ..
+                }
+            ),
+            "the unit's run wasn't seeded: {:?}",
+            built.units[0].outcome
+        );
+        let lines = trace.finish().unwrap();
+        let line = lines
+            .units
+            .iter()
+            .find(|line| line.unit.as_str() == "l")
+            .unwrap();
+        assert_eq!(
+            (line.ran_out, line.again),
+            (
+                Some(shikumi_trace::RanOut::NoSpace),
+                Some(shikumi_trace::Again::Placed)
+            ),
+            "the unit's run again"
+        );
+        let output = String::from_utf8_lossy(&world.nar(&built.units[0].output).await).into_owned();
+        assert!(
+            output.contains("two"),
+            "the output isn't the tool's work: {output:?}"
+        );
+    });
+}
+
+// a run stopped part way leaves what it was writing in its warm directory's work, a directory
+// among it, and a failed run gives its session back to the worktree. the next run seeded from
+// that session finds its work empty: nothing the stopped run left reaches its output.
+#[test]
+fn what_a_stopped_run_left_in_its_work_is_gone_before_a_run_seeded_from_it() {
+    let world = World::new();
+    runtime().block_on(async {
+        let engine = world.engine(Some(world.sessions("a"))).await;
+        world
+            .built(&engine, Leaves::new(&world.store, "one", Doing::Lists))
+            .await;
+        assert!(
+            engine
+                .build(
+                    Arc::new(Leaves::new(&world.store, "two", Doing::Stops)),
+                    &Arc::new(Trace::start()),
+                    shikumi_trace::Chain::start()
+                )
+                .await
+                .is_err(),
+            "the stopped run's build didn't fail"
+        );
+        let (listing, built) = world
+            .built(&engine, Leaves::new(&world.store, "three", Doing::Lists))
+            .await;
+        assert_eq!(
+            built.seeds.of(Seed::Own),
+            1,
+            "the run after the stopped one wasn't seeded from its session"
+        );
+        assert!(
+            !listing.contains("left") && !listing.contains("part"),
+            "what the stopped run left reached the next run: {listing:?}"
+        );
+    });
+}
+
+/// an engine whose runs work in the namespace's memory filesystem, with a directory on disk
+/// beside it for a run that fills it to go on in, and the worktree's `sessions`.
+async fn engine_in_memory(
+    world: &World,
+    sessions: shikumi_engine::Sessions,
+) -> Engine<MemoryStore> {
+    let memory = Path::new(shikumi_testing::MEMORY).join("work");
+    let disk = tempfile::tempdir_in(world.directory.path()).unwrap().keep();
+    memory::engine_in_memory(
+        (&world.store, &world.database),
+        (&memory, &disk, world.directory.path()),
+        (Some(sessions), None),
+    )
+    .await
+}
+
+// a pair whose one process failed in memory for want of room before its release runs again on disk
+// as one process: the metadata unit takes its output from the rerun's release, so what a dependent
+// compiles against and what a link reads come from one compile. a metadata unit run as its own
+// process would write `alone`.
+#[test]
+fn a_pair_that_fills_memory_runs_again_on_disk_as_one_process() {
+    shikumi_testing::passes_with_memory(
+        "a_pair_that_fills_memory_runs_again_on_disk_as_one_process_inside",
+        8 << 20,
+    );
+}
+
+#[test]
+#[ignore = "run in a namespace of its own by a_pair_that_fills_memory_runs_again_on_disk_as_one_process"]
+fn a_pair_that_fills_memory_runs_again_on_disk_as_one_process_inside() {
+    shikumi_testing::in_memory_of_its_own();
     let world = World::new();
     runtime().block_on(async {
         let sessions = world.sessions("a");
         let engine = world.engine(Some(sessions.clone())).await;
         world.built(&engine, Paired::new(&world.store, "one")).await;
-        let before = world
-            .kept(&sessions, 7)
-            .expect("the fused pair kept nothing");
-        let (seen, alone) = world.built(&engine, Paired::new(&world.store, "two")).await;
-        assert_eq!(
-            seeded_with(&seen),
-            "first",
-            "the lone metadata unit wasn't seeded"
+        let in_memory = engine_in_memory(&world, sessions.clone()).await;
+        let (metadata, built) = world
+            .built(
+                &in_memory,
+                Paired::new(&world.store, "two").filling(Fills::BeforeRelease),
+            )
+            .await;
+        assert!(
+            built.filled,
+            "the pair's process didn't fill the memory filesystem"
         );
-        assert_eq!(alone.seeds.of(Seed::OwnCopy), 1);
-        assert_eq!(
-            world.kept(&sessions, 7),
-            Some(before),
-            "a lone metadata unit kept a session"
+        assert!(
+            !metadata.contains("alone"),
+            "the metadata unit ran as its own process rather than taking its pair's release"
+        );
+        for unit in [0, 1] {
+            assert!(
+                matches!(
+                    built.units[unit].outcome,
+                    Outcome::Ran {
+                        run: Run::OwnedSandbox { fused: true, .. },
+                        ..
+                    }
+                ),
+                "unit {unit} didn't run in its pair's one process: {:?}",
+                built.units[unit].outcome
+            );
+        }
+    });
+}
+
+// a pair whose process released its metadata, which the metadata unit took, and whose tool then
+// finished, but whose placing failed in memory for want of room, runs again on disk placing what
+// that tool finished, from the warm directory the failed run kept: the rlib a link reads and the
+// metadata a dependent compiled against come from one run of the tool, as the token each holds
+// says. a run again that ran the tool again would write a new token into the rlib.
+#[test]
+fn a_pair_whose_placing_fills_memory_after_its_release_places_on_disk() {
+    shikumi_testing::passes_with_memory(
+        "a_pair_whose_placing_fills_memory_after_its_release_places_on_disk_inside",
+        8 << 20,
+    );
+}
+
+#[test]
+#[ignore = "run in a namespace of its own by a_pair_whose_placing_fills_memory_after_its_release_places_on_disk"]
+fn a_pair_whose_placing_fills_memory_after_its_release_places_on_disk_inside() {
+    shikumi_testing::in_memory_of_its_own();
+    let world = World::new();
+    runtime().block_on(async {
+        let sessions = world.sessions("a");
+        let engine = world.engine(Some(sessions.clone())).await;
+        world.built(&engine, Paired::new(&world.store, "one")).await;
+        let in_memory = engine_in_memory(&world, sessions.clone()).await;
+        let (metadata, built) = world
+            .built(
+                &in_memory,
+                Paired::new(&world.store, "two").filling(Fills::Placing),
+            )
+            .await;
+        assert!(
+            built.filled,
+            "the pair's placing didn't fill the memory filesystem"
+        );
+        let codegen =
+            String::from_utf8_lossy(&world.nar(&built.units[1].output).await).into_owned();
+        let token = |nar: &str| {
+            let at = nar.find("token:")?;
+            Some(nar[at..].split_whitespace().next()?.to_owned())
+        };
+        assert!(
+            token(&metadata).is_some(),
+            "the metadata holds no token: {metadata:?}"
         );
         assert_eq!(
-            std::fs::read_to_string(World::session(&sessions, 7).join("state")).unwrap(),
-            "first\n",
-            "the worktree's session changed under a lone metadata unit"
+            token(&metadata),
+            token(&codegen),
+            "the pair's metadata and rlib come from two runs of its tool"
         );
     });
 }

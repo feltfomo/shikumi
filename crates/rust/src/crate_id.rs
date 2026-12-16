@@ -1,26 +1,17 @@
 //! the id rustc gives a crate, and the `-C metadata` value Shikumi picks for a library so that
 //! id falls on the side of the range its kind of package belongs on.
 //!
-//! when several upstream crates export one generic instance, rustc 1.99.0 links the one from
-//! the crate with the lowest id (`upstream_monomorphizations_provider`,
-//! `rustc_codegen_ssa/src/back/symbol_export.rs`), and the supplier's id is part of the
-//! instance's symbol. so an edit that makes a path package stop exporting an instance, or start,
-//! can move the supplier and rebuild every codegen unit downstream that uses it, byte for byte as
-//! it was. a registry or git package never changes, so Shikumi gives every one of them an id
-//! below every path package's: where one exports an instance, it supplies it, whatever path
-//! packages do.
-//!
-//! the id is rustc's internal `StableCrateId::new` (`rustc_span/src/def_id.rs`), not a stable
-//! interface, so this module is held to the pinned rustc by a test that reads the ids rustc gave
-//! the crates it compiled from their symbols, and a toolchain bump re-runs it. nothing checks the
-//! formula at run time: a toolchain whose formula differs only loses the saving.
+//! why the lowest id matters, and how a test holds the id to each toolchain the flake builds with,
+//! is docs/architecture/rust-backend.md, "Crate ids".
 
 use shikumi_derivation::Sha256;
 
-/// rustc's id for a crate named `name`, an executable or not, given `metadata`, its `-C metadata`
+/// rustc's id for a crate named `name` (`StableCrateId::new`, `rustc_span/src/def_id.rs`, the same
+/// at 1.99.0 and 1.100.0), an executable or not, given `metadata`, its `-C metadata`
 /// values, by the rustc whose version string is `version`: the hashed string is what
 /// `rustc --version` prints after `rustc `, the toolchain's `CFG_VERSION`
-/// (`rustc_interface/src/util.rs`), never the release number alone.
+/// (`rustc_version_str`, `rustc_interface/src/util.rs`, at 1.99.0 and 1.100.0), never the
+/// release number alone.
 ///
 /// written here rather than taken from a crate: it's a dozen lines of SipHash that have to match
 /// rustc bit for bit, which its tests pin.
@@ -29,8 +20,9 @@ pub(crate) fn crate_id(name: &str, exe: bool, metadata: &[&str], version: &str) 
     metadata.sort_unstable();
     metadata.dedup();
     let mut stream = Vec::with_capacity(name.len() + version.len() + 32);
-    // a `str` goes into rustc's stable hasher as its bytes and one 0xff (`write_str`,
-    // `rustc_data_structures/src/stable_hasher.rs`), a `usize` as eight bytes little-endian.
+    // a `str` goes into rustc's stable hasher, rustc-stable-hash 0.1.2's at 1.99.0 and 1.100.0, as
+    // its bytes and one 0xff (`Hasher::write_str`'s default, `library/core/src/hash/mod.rs`), a
+    // `usize` as eight bytes little-endian.
     stream.extend_from_slice(name.as_bytes());
     stream.push(0xff);
     stream.extend_from_slice(b"metadata");
@@ -69,9 +61,9 @@ pub(crate) fn metadata(text: &str, name: &str, edited: bool, version: &str) -> S
 pub(crate) const METADATA_LEN: usize = 16;
 
 /// the first 64-bit word of SipHash-1-3 with a 128-bit output keyed by `k0` and `k1`, as rustc's
-/// `SipHasher128` gives it (`rustc_stable_hash`, `sip128.rs`): the 128-bit variant starts with
-/// 0xee in `v1`, and the first word of its output is `v0 ^ v1 ^ v2 ^ v3` after the first three
-/// finishing rounds.
+/// `SipHasher128` gives it (`rustc_stable_hash` 0.1.2, `sip128.rs`, the version rustc 1.99.0 and
+/// 1.100.0 lock): the 128-bit variant starts with 0xee in `v1`, and the first word of its output is
+/// `v0 ^ v1 ^ v2 ^ v3` after the first three finishing rounds.
 fn sip13_128_first(k0: u64, k1: u64, bytes: &[u8]) -> u64 {
     let mut v = [
         k0 ^ 0x736f_6d65_7073_6575,
@@ -117,9 +109,31 @@ fn round(v: &mut [u64; 4]) {
 mod tests {
     use super::*;
 
-    /// what the flake's rustc hashes for its version: it changes with every toolchain, and with
-    /// it every pinned id below.
-    const VERSION: &str = "1.99.0 (b940084d7 2026-09-28) (built from a source tarball)";
+    /// each toolchain the flake builds with: the version string its rustc hashes, and the ids it
+    /// gave three crates, read back from the disambiguators in their v0 symbols. its `-C metadata`
+    /// values sorted and deduplicated, with none, and for an executable. a new toolchain adds its
+    /// row, or `rustc_takes_a_shared_instance_from_the_crate_shikumi_puts_lowest` refuses it.
+    const PINNED: [(&str, [u64; 3]); 2] = [
+        (
+            "1.99.0 (b940084d7 2026-09-28) (built from a source tarball)",
+            [
+                0x4cc0_c043_df3d_bbfb,
+                0x07a8_69ab_7999_c1d0,
+                0x1aa0_d2e9_be34_c143,
+            ],
+        ),
+        (
+            "1.100.0 (0ef1bc386 2026-11-09)",
+            [
+                0x025e_d567_49df_6284,
+                0x0e06_1110_7f81_e5d6,
+                0x8ce4_bb92_ae18_54e0,
+            ],
+        ),
+    ];
+
+    /// a version string for the tests that only need one.
+    const VERSION: &str = PINNED[0].0;
 
     // the reference vectors rustc's hasher is tested with (`sip128/tests.rs` in
     // rustc-stable-hash 0.1.2): keys 0..15, the input bytes 0..n, the output's first word.
@@ -137,22 +151,17 @@ mod tests {
         }
     }
 
-    // ids rustc 1.99.0 gave crates, read back from the disambiguators in their v0 symbols: its
-    // `-C metadata` values sorted and deduplicated, with none, and for an executable.
     #[test]
     fn an_id_is_the_one_rustc_gives() {
-        assert_eq!(
-            crate_id("alpha", false, &[], VERSION),
-            0x4cc0_c043_df3d_bbfb
-        );
-        assert_eq!(
-            crate_id("alpha", false, &["zz", "abc", "zz"], VERSION),
-            0x07a8_69ab_7999_c1d0
-        );
-        assert_eq!(
-            crate_id("eps", true, &["x"], VERSION),
-            0x1aa0_d2e9_be34_c143
-        );
+        for (version, [none, sorted, exe]) in PINNED {
+            assert_eq!(crate_id("alpha", false, &[], version), none, "{version}");
+            assert_eq!(
+                crate_id("alpha", false, &["zz", "abc", "zz"], version),
+                sorted,
+                "{version}"
+            );
+            assert_eq!(crate_id("eps", true, &["x"], version), exe, "{version}");
+        }
     }
 
     /// the flake's rustc, and the version string it hashes, read as a plan reads it.
@@ -171,6 +180,7 @@ mod tests {
             triple: String::new(),
             version: String::from_utf8(printed.stdout).unwrap(),
             cfg: Vec::new(),
+            rustflags: Vec::new(),
         };
         let version = host.crate_id_version().unwrap().to_owned();
         (rustc, version)
@@ -220,8 +230,9 @@ mod tests {
 
     /// the crate `name` with the id `id` as a v0 symbol's crate root: `C`, then `s` and the id
     /// less one as a base-62 number, which is `_` alone for none and otherwise the number less
-    /// one in digits before the `_`, then the name with its length (rustc 1.99.0
-    /// `rustc_symbol_mangling/src/v0.rs`, `push_disambiguator` and `push_integer_62`).
+    /// one in digits before the `_`, then the name with its length
+    /// (`rustc_symbol_mangling/src/v0.rs`, `push_disambiguator` and `push_integer_62`, the same at
+    /// 1.99.0 and 1.100.0).
     fn v0_root(id: u64, name: &str) -> String {
         const DIGITS: &[u8; 62] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
         let mut digits = Vec::new();
@@ -240,12 +251,17 @@ mod tests {
     }
 
     // two crates export one generic instance and a third uses it. every id rustc used, read from
-    // the symbols it wrote, is the one this module computes, under the toolchain the flake pins,
-    // so a toolchain or formula that differs fails here. rustc then links the instance from the
-    // crate whose metadata was picked for a registry package, whichever of the two that is.
+    // the symbols it wrote, is the one this module computes, under the toolchain the test runs
+    // with, so a toolchain or formula that differs fails here. rustc then links the instance from
+    // the crate whose metadata was picked for a registry package, whichever of the two that is.
     #[test]
     fn rustc_takes_a_shared_instance_from_the_crate_shikumi_puts_lowest() {
         let (rustc, version) = rustc();
+        assert!(
+            PINNED.iter().any(|(pinned, _)| *pinned == version),
+            "the toolchain's rustc hashes {version:?}, which `PINNED` has no ids for: read them \
+             from its symbols and add its row"
+        );
         for registry in ["reg", "path"] {
             let dir = tempfile::tempdir().unwrap();
             let dir = dir.path();

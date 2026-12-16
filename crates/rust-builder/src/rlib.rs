@@ -1,6 +1,7 @@
 //! the canonical rlib: an incremental rustc names every object it writes
 //! `<crate>.<cgu>.<temp>.rcgu.o`, `<temp>` seven random base-36 characters chosen per invocation
-//! (`invocation_temp`, rustc 1.99.0 `rustc_session/src/session.rs`; no flag sets it, see
+//! (`invocation_temp`, made in `rustc_interface/src/util.rs` only under incremental and kept in
+//! `rustc_session/src/config.rs`, the same at 1.99.0 and 1.100.0; no flag sets it, see
 //! rust-lang/rust#139453), and lists the same names again in the rlib's `lib.rmeta-link` member.
 //! so two incremental compiles of the same sources write different rlibs, and neither
 //! confirmation nor early cutoff could ever match one. the canonical rlib has the temp zeroed in
@@ -187,8 +188,8 @@ fn agree(temp: &mut Option<[u8; TEMP]>, found: [u8; TEMP]) -> Result<(), RlibErr
 }
 
 /// the temp of an object's name: seven lowercase base-36 characters between dots, just before
-/// `.rcgu.o`. a name without one, such as a non-incremental `<crate>.<hash>-cgu.0.rcgu.o`, has
-/// none.
+/// `.rcgu.o`. a name without one, such as a non-incremental `<crate>.<crate>.<hash>-cgu.0.rcgu.o`
+/// (rustc 1.99.0 and 1.100.0, `temp_path_ext_for_cgu` in rustc_session/src/config.rs), has none.
 fn temp_of(name: &[u8]) -> Option<[u8; TEMP]> {
     let stem = name.strip_suffix(OBJECT)?;
     let at = stem.len().checked_sub(TEMP + 1)?;

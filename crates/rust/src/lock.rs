@@ -1,5 +1,5 @@
 //! `Cargo.lock`, read for what `cargo metadata` doesn't say: each registry package's checksum,
-//! the SHA-256 of its `.crate` file (Cargo 0.100.0 `src/sources/registry/download.rs`).
+//! the SHA-256 of its `.crate` file (Cargo 1.99.0 and 1.100.0 `src/sources/registry/download.rs`).
 
 use std::collections::HashMap;
 

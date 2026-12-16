@@ -23,6 +23,10 @@ fn run(work_dir: &Path, stdout: Stdio) -> Output {
             PACKAGE,
             "--rust-toolchain",
             PACKAGE,
+            "--ripgrep",
+            PACKAGE,
+            "--ripgrep-vendor",
+            PACKAGE,
         ])
         .env("PATH", "")
         .stdin(Stdio::null())

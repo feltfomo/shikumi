@@ -1,8 +1,8 @@
 //! the dataflow schedule of one build: the walk, the run, the gatherer that holds what the units
 //! made until they're done, the hand-over to Shikumi's cache, and the shutdown every part of a
 //! build ends through. what each part does and why, and what it costs, is in
-//! docs/architecture/, in cutoff.md, scheduling.md, execution.md, cache.md,
-//! provenance.md and scale.md.
+//! docs/architecture/, in cutoff.md, scheduling.md, execution.md, cache.md, provenance.md,
+//! scale.md and memory-root.md ("A filesystem that fills").
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
@@ -27,7 +27,7 @@ use tokio::task::JoinSet;
 
 use crate::jobserver::Jobserver;
 use crate::owned::{Handoff, Release, Running, Staged, Staging};
-use crate::plan::{Graph, Pair};
+use crate::plan::{Graph, Listing, Pair};
 use crate::queue::{Place, Queue};
 use crate::{
     Asked, Built, Core, EngineError, Input, Node, Plan, Produced, RootedBy, Rooting, Seeds, Spent,
@@ -257,6 +257,24 @@ impl FirstRun {
     }
 }
 
+/// a unit's run in the owned sandbox that failed: whether its program's tool had finished, and
+/// the warm directory it had, which its caller gives back or keeps for a run again that places
+/// what the tool finished.
+struct Tried {
+    failed: crate::owned::Failed,
+    warm: Option<crate::warm::WarmDir>,
+}
+
+// boxed, since the warm directory in it makes it large for every `?` that returns one.
+impl From<EngineError> for Box<Tried> {
+    fn from(error: EngineError) -> Self {
+        Box::new(Tried {
+            failed: error.into(),
+            warm: None,
+        })
+    }
+}
+
 /// a unit made into an action and derivation, with its source-reads key if it has one.
 #[derive(Clone, Copy)]
 struct Made<'a> {
@@ -380,19 +398,21 @@ fn now_ms() -> i64 {
         })
 }
 
-/// a unit's end of a pair that runs as one process, which its task alone holds. each side holds
+/// a unit's end of a pair the walk didn't reuse, through which the pair decides as one and, in the
+/// owned sandbox, runs as one process; its task alone holds it. each side holds
 /// only what it may use, so neither can send the other's message.
 enum End {
     Metadata {
-        /// says whether the metadata unit has to run, having found no output to reuse, with what
-        /// released its answer.
-        wanted: oneshot::Sender<(bool, Chain)>,
-        /// the released output, or that the metadata unit runs alone.
-        handoff: oneshot::Receiver<Handoff>,
+        /// offers the output the metadata unit found and could reuse, none where it found none,
+        /// with what released its offer.
+        wanted: oneshot::Sender<(Option<StorePath>, Chain)>,
+        /// the codegen unit's verdict: the pair reused, the released output, that its process
+        /// failed and runs again, or that the metadata unit builds its own.
+        handoff: mpsc::Receiver<Handoff>,
     },
     Codegen {
-        wanted: oneshot::Receiver<(bool, Chain)>,
-        handoff: oneshot::Sender<Handoff>,
+        wanted: oneshot::Receiver<(Option<StorePath>, Chain)>,
+        handoff: mpsc::Sender<Handoff>,
         line: String,
         files: Vec<String>,
     },
@@ -415,11 +435,7 @@ struct Build<T: StoreTransport, P> {
     heights: Arc<[u32]>,
     /// the owned sandbox's pool of tokens, the engine's, which the build holds while it runs.
     jobserver: Option<Arc<Jobserver>>,
-    /// whether each unit is a pair's metadata unit, whose program run alone stops part way and
-    /// leaves no warm state to keep.
-    metadata: Arc<[bool]>,
-    /// each paired unit's partner. a paired unit's own lookup takes only the action index: the
-    /// walk decides a pair's source-reads hits for both units at once.
+    /// each paired unit's partner, whose lookup [`decision`] limits.
     partner: Arc<[Option<usize>]>,
     /// what finished runs left warm, each with what released it, kept only once every unit is
     /// done: a keep's walk, hashes and record are file work of Shikumi's own, which never runs
@@ -447,10 +463,9 @@ struct Build<T: StoreTransport, P> {
     /// set once a part of the build fails, which stops the others: each ends its tasks and
     /// waits for them before it returns, so nothing still holds the build when it's taken apart.
     stopping: watch::Sender<bool>,
-    /// outputs a unit built as a derivation reads, which the daemon's build reads from the store,
-    /// with the unit's chain: the gatherer publishes these as they're asked for, the one store
-    /// work a build does while units run.
-    needs: mpsc::Sender<Ask<Vec<StorePath>>>,
+    /// what the gatherer publishes as it's asked for: the batch of listed sources, and the
+    /// outputs a unit built as a derivation reads, which the daemon's build reads from the store.
+    needs: mpsc::Sender<Need>,
     /// set once the build is asked to stop, from its rooting.
     interrupt: Option<watch::Receiver<bool>>,
     /// what the build hands its worktree's owner: a build that roots in a worktree, runs in the
@@ -496,6 +511,50 @@ async fn drain<T: 'static>(tasks: &mut JoinSet<T>) {
 
 /// a build's units' tasks, each ending with its unit and what it came to.
 type UnitTasks = JoinSet<(usize, Result<Done, EngineError>)>;
+
+/// the sources a program may list, which the run adds in one batch before its first compile
+/// starts: which units wait for it, and what adds each listed input the hold found missing.
+struct Batch {
+    listing: Listing,
+    sources: Vec<SourceNar>,
+}
+
+/// asks the gatherer to put the batch in the store: the outputs of the units at `listed`, every
+/// one done, with `sources` beside them, released by `held` and those units. returns what hears
+/// the add land.
+async fn ask_batch<T, P>(
+    shared: &Build<T, P>,
+    listed: &[usize],
+    done: &[Option<Done>],
+    sources: Vec<SourceNar>,
+    held: &Chain,
+) -> oneshot::Receiver<Chain>
+where
+    T: StoreTransport,
+{
+    let mut chain = held.clone();
+    let want = listed
+        .iter()
+        .map(|&unit| {
+            let done = done[unit]
+                .as_ref()
+                .expect("the batch is asked for once every listed unit is done");
+            chain.join(&done.chain);
+            done.produced.output.clone()
+        })
+        .collect();
+    let (told, landed) = oneshot::channel();
+    // the gatherer is gone only once the build failed, and that failure is the build's.
+    let _ = shared
+        .needs
+        .send(Need::Listed {
+            ask: Ask { want, chain },
+            sources,
+            told,
+        })
+        .await;
+    landed
+}
 
 /// what the run kept of each unit until it starts it: its walk record, its pair's end and, once
 /// asked for, its ask.
@@ -761,7 +820,7 @@ where
     // checking the plan walks every edge, which on a worker would hold every step queued behind
     // it there, so it's the pool's, as a step of its own.
     let mut released = released;
-    let (graph, names) = {
+    let (graph, names, listing) = {
         let plan = plan.clone();
         trace
             .time_step(
@@ -772,6 +831,18 @@ where
             )
             .await?
     };
+    // the inputs a program may list, which the batch before the first compile adds rather than
+    // the hold's placing beside the units.
+    let listed: Arc<BTreeSet<StorePath>> = Arc::new(
+        listing
+            .inputs
+            .iter()
+            .filter_map(|&at| match &plan.inputs()[at] {
+                Input::Added { address, .. } => Some(address.path().clone()),
+                Input::Fetched(_) => None,
+            })
+            .collect(),
+    );
     let mut partner = vec![None; units.len()];
     for pair in plan.pairs() {
         partner[pair.metadata] = Some(pair.codegen);
@@ -989,12 +1060,13 @@ where
         nodes,
         mut spent,
     } = {
-        let (plan, core, trace, names, partner) = (
+        let (plan, core, trace, names, partner, listed) = (
             plan.clone(),
             core.clone(),
             trace.clone(),
             names.clone(),
             partner.clone(),
+            listed.clone(),
         );
         trace
             .clone()
@@ -1008,6 +1080,7 @@ where
                         valid,
                         found,
                         walked,
+                        listed,
                     };
                     reusing(&*plan, &core, &trace, &names, &partner, answered)
                 }),
@@ -1039,24 +1112,23 @@ where
     // setting up the run, from here until its units start, is a step of the build's own: no unit
     // can start before it ends, and nothing else names the time it takes.
     let setting_up = trace.now();
-    // only the owned sandbox runs a pair as one process, and only when neither unit was reused.
+    // a pair the walk didn't reuse decides as one at its units' own lookups, in every executor;
+    // only the owned sandbox also runs it as one process.
     let mut ends: Vec<Option<End>> = (0..units.len()).map(|_| None).collect();
-    if core.owned.is_some() {
-        for pair in plan.pairs() {
-            if done[pair.metadata].is_none() && done[pair.codegen].is_none() {
-                let (wanted, told) = oneshot::channel();
-                let (handoff, handed) = oneshot::channel();
-                ends[pair.metadata] = Some(End::Metadata {
-                    wanted,
-                    handoff: handed,
-                });
-                ends[pair.codegen] = Some(End::Codegen {
-                    wanted: told,
-                    handoff,
-                    line: pair.line.clone(),
-                    files: pair.files.clone(),
-                });
-            }
+    for pair in plan.pairs() {
+        if done[pair.metadata].is_none() && done[pair.codegen].is_none() {
+            let (wanted, told) = oneshot::channel();
+            let (handoff, handed) = mpsc::channel(crate::owned::HANDOFFS);
+            ends[pair.metadata] = Some(End::Metadata {
+                wanted,
+                handoff: handed,
+            });
+            ends[pair.codegen] = Some(End::Codegen {
+                wanted: told,
+                handoff,
+                line: pair.line.clone(),
+                files: pair.files.clone(),
+            });
         }
     }
     // the gatherer holds an entry per output until the units are done; the channel's bound only
@@ -1067,10 +1139,6 @@ where
         Some(owned) if runs_units => Some(owned.pool()?),
         _ => None,
     };
-    let mut metadata = vec![false; units.len()];
-    for pair in plan.pairs() {
-        metadata[pair.metadata] = true;
-    }
     let (place, placed) = crate::inputs::placings(placing);
     let shared = Arc::new(Build {
         started: core
@@ -1078,14 +1146,13 @@ where
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         heights: graph.heights.as_slice().into(),
         core: core.clone(),
-        metadata: metadata.into(),
         partner,
         warm_left: Mutex::new(Vec::new()),
         warming: Mutex::new(JoinSet::new()),
         warnings: Mutex::new(Vec::new()),
         leftovers: crate::warm::Leftovers::new(),
         counts: crate::warm::Counts::default(),
-        plan,
+        plan: plan.clone(),
         names: names.clone(),
         trace: trace.clone(),
         hold,
@@ -1132,11 +1199,16 @@ where
             });
         }
         let mut placed = chain.clone();
+        let on_disk = shared.staging.on_disk();
+        let apart = crate::inputs::Apart {
+            on_disk: &on_disk,
+            listed: &listed,
+        };
         let sent = crate::inputs::place(
             &core.store,
             shared.plan.inputs(),
             &valid,
-            &shared.staging.on_disk(),
+            apart,
             trace,
             &mut placed,
             place,
@@ -1145,7 +1217,7 @@ where
         crate::added(
             trace,
             &core.dir,
-            &crate::inputs::adding(shared.plan.inputs(), &valid, &shared.staging.on_disk()),
+            &crate::inputs::adding(shared.plan.inputs(), &valid, apart),
         );
         Ok::<_, EngineError>(sent)
     };
@@ -1178,7 +1250,11 @@ where
         .flatten();
     let (ran, added, placed, booked) = tokio::join!(
         async {
-            let running = run(&shared, &graph, done, walked, ends, adds, &ready);
+            let batch = Batch {
+                sources: crate::inputs::listed_sources(plan.inputs(), &listing.inputs, &valid),
+                listing,
+            };
+            let running = run(&shared, &graph, done, walked, ends, (adds, batch), &ready);
             // the reserve's readings go on while the units run, and end with them.
             let ran = match shared.staging.reserve() {
                 Some(reserve) => tokio::select! {
@@ -1474,10 +1550,17 @@ where
         Ok((done, gathered, source_bytes, (), rows)) => {
             let Gathered {
                 sent,
+                listed_sent,
                 chain: published,
                 ..
             } = gathered;
-            (done, sent, source_bytes + shown_sent, rows, published)
+            (
+                done,
+                sent,
+                source_bytes + shown_sent + listed_sent,
+                rows,
+                published,
+            )
         }
         Err(error) => {
             // the tidy bounds the sessions the warm work kept, as a build that succeeded does,
@@ -1651,6 +1734,7 @@ where
     if let Some(span) = tidied.span {
         chain.wait_for(span);
     }
+    record_partners(core, &*plan, &done).await?;
     let irreproducible = irreproducible(core, trace, &names, &done).await?;
     Ok(Built {
         irreproducible,
@@ -1909,9 +1993,12 @@ where
 }
 
 /// `plan`'s units checked and laid out, with each one's name as its spans and outcome name it.
-fn checked<P: Plan>(plan: &P) -> Result<(Graph, Arc<[UnitName]>), EngineError> {
+fn checked<P: Plan>(plan: &P) -> Result<(Graph, Arc<[UnitName]>, Listing), EngineError> {
     let units = plan.units();
     let graph = Graph::new(units, plan.pairs(), |unit| plan.cost(unit))?;
+    let listing = Listing::new(units, plan.inputs(), plan.listed(), |unit| {
+        plan.compiles(unit)
+    })?;
     let names = units
         .iter()
         .map(|unit| {
@@ -1919,7 +2006,7 @@ fn checked<P: Plan>(plan: &P) -> Result<(Graph, Arc<[UnitName]>), EngineError> {
                 .map_err(|error| EngineError::Plan(format!("a unit's name: {error}")))
         })
         .collect::<Result<_, _>>()?;
-    Ok((graph, names))
+    Ok((graph, names, listing))
 }
 
 /// one unit's lookup in a group: what it was made from, and what the lookup found for it.
@@ -1940,13 +2027,33 @@ struct Taken {
     pair_of: Arc<[Option<usize>]>,
 }
 
-/// keeps a pair's source-reads hit only where its partner has a hit too, in this group or one
-/// the walk has already taken, and the files the metadata unit's output holds are the same in the
-/// codegen unit's: then the two outputs came from one compile and name one crate hash. any other
-/// source-reads hit of a pair is dropped, so the pair runs, as one, from this build's actions;
-/// an index hit stays, since it's for this build's own action. it looks only at the pairs of the
-/// group's own units.
-async fn paired_hits<T, P>(core: &Core<T>, plan: &P, taken: &Taken, hits: &mut [Hit])
+/// for each of `outputs`, a metadata and a codegen output, whether the codegen output's compile
+/// recorded that metadata output as its partner: then one compile made both. one indexed read
+/// for each.
+async fn one_compile(
+    database: &Database,
+    outputs: Vec<(StorePath, StorePath)>,
+) -> Result<Vec<bool>, EngineError> {
+    let codegens: Vec<StorePath> = outputs.iter().map(|(_, codegen)| codegen.clone()).collect();
+    let partners = database
+        .read_blocking(move |read| read.partners(&codegens))
+        .await?;
+    Ok(outputs
+        .iter()
+        .map(|(metadata, codegen)| partners.get(codegen) == Some(metadata))
+        .collect())
+}
+
+/// keeps a pair's hits only where both units have one, in this group or one the walk has already
+/// taken, and [`one_compile`] says one compile made the two; any other hit of a pair is dropped, so
+/// the pair runs, as one, from this build's actions. it looks only at the pairs of the group's own
+/// units. why, and what it costs, is docs/architecture/cutoff.md, "Pairs are reused whole".
+async fn paired_hits<T, P>(
+    core: &Core<T>,
+    plan: &P,
+    taken: &Taken,
+    hits: &mut [Hit],
+) -> Result<(), EngineError>
 where
     T: StoreTransport + Send + Sync + 'static,
     P: Plan,
@@ -1968,16 +2075,11 @@ where
         .collect();
     pairs.sort_unstable();
     pairs.dedup();
-    // each pair once, with the outputs to compare, when either side's hit is through its reads.
     let mut checks = Vec::new();
     let mut dropped = Vec::new();
     for pair in pairs.into_iter().map(|at| &plan.pairs()[at]) {
-        let (metadata, codegen) = (found(pair.metadata), found(pair.codegen));
-        let by_reads = |found: Option<&Found>| matches!(found, Some(Found::SourceReads { .. }));
-        if !(by_reads(metadata) || by_reads(codegen)) {
-            continue;
-        }
-        match (metadata, codegen) {
+        match (found(pair.metadata), found(pair.codegen)) {
+            (None, None) => {}
             (Some(metadata), Some(codegen)) => checks.push((
                 pair.clone(),
                 metadata.output().clone(),
@@ -1986,58 +2088,30 @@ where
             _ => dropped.push(pair.clone()),
         }
     }
-    // most groups have no pair to compare, and wake no pool thread for it.
+    // most groups have no pair found, and read nothing for it.
     let disagree: Vec<Pair> = if checks.is_empty() {
         Vec::new()
     } else {
-        // each output is compared where its bytes are: the cache's copy, leased so the owner lands
-        // none from under the read, or else the store.
-        let paths: Vec<StorePath> = checks
+        let outputs = checks
             .iter()
-            .flat_map(|(_, metadata, codegen)| [metadata.clone(), codegen.clone()])
+            .map(|(_, metadata, codegen)| (metadata.clone(), codegen.clone()))
             .collect();
-        let (cache, database, dir) = (
-            core.cache.dir.clone(),
-            core.database.clone(),
-            core.dir.clone(),
-        );
-        // a read that fails finds no copy, and the store's path then gives no match. the lease
-        // lives as long as the compare.
-        let leasing = crate::cache::Leasing::new(cache.clone());
-        let (rows, leasing) = shikumi_parallel::blocking(move || {
-            let rows = leasing.read(&database, &paths).unwrap_or_default();
-            (rows, leasing)
-        })
-        .await;
-        shikumi_parallel::run(move || {
-            let _leasing = leasing;
-            let at = |path: &StorePath| -> PathBuf {
-                rows.get(path)
-                    .map_or_else(|| PathBuf::from(dir.display(path)), |row| row.copy(&cache))
-            };
-            checks
-                .into_par_iter()
-                .filter(|(pair, metadata, codegen)| {
-                    let (metadata, codegen) = (at(metadata), at(codegen));
-                    !pair
-                        .files
-                        .iter()
-                        .all(|file| same_file(&metadata.join(file), &codegen.join(file)))
-                })
-                .map(|(pair, _, _)| pair)
-                .collect()
-        })
-        .await
+        let whole = one_compile(&core.database, outputs).await?;
+        checks
+            .into_iter()
+            .zip(whole)
+            .filter(|(_, whole)| !whole)
+            .map(|((pair, _, _), _)| pair)
+            .collect()
     };
     for pair in dropped.into_iter().chain(disagree) {
         for unit in [pair.metadata, pair.codegen] {
-            if let Some(&at) = here.get(&unit)
-                && matches!(hits[at].found, Some(Found::SourceReads { .. }))
-            {
+            if let Some(&at) = here.get(&unit) {
                 hits[at].found = None;
             }
         }
     }
+    Ok(())
 }
 
 /// writes the source-reads records due for a refresh, forgets the ones whose output the store
@@ -2078,51 +2152,6 @@ async fn refresh<T: StoreTransport>(
         )
         .await?;
     Ok(())
-}
-
-#[cfg(test)]
-thread_local! {
-    /// how many pairs of compare buffers this thread has made.
-    static COMPARE_BUFFERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// whether the files at `a` and `b` hold the same bytes, read through a fixed buffer each; a file
-/// that can't be read is no match.
-fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
-    use std::io::Read;
-    let (Ok(mut a), Ok(mut b)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
-        return false;
-    };
-    match (a.metadata(), b.metadata()) {
-        (Ok(x), Ok(y)) if x.len() == y.len() => {}
-        _ => return false,
-    }
-    BUFFERS.with(|buffers| {
-        let mut buffers = buffers.borrow_mut();
-        let (left, right) = &mut *buffers.get_or_insert_with(|| {
-            #[cfg(test)]
-            COMPARE_BUFFERS.with(|made| made.set(made.get() + 1));
-            (vec![0; 64 << 10], vec![0; 64 << 10])
-        });
-        loop {
-            let Ok(read) = a.read(left) else {
-                return false;
-            };
-            if read == 0 {
-                return b.read(right).is_ok_and(|more| more == 0);
-            }
-            if b.read_exact(&mut right[..read]).is_err() || left[..read] != right[..read] {
-                return false;
-            }
-        }
-    })
-}
-
-thread_local! {
-    /// a pool thread's two buffers for [`same_file`], made at its first compare and kept for the
-    /// next, since a build compares every file of every fused pair it checks.
-    static BUFFERS: std::cell::RefCell<Option<(Vec<u8>, Vec<u8>)>> =
-        const { std::cell::RefCell::new(None) };
 }
 
 /// tidies the worktree's sessions once a build is done with them, as warm-state bookkeeping
@@ -2400,8 +2429,8 @@ where
             by_key = Some(at);
         }
     }
-    // finding each unit in the lookup's answer, and comparing a pair's outputs, which reads them
-    // as an answer does, is a state step of the group's own, which the units it releases wait
+    // finding each unit in the lookup's answer, and reading its pairs' partner rows, is a state
+    // step of the group's own, which the units it releases wait
     // for, and no other group does.
     let checking = trace.now();
     let mut hits: Vec<Hit> = made
@@ -2422,7 +2451,7 @@ where
             }
         })
         .collect();
-    paired_hits(&*core, &*plan, &taken, &mut hits).await;
+    paired_hits(&*core, &*plan, &taken, &mut hits).await?;
     for hit in &hits {
         let Some(recipe) = &hit.recipe else { continue };
         // a node asks nothing; a unit was in the runs' read only with a key.
@@ -2470,6 +2499,8 @@ struct Answered {
     valid: BTreeSet<StorePath>,
     found: Vec<Option<StorePath>>,
     walked: Vec<Option<Walked>>,
+    /// the inputs a program may list, which the batch adds rather than the placing.
+    listed: Arc<BTreeSet<StorePath>>,
 }
 
 /// what a build makes of the hold's answer before any unit runs, which [`reusing`] works out.
@@ -2506,6 +2537,7 @@ fn reusing<P: Plan, T>(
         valid,
         found,
         mut walked,
+        listed,
     } = answered;
     let units = plan.units();
     // an input the owned sandbox shows from its tree isn't added before the units, and names no
@@ -2514,7 +2546,14 @@ fn reusing<P: Plan, T>(
     for path in on_disk.keys() {
         core.closures.insert(path.clone(), &BTreeSet::new());
     }
-    let placing = crate::inputs::placing(plan.inputs(), &valid, &on_disk);
+    let placing = crate::inputs::placing(
+        plan.inputs(),
+        &valid,
+        crate::inputs::Apart {
+            on_disk: &on_disk,
+            listed: &listed,
+        },
+    );
     let unadded: Vec<usize> = plan
         .inputs()
         .iter()
@@ -2532,14 +2571,12 @@ fn reusing<P: Plan, T>(
         .iter()
         .map(|found| found.as_ref().is_some_and(|output| valid.contains(output)))
         .collect();
-    // a pair's source-reads hit is reused only beside its partner's output, which the walk
-    // checked it agrees with: without it, the partner runs from this build's action while the
-    // hit stands for another one's.
+    // a pair's hit is reused only beside its partner's output, which the walk checked is its own
+    // compile's: without it, the partner runs from this build's action while the hit stands for
+    // another compile.
     for (unit, partner) in partner.iter().enumerate() {
         if let Some(partner) = *partner
             && !usable[partner]
-            && let Some(Found::SourceReads { .. }) =
-                walked[unit].as_ref().and_then(|w| w.found.as_ref())
         {
             usable[unit] = false;
         }
@@ -2688,8 +2725,8 @@ fn keyed<P: Plan>(
 /// the index's output for it, and once the index misses it, its source-reads key and that key's
 /// runs, each a step of `chain`'s sequence. the lookups are reads of a few rows, made in place
 /// rather than on the blocking pool, whose wake back would be one more hand-back. a paired unit
-/// (`alone` false) reads only the action index, since the walk alone sees both units of a pair at
-/// once.
+/// (`alone` false) reads only the action index: a pair's source-reads hits are the walk's, which
+/// keeps them only for both units at once ([`paired_hits`]).
 fn decision<P: Plan>(
     plan: &P,
     database: &Database,
@@ -2788,7 +2825,7 @@ async fn run<T, P>(
     mut done: Vec<Option<Done>>,
     mut walked: Vec<Option<Walked>>,
     mut ends: Vec<Option<End>>,
-    adds: mpsc::Sender<Adding>,
+    (adds, batch): (mpsc::Sender<Adding>, Batch),
     held: &Chain,
 ) -> Result<Vec<Done>, Halt>
 where
@@ -2799,6 +2836,21 @@ where
     let pool_at_start = shikumi_parallel::blocking_threads();
     let threads_at_start = shikumi_parallel::thread::counts();
     let mut stopping = shared.stopping.subscribe();
+    // a unit that waits for the batch is held back while it's ready and the batch hasn't landed,
+    // with where it was found ready, and started once it has, released by the batch's add. what
+    // released the batch is `landed`, which a run with nothing listed starts with.
+    let Batch { listing, sources } = batch;
+    let mut sources = Some(sources);
+    let mut is_listed = vec![false; units.len()];
+    for &unit in &listing.units {
+        is_listed[unit] = true;
+    }
+    let mut listed_left = (0..units.len())
+        .filter(|&unit| is_listed[unit] && done[unit].is_none())
+        .count();
+    let mut landed: Option<Chain> = (!listing.batches()).then(|| held.clone());
+    let mut asked: Option<oneshot::Receiver<Chain>> = None;
+    let mut held_back: Vec<(usize, (Option<u64>, u32))> = Vec::new();
     let mut waiting: Vec<usize> = units
         .iter()
         .map(|unit| unit.inputs.iter().filter(|&&i| done[i].is_none()).count())
@@ -2824,10 +2876,10 @@ where
                  done: &[Option<Done>],
                  (walked, ends, pending): Untaken<'_>,
                  tasks: &mut UnitTasks,
-                 started_in: (Option<u64>, u32)| {
+                 (started_in, from): ((Option<u64>, u32), &Chain)| {
         let gathering = monotonic_ns();
         let mut rests = false;
-        let mut chain = held.clone();
+        let mut chain = from.clone();
         let inputs: Arc<[StorePath]> = units[unit]
             .inputs
             .iter()
@@ -2888,14 +2940,21 @@ where
     for unit in 0..units.len() {
         if done[unit].is_none() && waiting[unit] == 0 {
             let started_in = place(&mut polled);
-            start(
-                unit,
-                &done,
-                (&mut walked, &mut ends, &mut pending),
-                &mut tasks,
-                started_in,
-            );
+            match &landed {
+                None if listing.waits[unit] => held_back.push((unit, started_in)),
+                from => start(
+                    unit,
+                    &done,
+                    (&mut walked, &mut ends, &mut pending),
+                    &mut tasks,
+                    (started_in, from.as_ref().unwrap_or(held)),
+                ),
+            }
         }
+    }
+    if landed.is_none() && listed_left == 0 {
+        let sources = sources.take().expect("the batch is asked for once");
+        asked = Some(ask_batch(shared, &listing.units, &done, sources, held).await);
     }
     #[cfg(test)]
     {
@@ -2916,11 +2975,51 @@ where
     };
     tokio::pin!(interrupted);
     loop {
-        if tasks.is_empty() && pending.outstanding == 0 {
+        if tasks.is_empty() && pending.outstanding == 0 && held_back.is_empty() {
             break;
         }
         let joined = tokio::select! {
             Some(joined) = tasks.join_next() => joined,
+            told = async {
+                match asked.as_mut() {
+                    Some(asked) => asked.await,
+                    None => std::future::pending().await,
+                }
+            }, if asked.is_some() => {
+                asked = None;
+                // the gatherer drops what tells this only as the build fails, and that failure is
+                // the build's.
+                let Ok(from) = told else {
+                    drop_asks(&mut grants, &shared.core.admission);
+                    drain(&mut tasks).await;
+                    return Err(Halt::Stopped);
+                };
+                shared.staging.read_from_store(
+                    listing
+                        .units
+                        .iter()
+                        .map(|&unit| {
+                            done[unit]
+                                .as_ref()
+                                .expect("the batch landed once every listed unit was done")
+                                .produced
+                                .output
+                                .clone()
+                        })
+                        .collect(),
+                );
+                for (unit, started_in) in std::mem::take(&mut held_back) {
+                    start(
+                        unit,
+                        &done,
+                        (&mut walked, &mut ends, &mut pending),
+                        &mut tasks,
+                        (started_in, &from),
+                    );
+                }
+                landed = Some(from);
+                continue;
+            }
             Some((unit, permit)) = grants.recv() => {
                 let granted = shared.trace.now();
                 let asked = pending
@@ -2972,17 +3071,27 @@ where
             .trace
             .unit(&shared.names[unit], finished.produced.outcome);
         done[unit] = Some(finished);
+        if is_listed[unit] {
+            listed_left -= 1;
+            if listed_left == 0 && landed.is_none() {
+                let sources = sources.take().expect("the batch is asked for once");
+                asked = Some(ask_batch(shared, &listing.units, &done, sources, held).await);
+            }
+        }
         for &dependent in &graph.dependents[unit] {
             waiting[dependent] -= 1;
             if waiting[dependent] == 0 && done[dependent].is_none() {
                 let started_in = place(&mut polled);
-                start(
-                    dependent,
-                    &done,
-                    (&mut walked, &mut ends, &mut pending),
-                    &mut tasks,
-                    started_in,
-                );
+                match &landed {
+                    None if listing.waits[dependent] => held_back.push((dependent, started_in)),
+                    from => start(
+                        dependent,
+                        &done,
+                        (&mut walked, &mut ends, &mut pending),
+                        &mut tasks,
+                        (started_in, from.as_ref().unwrap_or(held)),
+                    ),
+                }
             }
         }
     }
@@ -3038,12 +3147,39 @@ where
         true
     }
 
+    /// the unit reused on `found`, whose output the store or the cache still has.
+    fn reused(&self, found: Found, rests: bool, chain: Chain) -> Done {
+        let output = found.output().clone();
+        let by_reads = match found {
+            Found::SourceReads { key, output, due } => {
+                // the refresh is bookkeeping nothing reads, written once with the build's others
+                // when it ends.
+                if due {
+                    self.refreshes
+                        .lock()
+                        .expect("no panic holds the build's refreshes")
+                        .push((key, output));
+                }
+                true
+            }
+            Found::Action(_) | Found::Written(_) => false,
+        };
+        Done {
+            produced: Produced {
+                output,
+                outcome: Outcome::Reused,
+                sent: 0,
+            },
+            rests: rests || by_reads,
+            chain,
+        }
+    }
+
     /// one unit: its action and derivation, then the output a lookup finds for it if the store
-    /// still has it, and otherwise a run in the build's executor. `walked` is the walk's lookup
-    /// of the unit from these same inputs, if it made one, and `rests` says whether an input rests
-    /// on a source-reads hit. a paired unit's lookup here takes only the action index, since the
-    /// walk alone sees both units of a pair at once. `chain` is what released the unit: its
-    /// inputs' outputs and the build's hold.
+    /// still has it, and otherwise a run in the build's executor. `walked` is the walk's lookup of
+    /// the unit from these same inputs, if it made one, and `rests` says whether an input rests on
+    /// a source-reads hit. a paired unit's lookup is [`decision`]'s. `chain` is what released the
+    /// unit: its inputs' outputs and the build's hold.
     async fn decide(
         self: Arc<Self>,
         unit: usize,
@@ -3107,6 +3243,8 @@ where
                 return Box::pin(self.written(unit, written, rests, adds, chain)).await;
             }
         };
+        // the output the lookup found, if it's still usable here.
+        let mut reusable = None;
         if let Some(found) = found {
             let output = found.output().clone();
             // its home decides, as at the walk: a copy that holds where the cache is home to it,
@@ -3135,110 +3273,93 @@ where
                     .contains(&output)
             };
             if usable {
-                // a partner that has stopped waiting has nothing left to hear.
-                match end {
-                    Some(End::Metadata { wanted, .. }) => drop(wanted.send((false, chain.clone()))),
-                    Some(End::Codegen { handoff, .. }) => drop(handoff.send(Handoff::Alone)),
-                    None => {}
-                }
-                let by_reads = match found {
-                    Found::SourceReads { key, output, due } => {
-                        // the refresh is bookkeeping nothing reads, written once with the
-                        // build's others when it ends.
-                        if due {
-                            self.refreshes
-                                .lock()
-                                .expect("no panic holds the build's refreshes")
-                                .push((key, output));
-                        }
-                        true
-                    }
-                    Found::Action(_) | Found::Written(_) => false,
-                };
-                return Ok(Done {
-                    produced: Produced {
-                        output,
-                        outcome: Outcome::Reused,
-                        sent: 0,
-                    },
-                    rests: rests || by_reads,
-                    chain,
-                });
+                reusable = Some(found);
+            } else {
+                // the entry names an output the store has lost, so it says nothing about what
+                // the unit gives now; forgotten, it leaves room for whatever this run records,
+                // which an output recorded as built would otherwise keep from it.
+                let derivation = drv.path().clone();
+                self.trace
+                    .time_step(
+                        &mut chain,
+                        Step::State,
+                        Some(name),
+                        core.database.write_blocking(move |write| match found {
+                            Found::Action(output) => write.forget_actions(&[(derivation, output)]),
+                            Found::SourceReads { key, output, .. } => {
+                                write.forget_source_reads(&[(key, output)])
+                            }
+                            Found::Written(_) => Ok(()),
+                        }),
+                    )
+                    .await?;
             }
-            // the entry names an output the store has lost, so it says nothing about what the
-            // unit gives now; forgotten, it leaves room for whatever this run records, which an
-            // output recorded as built would otherwise keep from it.
-            let derivation = drv.path().clone();
-            self.trace
-                .time_step(
-                    &mut chain,
-                    Step::State,
-                    Some(name),
-                    core.database.write_blocking(move |write| match found {
-                        Found::Action(output) => write.forget_actions(&[(derivation, output)]),
-                        Found::SourceReads { key, output, .. } => {
-                            write.forget_source_reads(&[(key, output)])
-                        }
-                        Found::Written(_) => Ok(()),
-                    }),
-                )
-                .await?;
         }
+        // a pair is reused only whole, from one compile, as the walk reuses it: the metadata unit
+        // offers what it found and the codegen unit decides for both, by the partner its own
+        // output's compile recorded. so neither is reused beside a partner that runs, and a pair
+        // that runs decides as one, and runs as one process in the owned sandbox.
         let mut releasing = None;
         match end {
-            Some(End::Metadata { wanted, handoff }) => {
-                // a codegen unit that has stopped waiting runs alone, and says so below.
-                let _ = wanted.send((true, chain.clone()));
-                match handoff.await {
-                    Ok(Handoff::Released { number, dir, said }) => {
-                        if let Some(said) = said {
-                            chain = Chain::after(said);
+            Some(End::Metadata {
+                wanted,
+                mut handoff,
+            }) => {
+                let offered = reusable.as_ref().map(|found| found.output().clone());
+                let _ = wanted.send((offered, chain.clone()));
+                // a pair whose process failed in memory for want of room, or was stopped there
+                // near the reserve, runs again on disk as one process, which releases again: the
+                // metadata unit waits for that release, so no pair is built by two processes.
+                loop {
+                    match handoff.recv().await {
+                        Some(Handoff::Reused { said }) => {
+                            chain.join(&said);
+                            let found =
+                                reusable.expect("the pair is reused only on what was offered");
+                            return Ok(self.reused(found, rests, chain));
                         }
-                        let made = Made {
-                            unit,
-                            action: &action,
-                            drv: &drv,
-                            key,
-                        };
-                        let adopted =
-                            Box::pin(self.adopt(made, (number, dir), adds, &mut chain)).await;
-                        if adopted.is_err() {
-                            self.trace.unit(
-                                name,
-                                Outcome::Failed {
-                                    executor: core.executor(),
-                                },
-                            );
+                        Some(Handoff::Released { number, dir, said }) => {
+                            if let Some(said) = said {
+                                chain = Chain::after(said);
+                            }
+                            let made = Made {
+                                unit,
+                                action: &action,
+                                drv: &drv,
+                                key,
+                            };
+                            let adopted =
+                                Box::pin(self.adopt(made, (number, dir), adds, &mut chain)).await;
+                            if adopted.is_err() {
+                                self.trace.unit(
+                                    name,
+                                    Outcome::Failed {
+                                        executor: core.executor(),
+                                    },
+                                );
+                            }
+                            return adopted.map(|produced| Done {
+                                produced,
+                                rests,
+                                chain,
+                            });
                         }
-                        return adopted.map(|produced| Done {
-                            produced,
-                            rests,
-                            chain,
-                        });
-                    }
-                    Ok(Handoff::Alone) => {}
-                    Ok(Handoff::Failed(why)) => {
-                        let failed = EngineError::Unreleased {
-                            unit: name.to_string(),
-                            why,
-                        };
-                        // a process that failed in memory for want of room there released
-                        // nothing; the metadata unit runs alone, on disk, as its codegen unit
-                        // runs again there.
-                        if !self.ran_out(&failed, name) {
-                            return Err(failed);
+                        Some(Handoff::Alone) => break,
+                        Some(Handoff::Failed(why)) => {
+                            let failed = EngineError::Unreleased {
+                                unit: name.to_string(),
+                                why,
+                            };
+                            if !self.ran_out(&failed, name) {
+                                return Err(failed);
+                            }
                         }
-                    }
-                    Err(_) => {
-                        let failed = EngineError::Unit {
-                            unit: name.to_string(),
-                            detail: "its codegen unit's process ended without releasing it"
-                                .to_owned(),
-                        };
-                        // a codegen unit stopped in memory as the machine neared its reserve
-                        // drops its release unsaid; the metadata unit runs alone, on disk.
-                        if !self.ran_out(&failed, name) {
-                            return Err(failed);
+                        None => {
+                            return Err(EngineError::Unit {
+                                unit: name.to_string(),
+                                detail: "its codegen unit's process ended without releasing it"
+                                    .to_owned(),
+                            });
                         }
                     }
                 }
@@ -3250,12 +3371,45 @@ where
                 files,
             }) => {
                 // a metadata unit that ended before saying, failing, runs nothing to fuse with.
-                if let Ok((true, said)) = wanted.await {
+                if let Ok((offered, said)) = wanted.await {
                     chain.join(&said);
-                    releasing = Some((line, files, handoff));
+                    let whole = match (&offered, &reusable) {
+                        (Some(metadata), Some(found)) => {
+                            let outputs = vec![(metadata.clone(), found.output().clone())];
+                            let whole = self
+                                .trace
+                                .time_step(
+                                    &mut chain,
+                                    Step::State,
+                                    Some(name),
+                                    one_compile(&core.database, outputs),
+                                )
+                                .await?;
+                            whole[0]
+                        }
+                        _ => false,
+                    };
+                    if whole {
+                        let _ = handoff.try_send(Handoff::Reused {
+                            said: chain.clone(),
+                        });
+                        let found = reusable.expect("a whole pair was found");
+                        return Ok(self.reused(found, rests, chain));
+                    }
+                    // only the owned sandbox runs a pair as one process; under derivations each
+                    // unit builds its own.
+                    if core.owned.is_some() {
+                        releasing = Some((line, files, handoff));
+                    } else {
+                        let _ = handoff.try_send(Handoff::Alone);
+                    }
                 }
             }
-            None => {}
+            None => {
+                if let Some(found) = reusable {
+                    return Ok(self.reused(found, rests, chain));
+                }
+            }
         }
         // the unit's work around its process takes room in the engine's bound for it, and the
         // process a build slot of its own, each in the same order; a fused pair's one process is
@@ -3538,16 +3692,24 @@ where
         match core.owned.as_ref().filter(|_| sandboxed) {
             Some(owned) => {
                 let fused = release.is_some();
-                let mut release = release;
-                let keeps = !self.metadata[unit];
+                // the warm directory a run that failed after its tool finished kept, for its run
+                // again, which places that work.
+                let mut finished_work: Option<crate::warm::WarmDir> = None;
                 let (staged, seeded) = loop {
                     let placement = self.staging.placement().await;
                     let build_slot = crate::queue::Claim {
                         queue: &core.slots,
                         priority: build_slot.priority,
                     };
+                    // a fused pair's run again on disk releases again, so it's one process too. a
+                    // run again that places releases only to a metadata unit still waiting: one
+                    // that took the failed run's release has what the placed work goes with.
+                    let again_release = match &finished_work {
+                        Some(_) => release.clone().filter(|release| !release.to.is_closed()),
+                        None => release.clone(),
+                    };
                     let claimed = (
-                        release.take(),
+                        again_release,
                         build_slot,
                         to.place.as_deref_mut(),
                         &mut *admitted,
@@ -3566,18 +3728,18 @@ where
                         made,
                         inputs,
                         claimed,
-                        (placement, keeps, counted.as_ref()),
+                        (placement, counted.as_ref(), finished_work.take()),
                         chain,
                     );
                     let attempt = match &counted {
                         Some(counted) => tokio::select! {
                             attempt = running => attempt,
-                            () = counted.stop().stopped() => Err(EngineError::Unit {
+                            () = counted.stop().stopped() => Err(Box::<Tried>::from(EngineError::Unit {
                                 unit: name.to_string(),
                                 detail: "stopped in memory as the machine's available memory \
                                          neared its reserve"
                                     .to_owned(),
-                            }),
+                            })),
                         },
                         None => running.await,
                     };
@@ -3586,13 +3748,41 @@ where
                         self.staging.free_ended().await;
                     }
                     match attempt {
-                        // a run in memory that failed for want of room there, its session's
-                        // among it, runs again on disk, once: every run that starts after it goes
-                        // to disk too, so the run again is on disk, and so is its session.
-                        Err(error)
+                        // a run in memory that failed for want of room there runs again on disk,
+                        // once, as docs/architecture/memory-root.md, "A filesystem that fills",
+                        // says: placing what its tool finished where it kept that work, and
+                        // otherwise from the start it had.
+                        Err(tried)
                             if placement == crate::owned::Placement::Work
-                                && self.ran_out(&error, name) => {}
-                        attempt => break attempt?,
+                                && self.ran_out(&tried.failed.error, name) =>
+                        {
+                            let Tried { failed, warm } = *tried;
+                            let finished = failed.finished;
+                            match warm {
+                                Some(warm) if finished && warm.warm.work.is_some() => {
+                                    finished_work = Some(warm);
+                                }
+                                // a run made again gives back the session it took, which is still
+                                // the worktree's latest unless its tool finished another, and is
+                                // seeded again from whatever the worktree then has.
+                                Some(warm) => {
+                                    core.give_back(&self.warm_context(owned, name), warm).await;
+                                }
+                                None => {}
+                            }
+                            let how = match finished_work {
+                                Some(_) => shikumi_trace::Again::Placed,
+                                None => shikumi_trace::Again::Ran,
+                            };
+                            self.trace.again(name, how);
+                        }
+                        Err(tried) => {
+                            if let Some(warm) = tried.warm {
+                                core.give_back(&self.warm_context(owned, name), warm).await;
+                            }
+                            return Err(tried.failed.error);
+                        }
+                        Ok(attempt) => break attempt,
                     }
                 };
                 let path = staged.address.path().clone();
@@ -3627,10 +3817,10 @@ where
                     // build staged for it are added for it now.
                     let _ = self
                         .needs
-                        .send(Ask {
+                        .send(Need::Inputs(Ask {
                             want: inputs.to_vec(),
                             chain: chain.clone(),
-                        })
+                        }))
                         .await;
                     self.staging.stored(inputs).await;
                 }
@@ -3752,11 +3942,11 @@ where
             .collect()
     }
 
-    /// one run of an owned unit, placed where `placement` says with its session where `session`
-    /// says and, for a run that writes in memory, `counted` against the machine's reserve while
-    /// its process runs, with a fused pair's `release`, its claim on a build slot, its place for
-    /// unit work and its admission: what it staged and whether it was seeded. a run that fails
-    /// gives back the session it took, which is still the worktree's latest.
+    /// one run of an owned unit, placed where `placement` says and, for a run that writes in
+    /// memory, `counted` against the machine's reserve while its process runs, with a fused pair's
+    /// `release`, its claim on a build slot, its place for unit work, its admission, and for a run
+    /// again that places, the failed run's warm directory: what it staged and whether it was
+    /// seeded. a run that fails hands its warm directory to the caller in [`Tried`].
     async fn owned_run<'p>(
         self: &Arc<Self>,
         owned: &crate::owned::Owned,
@@ -3768,13 +3958,13 @@ where
             Option<&mut Place<'p>>,
             &mut crate::queue::Admission<'p>,
         ),
-        (placement, keeps, counted): (
+        (placement, counted, finished_work): (
             crate::owned::Placement,
-            bool,
             Option<&crate::reserve::InMemory<'_>>,
+            Option<crate::warm::WarmDir>,
         ),
         chain: &mut Chain,
-    ) -> Result<(crate::owned::Staged, bool), EngineError> {
+    ) -> Result<(crate::owned::Staged, bool), Box<Tried>> {
         let Made {
             unit, action, drv, ..
         } = made;
@@ -3827,16 +4017,25 @@ where
             })
             .await
         };
+        // a run again that places what the failed run's tool finished is told so, and has that
+        // run's warm directory rather than a seed.
+        let mut env = env;
+        if let Some(work) = finished_work
+            .as_ref()
+            .and_then(|dir| dir.warm.work.as_ref())
+        {
+            env.insert(work.place.clone(), String::new());
+        }
         let mut running = self.running_in(unit, action, drv, (out, env));
         running.named = named?;
         // seeding reads no input the build adds, so it runs while they're added.
-        let warm = match wanted {
-            Some(warm) => {
+        let warm = match (finished_work, wanted) {
+            (Some(warm), _) => Some(warm),
+            (None, Some(warm)) => {
                 let context = self.warm_context(owned, name);
-                core.seed(&context, warm, (keeps, placement), chain, seeding)
-                    .await
+                core.seed(&context, warm, placement, chain, seeding).await
             }
-            None => None,
+            (None, None) => None,
         };
         running.warm = warm.as_ref();
         let seeded = warm
@@ -3866,7 +4065,7 @@ where
                 )
                 .await
             }
-            Err(error) => Err(error),
+            Err(error) => Err(crate::owned::Failed::from(error)),
         };
         let ran = ran.map(|(staged, printed)| {
             let printed = String::from_utf8_lossy(&printed);
@@ -3896,13 +4095,10 @@ where
                 staged
             }
             (Ok(staged), None) => staged,
-            (Err(error), warm) => {
-                // a compile that failed finished no session, so the one it took is
-                // still the worktree's latest.
-                if let Some(warm) = warm {
-                    core.give_back(&self.warm_context(owned, name), warm).await;
-                }
-                return Err(error);
+            // the warm directory goes to the attempt's caller, which gives it back or keeps it for
+            // a run again that places what this run's tool finished.
+            (Err(failed), warm) => {
+                return Err(Box::new(Tried { failed, warm }));
             }
         };
         Ok((staged, seeded))
@@ -4129,22 +4325,39 @@ struct Ask<T> {
     chain: Chain,
 }
 
+/// what the gatherer is asked to put in the store.
+enum Need {
+    /// the inputs a unit built as a derivation reads, since the daemon's build reads them from
+    /// the store.
+    Inputs(Ask<Vec<StorePath>>),
+    /// the batch before the first compile: the listed units' outputs it asks for, with the
+    /// listed inputs the store lacked at the hold, `sources`, in one add. `told` hears what
+    /// released the add once the store has them all.
+    Listed {
+        ask: Ask<Vec<StorePath>>,
+        sources: Vec<SourceNar>,
+        told: oneshot::Sender<Chain>,
+    },
+}
+
 /// what the gatherer kept: every owned output the units made, for the hand-over, the NAR bytes
-/// publishes sent for each output they put in the store, and what released the last publish.
+/// publishes sent for each output they put in the store, the NAR bytes of the listed inputs the
+/// batch added, and what released the last publish.
 struct Gathered {
     made: Vec<Adding>,
     sent: HashMap<StorePath, u64>,
+    listed_sent: u64,
     chain: Chain,
 }
 
 /// holds the owned outputs the units make until they're all done, so nothing is recorded, held or
-/// added beside a running compiler, and publishes what a unit built as a derivation asks for, the
-/// one store work a build does while its units run, since the daemon's build reads its inputs from
-/// the store.
+/// added beside a running compiler, and publishes what's needed in the store before then: the
+/// batch of listed sources, before any compile starts, and what a unit built as a derivation asks
+/// for, since the daemon's build reads its inputs from the store.
 async fn gather<T, P>(
     shared: &Arc<Build<T, P>>,
     mut made: mpsc::Receiver<Adding>,
-    mut needed: mpsc::Receiver<Ask<Vec<StorePath>>>,
+    mut needed: mpsc::Receiver<Need>,
 ) -> Result<Gathered, Halt>
 where
     T: StoreTransport + Send + Sync + 'static,
@@ -4158,11 +4371,16 @@ where
     let mut gathered = Gathered {
         made: Vec::new(),
         sent: HashMap::new(),
+        listed_sent: 0,
         chain: Chain::of(Vec::new()),
     };
     let mut batch = Vec::new();
     loop {
         tokio::select! {
+            // a need names outputs whose units sent them here before they were done, which is
+            // before anything could ask for them, so what has arrived is taken first: otherwise a
+            // need could be answered before an output it names had arrived, and skip it.
+            biased;
             received = made.recv_many(&mut batch, usize::MAX) => {
                 if received == 0 {
                     trace.wake(WakeSource::GathererDone);
@@ -4174,9 +4392,22 @@ where
                     kept.push(adding);
                 }
             }
-            Some(ask) = needed.recv() => {
+            Some(need) = needed.recv() => {
                 trace.wake(WakeSource::GathererNeed);
-                publish(shared, (&mut kept, &at), &mut published, ask, &mut gathered).await?;
+                let kept = (&mut kept[..], &at);
+                match need {
+                    Need::Inputs(ask) => {
+                        publish(shared, kept, &mut published, (ask, Vec::new(), Step::OutputAdd), &mut gathered)
+                            .await?;
+                    }
+                    Need::Listed { ask, sources, told } => {
+                        let landed = publish(shared, kept, &mut published, (ask, sources, Step::SourceAdd), &mut gathered)
+                            .await?;
+                        // the run is gone only once the build failed, and that failure is the
+                        // build's.
+                        let _ = told.send(landed);
+                    }
+                }
             }
             // the answer holds the watch's read lock, and `select!` keeps every arm's answer in one
             // value while another arm's body awaits (tokio 1.54.1, macros/select.rs, the `Out`
@@ -4194,15 +4425,16 @@ where
 /// publishes what `ask` wants in the store, with what it refers to that only this build or the
 /// cache has: this build's outputs from their run directories, recorded first as every producer
 /// records them, and outputs an earlier build cached from their copies, in one hold and one add,
-/// each path after those it refers to. an input shown from disk was added at the build's start.
-/// an output's home stays the cache: its store copy is an export.
+/// each path after those it refers to, beside `beside`, inputs the hold found missing, timed as
+/// `step`. an input shown from disk was added at the build's start. an output's home stays the
+/// cache: its store copy is an export. returns what released the add.
 async fn publish<T, P>(
     shared: &Arc<Build<T, P>>,
     (kept, at): (&mut [Adding], &HashMap<StorePath, usize>),
     published: &mut HashSet<StorePath>,
-    ask: Ask<Vec<StorePath>>,
+    (ask, beside, step): (Ask<Vec<StorePath>>, Vec<SourceNar>, Step),
     gathered: &mut Gathered,
-) -> Result<(), Halt>
+) -> Result<Chain, Halt>
 where
     T: StoreTransport + Send + Sync + 'static,
     P: Plan,
@@ -4230,8 +4462,8 @@ where
         wanted.extend(references.iter().cloned());
         publishing.push((path, references, from));
     }
-    if publishing.is_empty() {
-        return Ok(());
+    if publishing.is_empty() && beside.is_empty() {
+        return Ok(chain);
     }
     let publishing = refers_first(publishing);
     let made: Vec<usize> = publishing
@@ -4261,17 +4493,26 @@ where
             .map_err(EngineError::from)?;
     }
     let paths: Vec<StorePath> = publishing.iter().map(|(path, ..)| path.clone()).collect();
-    let valid = trace
-        .time_step(
-            &mut chain,
-            Step::Hold,
-            None,
-            core.store.hold(&shared.hold, &paths),
-        )
-        .await
-        .map_err(EngineError::from)?;
-    let mut sources = Vec::new();
-    let mut sending = Vec::new();
+    let valid = if paths.is_empty() {
+        BTreeSet::new()
+    } else {
+        trace
+            .time_step(
+                &mut chain,
+                Step::Hold,
+                None,
+                core.store.hold(&shared.hold, &paths),
+            )
+            .await
+            .map_err(EngineError::from)?
+    };
+    // the inputs beside refer to nothing a build makes, so they go first.
+    gathered.listed_sent += beside.iter().map(|source| source.nar_size).sum::<u64>();
+    let mut sending: Vec<StorePath> = beside
+        .iter()
+        .map(|source| source.address.path().clone())
+        .collect();
+    let mut sources = beside;
     for (path, _, from) in publishing {
         if valid.contains(&path) {
             continue;
@@ -4304,12 +4545,7 @@ where
     }
     if !sources.is_empty() {
         trace
-            .time_step(
-                &mut chain,
-                Step::OutputAdd,
-                None,
-                core.store.add_sources(sources),
-            )
+            .time_step(&mut chain, step, None, core.store.add_sources(sources))
             .await
             .map_err(EngineError::from)?;
         crate::added(trace, &core.dir, &sending);
@@ -4317,7 +4553,7 @@ where
     published.extend(paths.iter().cloned());
     shared.staging.added(&paths);
     gathered.chain.join(&chain);
-    Ok(())
+    Ok(chain)
 }
 
 /// where a published path's bytes come from.
@@ -4389,6 +4625,63 @@ async fn irreproducible<T: StoreTransport + Send + Sync + 'static>(
         trace.irreproducible(&names[unit], why);
     }
     Ok(marked)
+}
+
+/// records the partner of each pair this build ran as one compile, as (codegen output, metadata
+/// output): fused in the owned sandbox, where the codegen unit's process released the metadata
+/// unit's files, or each unit built as a derivation, from an empty start, which gives the bytes a
+/// fused run from one does (the conformance checks' `rust-executor-identity` holds that). a pair
+/// with any other outcome records none, so it runs as one at its next build. a row is a fact about
+/// its codegen output, so it needn't share a transaction with the outputs' records: one written
+/// without them names nothing a lookup finds.
+async fn record_partners<T, P>(
+    core: &Core<T>,
+    plan: &P,
+    done: &[Produced],
+) -> Result<(), EngineError>
+where
+    T: StoreTransport + Send + Sync + 'static,
+    P: Plan,
+{
+    let one_compile = |metadata: &Outcome, codegen: &Outcome| {
+        matches!(
+            (metadata, codegen),
+            (
+                Outcome::Ran {
+                    run: Run::OwnedSandbox { fused: true, .. },
+                    ..
+                },
+                Outcome::Ran { .. },
+            ) | (
+                Outcome::Ran {
+                    run: Run::Derivation,
+                    ..
+                },
+                Outcome::Ran {
+                    run: Run::Derivation,
+                    ..
+                },
+            )
+        )
+    };
+    let partners: Vec<(StorePath, StorePath)> = plan
+        .pairs()
+        .iter()
+        .filter(|pair| one_compile(&done[pair.metadata].outcome, &done[pair.codegen].outcome))
+        .map(|pair| {
+            (
+                done[pair.codegen].output.clone(),
+                done[pair.metadata].output.clone(),
+            )
+        })
+        .collect();
+    if partners.is_empty() {
+        return Ok(());
+    }
+    core.database
+        .write_blocking(move |write| write.record_partners(&partners))
+        .await?;
+    Ok(())
 }
 
 /// what an output is recorded with before anything reads it as the build's: its provenance, homed
@@ -4502,42 +4795,6 @@ mod tests {
 
     use super::*;
 
-    // two files compare equal only with the same bytes: equal ones match, and ones that differ in
-    // a byte past the first buffer, differ in length, or can't be read don't. a thread makes its
-    // compare buffers once, however many files it compares, rather than two zeroed 64 KiB
-    // buffers a file.
-    #[test]
-    fn files_compare_by_their_bytes_through_one_pair_of_buffers_a_thread() {
-        let directory = tempfile::tempdir().unwrap();
-        let file = |name: &str, bytes: &[u8]| {
-            let path = directory.path().join(name);
-            std::fs::write(&path, bytes).unwrap();
-            path
-        };
-        let long: Vec<u8> = (0..200_000u32).map(|n| n as u8).collect();
-        let mut changed = long.clone();
-        changed[150_000] ^= 1;
-        let (a, b) = (file("a", &long), file("b", &long));
-        let (c, d) = (file("c", &changed), file("d", &long[..199_999]));
-        let gone = directory.path().join("gone");
-        std::thread::spawn(move || {
-            assert!(same_file(&a, &b), "equal files didn't match");
-            assert!(!same_file(&a, &c), "files a byte apart matched");
-            assert!(!same_file(&a, &d), "files of different lengths matched");
-            assert!(!same_file(&a, &gone), "a file that can't be read matched");
-            for _ in 0..8 {
-                assert!(same_file(&a, &b));
-            }
-            assert_eq!(
-                COMPARE_BUFFERS.with(std::cell::Cell::get),
-                1,
-                "the thread made its compare buffers more than once"
-            );
-        })
-        .join()
-        .unwrap();
-    }
-
     fn path(name: &str) -> StorePath {
         StorePath::from_base_name(&format!("{}-{name}", "a".repeat(32))).unwrap()
     }
@@ -4593,7 +4850,7 @@ mod tests {
             units: vec![unit("a", &[]), unit("b", &[]), unit("c", &[1])],
             costs: vec![cost(8), cost(1), cost(1)],
         };
-        let (graph, _) = checked(&plan).unwrap();
+        let (graph, ..) = checked(&plan).unwrap();
         assert_eq!(
             graph.heights,
             [8, 2, 1],

@@ -169,6 +169,6 @@ fixture from its seed and parameters and refuses a digest that doesn't match.
 ## What a run measures
 
 `--checkout` names the checkout a bar, a cold run or a comparison measures. The bench builds its
-flake's `shikumi` and `rust-toolchain` packages, and refuses a `--shikumi` or `--toolchain` that
-isn't one of them, naming both. It writes them, the toolchain's builder and the digest of the
+flake's `shikumi` package and whichever of its Rust toolchain packages `--toolchain` names, and
+refuses a `--shikumi` or `--toolchain` that isn't one of them, naming what the checkout builds. It writes them, the toolchain's builder and the digest of the
 checkout's diff into every record and count.

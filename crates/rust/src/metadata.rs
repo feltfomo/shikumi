@@ -1,6 +1,6 @@
-//! the workspace's packages as `cargo metadata --format-version 1` gives them
-//! (Cargo 1.99.0 `src/ops/cargo_metadata.rs`): what each package is, where it is and what it
-//! declares. which units build, and with which features, is the unit graph's, in `unit_graph`.
+//! the workspace's packages as `cargo metadata --format-version 1` gives them (Cargo 1.99.0 and
+//! 1.100.0, `src/ops/cargo_metadata.rs`): what each package is, where it is and what it declares.
+//! which units build, and with which features, is the unit graph's, in `unit_graph`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

@@ -178,6 +178,26 @@ impl Leasing {
         Ok(rows)
     }
 
+    /// where each of `paths` is on disk to read, in their order: the cache's copy, under this
+    /// lease, where the cache is its home, and otherwise its place in the store `store`.
+    pub fn located(
+        &self,
+        database: &Database,
+        store: &shikumi_derivation::StoreDir,
+        paths: &[StorePath],
+    ) -> Result<Vec<PathBuf>, EngineError> {
+        let rows = self.read(database, paths)?;
+        Ok(paths
+            .iter()
+            .map(|path| {
+                rows.get(path).map_or_else(
+                    || PathBuf::from(store.display(path)),
+                    |row| row.copy(&self.cache),
+                )
+            })
+            .collect())
+    }
+
     /// each of `paths`' home, as [`shikumi_state::Read::homes`] resolves it, with every row it
     /// found added to the lease under the same shared lock [`Leasing::read`] takes.
     pub fn homes(

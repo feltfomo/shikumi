@@ -64,14 +64,15 @@ What Cargo and rustc printed for a plan is kept under `.shikumi/plans/` in the d
 manifest it was asked about, one entry per selection, beside its key. A build whose key holds starts
 neither.
 
-The key is every input Cargo 0.100.0's planning reads, as its source has them:
+The key is every input Cargo 1.99.0's and 1.100.0's planning reads, as its source has them:
 
 - the question: Shikumi's own program file, the toolchain's store paths, the selection, the manifest
   and the working directory;
 - the caller's variables Cargo, rustc and the loader read: every `CARGO`, `RUST`, `GIT_`, `LD_` and
   `DYLD_` variable, `HOME`, `PATH`, `SDKROOT` and the Apple deployment targets;
 - the reads: each config file from the working directory up and in Cargo's home, with what they
-  include; every manifest Cargo reads, from each path package's directory up to the root; the lock;
+  include; whether `.git` is in each directory above the manifest, which places the repository
+  whose configs' rustflags apply; every manifest Cargo reads, from each path package's directory up to the root; the lock;
   the directories a member glob lists; and the files and directories Cargo tests to find a package's
   targets, Git's or not.
 
@@ -123,9 +124,16 @@ edited source from.
 ## Units
 
 A library is a metadata unit and a codegen unit running the same rustc command, which the builder
-stops at the `.rmeta` for the metadata unit, so both give one crate hash. A library compiles against
-the metadata of every library it reaches; whatever links reads rlibs. Its unit names only its direct
-libraries, and finds the rest through their [reach nodes](#reach-nodes).
+stops at the `.rmeta` for the metadata unit. One compile of it, from one session or from none, gives
+one crate hash. Two runs of it needn't: from rustc 1.100.0 the crate hash is a hash of the encoded
+metadata, which carries each source file's content hash (`-Z metadata-crate-hash`, on by default,
+`rustc_session/src/options.rs`; `rustc_metadata/src/rmeta/encoder.rs`), and a seeded run can keep
+its session's earlier metadata, so a seeded run and one from an empty start can disagree. At 1.99.0
+the crate hash didn't cover the files' contents, and the two agree. So a pair is reused only whole,
+from one compile, as [cutoff](cutoff.md#pairs-are-reused-whole) says.
+
+A library compiles against the metadata of every library it reaches; whatever links reads rlibs. Its
+unit names only its direct libraries, and finds the rest through their [reach nodes](#reach-nodes).
 
 A proc macro, a build script's compile and its run, and each workspace member's binaries, examples,
 tests and benches are units of their own, a test or bench as its harness, or as its own program with
@@ -155,6 +163,15 @@ dynamically, so its rpath names the sysroot's library directory, which Cargo put
 the tests it runs. A profile setting at any
 other value than Cargo's default, which gives rustc no flag, refuses the plan, naming it, since the
 program built wouldn't be Cargo's; `incremental` is left to the [families](#families).
+
+Cargo's unit graph doesn't carry the rustflags a config gives, so the backend reads them itself,
+from the configs Cargo reads that are inside the workspace's repository, as Cargo 1.99.0 and
+1.100.0 resolve them. A `cfg(...)` table applies by the cfg rustc prints with the flags, so the
+flags and that cfg are settled together, as Cargo settles them, and both are kept in the plan
+cache. They're every unit's last arguments, so they key its action like any other. Rustflags a plan
+would take from outside the repository refuse it instead, since they'd put the caller's machine into
+every action; [the capability page](../capabilities/rust-backend.md#rustflags) lists what's applied
+and what's refused.
 
 On Linux rustc reads a package's source through a link the builder makes at `/build/source`, the same
 path under either executor and after every edit, since rustc hashes a source's path into its
@@ -187,10 +204,14 @@ wrapper's search.
 
 A compile gives rustc each library it reads, in `--extern` for its direct ones and `-L dependency=`
 for all of them, at a path named for the library's unit, `.shikumi-<unit>` in the store directory,
-never at the library's store path. rustc 1.99.0 hashes every dependency's path into each codegen unit
-of a crate that links, through `used_crate_source`, and canonicalizes a crate's location first. So a
-library rebuilt at a new store path, or a link to it, would have every binary and test harness
-downstream compile every codegen unit again.
+never at the library's store path. rustc hashes every dependency's path into each codegen unit of a
+crate that links with debug info on, as the dev profile has it: an executable, a dylib, a cdylib or a
+staticlib, never an rlib or a proc macro. It reads them through `used_crate_source`, for the gdb
+scripts section (`needs_gdb_debug_scripts_section`, `rustc_codegen_llvm/src/debuginfo/gdb.rs`;
+`collect_debugger_visualizers_transitive`, `rustc_codegen_ssa/src/base.rs`), and canonicalizes a
+crate's location first, the same at 1.99.0 and 1.100.0. So a library rebuilt at a new store path, or a
+link to it, would have every binary and test harness downstream compile every codegen unit again.
+The conformance case `rust-stable-paths` holds that it doesn't, under each toolchain.
 
 A binary an integration test runs is the exception, and keeps its store path in
 `CARGO_BIN_EXE_<name>`. The test runs it after the build, from `.shikumi/bin/` or the `test` verb,
@@ -245,7 +266,7 @@ and 2.96.0 compute from its input sources and bind into the sandbox (`derivation
 
 rustc picks which upstream crate supplies a generic instance several of
 them export by the id it derives from each one's name and `-C metadata`: the lowest supplies (rustc
-1.99.0 `upstream_monomorphizations_provider`, `rustc_codegen_ssa/src/back/symbol_export.rs`), and its
+1.99.0 and 1.100.0 `upstream_monomorphizations_provider`, `rustc_codegen_ssa/src/back/symbol_export.rs`), and its
 id is in the instance's symbol. An edit that made a crate stop exporting such an instance, or start,
 could move the supplier. Every dependent's codegen units that use it would then compile again, byte
 for byte as they were.
@@ -259,10 +280,11 @@ It picks each library's `-C metadata` so a registry or git package's id is in th
 range and a path package's in the upper. So a registry or git crate that exports an instance supplies
 it whatever path packages do. Among path packages the lowest still supplies, so where no registry
 crate exports an instance an edit can still move it between them. A crate built at opt-level 2 or 3
-shares no generics, and one at 0, 1, `s` or `z` does (rustc 1.99.0 `share_generics`,
+shares no generics, and one at 0, 1, `s` or `z` does (rustc 1.99.0 and 1.100.0 `share_generics`,
 `rustc_session/src/config.rs`).
 
-The id is rustc's internal one, verified only for the toolchain the flake pins. A test reads every id
+The id is rustc's internal one, verified for each toolchain the flake builds with, each with its own
+row of pinned ids. A test reads every id
 that rustc gave the crates it compiles from their symbols and fails when one isn't the id computed
 here, and then checks rustc took the instance from the crate the ids put lowest. Nothing checks the
 formula at run time, so a toolchain set through `SHIKUMI_RUST_TOOLCHAIN` whose formula differs builds
@@ -274,7 +296,7 @@ Two things a workspace member's units take from its manifest reach neither Cargo
 unit graph, so they're read from the manifests Cargo read, each parsed once and side by side however
 many members inherit the root's table, and kept in the plan cache with what Cargo printed.
 
-- The lint flags Cargo 1.99.0 gives its units for its `[lints]` table, its own or the
+- The lint flags Cargo 1.99.0 and 1.100.0 give its units for its `[lints]` table, its own or the
   `[workspace.lints]` it inherits. They come after the codegen options and before the cfgs, where
   Cargo puts them. A package outside the workspace keeps `--cap-lints allow`.
 - Which of its targets set `harness = false`. Built as a test, such a target gets `--cfg test` in
@@ -294,7 +316,7 @@ Build scripts run under the builder, which records what they printed with their 
 a token, since a re-addressed output can't name its own path. It hands each dependent's script the
 `DEP_` variables Cargo would.
 
-A run is done again as Cargo does one again (Cargo 0.100.0, `src/compiler/fingerprint/mod.rs`):
+A run is done again as Cargo does one again (Cargo 1.99.0 and 1.100.0, `src/compiler/fingerprint/mod.rs`):
 
 - when it printed `rerun-if` lines, its reads are the declared files, the files under a declared
   directory and the declared variables, and a declared path that's missing never holds, so it runs on

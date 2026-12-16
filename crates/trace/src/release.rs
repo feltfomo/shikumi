@@ -1562,15 +1562,7 @@ mod tests {
     /// a unit's line, with its tool's run and its holds, in milliseconds for the holds.
     fn line(name: &str, tool: Option<Interval>, holds: Vec<(Resource, u64, u64)>) -> UnitLine {
         UnitLine {
-            ran_out: None,
-            irreproducible: None,
-            height: None,
-            started: None,
-            lookups: Vec::new(),
-            unit: Text::new(name).unwrap(),
-            outcome: crate::Outcome::Reused,
             tool,
-            parts: Vec::new(),
             holds: holds
                 .into_iter()
                 .map(|(resource, start, end)| crate::Hold {
@@ -1580,6 +1572,7 @@ mod tests {
                     thread: None,
                 })
                 .collect(),
+            ..UnitLine::of(Text::new(name).unwrap(), crate::Outcome::Reused)
         }
     }
 
@@ -1976,21 +1969,14 @@ mod tests {
             .unwrap(),
         ];
         let hold = |name: &str, tool| UnitLine {
-            ran_out: None,
-            irreproducible: None,
-            height: None,
-            started: None,
-            lookups: Vec::new(),
-            unit: Text::new(name).unwrap(),
-            outcome: crate::Outcome::Reused,
             tool,
-            parts: Vec::new(),
             holds: vec![crate::Hold {
                 resource: Resource::Core,
                 start_ns: 10,
                 end_ns: 17,
                 thread: None,
             }],
+            ..UnitLine::of(Text::new(name).unwrap(), crate::Outcome::Reused)
         };
         let units = [
             hold(

@@ -92,7 +92,7 @@ impl Files {
 }
 
 /// how crates.io's crates are recorded in `Cargo.lock`, whatever protocol fetched them (Cargo
-/// 0.100.0 `CRATES_IO_INDEX`, `src/sources/registry/mod.rs`).
+/// 1.99.0 and 1.100.0 `CRATES_IO_INDEX`, `src/sources/registry/mod.rs`).
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
 /// where a workspace's sources' caches live under its root `root`: the stat cache and the NAR
@@ -539,7 +539,7 @@ async fn listings(root: &Path, on_disk: &[OnDisk]) -> Result<Listings, RustError
 const NOT_A_REPOSITORY: &str = "not a git repository";
 
 /// every file Git tracks under `directory`, submodules' included, relative to it and sorted;
-/// none when `directory` isn't in a Git repository. any other failure of Git's, such as a
+/// none when `directory` isn't in a Git repository or Git tracks nothing in it. any other failure of Git's, such as a
 /// repository it won't read for its owner or a corrupt index, is an error naming what Git said,
 /// since listing the directory instead would take files Git doesn't track.
 async fn tracked(directory: &Path) -> Result<Option<Vec<String>>, RustError> {
@@ -556,8 +556,12 @@ async fn tracked(directory: &Path) -> Result<Option<Vec<String>>, RustError> {
         detail: format!("in {}: {detail}", directory.display()),
     };
     match output {
+        // a package none of whose files Git tracks is one Git doesn't know, whether its repository
+        // ignores it or it isn't added yet, so it's listed whole. `--cached` reads only the
+        // index, never an exclude file, so the answer is the repository's alone.
         Ok(output) if output.status.success() => {
-            from_listing(&output.stdout).map(Some).map_err(failed)
+            let listed = from_listing(&output.stdout).map_err(failed)?;
+            Ok((!listed.is_empty()).then_some(listed))
         }
         Ok(output) => {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -646,9 +650,19 @@ fn wanted_of(
                     .get(from)
                     .expect("every package's directory or the workspace's root was listed");
                 let inside = relative_text(from, &package);
-                let listed = owned(&listing.0, &inside)
+                let mut listed: Vec<String> = owned(&listing.0, &inside)
                     .map(|file| relative_text(root, &package.join(file)))
                     .collect();
+                // a package the listing holds none of is one Git doesn't know, such as a member
+                // in a directory its repository ignores, so it's listed whole, as the listing of a
+                // directory Git doesn't know is. a package with some files tracked keeps what Git
+                // tracks, as Cargo packages it.
+                if listed.is_empty() {
+                    let walked = walk(&package)?;
+                    listed = owned(&walked, "")
+                        .map(|file| relative_text(root, &package.join(file)))
+                        .collect();
+                }
                 let roots = roots.iter().map(|path| relative_text(root, path)).collect();
                 Ok(Wanted {
                     id,
@@ -664,7 +678,7 @@ fn wanted_of(
 }
 
 /// the files of `listing` that belong to the package at `inside`, a directory relative to the
-/// listing's: those under it, less what Cargo leaves out of a package (Cargo 0.100.0
+/// listing's: those under it, less what Cargo leaves out of a package (Cargo 1.99.0 and 1.100.0
 /// `list_files`, `src/sources/path.rs`), its top-level `target` and every directory under it
 /// holding a `Cargo.toml` of its own, a package nested inside it; and less hidden entries, which
 /// Cargo keeps when Git tracks them, since they hold tools' state rather than what a compile reads.
@@ -1151,8 +1165,9 @@ fn download(
         ),
         "--output",
         &placeholder,
-        // crates.io's download URL (`dl` in its index's config.json, with Cargo 0.100.0's
-        // `crate_url` appending the crate and version, `crates/cargo-util/src/registry.rs`).
+        // crates.io's download URL (`dl` in its index's config.json, with Cargo 1.99.0's and
+        // 1.100.0's `crate_url` appending the crate and version,
+        // `crates/cargo-util/src/registry.rs`).
         &format!("https://static.crates.io/crates/{name}/{version}/download"),
     ] {
         drv.arg(arg);
@@ -1627,9 +1642,82 @@ mod tests {
         assert_eq!(paths(&listed), paths(&walked));
     }
 
-    // only "not a git repository" means the directory is listed whole. any other failure of Git's
-    // inside a repository, a corrupt index here, is an error that says what Git said, never a
-    // listing that takes every file.
+    // a package in a directory its repository ignores is one Git doesn't know, so it's listed whole,
+    // as outside every repository: `git ls-files` there succeeds and lists nothing, which would
+    // leave the package's source without its files.
+    #[test]
+    fn a_package_its_repository_ignores_is_listed_whole() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let files = [
+            ("scratch/a/Cargo.toml", "[package]\n"),
+            ("scratch/a/src/lib.rs", "mod path;\n"),
+            ("scratch/a/src/path.rs", "pub fn f() {}\n"),
+        ];
+        write(root, &files);
+        // the workspace is the package, its root inside the other repository's directory.
+        let workspace = root.join("scratch/a");
+        let (walked, _) = lay(&workspace, &workspace);
+        assert_eq!(paths(&walked).len(), 3, "{:?}", paths(&walked));
+        assert!(
+            paths(&walked)
+                .iter()
+                .any(|path| path.ends_with("src/path.rs")),
+            "{:?}",
+            paths(&walked)
+        );
+        git(root, &["init", "-q"]);
+        // neither ignored nor added yet.
+        let (unadded, _) = lay(&workspace, &workspace);
+        assert_eq!(paths(&unadded), paths(&walked));
+        // ignored by an exclude file outside the repository's own, as a user's global one is.
+        write(root, &[("excludes", "scratch/\n")]);
+        let excludes = root.join("excludes");
+        git(
+            root,
+            &["config", "core.excludesFile", excludes.to_str().unwrap()],
+        );
+        let (excluded, _) = lay(&workspace, &workspace);
+        assert_eq!(paths(&excluded), paths(&walked));
+        // ignored by the repository itself, which tracks its ignore file.
+        write(root, &[(".gitignore", "scratch/\n")]);
+        git(root, &["add", ".gitignore"]);
+        let (listed, _) = lay(&workspace, &workspace);
+        assert_eq!(paths(&listed), paths(&walked));
+    }
+
+    // a member in a directory its repository ignores, under a workspace root Git tracks, is one Git
+    // doesn't know either: the root's listing holds none of its files, so it's listed whole.
+    #[test]
+    fn a_member_its_repository_ignores_is_listed_whole() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let files = [
+            ("Cargo.toml", "[workspace]\n"),
+            ("scratch/a/Cargo.toml", "[package]\n"),
+            ("scratch/a/src/lib.rs", "mod path;\n"),
+            ("scratch/a/src/path.rs", "pub fn f() {}\n"),
+        ];
+        write(root, &files);
+        let (walked, _) = lay(root, &root.join("scratch/a"));
+        assert_eq!(
+            paths(&walked),
+            [
+                "scratch/a/Cargo.toml",
+                "scratch/a/src/lib.rs",
+                "scratch/a/src/path.rs"
+            ]
+        );
+        write(root, &[(".gitignore", "scratch/\n")]);
+        git(root, &["init", "-q"]);
+        git(root, &["add", ".gitignore", "Cargo.toml"]);
+        let (listed, _) = lay(root, &root.join("scratch/a"));
+        assert_eq!(paths(&listed), paths(&walked));
+    }
+
+    // of Git's failures, only "not a git repository" means the directory is listed whole. any other
+    // failure inside a repository, a corrupt index here, is an error that says what Git said, never
+    // a listing that takes every file.
     #[test]
     fn a_failing_git_inside_a_repository_is_an_error_not_a_listing() {
         let directory = tempfile::tempdir().unwrap();

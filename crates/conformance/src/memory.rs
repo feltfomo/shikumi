@@ -1,15 +1,12 @@
 //! the memory root against a real daemon and a real rustc, in a child of this harness that runs
 //! in a user and mount namespace of its own, where a memory filesystem the run sizes is mounted
-//! over `/dev/shm`: a workspace built through the Rust backend as its memory filesystem runs short
-//! and recovers, and a rustc whose output doesn't fit in the memory filesystem, which fails there
-//! in its own words and runs again on disk. it talks to the daemon's socket itself, so it runs on
-//! the socket.
+//! over `/dev/shm`. it talks to the daemon's socket itself, so it runs on the socket.
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use shikumi_engine::{Choice, Config, Engine, WorkPlace};
+use shikumi_engine::{Choice, Config, Engine, Plan, WorkPlace};
 use shikumi_outputs::Generations;
 use shikumi_state::Database;
 use shikumi_state::memory::Machine;
@@ -105,13 +102,20 @@ pub(crate) async fn run(context: &Context<'_>, report: &mut Report) -> Result<()
     Ok(())
 }
 
-/// the memory child's cases, through `store`.
+/// the name the pair case's checks and readings go under.
+const CASE: &str = "memory-pair";
+
+/// the memory child's cases, through `store`: a workspace built through the Rust backend as its
+/// memory filesystem runs short and recovers, a rustc whose output doesn't fit there, which fails
+/// in its own words and runs again on disk, under each toolchain, a library's pair whose one
+/// process runs out of room, and a registry crate's source unpacked in memory and listed.
 pub(crate) async fn child<T: StoreTransport + Send + Sync + 'static>(
     store: Arc<T>,
     context: &Context<'_>,
-    toolchain: &shikumi_rust::Toolchain,
+    toolchains: &[shikumi_rust::Toolchain],
     socket: &Path,
 ) -> Result<(), HarnessError> {
+    let toolchain = &toolchains[0];
     let work = crate::engine::child_work()?;
     shikumi_parallel::blocking({
         let work = work.clone();
@@ -119,7 +123,289 @@ pub(crate) async fn child<T: StoreTransport + Send + Sync + 'static>(
     })
     .await?;
     fall_back(context, toolchain, socket, &work).await?;
-    rustc_fills(store, context, &work).await
+    rustc_fills(store.clone(), context, &work).await?;
+    for toolchain in toolchains {
+        pair_fills(store.clone(), context, toolchain, &work).await?;
+    }
+    crate::registry_listing::run(store, context, toolchain, &work).await
+}
+
+/// a library whose pair's one process runs out of room in memory after a comment-only edit built
+/// warm: the pair runs again on disk, placing what its rustc finished or compiling again as one
+/// process, so a library compiled against its metadata and an executable linking it build, the
+/// pair records its partner, and the next build reuses it whole. the same edited workspace built by
+/// derivations, each unit from an empty session, links too.
+async fn pair_fills<T: StoreTransport + Send + Sync + 'static>(
+    store: Arc<T>,
+    context: &Context<'_>,
+    toolchain: &shikumi_rust::Toolchain,
+    work: &Path,
+) -> Result<(), HarnessError> {
+    let tag = toolchain.rustc.store_name().as_str().to_owned();
+    let case = work.join(format!("pair-{tag}"));
+    let root = case.join("ws");
+    // a run starts in memory only with a share of the filesystem free (`short_of_room` in the
+    // engine), so the room left is at least what's in use, and the library's metadata holds a
+    // constant a little larger than that room, which no run of it can write there.
+    let free = used(Path::new(MEMORY))?.max(8 << 20) + (1 << 20);
+    let big = free + (4 << 20);
+    let a = format!(
+        "pub const BIG: [u8; {big}] = [7; {big}];\n\npub fn a() -> u64 {{\n    u64::from(BIG[{big} - 1])\n}}\n"
+    );
+    crate::rust::three_crates(&root, context, a, toolchain).await?;
+    let engine_dir = case.join("engine");
+    let sessions = crate::rust::sessions_of(&engine_dir, &root);
+    // the first build works on disk, so the memory filesystem holds nothing of it when the edit's
+    // build starts there; it keeps its sessions in the worktree's slots, which the edit seeds from.
+    let first =
+        crate::rust::rust_engine(&store, &engine_dir, Choice::Edit, Some(sessions.clone())).await?;
+    first
+        .build(
+            crate::rust::plan(context, toolchain, &root).await?,
+            &Arc::new(Trace::start()),
+            shikumi_trace::Chain::start(),
+        )
+        .await
+        .map_err(engine_error)?;
+    drop(first);
+    let database =
+        Database::open(&engine_dir.join("state.sqlite"))?.with_boot(shikumi_state::Boot::host());
+    let memory = Path::new(MEMORY).join(format!("pair-{tag}"));
+    let (engine, _) = Engine::new(
+        store.clone(),
+        database.clone(),
+        Config {
+            dir: shikumi_derivation::StoreDir::default(),
+            work_dir: WorkPlace {
+                dir: memory.join("work"),
+                disk: Some(engine_dir.join("work")),
+            },
+            slots: NonZeroUsize::MIN,
+            choice: Choice::Edit,
+            cache: shikumi_engine::Cache {
+                dir: shikumi_state::CacheDir::new(engine_dir.join("cache")),
+                handed: WorkPlace {
+                    dir: memory.join("handed"),
+                    disk: Some(engine_dir.join("handed")),
+                },
+            },
+            sessions: Some(sessions),
+            machine: None,
+            cores: NonZeroUsize::new(4).expect("four isn't zero"),
+        },
+    )
+    .await
+    .map_err(engine_error)?;
+    let build = |plan| crate::rust::build(&engine, plan);
+    crate::rust::append(
+        &root.join("a/src/lib.rs"),
+        "// a trailing comment\n".to_owned(),
+    )
+    .await?;
+    let edited = crate::rust::plan(context, toolchain, &root).await?;
+    let unit = |name: &str| {
+        edited
+            .units()
+            .iter()
+            .position(|unit| unit.name == name)
+            .ok_or_else(|| HarnessError::Usage(format!("the plan has no unit {name}")))
+    };
+    let (metadata, codegen) = (unit("a-0.1.0-metadata")?, unit("a-0.1.0-codegen")?);
+    resize(free)?;
+    let trace = Arc::new(Trace::start());
+    let built = engine
+        .build(edited.clone(), &trace, shikumi_trace::Chain::start())
+        .await
+        .map_err(engine_error);
+    shikumi_testing::resize_memory(ROOMY).map_err(io(Path::new(MEMORY)))?;
+    pair_read(
+        &tag,
+        &trace,
+        (&edited, metadata, codegen),
+        (&database, &engine_dir),
+        context,
+    )
+    .await?;
+    let built = match built {
+        Ok(built) => built,
+        Err(error) => {
+            Said::checked(
+                CASE,
+                &format!("{tag}: a build whose library's one process ran out of room in memory"),
+                "built",
+                crate::rust::first_error(&error.to_string()),
+            );
+            return Ok(());
+        }
+    };
+    Said::checked(
+        CASE,
+        &format!("{tag}: a build whose library's one process ran out of room in memory"),
+        "built",
+        "built",
+    );
+    Said::checked(
+        CASE,
+        &format!("{tag}: the build's memory filesystem"),
+        "filled",
+        if built.filled {
+            "filled"
+        } else {
+            "not filled, so the case didn't run out of room"
+        },
+    );
+    let ran_as_one = [metadata, codegen].iter().all(|&unit| {
+        matches!(
+            built.units[unit].outcome,
+            shikumi_trace::Outcome::Ran {
+                run: shikumi_trace::Run::OwnedSandbox { fused: true, .. },
+                ..
+            }
+        )
+    });
+    Said::checked(
+        CASE,
+        &format!("{tag}: the library's two units"),
+        "ran as one process",
+        if ran_as_one {
+            "ran as one process"
+        } else {
+            "ran apart"
+        },
+    );
+    let (meta_out, code_out) = (
+        built.units[metadata].output.clone(),
+        built.units[codegen].output.clone(),
+    );
+    let looked = code_out.clone();
+    let partners = database
+        .read_blocking(move |read| read.partners(std::slice::from_ref(&looked)))
+        .await?;
+    Said::checked(
+        CASE,
+        &format!("{tag}: the library's codegen output's recorded partner"),
+        "its metadata output",
+        if partners.get(&code_out) == Some(&meta_out) {
+            "its metadata output"
+        } else {
+            "another, or none"
+        },
+    );
+    drop(built);
+    let again = build(edited.clone()).await?;
+    let reused = [metadata, codegen]
+        .iter()
+        .all(|&unit| matches!(again.units[unit].outcome, shikumi_trace::Outcome::Reused));
+    Said::checked(
+        CASE,
+        &format!("{tag}: the next build of the library's pair"),
+        "reused whole",
+        if reused { "reused whole" } else { "ran" },
+    );
+    drop(again);
+    let derivations =
+        crate::rust::rust_engine(&store, &case.join("derivations"), Choice::Derivations, None)
+            .await?;
+    let derived = derivations
+        .build(
+            edited,
+            &Arc::new(Trace::start()),
+            shikumi_trace::Chain::start(),
+        )
+        .await;
+    Said::checked(
+        CASE,
+        &format!(
+            "{tag}: the edited workspace built by derivations, each unit from an empty session"
+        ),
+        "built",
+        match derived {
+            Ok(_) => "built".to_owned(),
+            Err(error) => error
+                .to_string()
+                .lines()
+                .next()
+                .unwrap_or("failed")
+                .to_owned(),
+        },
+    );
+    Ok(())
+}
+
+/// what the memory-pair case reads of its library's pair once the edit's build is done, whether or
+/// not the build linked: each unit's outcome, why it ran again and what its run again did, from
+/// the build's trace, on the case's stderr; and whether the pair's two outputs, as the action
+/// index names them, hold the same metadata, which they do only when one compile made both. the
+/// trace doesn't say which release the metadata unit adopted; the bytes say whether the two came
+/// from one compile.
+async fn pair_read(
+    tag: &str,
+    trace: &Trace,
+    (plan, metadata, codegen): (&shikumi_rust::RustPlan, usize, usize),
+    (database, engine_dir): (&Database, &Path),
+    context: &Context<'_>,
+) -> Result<(), HarnessError> {
+    match trace.finish() {
+        Ok(finished) => {
+            for line in &finished.units {
+                eprintln!(
+                    "{CASE}: {tag}: {}: {:?}, ran again for {:?}, its run again {:?}",
+                    line.unit.as_str(),
+                    line.outcome,
+                    line.ran_out,
+                    line.again
+                );
+            }
+        }
+        Err(error) => eprintln!("{CASE}: {tag}: the edit's trace didn't finish: {error}"),
+    }
+    let mut derivations = Vec::new();
+    for unit in [metadata, codegen] {
+        if !plan.units()[unit].inputs.is_empty() {
+            return Err(HarnessError::Usage(
+                "the case's library has inputs another unit gives, which it doesn't read"
+                    .to_owned(),
+            ));
+        }
+        let action = plan.action(unit, &[]).map_err(engine_error)?;
+        let derivation = action
+            .derivation(context.dir)
+            .map_err(|error| HarnessError::Usage(format!("a's derivation: {error}")))?;
+        derivations.push(derivation.path().clone());
+    }
+    let looked = derivations.clone();
+    let found = database
+        .read_blocking(move |read| read.actions(&looked))
+        .await?;
+    let (Some(meta), Some(code)) = (found.get(&derivations[0]), found.get(&derivations[1])) else {
+        Said::checked(
+            CASE,
+            &format!("{tag}: the library's two outputs, as the action index names them"),
+            "both named",
+            "not both named",
+        );
+        return Ok(());
+    };
+    let cache = shikumi_state::CacheDir::new(engine_dir.join("cache"));
+    let leasing = shikumi_engine::Leasing::new(cache);
+    let at = leasing
+        .located(database, context.dir, &[meta.clone(), code.clone()])
+        .map_err(engine_error)?;
+    let read = |dir: &PathBuf| std::fs::read(dir.join("liba.rmeta")).map_err(io(dir));
+    let (metadata_bytes, codegen_bytes) = (read(&at[0])?, read(&at[1])?);
+    let same = metadata_bytes == codegen_bytes;
+    drop(leasing);
+    Said::checked(
+        CASE,
+        &format!("{tag}: the library's metadata output and its codegen output's metadata"),
+        "one compile's",
+        if same {
+            "one compile's"
+        } else {
+            "two compiles'"
+        },
+    );
+    Ok(())
 }
 
 /// resizes the namespace's memory filesystem to hold what's in it and `free` more.
@@ -370,14 +656,11 @@ async fn rustc_fills<T: StoreTransport + Send + Sync + 'static>(
     );
     let database =
         Database::open(&work.join("state.sqlite"))?.with_boot(shikumi_state::Boot::host());
-    let reading = shikumi_engine::Leasing::new(cache.clone());
-    let rows = reading
-        .read(&database, std::slice::from_ref(output))
+    let reading = shikumi_engine::Leasing::new(cache);
+    let at = reading
+        .located(&database, context.dir, std::slice::from_ref(output))
         .map_err(engine_error)?;
-    let size = match rows.get(output) {
-        Some(row) => tree_size(&row.copy(&cache))?,
-        None => tree_size(&PathBuf::from(context.dir.display(output)))?,
-    };
+    let size = tree_size(&at[0])?;
     drop(reading);
     drop((built, sized));
     let memory = Path::new(MEMORY).join("rustc");

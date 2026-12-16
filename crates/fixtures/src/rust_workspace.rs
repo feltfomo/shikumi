@@ -133,11 +133,11 @@ shikumi_contract::closed_set! {
         /// already had changes: not one generic is instantiated differently, so which upstream
         /// crate supplies a shared generic can't turn on this edit as it can on the one above.
         PublicItem = "public-item": "a public function added to the crate most depend on",
-        /// in a generated workspace, the notes file in the hub's crate directory, which rustc
-        /// never reads, so no unit that reads its package's source for what rustc read rebuilds.
-        /// it's the only edit that can't change an rlib: rustc 1.99 hashes the raw bytes of every
-        /// source file it reads into the crate's metadata, so changing a read file, even a
-        /// comment of the same length, changes it.
+        /// in a generated workspace, the notes file in the hub's crate directory, which rustc never
+        /// reads, so no unit that reads its package's source for what rustc read rebuilds. it's the
+        /// only edit that can't change an rlib from an empty start: rustc 1.99.0 and 1.100.0 write
+        /// a content hash of each source file the crate's spans name into its metadata, so changing
+        /// a read file, even a comment of the same length, changes it.
         IdenticalOutput = "identical-output": "a file in a crate's directory rustc never reads",
     }
 }
@@ -357,9 +357,12 @@ impl RustWorkspace {
         }
     }
 
-    /// how many crates a build after `edit` must compile, whoever builds them: Cargo and both of
-    /// Shikumi's executors rebuild a crate when a file rustc read for it changed, or when a crate it
-    /// depends on rebuilt with other bytes, and never for a file rustc didn't read.
+    /// how many crates a build after `edit` must compile, whoever builds them. Cargo 1.99.0 and
+    /// 1.100.0 rebuild a crate when a file rustc read for it is newer than its last build, or when
+    /// a crate it depends on rebuilt at all (`check_filesystem`, src/compiler/fingerprint/mod.rs);
+    /// Shikumi's executors rebuild it when such a crate's output bytes changed. neither rebuilds
+    /// for a file rustc didn't read, and in these edits every crate that rebuilds changes its
+    /// bytes, so the counts agree.
     pub fn units_rebuilt_by(&self, edit: Edit) -> u32 {
         let target = self.target(edit);
         match edit {

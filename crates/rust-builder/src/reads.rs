@@ -18,7 +18,8 @@ pub const SOURCE_READS: &str = "source-reads";
 /// `..` in it. a file in another store path is one of the unit's other inputs, which its key
 /// names. rustc writes each file as a rule of its own, `path:`, with a space escaped as `\ ` and
 /// nothing else escaped, and doesn't take out `..`, and each variable it read as
-/// `# env-dep:NAME=VALUE` (rustc 1.99.0 `write_out_deps`, `rustc_interface/src/passes.rs`).
+/// `# env-dep:NAME=VALUE` (`write_out_deps`, `rustc_interface/src/passes.rs`, at 1.99.0 and
+/// 1.100.0).
 pub fn source_reads(dep_info: &str, link: &Path, source: &Path, store: &Path) -> String {
     let mut reads = Vec::new();
     let named = source.to_string_lossy();
@@ -177,8 +178,8 @@ mod tests {
         source_reads(&dep_info, &laid.link, &laid.source, &laid.store)
     }
 
-    // the shape rustc 1.99.0 writes: the output's rule, then a rule per file read, then the
-    // environment it read. a file is the same read whichever path rustc opened it by: through
+    // the shape rustc 1.99.0 and 1.100.0 write: the output's rule, then a rule per file read, then
+    // the environment it read. a file is the same read whichever path rustc opened it by: through
     // the link, through the store path `CARGO_MANIFEST_DIR` names, or with `..` in either. a file
     // in another store path, such as one a build script generated, is another input's.
     #[test]

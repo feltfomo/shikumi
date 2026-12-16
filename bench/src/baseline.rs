@@ -98,14 +98,15 @@ fn io_error(context: impl Into<String>) -> impl FnOnce(io::Error) -> BaselineErr
 /// runs, which the per-unit comparison then reads as a difference between the tools.
 const KEPT_ENV: &[&str] = &["PATH", "HOME", "TMPDIR"];
 
-/// the same for configuration files: the user's own is left out by giving Cargo a home of its
-/// own, flags and the target directory are overridden, and an ancestor of the work directory
-/// whose Cargo config sets what can't be overridden, such as a wrapper or a profile, is refused
-/// before anything is written. a config that replaces sources or names a linker, as the Nix build
-/// sandbox's does, is allowed. a wrapper isn't overridden with `--config`: an empty
-/// `build.rustc-wrapper`, the one value that would clear an ancestor's, turns off Cargo's cache
-/// of `rustc -vV`, which makes every build pay probes plain Cargo doesn't (Cargo 1.99.0,
-/// src/util/rustc.rs, `Cache::load`).
+/// the same for configuration files: the user's own is left out by giving Cargo a home of its own,
+/// the target directory is overridden, and an ancestor of the work directory, or the home, whose
+/// Cargo config sets what can't be overridden, such as rustflags, a wrapper or a profile, is
+/// refused before anything is written. the workspace's own configs apply, rustflags included, as
+/// they do to Shikumi's side, which refuses rustflags from outside the repository. a config that
+/// replaces sources or names a linker, as the Nix build sandbox's does, is allowed. a wrapper isn't overridden with `--config`: an empty `build.rustc-wrapper`, the one
+/// value that would clear an ancestor's, turns off Cargo's cache of `rustc -vV`, which makes every
+/// build pay probes plain Cargo doesn't (Cargo 1.99.0 and 1.100.0, src/util/rustc.rs,
+/// `Cache::load`).
 #[derive(Debug, Clone)]
 pub(crate) struct Isolation {
     /// what a build takes from the environment the bench was started in.
@@ -113,8 +114,9 @@ pub(crate) struct Isolation {
     /// the Cargo home every build shares, when the fixture brings one: a checkout's, which holds
     /// the registry crates it resolves offline. without one, each build directory has its own.
     home: Option<PathBuf>,
-    /// the rustc every build is given as `RUSTC`, such as the per-unit comparison's timer; without
-    /// one, Cargo finds rustc on the stated `PATH` as it would for a user.
+    /// the rustc every build is given as `RUSTC`, the one beside the Shikumi build it's measured
+    /// against; without one, the baseline's, Cargo finds rustc on the stated `PATH` as it would
+    /// for a user.
     rustc: Option<PathBuf>,
 }
 
@@ -140,9 +142,12 @@ impl Isolation {
         })
     }
 
-    /// these rules, with every build given `rustc` as `RUSTC`.
-    pub(crate) fn with_rustc(self, rustc: Option<PathBuf>) -> Self {
-        Self { rustc, ..self }
+    /// these rules for Cargo beside a Shikumi build: every build given `tools`' rustc as `RUSTC`.
+    pub(crate) fn with_tools(self, tools: &CargoTools) -> Self {
+        Self {
+            rustc: Some(tools.rustc.clone()),
+            ..self
+        }
     }
 
     /// gives `command` these rules, starting its environment afresh, so whatever else a row sets
@@ -157,12 +162,28 @@ impl Isolation {
         if let Some(rustc) = &self.rustc {
             command.env("RUSTC", rustc);
         }
-        // Cargo takes the first of `CARGO_ENCODED_RUSTFLAGS`, `RUSTFLAGS`, a target's rustflags
-        // and `build.rustflags` that's set (Cargo 1.99.0, src/compiler/build_context/
-        // target_info.rs, `extra_args`), so an empty one here means no flags, whatever a config
-        // file says: nixpkgs' cargo setup hook, for one, gives the host and cross targets
-        // `-Cforce-frame-pointers=yes`.
-        command.env("CARGO_ENCODED_RUSTFLAGS", "");
+    }
+}
+
+/// the Cargo and rustc a Cargo build beside a Shikumi build runs: the ones the toolchain directory
+/// Shikumi builds with links, so both sides build with one release, never what the bench's own
+/// environment finds. a comparison toolchain's rustc is the bench's timer, so its Cargo builds
+/// are timed as its Shikumi builds are.
+#[derive(Debug, Clone)]
+pub struct CargoTools {
+    pub cargo: PathBuf,
+    pub rustc: PathBuf,
+}
+
+impl CargoTools {
+    pub fn of(toolchain: &Path) -> Result<Self, String> {
+        let dir = shikumi_derivation::StoreDir::default();
+        let linked = shikumi_rust::Toolchain::from_links(toolchain, &dir)
+            .map_err(|e| format!("reading the toolchain {}: {e}", toolchain.display()))?;
+        Ok(Self {
+            rustc: PathBuf::from(linked.rustc_program(&dir)),
+            cargo: linked.cargo,
+        })
     }
 }
 
@@ -190,10 +211,10 @@ fn refuse_config_in(dir: &Path) -> Result<(), BaselineError> {
 }
 
 /// the first setting in a Cargo config that changes how rustc builds and that the baseline can't
-/// override from its environment: a profile or env table, or a `build` key for the compiler, its
-/// wrappers, target or parallelism. flags, the target directory and incremental are overridden
-/// instead. read line by line rather than as TOML: a dotted key or a table header names the
-/// setting either way.
+/// override from its environment: a profile or env table, rustflags under `build` or a `target`
+/// table, or a `build` key for the compiler, its wrappers, target or parallelism. the target
+/// directory and incremental are overridden instead. read line by line rather than as TOML: a
+/// dotted key or a table header names the setting either way.
 fn configures_build(text: &str) -> Option<String> {
     const BUILD: &[&str] = &[
         "rustc",
@@ -228,10 +249,12 @@ fn configures_build(text: &str) -> Option<String> {
                 format!("{table}.{key}")
             }
         };
+        let flags = key.trim_matches('"').ends_with("rustflags");
         let mut parts = key.split('.');
         let refused = match parts.next() {
             Some("profile" | "env") => true,
-            Some("build") => parts.next().is_some_and(|k| BUILD.contains(&k)),
+            Some("target") => flags,
+            Some("build") => flags || parts.next().is_some_and(|k| BUILD.contains(&k)),
             _ => false,
         };
         if refused {
@@ -727,6 +750,9 @@ mod tests {
             "[profile.dev]\nincremental = false",
             "build.jobs = 1",
             "[env]\nRUSTFLAGS = \"-g\"",
+            "[build]\nrustflags = [\"-g\"]",
+            "[target.'cfg(all())']\nrustflags = [\"--cfg\", \"x\"]",
+            "[target.\"x86_64-unknown-linux-gnu\"]\n\"rustflags\" = [ \"-Cforce-frame-pointers=yes\" ]",
         ] {
             assert!(configures_build(refused).is_some(), "{refused}");
         }
@@ -735,21 +761,82 @@ mod tests {
     }
 
     // the Nix build sandbox vendors crates through a Cargo config in `/build/.cargo`, above every
-    // temporary directory there, which also names the target's linker and flags (nixpkgs
-    // f9a75f41, pkgs/build-support/rust/hooks/cargo-setup-hook.sh); the baseline overrides the
-    // flags, and the rest changes nothing it measures.
+    // temporary directory there, which also names the target's linker (nixpkgs f9a75f41,
+    // pkgs/build-support/rust/hooks/cargo-setup-hook.sh, with its flags taken out by the checks);
+    // that changes nothing the baseline measures.
     #[test]
     fn a_vendoring_config_above_the_workspace_is_allowed() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join(".cargo")).unwrap();
         std::fs::write(
             root.path().join(".cargo/config.toml"),
-            "[target.\"x86_64-unknown-linux-gnu\"]\n\"linker\" = \"cc\"\n\"rustflags\" = [ \"-Cforce-frame-pointers=yes\" ]\n\n[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n[source.vendored-sources]\ndirectory = \"/build/cargo-vendor-dir\"\n",
+            "[target.\"x86_64-unknown-linux-gnu\"]\n\"linker\" = \"cc\"\n\n[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n[source.vendored-sources]\ndirectory = \"/build/cargo-vendor-dir\"\n",
         )
         .unwrap();
         let workspace = root.path().join("ws");
         std::fs::create_dir_all(&workspace).unwrap();
         assert!(refuse_configs(&workspace).is_ok());
+    }
+
+    // Cargo beside a Shikumi build runs the cargo and rustc its toolchain links, whatever the
+    // bench's own PATH finds, so a run measuring another release builds both sides with it.
+    #[test]
+    fn cargo_beside_shikumi_runs_its_toolchain_s_cargo_and_rustc() {
+        let toolchain = std::env::var_os(shikumi_rust::TOOLCHAIN_VARIABLE)
+            .expect("SHIKUMI_RUST_TOOLCHAIN isn't set; run the tests in `nix develop`");
+        let tools = CargoTools::of(Path::new(&toolchain)).unwrap();
+        let dir = shikumi_derivation::StoreDir::default();
+        let linked = shikumi_rust::Toolchain::from_links(Path::new(&toolchain), &dir).unwrap();
+        assert_eq!(tools.cargo, linked.cargo);
+        let work = tempfile::tempdir().unwrap();
+        let isolation = Isolation::new(work.path(), None, std::env::vars_os())
+            .unwrap()
+            .with_tools(&tools);
+        let mut command = Command::new(&tools.cargo);
+        isolation.apply(&mut command, work.path());
+        let rustc = command
+            .get_envs()
+            .find(|(name, _)| *name == "RUSTC")
+            .and_then(|(_, value)| value);
+        assert_eq!(
+            rustc,
+            Some(std::ffi::OsStr::new(&linked.rustc_program(&dir)))
+        );
+    }
+
+    // a workspace's own config rustflags reach Cargo's rustc, as they reach Shikumi's, so a
+    // workspace whose source needs a `--cfg` its config sets builds on Cargo's side.
+    #[test]
+    fn cargo_takes_the_workspace_s_own_config_rustflags() {
+        let work = tempfile::tempdir().unwrap();
+        let ws = work.path().join("ws");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(ws.join(".cargo")).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"planted\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("src/lib.rs"),
+            "#[cfg(not(planted))]\ncompile_error!(\"the workspace's --cfg planted didn't arrive\");\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join(".cargo/config.toml"),
+            "[target.'cfg(all())']\nrustflags = [\"--cfg\", \"planted\"]\n",
+        )
+        .unwrap();
+        let isolation = Isolation::new(work.path(), None, std::env::vars_os()).unwrap();
+        let mut command = Command::new("cargo");
+        command.args(["build", "--offline", "-q"]).current_dir(&ws);
+        isolation.apply(&mut command, &ws);
+        let built = command.output().unwrap();
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
     }
 
     // the row named incremental has to have left incremental sessions, and the row named off

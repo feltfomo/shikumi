@@ -5,16 +5,12 @@
 //! in the store; one that's valid but unrecorded is one the push path can't vouch for.
 //!
 //! a record also names the output's one home: the store, or Shikumi's own cache, which holds what
-//! the owned sandbox made without the daemon. a record's home is its last writer's, since an owned
-//! run makes an output only when its old home couldn't give it, and a derivation's build or an
-//! eviction puts it in the store.
+//! the owned sandbox made without the daemon.
 //!
 //! a record only ever moves towards built and towards not redistributable. asserted becomes built
 //! when a sandboxed build in the same output family produces the same bytes, which is
-//! confirmation; nothing makes a built output asserted again, and a mark once set stays. an output
-//! family is the set of flags, incremental mode among them, that decide what bytes a unit's build
-//! gives, so a build in another family never vouches for an asserted output, even one with the
-//! same bytes.
+//! confirmation ([`Facts::confirmable_by`]); nothing makes a built output asserted again, and a
+//! mark once set stays.
 
 use std::collections::HashMap;
 
@@ -80,7 +76,9 @@ impl FromSql for Redistribution {
 }
 
 /// where an output's bytes are kept: what a build that finds it checks, a hold for the store and a
-/// stat for the cache.
+/// stat for the cache. a record's home is its last writer's, since an owned run makes an output
+/// only when its old home couldn't give it, and a derivation's build or an eviction puts it in the
+/// store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Home {
     /// the Nix store, which a derivation built it in, a substitution fetched it to, or a build
@@ -462,8 +460,10 @@ impl Write<'_> {
         })
     }
 
-    /// forgets the records of `paths`, every action row naming one and which derivation gave it, as eviction does with an
-    /// output the cache let go of that the store doesn't hold: nothing has its bytes any more.
+    /// forgets the records of `paths`, every action row naming one, which derivation gave it and
+    /// the partner row naming it as a codegen output, as
+    /// eviction does with an output the cache let go of that the store doesn't hold: nothing has
+    /// its bytes any more.
     pub fn forget_outputs(&self, paths: &[StorePath]) -> Result<(), StateError> {
         self.writing(crate::durability::Kind::Evict, || {
             let mut records = self
@@ -478,7 +478,14 @@ impl Write<'_> {
                 .connection
                 .prepare_cached("DELETE FROM gave WHERE output = ?1")
                 .map_err(self.fail("prepare an output's derivation's removal"))?;
+            let mut partners = self
+                .connection
+                .prepare_cached("DELETE FROM partners WHERE codegen = ?1")
+                .map_err(self.fail("prepare a codegen output's partner's removal"))?;
             for path in paths {
+                partners
+                    .execute([path.base_name()])
+                    .map_err(self.fail("forget a codegen output's partner"))?;
                 records
                     .execute([path.base_name()])
                     .map_err(self.fail("forget an output's record"))?;

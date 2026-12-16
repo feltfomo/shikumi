@@ -36,7 +36,7 @@ const LOCK: &str = ".lock";
 const KEEPING: &str = ".keeping";
 /// in a sessions directory, what the clock that times a kept session's record is read through.
 const CLOCK: &str = ".clock";
-/// how long a slot nothing took, copied, linked from or kept stays: long enough for every
+/// how long a slot nothing took, linked from or kept stays: long enough for every
 /// selection and configuration a worktree switches between, and for a deleted worktree's slots
 /// to be adopted, short enough that a toolchain or flag change's orphans go.
 const UNUSED: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -345,13 +345,14 @@ impl Drop for WarmDir {
 
 /// a taken session's files, by name and by inode, and their digests. rustc keeps a work product
 /// it reuses by hard-linking the old session's file into its new session under a name of the new
-/// session's, and leaves the old session beside it (rustc 1.99.0
-/// `rustc_incremental/src/persist/fs.rs`, its header and `all_except_most_recent`), so a work
-/// product kept from the seed is one of the seed's inodes under a name the seed didn't have; the
-/// old session's own files, under the seed's names, aren't. a keep records a file the seed holds
-/// by the digest the seed's record has, since rustc never writes into a file it inherited
-/// (`rustc_incremental/src/persist/file_format.rs`, `save_in`, removes a file before writing it
-/// again).
+/// session's: 1.99.0 links the old session's files in as it starts (`copy_files`,
+/// `rustc_incremental/src/persist/fs.rs`), and 1.100.0 links each one it reuses
+/// (`rustc_codegen_ssa/src/back/write.rs`). so a work product kept from the seed is one of the
+/// seed's inodes under a name the seed didn't have; the old session's own files, under the seed's
+/// names, aren't. a keep records a file the seed holds by the digest the seed's record has, since
+/// rustc never writes into a file it inherited (`save_in`,
+/// `rustc_incremental/src/persist/file_format.rs`, the same at both, removes a file before writing
+/// it again).
 #[derive(Debug, Default)]
 pub(crate) struct Seeded {
     inodes: HashSet<u64>,
@@ -412,11 +413,11 @@ impl<P> Context<'_, P> {
 /// what giving a taken seed back needs that its run can change, kept in its slot's [`SEED`] file.
 #[derive(Debug, PartialEq, Eq)]
 struct SeedRecord {
-    /// the seed's finished rustc sessions, each by its path in the session. rustc 1.99.0 never
-    /// changes the session it's given while it compiles: it hard-links the last finished
-    /// session's files into a working session of its own and lets the old one go only once it has
-    /// finished that one (`rustc_incremental/src/persist/fs.rs`, its header and `copy_files`). so
-    /// these are what the run leaves unless rustc finished a session of its own.
+    /// the seed's finished rustc sessions, each by its path in the session. rustc works in a
+    /// session of its own and lets the one it was given go only once it has finished its own
+    /// (`rustc_incremental/src/persist/fs.rs`, its header, at 1.99.0 and 1.100.0). so these are
+    /// what the run leaves unless rustc finished a session of its own; 1.100.0 may have emptied
+    /// one it couldn't use, keeping its name (`invalidate_old_session_dir`).
     sessions: Vec<String>,
     /// the seed's reads file, which the Rust builder removes as its run starts: where it goes in
     /// the session, and its text.
@@ -636,12 +637,13 @@ fn check(records: &Records, key: &Sha256, clock: &Clock) -> io::Result<Checked> 
 
 /// gives the session in `key`'s slot back to the worktree, under the key's lock, which the caller
 /// holds. a session taken as a seed whose finished sessions are still the seed's is as rustc found
-/// it (rustc 1.99.0 `rustc_incremental/src/persist/fs.rs`, its header and `copy_files`), so it
-/// gets back the seed's reads file the builder removed and is recorded again, its files by the
-/// seed's digests, so one written after that is a miss. one where rustc finished another isn't
-/// the seed any more, and its reads aren't known, and a session no seed record names, an empty
-/// start's, is no session the worktree had: either sets the slot aside. a slot with no session
-/// keeps nothing.
+/// it, or as 1.100.0 left it after emptying it, which the next compile starts over from
+/// (`rustc_incremental/src/persist/fs.rs`, its header and `invalidate_old_session_dir`). so it gets
+/// back the seed's reads file the builder removed and is recorded again, from what's there, its
+/// files by the seed's digests, so one written after that is a miss. one where rustc finished
+/// another isn't the seed any more, and its reads aren't known, and a session no seed record names,
+/// an empty start's, is no session the worktree had: either sets the slot aside. a slot with no
+/// session keeps nothing.
 fn give_back_slot(records: &Records, key: &Sha256, clock: &Clock) -> io::Result<()> {
     let slot = records.slot(key);
     // a record a crash cut short can't say what the seed was, so its session only goes.
@@ -658,9 +660,10 @@ fn give_back_slot(records: &Records, key: &Sha256, clock: &Clock) -> io::Result<
         && taken.sessions == finished(&session)?
         && let Some((row, Some(kept))) = records.read(key)?
     {
-        // rustc 1.99.0 collects a session a compile left unfinished only as a later compile
-        // finishes (`rustc_incremental/src/persist/fs.rs`, `finalize_session_directory`), so one
-        // a run left as it failed would hold the room of a filesystem it filled until then.
+        // rustc collects a session a compile left unfinished only when a later compile loads or
+        // finishes its own (`rustc_incremental/src/persist/load.rs` and `fs.rs`, at 1.99.0 and
+        // 1.100.0), so one a run left as it failed would hold the room of a filesystem it filled
+        // until then.
         for (path, finished) in sessions_in(&session)? {
             if !finished {
                 shikumi_tree::remove_tree(&session.join(path))?;
@@ -748,8 +751,8 @@ impl WarmStore {
     }
 }
 
-/// sets aside the slots in `records`' sessions directory nothing took, copied, linked from or
-/// kept within `unused` of `now`, then, past `cap`, the ones used longest ago, each under its
+/// sets aside the slots in `records`' sessions directory nothing took, linked from or kept
+/// within `unused` of `now`, then, past `cap`, the ones used longest ago, each under its
 /// key's lock, into `aside`, a sessions directory on the same filesystem, and forgets its record
 /// and removes its lock file. a slot whose lock a run holds is in use, and stays. a slot's use is
 /// its record's; one with none was never kept, and is the oldest. the bound doesn't depend on any
@@ -964,9 +967,9 @@ impl KeepParts {
 }
 
 /// every file and link under `dir`, relative to it, with the stat the walk took of it: what a
-/// session's record is taken of. rustc 1.99.0 loads whatever session directory it's given without
-/// checking its contents (`rustc_incremental/src/persist/load.rs` checks only the compiler and its
-/// options), so this is all that's checked.
+/// session's record is taken of. rustc loads whatever session directory it's given without
+/// checking its contents (`rustc_incremental/src/persist/load.rs` checks only the compiler, its
+/// options and, at 1.100.0, that each work product's file exists), so this is all that's checked.
 pub(crate) fn files(dir: &Path) -> io::Result<Listed> {
     let mut entries = Vec::new();
     walk(dir, Path::new(""), &mut entries)?;
@@ -1002,31 +1005,6 @@ fn walk(top: &Path, rel: &Path, out: &mut Vec<(PathBuf, fs::Metadata)>) -> io::R
         }
     }
     Ok(())
-}
-
-/// copies a tree, each file by [`copy`] and each link and directory as it is.
-fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
-    fs::create_dir_all(to)?;
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let (source, target) = (entry.path(), to.join(entry.file_name()));
-        let meta = fs::symlink_metadata(&source)?;
-        if meta.is_dir() {
-            copy_tree(&source, &target)?;
-        } else if meta.file_type().is_symlink() {
-            std::os::unix::fs::symlink(fs::read_link(&source)?, &target)?;
-        } else {
-            copy(&source, &target)?;
-        }
-    }
-    Ok(())
-}
-
-/// a copy that shares the file's blocks where the filesystem can: `std::fs::copy` uses
-/// `copy_file_range`, which Linux 5.18 and later make a reflink on btrfs and xfs
-/// (`fs/read_write.c`, `vfs_copy_file_range`).
-fn copy(from: &Path, to: &Path) -> io::Result<()> {
-    fs::copy(from, to).map(drop)
 }
 
 /// links a tree: each file hard-linked, each link and directory made as it is. a session's files
@@ -1073,8 +1051,8 @@ fn start_writeback(session: &Path, names: &[String]) {
 
 /// what looking for a run's seed found.
 enum Found {
-    /// a session that checks out, with what its run read, if it recorded that, its files, for
-    /// a session worked in where it's kept rather than copied, and where it came from.
+    /// a session that checks out, with what its run read, if it recorded that, its files, and
+    /// where it came from.
     Session {
         read: Option<String>,
         seeded: Seeded,
@@ -1232,9 +1210,11 @@ fn finished(session: &Path) -> io::Result<Vec<String>> {
 }
 
 /// the rustc sessions in the incremental directory `session`, each by its path there and whether
-/// it's finished: rustc 1.99.0 keeps a crate's sessions in a directory of its own, each `s-` and
-/// its stem, and one still being written ends in `-working`
-/// (`rustc_incremental/src/persist/fs.rs`).
+/// it's finished: rustc keeps a crate's sessions in a directory of its own, each `s-` and its
+/// stem, and one still being written ends in `-working` (`rustc_incremental/src/persist/fs.rs`,
+/// the same at 1.99.0 and 1.100.0).
+// the engine reads these names itself, as shikumi-rust-builder's `SessionName` does, since it
+// takes no Rust crate.
 fn sessions_in(session: &Path) -> io::Result<Vec<(String, bool)>> {
     let mut found = Vec::new();
     for crate_dir in fs::read_dir(session)? {
@@ -1253,68 +1233,13 @@ fn sessions_in(session: &Path) -> io::Result<Vec<(String, bool)>> {
     Ok(found)
 }
 
-/// copies `key`'s slot into the run's own directory `run`, for a run that leaves no session in
-/// its place, under the key's lock, so nothing works in the slot while it's copied; a key another
-/// run holds has its session bound or about to be, and the run goes without it. the slot is
-/// checked as it's copied, so the copy is of a session nothing wrote since it was kept.
-fn copy_slot(
-    records: &Records,
-    key: &Sha256,
-    run: &Path,
-    reads: &Path,
-    clock: &Clock,
-) -> io::Result<Found> {
-    let hex = key.to_hex();
-    let Some(lock) = try_key_lock(&records.sessions.dir, &hex)? else {
-        return Ok(Found::Held);
-    };
-    let slot = records.slot(key);
-    if fs::symlink_metadata(slot.join(SEED)).is_ok() {
-        give_back_slot(records, key, clock)?;
-    }
-    if fs::symlink_metadata(slot.join(SESSION)).is_err() {
-        return Ok(Found::None);
-    }
-    let found = match check(records, key, clock)? {
-        Checked::Holds(_) => {
-            let copied = fs::create_dir_all(run)
-                .and_then(|()| copy_tree(&slot.join(SESSION), &run.join(SESSION)));
-            match copied {
-                Ok(()) => {
-                    // a copy is a use: the slot stays inside the bound while something copies it.
-                    records.used(key)?;
-                    let read = read_if_there(&run.join(SESSION).join(reads))?;
-                    Found::Session {
-                        read,
-                        seeded: Seeded::default(),
-                        seed: Seed::OwnCopy,
-                    }
-                }
-                Err(error) => {
-                    shikumi_tree::remove_tree(run)?;
-                    Found::Unusable(format!("copying it: {error}"))
-                }
-            }
-        }
-        Checked::No(why) => {
-            records.set_aside(key, &records.sessions.dir)?;
-            // removed while held, as [`bound`] removes one, so a waiting taker opens it again.
-            let _ = fs::remove_file(key_lock(&records.sessions.dir, &hex));
-            Found::Unusable(why)
-        }
-    };
-    drop(lock);
-    Ok(found)
-}
-
 /// where a run of `key` works on its session, and what it found to seed from, in the order it
-/// looked: a run that keeps works in its key's slot, seeded from the slot's own session or, where
-/// that's missing or doesn't check out, from another worktree's; a run that doesn't works on a
-/// copy of the slot in its own directory, `own`.
+/// looked: its key's slot, seeded from the slot's own session or, where that's missing or doesn't
+/// check out, from another worktree's; a directory of its own, `own`, where another run holds the
+/// key or there's no worktree.
 fn place(
     (records, own): (Option<Records>, PathBuf),
     (key, reads): (&Sha256, &Path),
-    keeps: bool,
     clock: Option<Arc<Clock>>,
 ) -> io::Result<(Place, Vec<io::Result<Found>>)> {
     let Some(records) = records else {
@@ -1324,10 +1249,6 @@ fn place(
         Some(clock) => clock,
         None => Arc::new(records.clock()?),
     };
-    if !keeps {
-        let found = copy_slot(&records, key, &own, reads, &clock);
-        return Ok((Place::Own { dir: own }, vec![found]));
-    }
     let Some(lock) = try_key_lock(&records.sessions.dir, &key.to_hex())? else {
         return Ok((Place::Own { dir: own }, vec![Ok(Found::Held)]));
     };
@@ -1354,19 +1275,17 @@ fn place(
 }
 
 impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
-    /// a run's warm directory for `warm`, beside the run where `placement` puts it: a run that
-    /// `keeps` its worktree's session works in its key's slot. a run that seeds from its
-    /// worktree's session and can't leave one to keep in its place seeds from a copy, so the
-    /// worktree's session stays. it never fails: when warm state can't be had at all, the unit
-    /// runs without a warm directory and the build is told why. seeding is a step of `chain`'s
-    /// sequence from `start`, the moment the caller took as the unit's work began, so what the
-    /// caller does to ready the seed, such as asking the plan for `warm`, is inside the step
-    /// rather than between spans.
+    /// a run's warm directory for `warm`: its key's slot, or a directory of its own where
+    /// `placement` puts runs, as [`place`] says. it never fails: when warm state can't be had at
+    /// all, the unit runs without a warm directory and the build is told why. seeding is a step of
+    /// `chain`'s sequence from `start`, the moment the caller took as the unit's work began, so
+    /// what the caller does to ready the seed, such as asking the plan for `warm`, is inside the
+    /// step rather than between spans.
     pub(crate) async fn seed<P: Plan>(
         &self,
         context: &Context<'_, P>,
         warm: Warm,
-        (keeps, placement): (bool, crate::owned::Placement),
+        placement: crate::owned::Placement,
         chain: &mut Chain,
         mut start: Moment,
     ) -> Option<WarmDir> {
@@ -1377,12 +1296,12 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             );
             let clock = context.store.clock();
             let (key, reads) = (warm.key, warm.reads.clone());
-            blocking(move || place((records, own), (&key, &reads), keeps, clock)).await
+            blocking(move || place((records, own), (&key, &reads), clock)).await
         };
         // a key its own worktree's keep in flight holds is waited for, that keep alone, and placed
         // again: never a run's, which holds the key without its keeping lock.
         let placed = match (placed, context.store.records.as_ref()) {
-            (Ok((_, found)), Some(records)) if keeps && matches!(found[..], [Ok(Found::Held)]) => {
+            (Ok((_, found)), Some(records)) if matches!(found[..], [Ok(Found::Held)]) => {
                 let (sessions, hex) = (records.sessions.dir.clone(), warm.key.to_hex());
                 let from = context.trace.now();
                 let waited = blocking(move || waited_for_keep(&sessions, &hex)).await;
@@ -1401,7 +1320,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 );
                 let clock = context.store.clock();
                 let (key, reads) = (warm.key, warm.reads.clone());
-                blocking(move || place((records, own), (&key, &reads), keeps, clock)).await
+                blocking(move || place((records, own), (&key, &reads), clock)).await
             }
             (placed, _) => placed,
         };
@@ -1487,6 +1406,22 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 }
             }
         }
+        // what a run left in its program's work, as one stopped part way, never reaches a run
+        // seeded from its session: only a run again that places takes it, and that run isn't
+        // seeded.
+        if dir.seed != Seed::Empty
+            && let Some(work) = &dir.warm.work
+        {
+            let work = dir.session().join(&work.path);
+            if let Err(error) = blocking(move || shikumi_tree::remove_tree(&work)).await {
+                context.warn(format!(
+                    "its session wasn't seeded: removing what a run left in its work: {error}"
+                ));
+                self.clear(&dir, context).await;
+                dir.seed = Seed::Empty;
+                dir.seeded = Seeded::default();
+            }
+        }
         if dir.seed == Seed::Empty {
             let session = dir.session();
             if let Err(error) = blocking(move || fs::create_dir_all(&session)).await {
@@ -1510,7 +1445,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
 
     /// empties a warm directory a seed was refused for, so the run starts with nothing: a slot's
     /// session, which no seed record names once it's refused, goes aside whole with its record,
-    /// and a copy goes.
+    /// and a run's own directory goes.
     async fn clear<P>(&self, dir: &WarmDir, context: &Context<'_, P>) {
         let slot = match dir.place() {
             Place::Slot { key, records, .. } => Some((*key, records.clone())),
@@ -1937,6 +1872,7 @@ impl HandedKeep {
                 Some((_, Some(kept))) => Seeded::of(&kept),
                 _ => Seeded::default(),
             },
+            // no run is seeded with a copy, and an empty start took no files.
             Seed::OwnCopy | Seed::Empty => Seeded::default(),
         };
         let slot = records.slot(&key);
@@ -2196,6 +2132,7 @@ mod tests {
                 key: key(0x5d),
                 bound_at: PathBuf::from("/build/incremental"),
                 reads: PathBuf::from("reads"),
+                work: None,
                 env: std::collections::BTreeMap::new(),
             };
             let stamped = trace.now();
@@ -2206,7 +2143,7 @@ mod tests {
                 .seed(
                     &context,
                     warm,
-                    (true, crate::owned::Placement::Work),
+                    crate::owned::Placement::Work,
                     &mut chain,
                     stamped,
                 )
@@ -2590,9 +2527,8 @@ mod tests {
         );
     }
 
-    // a key another run holds is that run's whatever its process looks like from here: a run
-    // that keeps its session goes to a directory of its own, a copy goes without the session, and
-    // the bound leaves the slot, until the holder ends.
+    // a key another run holds is that run's whatever its process looks like from here: a run goes
+    // to a directory of its own, and the bound leaves the slot, until the holder ends.
     #[test]
     fn a_key_another_run_holds_is_passed_over() {
         let directory = tempfile::tempdir().unwrap();
@@ -2602,19 +2538,10 @@ mod tests {
         let mut holder = held_elsewhere(&records.sessions.dir, &key.to_hex());
         let reads = Path::new("reads");
         let own = directory.path().join("own").join("0");
-        let placing = || {
-            place(
-                (Some(records.clone()), own.clone()),
-                (&key, reads),
-                true,
-                None,
-            )
-        };
+        let placing = || place((Some(records.clone()), own.clone()), (&key, reads), None);
         let (placed, found) = placing().unwrap();
         assert!(matches!(placed, Place::Own { .. }));
         assert!(matches!(found[..], [Ok(Found::Held)]));
-        let copied = copy_slot(&records, &key, &own, reads, &clock(&records)).unwrap();
-        assert!(matches!(copied, Found::Held) && !own.exists());
         let past = (SystemTime::now(), Duration::ZERO, 0);
         assert_eq!(bound(&records, &records.sessions.dir, past).unwrap(), 0);
         assert!(records.slot(&key).exists());
@@ -2680,42 +2607,38 @@ mod tests {
     }
 
     // a slot that changed, or whose record can't be read, is a miss with a reason, and it's gone
-    // afterwards, so it never fails a build and warns once: on the path that works in it and the
-    // one that copies it.
+    // afterwards, so it never fails a build and warns once.
     #[test]
-    fn an_unusable_slot_is_a_miss_once_on_either_path() {
-        for keeps in [true, false] {
-            let directory = tempfile::tempdir().unwrap();
-            let records = records_in(directory.path(), "w", "one");
-            let key = key(2);
-            let reads = Path::new("reads");
-            let found = |own: &str| {
-                let own = directory.path().join(own);
-                let (place, found) =
-                    place((Some(records.clone()), own), (&key, reads), keeps, None).unwrap();
-                drop(place);
-                found.into_iter().next().unwrap().unwrap()
-            };
-            slot(&records, &key, "s");
-            fs::write(records.slot(&key).join(SESSION).join("state"), "changed").unwrap();
-            assert!(matches!(found("a"), Found::Unusable(_)), "keeps {keeps}");
-            assert!(!records.slot(&key).join(SESSION).exists(), "keeps {keeps}");
-            assert!(matches!(found("b"), Found::None), "keeps {keeps}");
-            // a record that doesn't read is unusable too, not an error.
-            slot(&records, &key, "s");
-            let row = KeptSession {
-                key,
-                sessions: records.sessions.dir.clone(),
-                worktree: records.sessions.worktree.clone(),
-                kept_ms: 1,
-                record: vec![0xff, 0xfe],
-            };
-            records
-                .database
-                .write(move |write| write.keep_session(&row))
-                .unwrap();
-            assert!(matches!(found("c"), Found::Unusable(_)), "keeps {keeps}");
-        }
+    fn an_unusable_slot_is_a_miss_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let records = records_in(directory.path(), "w", "one");
+        let key = key(2);
+        let reads = Path::new("reads");
+        let found = |own: &str| {
+            let own = directory.path().join(own);
+            let (place, found) = place((Some(records.clone()), own), (&key, reads), None).unwrap();
+            drop(place);
+            found.into_iter().next().unwrap().unwrap()
+        };
+        slot(&records, &key, "s");
+        fs::write(records.slot(&key).join(SESSION).join("state"), "changed").unwrap();
+        assert!(matches!(found("a"), Found::Unusable(_)));
+        assert!(!records.slot(&key).join(SESSION).exists());
+        assert!(matches!(found("b"), Found::None));
+        // a record that doesn't read is unusable too, not an error.
+        slot(&records, &key, "s");
+        let row = KeptSession {
+            key,
+            sessions: records.sessions.dir.clone(),
+            worktree: records.sessions.worktree.clone(),
+            kept_ms: 1,
+            record: vec![0xff, 0xfe],
+        };
+        records
+            .database
+            .write(move |write| write.keep_session(&row))
+            .unwrap();
+        assert!(matches!(found("c"), Found::Unusable(_)));
     }
 
     // two engines in one process never make the same directory of a run's own.

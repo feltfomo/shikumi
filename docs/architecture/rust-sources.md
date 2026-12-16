@@ -24,7 +24,7 @@ roots the way rustc reads them.
 
 - A module declared without a body is looked for where rustc's rules put it from the file that
   declares it, read the way rustc reached that file. A crate root, a `mod.rs` or a `#[path]` file has
-  its modules beside it, and any other `foo.rs` under `foo/` (rustc 1.99.0
+  its modules beside it, and any other `foo.rs` under `foo/` (rustc 1.99.0 and 1.100.0
   `rustc_expand/src/module.rs`).
 - An `include!`, `include_str!` or `include_bytes!` of a literal path or of
   `concat!(env!("CARGO_MANIFEST_DIR"), ...)` names its file.
@@ -43,7 +43,9 @@ roots the way rustc reads them.
   naming each link.
 
 A package Git doesn't know holds every file in its directory, under the same rule for what a package
-leaves out. Git failing for any other reason inside a repository, a checkout it won't read for its
+leaves out. That's one outside every repository, and one in a repository whose index holds none of
+its files, whether it's ignored there or not added yet, read from the index alone so no machine's
+exclude settings change it. Git failing for any other reason inside a repository, a checkout it won't read for its
 owner or a corrupt index, stops the plan with Git's message rather than listing the directory.
 
 ## What a unit is built from

@@ -1049,9 +1049,9 @@ mod tests {
     /// worker counts itself idle just before it waits on the pool's condvar, but before that it
     /// takes the pool's mutex, and a thread asleep there is in state `S` too (tokio 1.54.1,
     /// runtime/blocking/pool.rs, `run_worker`). std's condvar and mutex each sleep on a futex word
-    /// of their own (rust 1.99.0, library/std/src/sys/sync/condvar/futex.rs and mutex/futex.rs),
-    /// and the mutex's holder isn't asleep on it, so threads all asleep on one word are all in
-    /// the condvar's wait, counted idle.
+    /// of their own (Rust 1.99.0 and 1.100.0, library/std/src/sys/sync/condvar/futex.rs and
+    /// mutex/futex.rs), and the mutex's holder isn't asleep on it, so threads all asleep on one
+    /// word are all in the condvar's wait, counted idle.
     fn idle(threads: &[Seen], cores: usize) -> bool {
         let Some(word) = threads.first().and_then(|thread| thread.futex) else {
             return false;

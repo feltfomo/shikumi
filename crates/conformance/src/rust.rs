@@ -1,13 +1,9 @@
 //! the Rust backend's units under both executors: a small generated workspace, planned as `shikumi
 //! build --tests` plans one, built as one derivation per unit and in the owned sandbox, has to give
 //! the same bytes for every unit from an empty start, canonical rlibs, lld's links and incremental
-//! sessions included, and each test harness, linked against those rlibs, has to run. a compile
-//! two levels above a library reaches it only through its direct libraries' nodes, and a build
-//! whose nodes withhold their libraries is refused, naming the crate it couldn't find. builds after
-//! edits seed from the sessions the first one kept and run nothing the edit didn't reach, each
-//! case saying what it holds where it's made, and a workspace whose lints deny a lint its member
-//! breaks is refused, naming the lint. like the engine's other cases, the owned sandbox needs this
-//! machine's store, so this runs on the socket and the CLI.
+//! sessions included, and each test harness, linked against those rlibs, has to run. each case
+//! says what else it holds where it's made. like the engine's other cases, the owned sandbox needs
+//! this machine's store, so this runs on the socket and the CLI.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroU32;
@@ -25,6 +21,16 @@ use shikumi_transport::StoreTransport;
 use crate::HarnessError;
 use crate::engine::{Context, engine_error};
 use crate::report::Report;
+
+/// a work directory of `case`'s own for `toolchain`, so each toolchain's run of a case starts
+/// empty.
+pub(crate) fn work_dir(context: &Context<'_>, case: &str, toolchain: &Toolchain) -> PathBuf {
+    context.work_dir.join(format!(
+        "{case}-{}-{}",
+        context.salt.as_str(),
+        toolchain.rustc.store_name().as_str()
+    ))
+}
 
 pub(crate) fn io(path: &Path) -> impl FnOnce(std::io::Error) -> HarnessError + '_ {
     move |error| HarnessError::Usage(format!("{}: {error}", path.display()))
@@ -63,7 +69,7 @@ pub(crate) fn append(
 }
 
 /// writes the workspace, with the run's salt in each crate so every run builds afresh, and its
-/// lock, which Cargo writes offline since nothing in it comes from a registry.
+/// lock.
 pub(crate) async fn workspace(
     root: &Path,
     salt: &str,
@@ -167,6 +173,72 @@ pub(crate) async fn workspace(
     lock(toolchain, root).await
 }
 
+/// writes, and locks, a workspace of three crates at `root`: a library `a` of `a_source`, with the
+/// run's salt beside it, a library `b` on `a`, and an executable `app` on both.
+pub(crate) async fn three_crates(
+    root: &Path,
+    context: &Context<'_>,
+    a_source: String,
+    toolchain: &Toolchain,
+) -> Result<(), HarnessError> {
+    write_files(
+        root,
+        vec![
+            (
+                "Cargo.toml",
+                "[workspace]\nresolver = \"3\"\nmembers = [\"a\", \"b\", \"app\"]\n".to_owned(),
+            ),
+            (
+                "a/Cargo.toml",
+                "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n".to_owned(),
+            ),
+            ("a/src/lib.rs", a_source),
+            ("a/salt", context.salt.as_str().to_owned()),
+            (
+                "b/Cargo.toml",
+                "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\na = { path = \"../a\" }\n"
+                    .to_owned(),
+            ),
+            ("b/src/lib.rs", "pub fn b() -> u64 {\n    a::a() + 1\n}\n".to_owned()),
+            (
+                "app/Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\na = { path = \"../a\" }\nb = { path = \"../b\" }\n"
+                    .to_owned(),
+            ),
+            (
+                "app/src/main.rs",
+                "fn main() {\n    println!(\"{}\", a::a() + b::b());\n}\n".to_owned(),
+            ),
+        ],
+    )
+    .await?;
+    lock(toolchain, root).await
+}
+
+/// builds `plan` with `engine`, under a trace of its own.
+pub(crate) async fn build<T: StoreTransport + Send + Sync + 'static>(
+    engine: &shikumi_engine::Engine<T>,
+    plan: Arc<RustPlan>,
+) -> Result<shikumi_engine::Built<T::Hold>, HarnessError> {
+    engine
+        .build(
+            plan,
+            &Arc::new(Trace::start()),
+            shikumi_trace::Chain::start(),
+        )
+        .await
+        .map_err(engine_error)
+}
+
+/// the first line of a failed build's error that names a compiler error, or `failed`.
+pub(crate) fn first_error(error: &str) -> String {
+    error
+        .lines()
+        .find(|line| line.contains("error["))
+        .unwrap_or("failed")
+        .to_owned()
+}
+
 /// writes the lock of the workspace at `root`, which Cargo writes offline since nothing in it
 /// comes from a registry, and a plan made `--locked` needs.
 pub(crate) async fn lock(toolchain: &Toolchain, root: &Path) -> Result<(), HarnessError> {
@@ -197,7 +269,9 @@ pub(crate) async fn plan(
         &root.join("Cargo.toml"),
         Selection::Tests,
         Choice::Edit,
-        &shikumi_rust::Caller::current().map_err(engine_error)?,
+        &shikumi_rust::Caller::current()
+            .map_err(engine_error)?
+            .at(root),
         (&Trace::start(), &shikumi_rust::Machine::here().boot),
     )
     .await
@@ -496,9 +570,7 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
     toolchain: &Toolchain,
     report: &mut Report,
 ) -> Result<(), HarnessError> {
-    let work = context
-        .work_dir
-        .join(format!("rust-{}", context.salt.as_str()));
+    let work = work_dir(context, "rust", toolchain);
     let root = work.join("ws");
     workspace(&root, context.salt.as_str(), toolchain).await?;
     let plan = plan(context, toolchain, &root).await?;
@@ -627,7 +699,6 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
             .map(|&input| seeded.units[input].output.clone())
             .collect();
         let action = edited.action(unit, &inputs).map_err(engine_error)?;
-        // the owned build's outputs are its cache's, read where it holds them.
         if edited
             .warm(unit, &inputs, &action, &Default::default(), &|path| {
                 named
@@ -895,7 +966,7 @@ publish = false\n\n[lib]\nproc-macro = true\n";
 
 /// the macro: a constant naming the entries of the directory of the crate it's expanded in, in
 /// the order the directory gives.
-const LISTER: &str = r#"#[proc_macro]
+pub(crate) const LISTER: &str = r#"#[proc_macro]
 pub fn listing(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let names: Vec<String> = std::fs::read_dir(std::env::var("CARGO_MANIFEST_DIR").unwrap())
         .unwrap()

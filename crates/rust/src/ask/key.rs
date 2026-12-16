@@ -395,11 +395,12 @@ enum Named {
 }
 
 /// the caller's variables Cargo's planning can read, and the rustc that it and the backend run
-/// (Cargo 0.100.0: every CARGO_ variable is config, `src/context/mod.rs`; RUSTC, RUSTFLAGS,
-/// RUSTDOC and the RUSTUP_ ones by name; HOME for CARGO_HOME's default, `crates/home/src/env.rs`;
-/// PATH for the tools it names; GIT_ for git sources. rustc reads RUSTC_ and RUST_ variables, and
-/// SDKROOT and the *_DEPLOYMENT_TARGET ones on Apple targets; the loader reads LD_ and DYLD_).
-/// any other variable reaches the processes too, and nothing in them reads it.
+/// (Cargo 1.99.0 and 1.100.0: every CARGO_ variable is config, `src/context/mod.rs`; RUSTC,
+/// RUSTFLAGS, RUSTDOC and the RUSTUP_ ones by name; HOME for CARGO_HOME's default,
+/// `crates/home/src/env.rs`; PATH for the tools it names; GIT_ for git sources. rustc reads RUSTC_
+/// and RUST_ variables, and SDKROOT and the *_DEPLOYMENT_TARGET ones on Apple targets; the loader
+/// reads LD_ and DYLD_). any other variable reaches the processes too, and nothing in them reads
+/// it.
 const VARIABLES: &[Named] = &[
     Named::Prefix("CARGO"),
     Named::Prefix("__CARGO"),

@@ -312,19 +312,11 @@ mod tests {
 
     fn unit(name: &str, tool: Option<(u64, u64)>) -> UnitLine {
         UnitLine {
-            unit: Text::new(name).unwrap(),
-            outcome: Outcome::Reused,
             tool: tool.map(|(start, end)| Interval {
                 start_ns: start * MS,
                 end_ns: end * MS,
             }),
-            parts: Vec::new(),
-            holds: Vec::new(),
-            ran_out: None,
-            irreproducible: None,
-            height: None,
-            started: None,
-            lookups: Vec::new(),
+            ..UnitLine::of(Text::new(name).unwrap(), Outcome::Reused)
         }
     }
 

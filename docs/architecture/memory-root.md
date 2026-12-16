@@ -68,20 +68,32 @@ Before each run's directory is made, the build reads the memory filesystem's fre
 room, the engine's `RUN_ROOM` or half the filesystem's size, whichever is less, a run's directory goes to the engine's
 directory on disk, which the engine claimed beside the memory one when it started.
 
-A run in memory that fails runs again on disk, once, when its own error says
-`No space left on device`, or the memory filesystem has less free than a run's room as it fails. That
-text is the C library's in the C locale, which every program in the owned sandbox runs in: its
-environment names no locale, and its view holds no locale data. A compile error the run would have
-hit anyway, caught by the free-space reading, costs one run on disk that fails the same way, with its
-own diagnostics.
+A run in memory that fails for want of room runs again on disk, once. Two readings say it failed that
+way: its own error says `No space left on device`, or the memory filesystem has less free than a run's
+room as it fails. That text is the C library's in the C locale, which every program in the owned
+sandbox runs in: its environment names no locale, and its view holds no locale data. A compile error
+the run would have hit anyway, caught by the free-space reading, costs one run on disk that fails the
+same way, with its own diagnostics.
+
+What the run again does turns on whether the failed run's tool finished, as its program's tool line
+says. When it did, and only the program's own work after it failed, such as placing what the tool
+made into its output, the run again places that work and runs no tool. It gets the warm directory the
+failed run had, neither given back nor seeded again in between, and the variable the plan's warm
+description names for placing, set for that run alone. Nothing a run finds in a warm directory is placed on its own say.
+
+When the tool didn't finish, the run again runs it again from the start the failed run had. The failed
+run's session goes back to the worktree as any failed compile's does, minus the sessions rustc left
+unfinished, which rustc removes only when a later compile loads a session or finishes its own. The run
+again seeds from it, and a run with no session starts empty both times. A run with no session whose
+tool finished runs it again the same way: its work was in its output, in memory, so nothing on disk
+holds it to place, and both runs start empty, so they give the same outputs. A fused pair's process
+is one run either way, and its metadata unit takes the one release its pair's runs make, so a pair is
+never built by two runs of its tool.
 
 Either reading fills the build's memory: every run that starts after it goes to disk, and its
 hand-over moves those outputs into the handed directory on disk. The next build decides afresh. The
-unit's trace line says it ran again, and which reading said so, in `ran_out`. A fused pair whose
-process failed that way releases nothing, and its metadata unit runs alone, on disk.
-
-The failed run's session goes back to the worktree as any failed compile's does, minus the sessions
-rustc left unfinished. rustc removes those only as a later compile finishes.
+unit's trace line says it ran again, and which reading said so, in `ran_out`, and what its run again
+did, placed or ran, in `again`.
 
 ## The machine's reserve
 

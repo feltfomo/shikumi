@@ -1,8 +1,4 @@
-//! what the Rust builder program and the backend that writes its command lines share: the
-//! builder's command line, the line it writes when a fused pair's metadata is ready, the
-//! directives a build script's run records, the token its recorded output uses for its own path,
-//! what a unit read of its package's source, the canonical rlib, the warm directory an incremental
-//! compile leaves, and a library's reach node.
+//! what the Rust builder program and the backend that writes its command lines share.
 //!
 //! the builder is an input of every Rust unit's action, so its bytes are part of every unit's
 //! identity: it depends on nothing of Shikumi's but this file, and changes only when what it does
@@ -22,13 +18,29 @@ pub use reads::{
     SOURCE_READS, normalize, read_source_reads, relative, relative_within, source_reads,
 };
 pub use rlib::{RlibError, canonicalize, canonicalize_file};
-pub use session::{READS, env_reads, place_output, record_env_reads, unsuited};
+pub use session::{
+    READS, SessionName, env_reads, newest_finished, place_output, record_env_reads, unsuited,
+};
 
 /// when set, the builder stands in for the rustc it names: it runs that rustc with the same
 /// arguments and without RUSTC_BOOTSTRAP. a planning cargo that needs RUSTC_BOOTSTRAP for its own
 /// unstable flags runs its rustc probes through it, so they report the cfg a stable build sees
 /// rather than the unstable names a bootstrapped rustc adds.
 pub const AS_RUSTC: &str = "SHIKUMI_RUST_BUILDER_RUSTC";
+
+/// where rustc works: inside the session for a full compile with one, and in the run's working
+/// directory for a compile that stops at its metadata, which goes with the run under either
+/// executor. rustc stopped part way leaves whatever temporaries it had open, its metadata's and its
+/// link's among them (`encode_and_write_metadata` in compiler/rustc_metadata/src/fs.rs and
+/// `link_binary` in compiler/rustc_codegen_ssa/src/back/link.rs, at 1.99.0 and 1.100.0), so nothing
+/// of it may reach an output; docs/architecture/rust-incremental.md, "A stopped compile", says
+/// who removes it.
+pub const RUSTC_WORK: &str = ".rustc-work";
+
+/// the variable whose presence starts a full compile with a session as a run that places what an
+/// earlier run's rustc finished in the session's work, and starts no rustc; when it's set is
+/// docs/architecture/memory-root.md, "A filesystem that fills".
+pub const PLACE: &str = "SHIKUMI_RUST_BUILDER_PLACE";
 
 /// the whole line the builder writes, on its own, once a full compile's `.rmeta` is in its output.
 pub const RELEASED: &str = "shikumi-rust-builder: metadata released";
@@ -38,8 +50,12 @@ pub const RELEASED: &str = "shikumi-rust-builder: metadata released";
 /// of the monotonic clock in nanoseconds, separated by spaces: the clock every process on the
 /// machine shares, which the engine's trace reads too. after them come the builder's own steps
 /// around the tool, each `name=<end>` on the same clock, which a measurement reads and the trace
-/// doesn't, and for a run that released a fused pair's metadata, `[`RELEASE`]=<read>:<released>`.
+/// doesn't, for a run that released a fused pair's metadata, `[`RELEASE`]=<read>:<released>`, and
+/// for a tool that exited with success, [`FINISHED`] alone.
 pub const TOOL_RAN: &str = "shikumi-rust-builder: tool ran";
+
+/// the word a [`TOOL_RAN`] line ends with when its tool exited with success.
+pub const FINISHED: &str = "finished";
 
 /// the name a [`TOOL_RAN`] line gives the stretch from the builder's read of rustc's notice that
 /// a fused pair's metadata is written to its [`RELEASED`] line.
@@ -105,17 +121,24 @@ pub struct ToolLine {
     pub steps: Vec<(BuilderStep, u64)>,
     /// from the read of rustc's metadata notice to the [`RELEASED`] line, for a run that released.
     pub release: Option<(u64, u64)>,
+    /// whether the tool exited with success.
+    pub finished: bool,
 }
 
-/// the line `line` says, if it's a [`TOOL_RAN`] line as the builder writes it as its tool's run ends.
+/// the line `line` says, if it's a [`TOOL_RAN`] line as the builder writes it as its tool's run
+/// ends.
 pub fn tool_ran(line: &str) -> Option<ToolLine> {
     let mut readings = line.strip_prefix(TOOL_RAN)?.split_ascii_whitespace();
     let (start_ns, end_ns) = (
         readings.next()?.parse().ok()?,
         readings.next()?.parse().ok()?,
     );
-    let (mut steps, mut release) = (Vec::new(), None);
+    let (mut steps, mut release, mut finished) = (Vec::new(), None, false);
     for reading in readings {
+        if reading == FINISHED {
+            finished = true;
+            continue;
+        }
         let (name, at) = reading.split_once('=')?;
         if name == RELEASE {
             let (read, released) = at.split_once(':')?;
@@ -130,6 +153,7 @@ pub fn tool_ran(line: &str) -> Option<ToolLine> {
         end_ns,
         steps,
         release,
+        finished,
     })
 }
 
@@ -252,7 +276,16 @@ mod tests {
                 end_ns: end,
                 steps: Vec::new(),
                 release: None,
+                finished: false,
             })
+        );
+        // a tool that exited with success says so after its readings.
+        assert_eq!(
+            tool_ran(&format!(
+                "{TOOL_RAN} {start} {end} {RELEASE}=5:9 {FINISHED}"
+            ))
+            .map(|read| read.finished),
+            Some(true)
         );
         // a fused pair's release reads back as its two readings.
         assert_eq!(

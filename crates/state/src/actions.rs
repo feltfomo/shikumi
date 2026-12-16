@@ -1,9 +1,8 @@
 //! the action index: which content-addressed output each unit's derivation gave, whichever
-//! executor ran it. a unit's derivation names its action exactly, so a build that finds its
-//! derivation here has the output without running anything, once a hold says the store still has
-//! it. the index is a hint, never a promise: the store collects what nothing roots, and the hold
-//! is what decides. a row whose output the store has lost is retired by the warm manifest's
-//! refresh; what lookups and the refresh cost is in docs/architecture/scale.md.
+//! executor ran it, and for a pair, which metadata output each codegen output's compile released.
+//! how a build uses it is docs/architecture/roots-and-state.md, "Action index", and
+//! docs/architecture/cutoff.md, "Pairs are reused whole"; what lookups and the refresh cost is in
+//! docs/architecture/scale.md.
 
 use std::collections::HashMap;
 
@@ -73,6 +72,37 @@ impl Read<'_> {
                         ),
                     })?;
                 found.push((output.clone(), derivation));
+            }
+        }
+        Ok(found)
+    }
+
+    /// the metadata output each of `codegens`' compile released, for those recorded; one indexed
+    /// read per codegen output.
+    pub fn partners<'p>(
+        &self,
+        codegens: impl IntoIterator<Item = &'p StorePath>,
+    ) -> Result<HashMap<StorePath, StorePath>, StateError> {
+        let mut statement = self
+            .connection
+            .prepare_cached("SELECT metadata FROM partners WHERE codegen = ?1")
+            .map_err(self.fail("prepare a partner lookup"))?;
+        let mut found = HashMap::new();
+        for codegen in codegens {
+            let metadata: Option<String> = statement
+                .query_row([codegen.base_name()], |row| row.get(0))
+                .optional()
+                .map_err(self.fail("look up a partner"))?;
+            if let Some(metadata) = metadata {
+                let metadata =
+                    StorePath::from_base_name(&metadata).map_err(|error| StateError::Row {
+                        path: self.path.to_owned(),
+                        detail: format!(
+                            "the codegen output '{}' names '{metadata}': {error}",
+                            codegen.base_name()
+                        ),
+                    })?;
+                found.insert(codegen.clone(), metadata);
             }
         }
         Ok(found)
@@ -161,6 +191,44 @@ impl Write<'_> {
                     .map_err(self.fail("record an action"))?;
                 gave.execute([derivation.base_name(), output.base_name()])
                     .map_err(self.fail("record an output's derivation"))?;
+            }
+            Ok(())
+        })
+    }
+
+    /// records, for each codegen output, the metadata output its compile released. a row is a
+    /// fact about its codegen output, whose bytes hold that metadata, so one recorded again only
+    /// says the same.
+    pub fn record_partners(&self, pairs: &[(StorePath, StorePath)]) -> Result<(), StateError> {
+        self.writing(crate::durability::Kind::Partners, || {
+            let mut statement = self
+                .connection
+                .prepare_cached(
+                    "INSERT INTO partners (codegen, metadata) VALUES (?1, ?2)
+                     ON CONFLICT (codegen) DO UPDATE SET metadata = excluded.metadata",
+                )
+                .map_err(self.fail("prepare a partner's entry"))?;
+            for (codegen, metadata) in pairs {
+                statement
+                    .execute([codegen.base_name(), metadata.base_name()])
+                    .map_err(self.fail("record a partner"))?;
+            }
+            Ok(())
+        })
+    }
+
+    /// forgets the partner each of `codegens` was recorded with, so its pair runs again as one
+    /// before either is reused.
+    pub fn forget_partners(&self, codegens: &[StorePath]) -> Result<(), StateError> {
+        self.writing(crate::durability::Kind::ForgetPartners, || {
+            let mut statement = self
+                .connection
+                .prepare_cached("DELETE FROM partners WHERE codegen = ?1")
+                .map_err(self.fail("prepare a partner's removal"))?;
+            for codegen in codegens {
+                statement
+                    .execute([codegen.base_name()])
+                    .map_err(self.fail("forget a partner"))?;
             }
             Ok(())
         })

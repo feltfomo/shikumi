@@ -319,8 +319,8 @@ A lock beside it is held while anything of the engine's may write there. The dir
 go when the engine ends, and the next engine to start removes those of every engine whose lock it can
 take, one that was killed among them.
 
-A run that keeps no session works in a directory of its own in its engine's directory: a run seeded
-from a copy, one whose key another run holds, and every run of a build without a sessions directory.
+A run that keeps no session works in a directory of its own in its engine's directory: one whose key
+another run holds, and every run of a build without a sessions directory.
 The run removes that directory once it's done with it, and whatever a killed run leaves goes with
 its engine's directory. A session a run keeps never passes through here: it works in its key's slot
 in the worktree's sessions directory, as [Rust below the crate](rust-incremental.md) says.

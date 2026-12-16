@@ -130,9 +130,8 @@ pub fn given_back() -> Option<Limit> {
 /// a command for `program`, which starts with [`given_back`]'s limit, so it sees the limit the
 /// session gave this process. every program this process starts is made here or by
 /// [`setting_its_own_limit`]; async code converts it with tokio's `From`. with a limit to give
-/// back, the command carries a hook between fork and exec, so std starts it by forking this
-/// process rather than spawning it, which copies the process's page tables on the calling thread
-/// (`library/std/src/sys/process/unix/unix.rs` in rust-lib-src of rustc 1.99.0); with none, it
+/// back, the command carries a hook between fork and exec, which makes std fork this process
+/// rather than spawn the program, as shikumi-parallel's `process` module says; with none, it
 /// carries no hook.
 pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     let mut command = std::process::Command::new(program);

@@ -2044,7 +2044,7 @@ mod tests {
                 .build()
                 .unwrap();
             let (cargo_toml, planned) = (ws.join("Cargo.toml"), Trace::start());
-            let caller = crate::Caller::current().unwrap();
+            let caller = crate::Caller::current().unwrap().at(&ws);
             let boot = shikumi_stat::Boot::unknown();
             let planning = crate::plan(
                 &dir,

@@ -1,12 +1,12 @@
-//! the read set: the files, paths and directories Cargo's planning reads for a workspace, found
-//! by Cargo 0.100.0's own rules before it runs, each seen as it is then. each rule below names the
-//! upstream file it follows. where a rule depends on Cargo's judgement, such as which ancestor is
-//! the workspace's root, every candidate is read, so the set is never smaller than Cargo's; what a
-//! rule can't cover makes the plan unkeyed instead.
+//! the read set: the files, paths and directories Cargo's planning reads for a workspace, found by
+//! Cargo 1.99.0's and 1.100.0's own rules before it runs, each seen as it is then. each rule below
+//! names the upstream file it follows. where a rule depends on Cargo's judgement, such as which
+//! ancestor is the workspace's root, every candidate is read, so the set is never smaller than
+//! Cargo's; what a rule can't cover makes the plan unkeyed instead.
 //!
 //! a path is taken out of its `.` and `..` lexically, as Cargo's `normalize_path` does (Cargo
-//! 0.100.0 `crates/cargo-util/src/paths.rs`), so the paths the key names are the ones Cargo's
-//! metadata names.
+//! 1.99.0 and 1.100.0 `crates/cargo-util/src/paths.rs`), so the paths the key names are the ones
+//! Cargo's metadata names.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -20,7 +20,7 @@ use super::key::{Content, EntryKind, Input, InputKind, Kind, Listed, Unkeyed, te
 use crate::metadata::Metadata;
 
 /// the dependency tables a manifest names path dependencies in, at its top level, under
-/// `target.<cfg>` and under `workspace` (Cargo 0.100.0 `src/workspace/parser/mod.rs`).
+/// `target.<cfg>` and under `workspace` (Cargo 1.99.0 and 1.100.0 `src/workspace/parser/mod.rs`).
 const DEPENDENCY_TABLES: [&str; 5] = [
     "dependencies",
     "dev-dependencies",
@@ -29,12 +29,12 @@ const DEPENDENCY_TABLES: [&str; 5] = [
     "build_dependencies",
 ];
 
-/// the directories whose entries are targets Cargo infers (Cargo 0.100.0
+/// the directories whose entries are targets Cargo infers (Cargo 1.99.0 and 1.100.0
 /// `src/workspace/parser/targets.rs`, `infer_from_directory`).
 const TARGET_DIRECTORIES: [&str; 4] = ["src/bin", "examples", "tests", "benches"];
 
 /// the files whose existence a package's manifest is read against: its build script, its readme
-/// and its inferred library and binary (Cargo 0.100.0 `src/workspace/parser/targets.rs`,
+/// and its inferred library and binary (Cargo 1.99.0 and 1.100.0 `src/workspace/parser/targets.rs`,
 /// `normalize_build`, `inferred_lib`, `inferred_bins`; `src/workspace/parser/mod.rs`,
 /// `DEFAULT_README_FILES`).
 const PACKAGE_FILES: [&str; 6] = [
@@ -54,8 +54,6 @@ const TARGET_ARRAYS: [&str; 4] = ["bin", "example", "test", "bench"];
 pub(super) fn discover(caller: &Caller, manifest: &Path) -> Result<Vec<Input>, Unkeyed> {
     let cwd = caller.cwd.as_path();
     let mut discovery = Discovery::default();
-    let mut home = None;
-    let mut user = None;
     for (name, value) in &caller.environment {
         let name = name.to_string_lossy();
         if name == "CARGO_BUILD_TARGET" {
@@ -67,28 +65,21 @@ pub(super) fn discover(caller: &Caller, manifest: &Path) -> Result<Vec<Input>, U
         if name.contains("RUSTFLAGS") && argument_file(&value.to_string_lossy()) {
             return Err(Unkeyed::ArgumentFile);
         }
-        if name == "CARGO_HOME" && !value.is_empty() {
-            home = Some(cwd.join(value));
-        }
-        if name == "HOME" {
-            user = Some(PathBuf::from(value));
-        }
     }
-    // Cargo 0.100.0 `crates/home/src/env.rs`, `cargo_home_with_cwd_env`: CARGO_HOME, relative to
-    // the working directory, then HOME's `.cargo`. without HOME, the home comes from the user
-    // database, which the key doesn't read.
-    let home = match (home, user) {
-        (Some(home), _) => normalize(&home),
-        (None, Some(user)) => normalize(&user.join(".cargo")),
-        (None, None) => return Err(Unkeyed::NoHome),
-    };
-    // Cargo 0.100.0 `src/context/mod.rs`, `walk_tree`: from the working directory up, then the
-    // home.
+    let home = cargo_home(caller).ok_or(Unkeyed::NoHome)?;
+    // Cargo 1.99.0 and 1.100.0 `src/context/mod.rs`, `walk_tree`: from the working directory up,
+    // then the home.
     for directory in cwd.ancestors() {
         discovery.configs(&directory.join(".cargo"))?;
     }
     discovery.configs(&home)?;
-    discovery.manifests.push(normalize(&cwd.join(manifest)));
+    let manifest = normalize(&cwd.join(manifest));
+    // which configs' rustflags apply turns on where the repository's root is, the nearest
+    // directory holding `.git` (`crate::rustflags::repository`), so each candidate is keyed.
+    for directory in manifest.ancestors().skip(1) {
+        discovery.presence(&directory.join(".git"))?;
+    }
+    discovery.manifests.push(manifest);
     // breadth first, a level of manifests at a time, each level's read side by side against what
     // earlier levels found, then merged in the level's order: the reads come out as one manifest
     // after another would find them, whichever finishes first.
@@ -118,6 +109,26 @@ pub(super) fn discover(caller: &Caller, manifest: &Path) -> Result<Vec<Input>, U
         }
     }
     Ok(discovery.reads)
+}
+
+/// the Cargo home `caller`'s Cargo reads, as Cargo 1.99.0 and 1.100.0 find it
+/// (`crates/home/src/env.rs`, `cargo_home_with_cwd_env`): CARGO_HOME, relative to the working
+/// directory, then HOME's `.cargo`. none without HOME, when the home comes from the user
+/// database, which isn't read.
+pub(crate) fn cargo_home(caller: &Caller) -> Option<PathBuf> {
+    let variable = |wanted: &str| {
+        caller
+            .environment
+            .iter()
+            .rev()
+            .find(|(name, value)| name == wanted && !(wanted == "CARGO_HOME" && value.is_empty()))
+            .map(|(_, value)| PathBuf::from(value))
+    };
+    match (variable("CARGO_HOME"), variable("HOME")) {
+        (Some(home), _) => Some(normalize(&caller.cwd.join(home))),
+        (None, Some(user)) => Some(normalize(&user.join(".cargo"))),
+        (None, None) => None,
+    }
 }
 
 /// one manifest's reads, and the manifests they lead to.
@@ -215,8 +226,9 @@ impl Discovery<'_> {
         Ok(entries)
     }
 
-    /// a directory Cargo looks for configuration in: `config`, else `config.toml` (Cargo 0.100.0
-    /// `src/context/mod.rs`, `get_file_path`). both are keyed, and the one Cargo reads is read.
+    /// a directory Cargo looks for configuration in: `config`, else `config.toml` (Cargo 1.99.0 and
+    /// 1.100.0 `src/context/mod.rs`, `get_file_path`). both are keyed, and the one Cargo reads is
+    /// read.
     fn configs(&mut self, directory: &Path) -> Result<(), Unkeyed> {
         let plain = directory.join("config");
         let with_extension = directory.join("config.toml");
@@ -233,7 +245,7 @@ impl Discovery<'_> {
     }
 
     /// a config file's own reads: the files it includes, and the paths it patches with (Cargo
-    /// 0.100.0 `src/context/mod.rs`, `load_includes`, `include_paths`, `ConfigInclude`;
+    /// 1.99.0 and 1.100.0 `src/context/mod.rs`, `load_includes`, `include_paths`, `ConfigInclude`;
     /// `src/context/value.rs`, `Definition::root`).
     fn config(&mut self, path: &Path, bytes: &[u8]) -> Result<(), Unkeyed> {
         let table = parse(path, bytes)?;
@@ -287,9 +299,9 @@ impl Discovery<'_> {
         };
         let table = parse(path, &bytes)?;
         let directory = path.parent().unwrap_or(Path::new("/")).to_path_buf();
-        // Cargo 0.100.0 `src/workspace/workspace.rs`, `find_root_iter`: a manifest that isn't a
-        // root looks for one in every directory above its own. each found is read as a manifest,
-        // since which one is the root is Cargo's to judge.
+        // Cargo 1.99.0 and 1.100.0 `src/workspace/workspace.rs`, `find_root_iter`: a manifest that
+        // isn't a root looks for one in every directory above its own. each found is read as a
+        // manifest, since which one is the root is Cargo's to judge.
         for ancestor in directory.ancestors().skip(1) {
             let above = ancestor.join("Cargo.toml");
             if self.has_parsed(&above) || self.has_seen(InputKind::Content, &above) {
@@ -329,7 +341,7 @@ impl Discovery<'_> {
         Ok(())
     }
 
-    /// a workspace root's members, its shared dependencies and its lock (Cargo 0.100.0
+    /// a workspace root's members, its shared dependencies and its lock (Cargo 1.99.0 and 1.100.0
     /// `src/workspace/workspace.rs`, `find_members`, `members_paths`, `expand_member_path`).
     fn workspace(&mut self, directory: &Path, workspace: &Table) -> Result<(), Unkeyed> {
         for key in ["members", "default-members"] {
@@ -401,7 +413,7 @@ impl Discovery<'_> {
         }
     }
 
-    /// what Cargo tests on disk to read a package's targets (Cargo 0.100.0
+    /// what Cargo tests on disk to read a package's targets (Cargo 1.99.0 and 1.100.0
     /// `src/workspace/parser/targets.rs`): its inferred files, the legacy `src/<name>.rs` for each
     /// name it could stand for, every entry of the directories it infers targets from, and every
     /// path the manifest names for a target.

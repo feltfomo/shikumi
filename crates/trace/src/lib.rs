@@ -48,7 +48,7 @@ contract_version!(
     /// the trace contract's version.
     TraceVersion,
     15,
-    8,
+    9,
     reads_minors_from = 0
 );
 
@@ -152,7 +152,7 @@ shikumi_contract::closed_set! {
     /// what a run's warm directory was seeded from.
     Seed {
         Own = "own": "the worktree's own latest session for the key, worked in where it's kept",
-        OwnCopy = "own-copy": "a copy of the worktree's own session, for a run that leaves none to keep in its place",
+        OwnCopy = "own-copy": "a copy of the worktree's own session, which no run is seeded with: kept so the traces that name it still read",
         Linked = "linked": "another worktree's newest session for the key, linked into this worktree's slot",
         Adopted = "adopted": "the newest session for the key of a worktree that's gone, renamed into this worktree's slot",
         Empty = "empty": "nothing: a first build, a new key, or a seed that didn't check out",
@@ -1783,8 +1783,7 @@ pub struct UnitLine {
     pub outcome: Outcome,
     /// when the tool the unit's program runs, such as the compiler the Rust builder starts, ran:
     /// from its start to its exit, as the program read the clock. null for a unit whose program
-    /// said nothing of it, and absent from every trace before a program could say it, which is
-    /// why it's additive.
+    /// said nothing of it, and absent from every trace before a program could say it.
     #[serde(default)]
     pub tool: Option<Interval>,
     /// the parts of the unit's setup and of its program's own work around its tool, each where its
@@ -1798,9 +1797,15 @@ pub struct UnitLine {
     pub holds: Vec<Hold>,
     /// why the unit ran again on disk after its run in the memory root failed, null for a unit
     /// that didn't: the build's memory filled, and the unit's spans before its run again are
-    /// that failed run's.
+    /// that failed run's. [`UnitLine::again`] says what the run again did.
     #[serde(default)]
     pub ran_out: Option<RanOut>,
+    /// what the unit's run again on disk did, once its run in the memory root failed for want of
+    /// room: placed what that run's tool finished, or ran the tool again. null for a unit that
+    /// didn't run again, and for a fused pair's metadata unit, whose pair's codegen unit says it.
+    /// absent from every trace before 15.9.
+    #[serde(default)]
+    pub again: Option<Again>,
     /// why the unit got no cutoff or cache hit though nothing it reads changed, null for a unit
     /// that ran for what it reads: its derivation gave different bytes from one build to the
     /// next. absent from every trace before 13.4.
@@ -1822,6 +1827,26 @@ pub struct UnitLine {
     /// by a trace from before lines said.
     #[serde(default)]
     pub lookups: Vec<Lookup>,
+}
+
+impl UnitLine {
+    /// the line of `unit`, with `outcome`, that says nothing more: what a reader's test starts a
+    /// line from, naming only the fields it sets.
+    pub fn of(unit: Text, outcome: Outcome) -> Self {
+        Self {
+            unit,
+            outcome,
+            tool: None,
+            parts: Vec::new(),
+            holds: Vec::new(),
+            ran_out: None,
+            again: None,
+            irreproducible: None,
+            height: None,
+            started: None,
+            lookups: Vec::new(),
+        }
+    }
 }
 
 /// how a build's run started a unit's task, in nanoseconds after the trace started: the poll of
@@ -1909,6 +1934,15 @@ shikumi_contract::closed_set! {
         NoSpace = "no-space": "the run's own error named the filesystem as full",
         FreeSpace = "free-space": "the memory filesystem had less free than a run's room when the run failed",
         Memory = "memory": "the machine's available memory neared its reserve, so the run was stopped in memory",
+    }
+}
+
+shikumi_contract::closed_set! {
+    /// what a unit's run again on disk did, after its run in the memory root failed for want of
+    /// room.
+    Again {
+        Placed = "placed": "its program placed what the failed run's tool had finished, from the warm directory that run kept, and ran no tool",
+        Ran = "ran": "its program ran its tool again, from the start the failed run had",
     }
 }
 
@@ -2551,6 +2585,7 @@ enum Entry {
     Part(UnitName, Part),
     Hold(UnitName, Hold),
     RanOut(UnitName, RanOut),
+    Again(UnitName, Again),
     Irreproducible(UnitName, Irreproducible),
     Height(UnitName, u32),
     Started(UnitName, Started),
@@ -2578,6 +2613,8 @@ struct Recorded {
     holds: Vec<(UnitName, Hold)>,
     /// each unit that ran again on disk once the memory root filled, and what said so.
     ran_out: Vec<(UnitName, RanOut)>,
+    /// each unit's run again on disk, and what it did.
+    again: Vec<(UnitName, Again)>,
     irreproducible: Vec<(UnitName, Irreproducible)>,
     /// each unit's height, as its first claim gave it.
     heights: Vec<(UnitName, u32)>,
@@ -2612,6 +2649,7 @@ impl Recorded {
                 Entry::Part(unit, part) => recorded.parts.push((unit, part)),
                 Entry::Hold(unit, hold) => recorded.holds.push((unit, hold)),
                 Entry::RanOut(unit, why) => recorded.ran_out.push((unit, why)),
+                Entry::Again(unit, how) => recorded.again.push((unit, how)),
                 Entry::Irreproducible(unit, why) => recorded.irreproducible.push((unit, why)),
                 Entry::Height(unit, height) => recorded.heights.push((unit, height)),
                 Entry::Started(unit, started) => recorded.started.push((unit, started)),
@@ -3237,6 +3275,11 @@ impl Trace {
         self.enter(Entry::RanOut(unit.clone(), why));
     }
 
+    /// records what `unit`'s run again on disk did, for its unit's line.
+    pub fn again(&self, unit: &UnitName, how: Again) {
+        self.enter(Entry::Again(unit.clone(), how));
+    }
+
     /// records what happened to each of many units, as one entry.
     pub fn units(&self, units: impl IntoIterator<Item = (UnitName, Outcome)>) {
         self.enter(Entry::Units(units.into_iter().collect()));
@@ -3388,6 +3431,9 @@ impl Trace {
         for (unit, why) in recorded.ran_out {
             extras.entry(text(unit)).or_default().ran_out = Some(why);
         }
+        for (unit, how) in recorded.again {
+            extras.entry(text(unit)).or_default().again = Some(how);
+        }
         for (unit, why) in recorded.irreproducible {
             extras.entry(text(unit)).or_default().irreproducible = Some(why);
         }
@@ -3422,6 +3468,7 @@ impl Trace {
                         parts: extras.parts,
                         holds: extras.holds,
                         ran_out: extras.ran_out,
+                        again: extras.again,
                         irreproducible: extras.irreproducible,
                         height: extras.height,
                         started: extras.started,
@@ -3460,6 +3507,7 @@ struct Extras {
     parts: Vec<Part>,
     holds: Vec<Hold>,
     ran_out: Option<RanOut>,
+    again: Option<Again>,
     irreproducible: Option<Irreproducible>,
     height: Option<u32>,
     started: Option<Started>,
@@ -3731,13 +3779,6 @@ mod tests {
                 .unwrap(),
             ),
             Line::Unit(UnitLine {
-                ran_out: None,
-                irreproducible: None,
-                height: None,
-                started: None,
-                lookups: Vec::new(),
-                unit,
-                outcome: Outcome::Reused,
                 tool: Some(Interval {
                     start_ns: 1,
                     end_ns: 2,
@@ -3765,6 +3806,7 @@ mod tests {
                     end_ns: 2,
                     thread: None,
                 }],
+                ..UnitLine::of(unit, Outcome::Reused)
             }),
             Line::Build(BuildLine {
                 source_bytes_sent: 1,
@@ -5427,6 +5469,7 @@ mod tests {
         trace.unmounts(&unit, at, at, unmounted);
         trace.hold(&unit, Resource::Admission, at, at);
         trace.ran_out(&unit, RanOut::NoSpace);
+        trace.again(&unit, Again::Placed);
         trace.irreproducible(&unit, Irreproducible::Rebuilt);
         trace.height(&unit, 1);
         trace.started(&unit, (None, 0), [at; 4], None, at);
@@ -5484,10 +5527,11 @@ mod tests {
             Entry::BlockingPool(..) => 16,
             Entry::Failed => 17,
             Entry::BeforeStart(..) => 18,
+            Entry::Again(..) => 19,
         }
     }
 
-    const ENTRY_KINDS: usize = 19;
+    const ENTRY_KINDS: usize = 20;
 
     // the records the appends below make are every kind the trace has: an entry of each kind, and
     // a span, a wake and a wait.

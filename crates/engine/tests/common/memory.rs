@@ -1,0 +1,42 @@
+//! the engine the memory-root tests build with: its runs in a memory filesystem, going on in a
+//! directory on disk once it's full.
+
+/// an engine whose runs work in `work`, a memory filesystem, going on in `disk` once it's full,
+/// with its cache in `directory`, on the worktree's `sessions` where it has them, and reading the
+/// machine's memory from `machine`, a file of the test's own written as `/proc/meminfo`, where
+/// there's one.
+pub(crate) async fn engine_in_memory(
+    (store, database): (&crate::common::Store, &shikumi_state::Database),
+    (work, disk, directory): (&std::path::Path, &std::path::Path, &std::path::Path),
+    (sessions, machine): (Option<shikumi_engine::Sessions>, Option<&std::path::Path>),
+) -> shikumi_engine::Engine<shikumi_transport::MemoryStore> {
+    let (engine, fallback) = shikumi_engine::Engine::new(
+        store.shared(),
+        database.clone(),
+        shikumi_engine::Config {
+            dir: store.dir().clone(),
+            work_dir: shikumi_engine::WorkPlace {
+                dir: work.to_owned(),
+                disk: Some(disk.to_owned()),
+            },
+            slots: std::num::NonZeroUsize::new(2).unwrap(),
+            choice: shikumi_engine::Choice::Edit,
+            // the front tier is beside the work directory on each filesystem, as a placed build's
+            // is, so a build's directory moves there by a rename.
+            cache: shikumi_engine::Cache {
+                dir: shikumi_state::CacheDir::new(directory.join("cache")),
+                handed: shikumi_engine::WorkPlace {
+                    dir: work.with_file_name("handed"),
+                    disk: Some(disk.with_file_name("handed")),
+                },
+            },
+            sessions,
+            machine: machine.map(shikumi_state::memory::Machine::at),
+            cores: crate::config::CORES,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(fallback, None, "the owned sandbox can't start here");
+    engine
+}

@@ -110,7 +110,10 @@ pub struct RunBuildScript {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
+    /// runs rustc and puts what it wrote in place.
     Compile(Compile),
+    /// runs a compiled build script with `OUT_DIR` inside the output and records the directives
+    /// it printed.
     RunBuildScript(RunBuildScript),
     /// runs the program with the builder's own stdout and stderr and exits as it did, holding
     /// them open until the program has exited. a daemon takes EOF on a builder's log for its end

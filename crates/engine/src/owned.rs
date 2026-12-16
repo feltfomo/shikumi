@@ -6,10 +6,10 @@
 //! each run's placement, runs a fused pair's codegen unit with a [`Release`], and keeps the
 //! engine's jobserver.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use shikumi_action::{Action, OUTPUT, builder};
@@ -22,7 +22,7 @@ use shikumi_sandbox::{Bind, Entries, Entry, Full, Sandbox, Slot, Spec, View, Wat
 use shikumi_state::memory::Machine;
 use shikumi_trace::{Chain, Moment, Resource, SetupPart, Step, Trace, UnitName, monotonic_ns};
 use shikumi_transport::StoreTransport;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::closure::Closure;
 use crate::jobserver::{self, Jobserver};
@@ -164,8 +164,12 @@ pub(crate) enum Handoff {
     /// a file couldn't be copied out, or the program ended without saying its metadata was
     /// written.
     Failed(crate::Unreleased),
-    /// the codegen unit runs, or was reused, without the metadata unit.
+    /// the codegen unit runs without the metadata unit, which then builds its own: under
+    /// derivations, each unit a derivation of its own.
     Alone,
+    /// the pair is reused whole on what the metadata unit offered, as decided once `said` had
+    /// released the codegen unit.
+    Reused { said: shikumi_trace::Chain },
 }
 
 /// where in a released run directory the files wait, until the metadata unit names them after its
@@ -173,13 +177,36 @@ pub(crate) enum Handoff {
 const RELEASED: &str = "released";
 
 /// a running codegen unit's promise to its metadata unit: when its program writes `line`, `files`
-/// inside its output are complete and stay as they are.
-#[derive(Debug)]
+/// inside its output are complete and stay as they are. a run that fails in memory for want of
+/// room tells the metadata unit so, and its run again on disk releases on a clone of `to`, so the
+/// pair is one process again.
+#[derive(Debug, Clone)]
 pub(crate) struct Release {
     pub(crate) line: String,
     pub(crate) files: Vec<String>,
-    pub(crate) to: oneshot::Sender<Handoff>,
+    pub(crate) to: mpsc::Sender<Handoff>,
 }
+
+/// a run in the owned sandbox that failed, and whether its program's tool had finished by then,
+/// so what failed was the program's own work after the tool, such as placing what it made.
+#[derive(Debug)]
+pub(crate) struct Failed {
+    pub(crate) error: EngineError,
+    pub(crate) finished: bool,
+}
+
+impl From<EngineError> for Failed {
+    fn from(error: EngineError) -> Self {
+        Self {
+            error,
+            finished: false,
+        }
+    }
+}
+
+/// what a pair's channel holds at once: a run's word that it failed in memory, and its run again's
+/// release.
+pub(crate) const HANDOFFS: usize = 2;
 
 /// an owned unit's output, addressed, and where its bytes are on disk, which its run directory
 /// keeps until the build hands it to the cache.
@@ -552,6 +579,10 @@ impl Slots {
 pub(crate) struct Staging {
     state: Mutex<StagingState>,
     on_disk: Arc<HashMap<StorePath, PathBuf>>,
+    /// the outputs a program may list, set once the batch before the first compile has put them
+    /// in the store: every unit reads each at its store path from then on, whatever copy the
+    /// build or the cache has of it.
+    from_store: std::sync::OnceLock<HashSet<StorePath>>,
     /// the build's one lease on the cache's copies, which keeps every copy a row in `cached` names
     /// until the build's units are done.
     leasing: Arc<crate::cache::Leasing>,
@@ -722,6 +753,7 @@ impl Staging {
                 outputs: HashMap::with_capacity(units),
             }),
             on_disk,
+            from_store: std::sync::OnceLock::new(),
             leasing,
             cached: Mutex::default(),
             dirs,
@@ -957,9 +989,15 @@ impl Staging {
         rows
     }
 
-    /// where each of `paths` is on disk, in the store `dir` unless it's staged or cached: a staged
-    /// output is read from its run directory, which stays as long as the build does, and a cached
-    /// one from the copy its lease keeps.
+    /// the outputs a program may list, now that the store has every one: from here on each is
+    /// read at its store path.
+    pub(crate) fn read_from_store(&self, paths: HashSet<StorePath>) {
+        let _ = self.from_store.set(paths);
+    }
+
+    /// where each of `paths` is on disk, in the store `dir` unless it's staged or cached and not
+    /// one a program may list: a staged output is read from its run directory, which stays as long
+    /// as the build does, and a cached one from the copy its lease keeps.
     pub(crate) fn located<'a>(
         &self,
         paths: impl IntoIterator<Item = &'a StorePath>,
@@ -967,8 +1005,10 @@ impl Staging {
     ) -> OnDisk {
         let state = self.lock();
         let cached = self.rows();
+        let from_store = self.from_store.get();
         let staged = paths
             .into_iter()
+            .filter(|path| from_store.is_none_or(|listed| !listed.contains(*path)))
             .filter_map(|path| {
                 let at = match state.staged_at(path) {
                     Some((_, output)) => output.clone(),
@@ -1245,7 +1285,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         release: Option<Release>,
         trace: &Arc<Trace>,
         chain: &mut Chain,
-    ) -> Result<(Staged, Vec<u8>), EngineError> {
+    ) -> Result<(Staged, Vec<u8>), Failed> {
         let Running {
             unit,
             action,
@@ -1313,7 +1353,8 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             return Err(EngineError::Io {
                 path: written,
                 source,
-            });
+            }
+            .into());
         }
         step(SetupPart::OutputDirectory);
         let sources = staging.located(closure.iter(), dir);
@@ -1423,6 +1464,8 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         // log as soon as the run ends, before anything shows it, and the tool's run goes to the
         // trace.
         let said_line = release.as_ref().map(|release| release.line.clone());
+        // whether the program said its tool finished, and so whether a failure is its own work's.
+        let finished = AtomicBool::new(false);
         let engine_s = |mut ran: shikumi_sandbox::Ran| {
             let log = String::from_utf8_lossy(&ran.log).into_owned();
             let mut kept = String::with_capacity(log.len());
@@ -1432,6 +1475,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                     continue;
                 }
                 if let Some(run) = tool.tool_ran(bare) {
+                    finished.store(run.finished, Ordering::Relaxed);
                     trace.tool(unit, run.start_ns, run.end_ns);
                     program_parts(trace, unit, &run, ran.times.setup_end_ns, ran.times.exit_ns);
                     continue;
@@ -1477,7 +1521,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                             },
                             Err(why) => Handoff::Failed(why),
                         };
-                        let _ = to.send(handed);
+                        let _ = to.try_send(handed);
                         (None, span)
                     } else {
                         (Some(to), None)
@@ -1507,7 +1551,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                             errno: error.raw_os_error(),
                         },
                     };
-                    let _ = to.send(Handoff::Failed(why));
+                    let _ = to.try_send(Handoff::Failed(why));
                 }
                 ran
             }
@@ -1594,7 +1638,9 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                     chain.join(&retaken);
                     if ran.exit.success() {
                         let read = (written.clone(), path, addressing_start);
-                        self.address(unit, read, &closure, trace, chain).await
+                        self.address(unit, read, &closure, trace, chain)
+                            .await
+                            .map_err(Failed::from)
                     } else {
                         let mut detail = format!(
                             "its program ended with {} in the owned sandbox:\n{}",
@@ -1604,25 +1650,27 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                         if let Some(full) = full {
                             detail.push_str(&view_filled(&view(dir.as_str()), full));
                         }
-                        Err(EngineError::Unit {
-                            unit: unit.to_string(),
-                            detail,
+                        // only the program's own failure after its tool finished is placing's to
+                        // finish, never the engine's addressing of an output it made.
+                        Err(Failed {
+                            error: EngineError::Unit {
+                                unit: unit.to_string(),
+                                detail,
+                            },
+                            finished: finished.load(Ordering::Relaxed),
                         })
                     }
                 }
-                Err(error) => Err(error),
+                Err(error) => Err(Failed::from(error)),
             }
         };
-        let staged = addressing.await;
-        match staged {
-            Ok(staged) => Ok((stage(staging, number, staged), printed)),
-            Err(error) => Err(error),
-        }
+        let staged = addressing.await?;
+        Ok((stage(staging, number, staged), printed))
     }
 
-    /// the environment a program runs with in the owned sandbox. the jobserver is the one thing a
-    /// program here is told that a daemon's builder isn't: which tokens its threads count against.
-    /// it changes how fast a program runs, never what it writes.
+    /// the environment a program runs with in the owned sandbox. the jobserver is what a program
+    /// here is told that a daemon's builder isn't: which tokens its threads count against. it
+    /// changes how fast a program runs, never what it writes.
     pub(crate) fn owned_env(
         &self,
         action: &Action,
@@ -1759,13 +1807,13 @@ struct Read {
     found: BTreeSet<StorePath>,
 }
 
-/// hashes and scans a NAR as it streams by, in chunks of [`shikumi_parallel::POOL_FROM`], the
-/// size that repays waking the pool: each full chunk is hashed and scanned side by side, and only
-/// the last, shorter one has its two passes run one after the other. the reading gathers the
-/// chunks itself because the NAR's writer hands it pieces of whatever size its copy loop reads,
-/// and a `BufWriter` in between would flush short of its capacity whenever the next piece doesn't
-/// fit (Rust 1.99.0, library/alloc/src/io/buffered/bufwriter.rs, `BufWriter::write_cold` and
-/// `write_all_cold`), sending those short chunks down the serial path.
+/// hashes and scans a NAR as it streams by, in chunks of [`shikumi_parallel::POOL_FROM`], the size
+/// that repays waking the pool: each full chunk is hashed and scanned side by side, and only the
+/// last, shorter one has its two passes run one after the other. the reading gathers the chunks
+/// itself because the NAR's writer hands it pieces of whatever size its copy loop reads, and a
+/// `BufWriter` in between would flush short of its capacity whenever the next piece doesn't fit
+/// (Rust 1.99.0 and 1.100.0, library/alloc/src/io/buffered/bufwriter.rs, `BufWriter::write_cold`
+/// and `write_all_cold`), sending those short chunks down the serial path.
 ///
 /// one stream's SHA-256 is one core's work, and it's the longest step of a large output, so
 /// nothing else waits behind it: from the first full chunk on, the passes run on a thread of
@@ -2068,6 +2116,7 @@ mod tests {
                 (SetupPart::NamedLink, 99),
             ],
             release: Some((50, 60)),
+            finished: true,
         };
         super::program_parts(&trace, &unit, &run, 10, 120);
         let mut written = Vec::new();

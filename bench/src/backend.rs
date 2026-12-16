@@ -814,10 +814,11 @@ async fn short_reading(sessions: &Path) -> Result<crate::record::SessionsAfter, 
 }
 
 /// the object files in the newest finished session of each crate a build kept under `sessions`,
-/// which rustc names `*.o`; none when it kept no sessions. rustc keeps a crate's newest session
-/// and the one before it (rustc 1.99.0 `rustc_incremental/src/persist/fs.rs`,
-/// `all_except_most_recent`), each `s-<time>-<random>-<hash>` once finished, the time in base 36,
-/// so only the newest holds the work products the build left; the older one's are its own.
+/// which rustc names `*.o`; none when it kept no sessions. rustc 1.99.0 keeps a crate's newest
+/// session and the one before it (`all_except_most_recent`), and 1.100.0 the newest alone, each
+/// `s-<time>-<random>-<hash>` once finished, the time in base 36
+/// (`rustc_incremental/src/persist/fs.rs` at each), so only the newest holds the work products the
+/// build left; an older one's are its own.
 fn work_products(sessions: &Path) -> std::io::Result<u32> {
     let mut count = 0u32;
     let mut pending = vec![sessions.to_owned()];
@@ -832,8 +833,8 @@ fn work_products(sessions: &Path) -> std::io::Result<u32> {
             let entry = entry?;
             let kind = entry.file_type()?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            match finished_session(&name) {
-                Some(time) if kind.is_dir() => {
+            match shikumi_rust_builder::SessionName::of(&name) {
+                shikumi_rust_builder::SessionName::Finished { time } if kind.is_dir() => {
                     if newest.as_ref().is_none_or(|(at, _)| time > *at) {
                         newest = Some((time, name));
                     }
@@ -847,15 +848,6 @@ fn work_products(sessions: &Path) -> std::io::Result<u32> {
         }
     }
     Ok(count)
-}
-
-/// the time of a finished rustc session named `name`, `s-<time>-<random>-<hash>`; none for a
-/// session still working or anything else.
-fn finished_session(name: &str) -> Option<u128> {
-    let mut parts = name.strip_prefix("s-")?.splitn(3, '-');
-    let (time, _random, tail) = (parts.next()?, parts.next()?, parts.next()?);
-    (tail != "working").then_some(())?;
-    u128::from_str_radix(time, 36).ok()
 }
 
 /// the `*.o` files under `dir`.
@@ -1183,7 +1175,10 @@ fn command(
         socket: backend.socket.clone(),
         trace: trace.map(Path::to_owned),
     };
+    // run from the workspace, as a user runs a build from the worktree it builds: Cargo finds its
+    // configs from there, and Shikumi refuses rustflags from one outside the repository.
     command
+        .current_dir(root)
         .arg("build")
         .args(invocation.args())
         .env("XDG_STATE_HOME", state_home(state)?)
@@ -2227,22 +2222,16 @@ mod tests {
         let family = |name: &str| Some(shikumi_contract::Family::new(name).unwrap());
         let ran = |name: &str, seeded: bool| {
             Line::Unit(shikumi_trace::UnitLine {
-                unit: Text::new(name).unwrap(),
-                outcome: UnitOutcome::Ran {
-                    run: Run::OwnedSandbox {
-                        fused: false,
-                        seeded,
+                ..shikumi_trace::UnitLine::of(
+                    Text::new(name).unwrap(),
+                    UnitOutcome::Ran {
+                        run: Run::OwnedSandbox {
+                            fused: false,
+                            seeded,
+                        },
+                        provenance: shikumi_trace::Provenance::Asserted,
                     },
-                    provenance: shikumi_trace::Provenance::Asserted,
-                },
-                tool: None,
-                parts: Vec::new(),
-                holds: Vec::new(),
-                ran_out: None,
-                irreproducible: None,
-                height: None,
-                started: None,
-                lookups: Vec::new(),
+                )
             })
         };
         let incremental = [family("rust-dev"), family("rust-dev-incremental")];
@@ -2318,16 +2307,7 @@ mod tests {
     fn a_kept_output_keeps_whether_a_seeded_run_made_it() {
         let unit = |name: &str, outcome: UnitOutcome| {
             Line::Unit(shikumi_trace::UnitLine {
-                unit: Text::new(name).unwrap(),
-                outcome,
-                tool: None,
-                parts: Vec::new(),
-                holds: Vec::new(),
-                ran_out: None,
-                irreproducible: None,
-                height: None,
-                started: None,
-                lookups: Vec::new(),
+                ..shikumi_trace::UnitLine::of(Text::new(name).unwrap(), outcome)
             })
         };
         let ran = |seeded| UnitOutcome::Ran {

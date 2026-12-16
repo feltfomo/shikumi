@@ -241,7 +241,7 @@
           "const": "public-item"
         },
         {
-          "description": "in a generated workspace, the notes file in the hub's crate directory, which rustc\nnever reads, so no unit that reads its package's source for what rustc read rebuilds.\nit's the only edit that can't change an rlib: rustc 1.99 hashes the raw bytes of every\nsource file it reads into the crate's metadata, so changing a read file, even a\ncomment of the same length, changes it.",
+          "description": "in a generated workspace, the notes file in the hub's crate directory, which rustc never\nreads, so no unit that reads its package's source for what rustc read rebuilds. it's the\nonly edit that can't change an rlib from an empty start: rustc 1.99.0 and 1.100.0 write\na content hash of each source file the crate's spans name into its metadata, so changing\na read file, even a comment of the same length, changes it.",
           "type": "string",
           "const": "identical-output"
         }

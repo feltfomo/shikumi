@@ -62,8 +62,8 @@ says nothing.
 A session works and rests in one place: its key's slot in its worktree's sessions directory, with a
 lock per key beside it. A run takes the key's lock and works in the slot until its session is kept
 there or given back, so no session moves through a directory other keys share. A run whose key
-another run holds, a copy's, and a build without a worktree work in a directory of their own, seeded
-from a copy where there's a session to copy, and keep nothing.
+another run holds, and a build without a worktree, work in a directory of their own, and keep
+nothing.
 
 A build seeds from the worktree's own session first. Where the worktree has none for the key, or its
 own doesn't check out, it seeds from the newest session of the key another worktree kept, as the
@@ -116,21 +116,23 @@ and keeps its session at the fixed path its action names, which goes with the bu
 
 ## What a run replaces
 
-Shikumi removes no session rustc replaced. rustc 1.99.0 collects its own, inside its process, when it
-loads a session and again once it has finished its own. It deletes every finished session but its own
-and the most recent other (`load.rs` 197-205 and `fs.rs` 296-350 and 590-866,
-`all_except_most_recent`, in `rustc_incremental/src/persist/`).
+Shikumi removes no session rustc replaced. rustc collects its own, inside its process, when it loads
+a session and again once it has finished its own. rustc 1.99.0 deletes every finished session but its
+own and the most recent other (`load.rs` 197-205 and `fs.rs` 296-350 and 590-866,
+`all_except_most_recent`). rustc 1.100.0 deletes every finished session it can lock, so a finished
+compile leaves its own alone (`fs.rs` 277-354 and 555-771). Both are in
+`compiler/rustc_incremental/src/persist/`.
 
 That happens after the engine checked the session it bound and before the keep records what rustc
 left. So a removed session's links into the kept one, whose ctime the removal moves, never read as a
-change since the keep. The kept session is whatever rustc left, two sessions of a crate at most, as
-under Cargo.
+change since the keep. The kept session is whatever rustc left: under 1.99.0 two sessions of a crate
+at most, as under Cargo, and under 1.100.0 one.
 
 rustc never writes into a file it inherited, which is what lets a slot share files with its seed and
-with another worktree's slot. In rustc 1.99.0's `compiler/rustc_incremental/src/persist/`, `save_in`
-in `file_format.rs` removes a file before it writes one of the same name, the dep graph is written to
-a staging file renamed into place (`save.rs`, `load.rs`), and work products are hard-linked
-(`work_product.rs`).
+with another worktree's slot. In `compiler/rustc_incremental/src/persist/`, the same at 1.99.0 and
+1.100.0, `save_in` in `file_format.rs` removes a file before it writes one of the same name, the dep
+graph is written to a staging file renamed into place (`save.rs`, `load.rs`), and work products are
+hard-linked (`work_product.rs`).
 
 ## What a keep leaves to remove
 
@@ -154,15 +156,22 @@ takes. Where no owner can start, the build removes them itself.
 
 ## However a run ends
 
-rustc 1.99.0 never changes the session it was given while it compiles. It hard-links the last finished
-session's files into a working session of its own and lets the old one go only once the new one is
-finished, and the next compile passes over a working session it finds.
+rustc works in a session of its own and lets the session it was given go only once its own is
+finished, and the next compile passes over a working session it finds. rustc 1.99.0 hard-links the
+given session's files into its own as it starts and never changes the given one. rustc 1.100.0 reads
+the given session where it is, and empties it when it can't use it: a session it finds out of date or
+can't read has every file removed, its name kept (`invalidate_old_session_dir`, `fs.rs` 358-374,
+called from `load.rs` 206-213).
 
 So a run that fails, a run a sibling's failure or a dropped build stopped, and a run whose process was
-killed all give the session they took back to the worktree as they left it. The reads file the
+killed all give the session they took back to the worktree as they left it. One that 1.100.0 emptied
+goes back empty, and the next compile seeded from it starts over, as from no session. The reads file the
 builder removed as the run started is put back from a record the run kept, and the session's record
 is taken again as it goes back: at once, when the build ends, or at the next build. One in which rustc
 finished a session of its own holds that session, not the seed, and goes instead.
+
+A run that failed in memory for want of room after rustc finished keeps its slot instead, for its run
+again on disk, which places rustc's work from it ([a stopped compile](#a-stopped-compile)).
 
 Each run owns its slot through its key's lock, held until the session is kept or given back, which the
 kernel releases when its process ends. A killed run's slot is given back by the next run that takes
@@ -193,9 +202,10 @@ goes wrong with it, a slot that doesn't check out included, is a warning, and th
 
 ## Bounds
 
-Only the latest session per key is kept in each worktree's slot. That holds what rustc left: a crate's
-newest session and the one before it, two sessions of disk a crate, whose files share the work
-products the newer reused, and which a linked slot in another worktree shares too.
+Only the latest session per key is kept in each worktree's slot. That holds what rustc left: under
+1.99.0 a crate's newest session and the one before it, two sessions of disk a crate, whose files share
+the work products the newer reused, and under 1.100.0 the newest alone. A linked slot in another
+worktree shares them too.
 
 After each build that ran a unit, a slot nothing took, copied, linked from or kept in seven days goes,
 unless a run holds it, and past 8192 slots the ones used longest ago go too. A slot's use is its row's.
@@ -237,9 +247,20 @@ checks are the only integrity there is.
 
 ## A stopped compile
 
-A metadata unit run alone stops rustc at its `.rmeta`, which leaves its session unfinished, so the
-next run seeds from the last finished one. It's seeded from a copy of its worktree's session, never by
-taking it, and keeps nothing.
+Under the owned sandbox, a metadata unit never runs rustc on its own: it takes its output from its
+pair's one process, which releases it once rustc writes the `.rmeta`. A process that fails in memory
+for want of room runs again on disk, once, as [the memory root](memory-root.md#a-filesystem-that-fills)
+says. So a pair's two outputs come from one compile, from one session, as
+[cutoff](cutoff.md#pairs-are-reused-whole) needs. Under derivations each unit is a derivation of its
+own, and each starts from an empty session, so the two agree.
+
+The builder says on its tool line when rustc exited with success. Its placing copies into an output on
+another mount and leaves rustc's work whole until all of it is placed, so a placing that fails part
+way leaves the work in the session. A run again told `SHIKUMI_RUST_BUILDER_PLACE` places that work and
+starts no rustc, releasing the `.rmeta` first, for a metadata unit still waiting on the pair. The
+engine removes that work, the path the Rust plan's warm description names, whenever it seeds a run
+from the session, and never for a run again that places. The builder places only regular files and
+refuses any other entry by name, so nothing a stopped or killed run left reaches an output.
 
 ## macOS
 

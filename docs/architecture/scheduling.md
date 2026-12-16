@@ -22,9 +22,8 @@ Rust backend's is [a compile's source files](rust-backend.md#a-units-cost).
 That's the critical-path priority of Hu's list scheduling, weighted. It's computed once per plan in
 one reverse pass over its order, linear in units and edges, with a sum past the claim's range
 saturating. Cargo instead weighs a unit by the cost of every transitive dependent it has, a set of
-them per unit, which grows with their product on a wide graph (`src/cargo/util/dependency_queue.rs`,
-`queue_finished` and `dequeue`, read at Cargo's rust-1.80.0 branch; the pinned 1.99.0's isn't
-verified).
+them per unit, which grows with their product on a wide graph (`src/util/dependency_queue.rs`,
+`queue_finished` and `dequeue`, the same in the Cargo of Rust 1.99.0 and of 1.100.0).
 
 Across the builds and confirmations on one engine the one that started first is served first, so a
 later build never starves an earlier one. Equal claims go by the unit's place in its plan, the same way
@@ -272,9 +271,10 @@ reads, never its metadata unit's own output. The pair's two tasks start together
 runs. When both have to, the codegen unit's task runs the process and holds its one build slot until
 the process exits, so dropping the build stops the process whichever unit is done.
 
-When one side's output is reused, the other runs alone, and the trace says for every unit whether it
-ran fused. One derivation per unit always runs the two apart, and an asserted metadata output is
-confirmed on its own bytes.
+A pair is reused only whole, so under the owned sandbox the two either both reuse or run as the
+one process, a run again on disk after a failure in memory included, and the trace says for every
+unit whether it ran fused. One derivation per unit always runs the two apart, each from an empty
+session, and an asserted metadata output is confirmed on its own bytes.
 
 ## One jobserver
 

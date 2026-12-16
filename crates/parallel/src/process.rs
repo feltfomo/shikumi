@@ -3,9 +3,9 @@
 //! futures are made (tokio 1.54.1, `tokio/src/process/mod.rs`, `Command::spawn`, `status` and
 //! `output`), so a spawn on one of the runtime's workers holds every task queued there for as long
 //! as the exec takes. a command with a hook between fork and exec makes std fork the whole process
-//! rather than spawn it (Rust 1.99.0, `library/std/src/sys/process/unix/unix.rs`,
+//! rather than spawn it (Rust 1.99.0 and 1.100.0, `library/std/src/sys/process/unix/unix.rs`,
 //! `Command::posix_spawn`, which steps aside for a command with closures, and `spawn`), a copy of
-//! its page tables that takes milliseconds in a large one. every program a Shikumi process starts
+//! its page tables. every program a Shikumi process starts
 //! from async code is started here instead, on the blocking pool, with the call that started it
 //! recorded as every blocking job's is.
 

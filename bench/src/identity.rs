@@ -13,17 +13,21 @@ use shikumi_contract::{Sha256, Text};
 /// which of the checkout's toolchain packages a run builds with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Toolchain {
-    /// `rust-toolchain`, what `shikumi build` builds with.
+    /// any of the flake's Rust toolchains: `rust-toolchain`, the default `shikumi build` builds
+    /// with, or a release's own, `rust-toolchain-<version>`.
     Rust,
     /// `comparison-toolchain`, whose rustc is the bench's timer, for a per-unit comparison.
     Comparison,
 }
 
 impl Toolchain {
-    fn package(self) -> &'static str {
+    /// whether the flake's package `name` is one of this kind's.
+    fn names(self, name: &str) -> bool {
         match self {
-            Self::Rust => "rust-toolchain",
-            Self::Comparison => "comparison-toolchain",
+            Self::Rust => name
+                .strip_prefix("rust-toolchain")
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('-')),
+            Self::Comparison => name == "comparison-toolchain",
         }
     }
 }
@@ -43,18 +47,45 @@ pub struct Built {
 }
 
 impl Built {
-    /// what the checkout at `checkout` builds, with `toolchain`, building it where the store lacks
-    /// it. the checkout is fetched as Git tracks it, never as a plain path.
-    pub fn of(checkout: &Path, toolchain: Toolchain) -> Result<Self, String> {
+    /// what the checkout at `checkout` builds, with whichever of its `toolchain` packages is
+    /// `given`, building it where the store lacks it; a `given` that's none of them is refused,
+    /// naming each. the checkout is fetched as Git tracks it, never as a plain path.
+    pub fn of(checkout: &Path, toolchain: Toolchain, given: &Path) -> Result<Self, String> {
         let checkout = checkout
             .canonicalize()
             .map_err(|e| format!("{}: {e}", checkout.display()))?;
         let system = format!("{}-linux", std::env::consts::ARCH);
         let flake = format!("git+file://{}", checkout.display());
+        let packages = format!("{flake}#packages.{system}");
+        let names: Vec<String> =
+            serde_json::from_slice(&nix_eval(&packages, "builtins.attrNames")?)
+                .map_err(|e| format!("reading {packages}'s names: {e}"))?;
+        let names: Vec<String> = names
+            .into_iter()
+            .filter(|name| toolchain.names(name))
+            .collect();
+        // a package name is a Nix attribute name, so its JSON string is a Nix string too.
+        let listed: Vec<String> = names
+            .iter()
+            .map(|name| serde_json::to_string(name).expect("a name always serializes"))
+            .collect();
+        let paths: Vec<String> = serde_json::from_slice(&nix_eval(
+            &packages,
+            &format!(
+                "packages: map (name: packages.${{name}}.outPath) [ {} ]",
+                listed.join(" ")
+            ),
+        )?)
+        .map_err(|e| format!("reading {packages}'s toolchains: {e}"))?;
+        let offered: Vec<(String, PathBuf)> = names
+            .into_iter()
+            .zip(paths.into_iter().map(PathBuf::from))
+            .collect();
+        let package = pick(&offered, store_path(given).as_deref(), given)?;
         let output = std::process::Command::new("nix")
             .args(["build", "--no-link", "--print-out-paths"])
-            .arg(format!("{flake}#packages.{system}.shikumi"))
-            .arg(format!("{flake}#packages.{system}.{}", toolchain.package()))
+            .arg(format!("{packages}.shikumi"))
+            .arg(format!("{packages}.{package}"))
             .output()
             .map_err(|e| format!("running nix build: {e}"))?;
         if !output.status.success() {
@@ -128,6 +159,45 @@ impl Built {
     }
 }
 
+/// `nix eval --json` of `installable` with `apply` applied to it, its output as printed.
+fn nix_eval(installable: &str, apply: &str) -> Result<Vec<u8>, String> {
+    let output = std::process::Command::new("nix")
+        .args(["eval", "--json", installable, "--apply", apply])
+        .output()
+        .map_err(|e| format!("running nix eval: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "evaluating {installable}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(output.stdout)
+}
+
+/// the name of the package among `offered`, each a name and its store path, whose path is
+/// `given`'s store path, `at`; refused, naming every offered path, when none is.
+fn pick<'a>(
+    offered: &'a [(String, PathBuf)],
+    at: Option<&Path>,
+    given: &Path,
+) -> Result<&'a str, String> {
+    offered
+        .iter()
+        .find(|(_, path)| Some(path.as_path()) == at)
+        .map(|(name, _)| name.as_str())
+        .ok_or_else(|| {
+            let built: Vec<String> = offered
+                .iter()
+                .map(|(name, path)| format!("{name} {}", path.display()))
+                .collect();
+            format!(
+                "--toolchain {} isn't a toolchain the checkout builds: {}",
+                given.display(),
+                built.join(", ")
+            )
+        })
+}
+
 /// the store path `path` is in, every link followed, such as `/nix/store/<hash>-shikumi` for its
 /// `bin/shikumi`; none for a path outside the store.
 fn store_path(path: &Path) -> Option<PathBuf> {
@@ -149,6 +219,52 @@ mod tests {
             builder: Text::new("/nix/store/b-shikumi-rust-builder").unwrap(),
             tree: Sha256::of(b""),
         }
+    }
+
+    // a run measures with any release's toolchain the checkout builds, not only its default, and
+    // a toolchain it doesn't build is refused naming each one it does.
+    #[test]
+    fn any_rust_toolchain_the_checkout_builds_is_taken_and_no_other() {
+        let packages = [
+            "comparison-toolchain",
+            "rust-toolchain",
+            "rust-toolchain-1_100",
+            "rust-toolchain-1_99",
+            "rust-toolchainish",
+            "shikumi",
+        ];
+        let offered: Vec<(String, PathBuf)> = packages
+            .iter()
+            .filter(|name| Toolchain::Rust.names(name))
+            .map(|name| {
+                (
+                    (*name).to_owned(),
+                    PathBuf::from(format!("/nix/store/{name}")),
+                )
+            })
+            .collect();
+        let names: Vec<&str> = offered.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "rust-toolchain",
+                "rust-toolchain-1_100",
+                "rust-toolchain-1_99"
+            ]
+        );
+        let given = Path::new("/nix/store/rust-toolchain-1_100");
+        assert_eq!(
+            pick(&offered, Some(given), given).unwrap(),
+            "rust-toolchain-1_100"
+        );
+        let other = Path::new("/nix/store/other");
+        let refused = pick(&offered, Some(other), other).unwrap_err();
+        for (_, path) in &offered {
+            assert!(refused.contains(&path.display().to_string()), "{refused}");
+        }
+        assert!(pick(&offered, None, other).is_err());
+        assert!(Toolchain::Comparison.names("comparison-toolchain"));
+        assert!(!Toolchain::Comparison.names("rust-toolchain"));
     }
 
     // a binary or toolchain that isn't the one the checkout builds is refused, naming both,

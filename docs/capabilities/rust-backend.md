@@ -22,6 +22,11 @@ it built in the workspace's next generation under `.shikumi/roots/`. It builds w
 `shikumi` package ships, or the one `--toolchain` names. `--trace` writes the build's trace and
 `--rust-project` its `rust-project.json`.
 
+Shikumi builds with Rust 1.99 and 1.100. The flake makes a toolchain for each, named for its
+release: `rust-toolchain-1_99`, the pinned nixpkgs' 1.99, which the `shikumi` package ships and
+`rust-toolchain` also names, and `rust-toolchain-1_100`, rust-lang's 1.100.0 release. The Rust
+backend's tests and the conformance checks build with both.
+
 Built in the owned sandbox, it returns once its units are done and their outputs are in Shikumi's
 cache. The worktree's ingest owner, which it starts, then keeps its runs' sessions, writes the
 generation where that changes what the store roots, and lands the cache's outputs on disk. The next
@@ -71,7 +76,7 @@ is unaffected.
 
 ### Lints
 
-Each unit of a workspace member takes the lint flags Cargo 1.99.0 gives it for the member's
+Each unit of a workspace member takes the lint flags Cargo 1.99.0 and 1.100.0 give it for the member's
 `[lints]`, its own or the workspace's it inherits. So a crate Cargo refuses for a denied lint is
 refused, naming the lint. A package outside the workspace builds with its lints capped, as
 `--cap-lints allow`.
@@ -122,8 +127,22 @@ So a build script sees none of the caller's variables. The build names each one 
 that the caller has set, once, with the crate whose script declared it and never its value. When
 declared variables reach builds, this reopens.
 
+### Rustflags
+
+Rustflags from the Cargo configs inside the workspace's repository reach every unit's rustc, as
+Cargo gives them: the matching `[target.<triple>]` and `[target.'cfg(...)']` tables joined, or else
+`build.rustflags`. A build script's run is told of them in `CARGO_ENCODED_RUSTFLAGS`. The
+repository is the nearest directory above the workspace's root that holds `.git`, or the workspace's
+root when none does.
+
+Rustflags from anywhere else refuse the plan, naming where they're set and saying to move them into
+the repository's config: `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS` or a
+`CARGO_TARGET_<triple>_RUSTFLAGS` variable, a config above the repository or in Cargo's home, and
+a config a repository's config includes. So does a rustflags string merged with another config's
+value, which Cargo merges only as lists.
+
 ### Generic supplier
 
-Verified for the toolchain the flake pins only. A toolchain set through `SHIKUMI_RUST_TOOLCHAIN`
-whose crate ids rustc derives differently still builds correctly, and an edit to a path package may
-then move a shared generic's supplier.
+Verified for each toolchain the flake makes, 1.99 and 1.100. A toolchain set through
+`SHIKUMI_RUST_TOOLCHAIN` whose crate ids rustc derives differently still builds correctly, and an
+edit to a path package may then move a shared generic's supplier.

@@ -149,12 +149,12 @@ pub struct Snapshot {
     /// repository's root or a path ending in `/`. a workspace member with none isn't salted,
     /// which the runner refuses.
     roots: BTreeMap<String, String>,
-    /// the manifest a round gives an empty `[workspace]` table, where no tracked manifest from
-    /// its directory up to the repository's root declares a workspace. Cargo looks for a
-    /// workspace above a package that declares none, and a round's copy is written under the
-    /// bench's work directory, which can be inside another workspace, as a worktree's
-    /// `.runtime/` is; the table ends the search at the copy's root, where a developer's own
-    /// checkout ends it.
+    /// the manifest a round gives an empty `[workspace]` table, where no tracked manifest from its
+    /// directory up to the repository's root declares a workspace. Cargo 1.99.0 and 1.100.0 look
+    /// (`find_root`) for a workspace above a package that declares none, and a round's copy is
+    /// written under the bench's work directory, which can be inside another workspace, as a
+    /// worktree's `.runtime/` is; the table ends the search at the copy's root, where a developer's
+    /// own checkout ends it.
     own_workspace: Option<String>,
 }
 
@@ -342,9 +342,10 @@ impl Snapshot {
 /// the crate roots of every package a tracked `Cargo.toml` declares, each with its package's
 /// directory: its library's root and its binaries', where the manifest names them, and otherwise
 /// where Cargo finds them, `src/lib.rs`, `src/main.rs`, `src/bin/*.rs` and `src/bin/*/main.rs`
-/// unless `autolib` or `autobins` is off (cargo 1.99, src/cargo/util/toml/targets.rs). only a file
-/// the commit tracks is a root. a manifest that doesn't parse as TOML declares nothing here:
-/// Cargo can't build it either, and a workspace member left with no root is refused by the graph.
+/// unless `autolib` or `autobins` is off (Cargo 1.99.0 and 1.100.0,
+/// src/workspace/parser/targets.rs). only a file the commit tracks is a root. a manifest that
+/// doesn't parse as TOML declares nothing here: Cargo can't build it either, and a workspace member
+/// left with no root is refused by the graph.
 fn roots(entries: &BTreeMap<String, Entry>) -> BTreeMap<String, String> {
     let mut roots = BTreeMap::new();
     for (path, entry) in entries {
@@ -678,10 +679,10 @@ impl Checkouts {
     }
 }
 
-/// what a selection of a checkout builds: the packages Cargo's own plan for the selection's
-/// command compiles, and how many of them each edit rebuilds. `cargo metadata`'s resolve isn't
-/// enough, since it unifies features across every target and so names optional dependencies the
-/// selection never compiles.
+/// what a selection of a checkout builds: the packages Cargo's own plan for the selection's command
+/// compiles, and how many of them each edit rebuilds. `cargo metadata`'s resolve (Cargo 1.99.0 and
+/// 1.100.0, `build_resolve_graph`) isn't enough, since it unifies features across every target and
+/// so names optional dependencies the selection never compiles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Graph {
     pub units: u32,
@@ -1124,9 +1125,9 @@ mod tests {
     }
 
     // a lone package's copy, written under a directory another workspace holds as a bench's work
-    // directory inside a worktree is, is a workspace of its own: Cargo reads it there, and the
-    // digest is of what's written. a package a workspace above it in the repository holds keeps
-    // its manifest as tracked.
+    // directory inside a worktree is, is a workspace of its own: Cargo 1.99.0 and 1.100.0 read it
+    // there (`find_root`), and the digest is of what's written. a package a workspace above it in
+    // the repository holds keeps its manifest as tracked.
     #[test]
     fn a_lone_package_s_copy_is_a_workspace_of_its_own_under_another() {
         let dir = tempfile::tempdir().unwrap();
@@ -1187,11 +1188,11 @@ mod tests {
         );
     }
 
-    // a package's crate roots are where its manifest puts them, as tree-sitter v0.27.2's core
-    // crate puts its library in binding_rust/lib.rs, and otherwise where Cargo finds them: a
-    // library at its own path leaves no root at src/lib.rs, binaries come from `[[bin]]` and
-    // src/bin/, and a package with `autobins` off gets none Cargo would have found. its build
-    // script is no root.
+    // a package's crate roots are where its manifest puts them, as tree-sitter v0.27.2's core crate
+    // puts its library in binding_rust/lib.rs, and otherwise where Cargo 1.99.0 and 1.100.0 find
+    // them (`inferred_lib`, `inferred_bins`): a library at its own path leaves no root at
+    // src/lib.rs, binaries come from `[[bin]]` and src/bin/, and a package with `autobins` off gets
+    // none Cargo would have found. its build script is no root.
     #[test]
     fn a_package_s_crate_roots_are_where_its_manifest_puts_them() {
         let dir = tempfile::tempdir().unwrap();

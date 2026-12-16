@@ -151,19 +151,21 @@ fn reading(path: &Path) -> impl FnOnce(std::io::Error) -> String + '_ {
     move |e| format!("reading {}: {e}", path.display())
 }
 
-/// the rustc session a path inside a slot's session is in, and its name with that component
-/// written as `s-*`. a worktree's sessions directory holds a slot per key, each with the session
-/// rustc keeps there in `session`, and inside it rustc names each of its own sessions
-/// `s-<time>-<random>-<hash>` (rustc 1.99.0, compiler/rustc_incremental/src/persist/fs.rs,
-/// `generate_session_dir_path` and `finalize_session_directory`), so a file's name with that
-/// component written as `s-*` is the same name in every session of a crate.
+/// the rustc session a path inside a slot's session is in, and its name with that component written
+/// as `s-*`. a worktree's sessions directory holds a slot per key, each with the session rustc
+/// keeps there in `session`, and inside it rustc names each of its own sessions
+/// `s-<time>-<random>-<hash>` (rustc 1.99.0 and 1.100.0,
+/// compiler/rustc_incremental/src/persist/fs.rs, `generate_session_dir_path` and
+/// `finalize_session_directory`), so a file's name with that component written as `s-*` is the same
+/// name in every session of a crate.
 fn named(inside: &Path) -> (Option<String>, String) {
     let mut session = None;
     let parts: Vec<String> = inside
         .components()
         .map(|part| {
             let part = part.as_os_str().to_string_lossy().into_owned();
-            // rustc's lock file beside a session is `s-...lock`, which names no session's files.
+            // rustc 1.99.0's and 1.100.0's lock file beside a session (`lock_file_path`) is
+            // `s-...lock`, which names no session's files.
             if session.is_none() && part.starts_with(RUSTC_SESSION) && !part.ends_with(".lock") {
                 session = Some(part);
                 format!("{RUSTC_SESSION}*")
@@ -176,7 +178,8 @@ fn named(inside: &Path) -> (Option<String>, String) {
 }
 
 shikumi_contract::closed_set! {
-    /// what a session file is, by its name: the files rustc writes for a session.
+    /// what a session file is, by its name: the files rustc 1.99.0 and 1.100.0 write for a session
+    /// (rustc_incremental/src/persist/fs.rs).
     Kind {
         DepGraph = "dep-graph",
         QueryCache = "query-cache",

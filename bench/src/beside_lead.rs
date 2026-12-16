@@ -220,16 +220,8 @@ mod tests {
 
     fn unit(name: &str, outcome: Outcome, lookups: Vec<Lookup>) -> Line {
         Line::Unit(UnitLine {
-            unit: Text::new(name).unwrap(),
-            outcome,
-            tool: None,
-            parts: Vec::new(),
-            holds: Vec::new(),
-            ran_out: None,
-            irreproducible: None,
-            height: None,
-            started: None,
             lookups,
+            ..UnitLine::of(Text::new(name).unwrap(), outcome)
         })
     }
 

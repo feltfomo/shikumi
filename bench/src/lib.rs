@@ -433,16 +433,10 @@ mod tests {
                 started_at_monotonic_ns: 1,
             }),
             shikumi_trace::Line::Unit(shikumi_trace::UnitLine {
-                unit: shikumi_contract::Text::new("u0").unwrap(),
-                outcome: shikumi_trace::Outcome::Reused,
-                tool: None,
-                parts: Vec::new(),
-                holds: Vec::new(),
-                ran_out: None,
-                irreproducible: None,
-                height: None,
-                started: None,
-                lookups: Vec::new(),
+                ..shikumi_trace::UnitLine::of(
+                    shikumi_contract::Text::new("u0").unwrap(),
+                    shikumi_trace::Outcome::Reused,
+                )
             }),
         ];
         fn each<T: serde::Serialize>(values: &[T]) -> Vec<String> {

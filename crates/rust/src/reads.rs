@@ -81,7 +81,7 @@ impl Read {
             Self::File { path, entry } => files.get(path) == Some(entry),
             Self::Directory { path, files: was } => listing(files, path) == *was,
             // a run whose declared path was missing is never up to date, as Cargo reruns such a
-            // script on every build (Cargo 0.100.0 `StaleItem::MissingFile`,
+            // script on every build (Cargo 1.99.0 and 1.100.0 `StaleItem::MissingFile`,
             // `src/compiler/fingerprint/mod.rs`).
             Self::Missing { .. } => false,
         }

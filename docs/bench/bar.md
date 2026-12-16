@@ -27,9 +27,12 @@ the path Shikumi's download of it names. Cargo then extracts what it reads, as S
 own. A Shikumi cold row whose trace still shows a fetch is refused, naming the row.
 
 Cargo runs under a stated environment. Of the environment the bench was started in it takes only
-`PATH`, `HOME` and `TMPDIR`; its Cargo home, its target directory, empty flags and, for the per-unit
-comparison, the timer as `RUSTC` are set by the row. A variable of whoever started the bench never
-reaches a Cargo build, so it can't change the build or show as a difference between the tools.
+`PATH`, `HOME` and `TMPDIR`. Its Cargo home and its target directory are set by the row, and its
+flags are the workspace's own config's, none from the environment or a config above the work
+directory. Its `cargo` and its rustc, as `RUSTC`, are the ones the toolchain `--toolchain` names
+links, so both sides build with one release, and for the per-unit comparison that rustc is the
+timer. A variable of whoever started the bench never reaches a Cargo build, so it can't change the
+build or show as a difference between the tools.
 
 A Shikumi cold row also has to add its workspace's member sources, so its start is refused, before
 the timer, when the store already holds any of them, naming each. The bar finds them by planning a

@@ -2,18 +2,14 @@
 # (the CLI, the daemon's socket, and `ssh-ng`), where an untrusted user runs `shikumi-conformance`
 # against that VM's own daemon. the checks themselves live in the Rust harness; this file only
 # starts each machine with the right Nix and runs the binary.
-#
-# the `ssh-ng` run reaches its own machine, as the same untrusted user, through sshd. that proves
-# the client speaks to `nix-daemon --stdio` and that trust follows the user the far side logs in
-# as; it doesn't prove anything about a second store or a network between two machines.
 {
   pkgs,
   conformance,
   # the static busybox the engine's cases run in both executors.
   testBusybox,
-  # the toolchain `shikumi build` builds with, which the Rust backend's case builds a workspace
-  # with in both executors.
-  rustToolchain,
+  # every toolchain Shikumi builds with, the one `shikumi build` builds with unless told otherwise
+  # first: the Rust backend's cases build with each, the rest with the first.
+  supportedToolchains,
   # extra harness arguments for every run, such as `[ "--perturb" "no-inputs" ]` or
   # `[ "--remove" "readdressing" ]`, to show the checks fail when a computation drifts or a step
   # is left out.
@@ -27,6 +23,9 @@ let
   # the compiler the engine's opt-level 0 case runs, unwrapped, so its closure is the compiler's
   # own and not a wrapper's.
   rustc = pkgs.rustc.unwrapped;
+
+  # the warm-against-fresh case's workspace, its crates already in the VM's store.
+  ripgrep = import ./ripgrep.nix { inherit pkgs; };
 
   # each transport's run gets a machine, and so a store, of its own, so the three run side by side:
   # in one store they couldn't, since each run reads the whole store and collects it (the
@@ -89,13 +88,18 @@ let
         exec ${lib.getExe conformance} --work-dir "$HOME" \
           --transport "$transport" --ssh alice@localhost --collect-garbage \
           --busybox ${lib.getExe' testBusybox "busybox"} --rustc ${rustc} \
-          --rust-toolchain ${rustToolchain} \
+          ${lib.concatMapStringsSep " " (toolchain: "--rust-toolchain ${toolchain}") supportedToolchains} \
+          --ripgrep ${ripgrep.source} --ripgrep-vendor ${ripgrep.vendor} \
           --expect ${lib.escapeShellArg "${family} ${package.version}"} \
           --expect-options ${lib.escapeShellArg "max-silent-time=${toString clientOptions.max-silent-time} substitute=${lib.boolToString clientOptions.substitute}"} \
           --expect-daemon-cores ${toString daemonCores} \
           ${lib.escapeShellArgs extraArgs} \
           > "$HOME/report-$transport.txt" 2> "$HOME/stderr-$transport.txt"
       '';
+      # the `ssh-ng` run reaches its own machine, as the same untrusted user, through sshd. that
+      # proves the client speaks to `nix-daemon --stdio` and that trust follows the user the far
+      # side logs in as; it doesn't prove anything about a second store or a network between two
+      # machines.
       # alice logs in to this machine as herself, so the far side of `ssh-ng` is the same
       # untrusted user.
       sshSetup = pkgs.writeShellScript "ssh-setup" ''
@@ -109,7 +113,7 @@ let
     in
     pkgs.testers.runNixOSTest {
       name = "conformance-${name}";
-      nodes = lib.mapAttrs (_: memorySize: {
+      nodes = lib.mapAttrs (transport: memorySize: {
         nix = {
           inherit package;
           settings = clientOptions // {
@@ -127,8 +131,8 @@ let
         virtualisation.memorySize = memorySize;
         # the harness works and writes its reports on this disk. the size holds the largest a run
         # writes at once, with the cores below kept off it, and room to spare; the default is
-        # smaller than that.
-        virtualisation.diskSize = 1536;
+        # smaller than that. the socket's run builds ripgrep four times over, so its disk holds that.
+        virtualisation.diskSize = if transport == "socket" then 8192 else 1536;
         # the wrong-address case has the CLI add a path these implementations' `nix` aborts on, so
         # a core is dumped by design, and as large as that process's memory. no case reads it and
         # the VM is thrown away, so the crash is only logged. Storage alone still writes the core
@@ -144,13 +148,15 @@ let
         };
         # each run ends by collecting garbage, and the test script's own programs are rooted only
         # by this.
-        system.extraDependencies = [
-          testBusybox
-          rustToolchain
-          sshSetup
-          rustc
-          run
-        ];
+        system.extraDependencies =
+          supportedToolchains
+          ++ ripgrep.downloads
+          ++ [
+            testBusybox
+            sshSetup
+            rustc
+            run
+          ];
       }) transports;
       # the three machines run their transports at once, each from a thread of its own: the
       # driver talks to each machine over that machine's own shell.

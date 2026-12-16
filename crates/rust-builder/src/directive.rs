@@ -1,11 +1,12 @@
-//! the instructions a build script prints, as Cargo 0.100.0 reads them (`BuildOutput::parse` in
-//! `src/compiler/custom_build.rs`), and the file a build script run records them in. one table,
-//! [`KEYS`], says what each of Cargo's keys is, and one, [`RECORDED`], what each directive is
-//! called in the file; parsing, the old syntax's reserved keys, rendering and reading all read them.
+//! the instructions a build script prints, as Cargo 1.99.0 and 1.100.0 reads them
+//! (`BuildOutput::parse` in `src/compiler/custom_build.rs`), and the file a build script run
+//! records them in. one table, [`KEYS`], says what each of Cargo's keys is, and one, [`RECORDED`],
+//! what each directive is called in the file; parsing, the old syntax's reserved keys, rendering
+//! and reading all read them.
 
 use std::fmt;
 
-/// which of a package's targets a link argument applies to (Cargo 0.100.0
+/// which of a package's targets a link argument applies to (Cargo 1.99.0 and 1.100.0
 /// `LinkArgTarget::applies_to`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkTarget {
@@ -103,7 +104,7 @@ impl Target {
 }
 
 /// a key Cargo reads: its name, whether the old `cargo:` syntax keeps it as itself rather than as
-/// metadata (Cargo 0.100.0 `RESERVED_PREFIXES`), and what its value is.
+/// metadata (Cargo 1.99.0 and 1.100.0 `RESERVED_PREFIXES`), and what its value is.
 struct Key {
     name: &'static str,
     old_syntax: bool,

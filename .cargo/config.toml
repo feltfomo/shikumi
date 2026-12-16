@@ -6,7 +6,7 @@
 # pkgs/build-support/rust/hooks/cargo-setup-hook.sh) appends a `[target."x86_64-unknown-linux-gnu"]`
 # table with rustflags of its own to the config of every flake build that uses `cargoSetupHook`,
 # and Cargo takes target rustflags in place of `[build]`'s but joins every target table that
-# matches, this one with the hook's (Cargo 1.99.0, src/compiler/build_context/target_info.rs,
+# matches, this one with the hook's (Cargo 1.99.0 and 1.100.0, src/compiler/build_context/target_info.rs,
 # `rustflags_from_target`).
 [target.'cfg(all())']
 rustflags = ["--cfg", "tokio_unstable"]

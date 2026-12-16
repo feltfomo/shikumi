@@ -106,11 +106,15 @@ engine gives it the outputs of the unit's inputs. A build then runs in three ste
 2. For a build that roots its outputs in a worktree, the [no-op guards](roots-and-state.md#the-no-op-guards)
    come next, which read files and nothing of the store's: when they hold, every unit is reused and
    the store is never opened. Otherwise there's one hold over the plan's inputs, everything the walk
-   found, and the manifests the worktree's generations name, which is one batched query.
-   The inputs it found missing are added or built beside the units, each download a build of its own,
-   at most half the store's operations at once, since each holds one for its whole download. A unit
-   waits only for the inputs it reads, each as it lands, and only once it would run its program. A unit whose output is still valid, with all its inputs valid
-   too, is reused, and a no-op roots from that answer without asking again.
+   found, and the manifests the worktree's generations name, which is one batched query; a unit
+   whose output is still valid, with all its inputs valid too, is reused, and a no-op roots from
+   that answer without asking again. The inputs it found missing are added or built beside the
+   units, each download a build of its own, at most half the store's operations at once, since each
+   holds one for its whole download, and a unit waits only for the inputs it reads, each as it
+   lands, once it would run its program. The sources a program may list, such as those a build
+   script's run reads, are the exception: those the store lacks go in one add with the outputs of
+   the units that make them, which run first, and no compile starts until it lands. So every unit
+   reads them at their store paths, which list as a derivation's do on every filesystem.
 3. The rest run as dataflow, each unit a task that starts once its own inputs are done. It looks
    itself up again first, since an input it waited for may have given the bytes it had before, which
    is early cutoff, and takes a build slot only to run, as [scheduling](scheduling.md) says.
@@ -139,13 +143,24 @@ index.
 Reusing a record refreshes it, so a record goes when it's been neither recorded nor reused for the
 expiry, or when a build finds its output gone. A key keeps only its newest few sets of reads.
 
-### Pairs found through their reads
+## Pairs are reused whole
 
-A pair's two units are found through their reads only together. Their outputs have to come from one
-compile, since whatever reads the metadata unit's output and whatever links the codegen unit's must see
-one crate hash, and a record for one unit says nothing of the other.
+A pair's two units are reused only together, and only when their outputs came from one compile, since
+whatever reads the metadata unit's output and whatever links the codegen unit's must see one crate
+hash. Two runs of one action needn't give one, so neither index is trusted to pair them. A record of
+one unit's reads says nothing of the other's. And from rustc 1.100.0 the crate hash covers the
+content hash of every source file the metadata names (`-Z metadata-crate-hash`, on by default,
+`rustc_metadata/src/rmeta/encoder.rs`), while a seeded run can keep its session's earlier metadata,
+so two runs of one action can give two crate hashes.
 
-So the walk takes a source-reads hit for either only when the other has a hit too, and the files the
-metadata unit's output holds are the same in the codegen unit's. The hold reuses it only beside its
-partner; otherwise both run from this build's actions, fused in the owned sandbox. A paired unit's own
-lookup, once it's a task, takes only the action index, which names this build's own action.
+The state database records, for each codegen output, the metadata output its compile released: a
+pair fused in the owned sandbox, or one whose units both built as derivations from an empty start,
+which give the bytes a fused run does. The walk keeps a pair's hits only where both units have one
+and the codegen output's recorded partner is the metadata output found beside it; otherwise both run
+from this build's actions, fused in the owned sandbox. At a unit's own lookup, once it's a task, the
+metadata unit offers what it found and the codegen unit decides for both by the same record. A pair
+with no record, built before partners were recorded or one whose units ran apart, runs as one once.
+
+The check costs one indexed read of the partner row per pair both of whose units were found, in one
+read per group the walk takes, and reads no output's bytes, so it grows with the units looked up,
+never with their size.

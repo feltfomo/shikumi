@@ -1,10 +1,5 @@
-//! the Rust backend: a Cargo workspace becomes the engine's units. Cargo's unit graph gives the
-//! units and their features, `cargo metadata` the packages, `Cargo.lock` the registry checksums;
-//! registry crates are fetched as fixed-output derivations and unpacked as units, and the
-//! workspace's own packages are added to the store by content. each library crate is a metadata
-//! unit and a codegen unit, which the owned sandbox runs as one process; build scripts, proc
-//! macros, binaries and tests are units of their own. how the units fit together is in
-//! docs/architecture/rust-backend.md.
+//! the Rust backend: a Cargo workspace becomes the engine's units, as
+//! docs/architecture/rust-backend.md says.
 //!
 //! every unit runs [`shikumi_rust_builder`]'s program, whichever executor runs it, so both give
 //! the same bytes from the same command.
@@ -20,10 +15,12 @@ mod metadata;
 mod plan;
 mod project;
 mod reads;
+mod rustflags;
 mod scan;
 mod source;
 mod unit_graph;
 
+use serde::{Deserialize, Serialize};
 use shikumi_derivation::{StoreDir, StorePath};
 use shikumi_engine::Choice;
 use shikumi_trace::{Release, SpanId, Trace};
@@ -55,6 +52,9 @@ pub struct Toolchain {
     /// the rpath lld's wrapper gives a link that names no library of its own, from the toolchain's
     /// [`LINK_RPATH`] file, which the flake makes beside [`LLD_LINK`].
     pub link_rpath: Option<shikumi_rust_builder::Rpath>,
+    /// the arguments every link with this toolchain takes beside the linker's, from the
+    /// toolchain's [`LINK_ARGS`] file.
+    pub link_args: Vec<String>,
     /// Shikumi's Rust builder, at `bin/shikumi-rust-builder`.
     pub builder: StorePath,
     /// curl, at `bin/curl`, and a CA bundle at `etc/ssl/certs/ca-bundle.crt`, for registry
@@ -113,6 +113,19 @@ pub const LLD_LINK: &str = "lld";
 /// wrapper gives a link that names no library of its own, in order. the flake reads both from a
 /// probe link of each shape Shikumi links, and refuses a toolchain whose shapes disagree.
 pub const LINK_RPATH: &str = "link-rpath";
+
+/// the toolchain directory's file beside [`LINK_RPATH`]: the rustc arguments every link with the
+/// toolchain takes beside the linker's, one per line, as the flake's probe decided and linked with.
+pub const LINK_ARGS: &str = "link-args";
+
+/// reads a toolchain's [`LINK_ARGS`] file; none for a toolchain without one, which takes none.
+fn link_args(path: &Path) -> Result<Vec<String>, RustError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text.lines().map(str::to_owned).collect()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(RustError::io(path)(error)),
+    }
+}
 
 /// reads a toolchain's [`LINK_RPATH`] file; none for a toolchain without one, whose links keep
 /// the wrapper's own search. the bench reads every candidate's toolchain, one an older tree built
@@ -175,9 +188,12 @@ impl Toolchain {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(RustError::io(&link)(error)),
         };
-        let link_rpath = match lld {
-            Some(_) => link_rpath(&root.join(LINK_RPATH))?,
-            None => None,
+        let (link_rpath, link_args) = match lld {
+            Some(_) => (
+                link_rpath(&root.join(LINK_RPATH))?,
+                link_args(&root.join(LINK_ARGS))?,
+            ),
+            None => (None, Vec::new()),
         };
         Ok(Self {
             rustc,
@@ -185,6 +201,7 @@ impl Toolchain {
             bintools,
             lld,
             link_rpath,
+            link_args,
             builder,
             curl,
             cacert,
@@ -196,7 +213,7 @@ impl Toolchain {
         })
     }
 
-    pub(crate) fn rustc_program(&self, dir: &StoreDir) -> String {
+    pub fn rustc_program(&self, dir: &StoreDir) -> String {
         format!("{}/bin/rustc", dir.display(&self.rustc))
     }
 
@@ -330,18 +347,21 @@ pub(crate) struct Host {
     pub(crate) triple: String,
     /// `rustc -vV` whole, which every crate's `-C metadata` hashes, as Cargo's does.
     pub(crate) version: String,
-    /// `rustc --print cfg`, as name and value.
+    /// `rustc --print cfg` with `rustflags`, as name and value.
     pub(crate) cfg: Vec<(String, Option<String>)>,
+    /// the flags every unit's rustc takes from the Cargo configs inside the workspace's
+    /// repository, as [`rustflags::Configs::flags`] gives them.
+    pub(crate) rustflags: Vec<String>,
 }
 
-/// what makes rustc print another version than its own (rustc 1.99.0
-/// `rustc_driver_impl/src/lib.rs`).
+/// what makes rustc print another version than its own (`rustc_driver_impl/src/lib.rs`, the same
+/// at 1.99.0 and 1.100.0).
 pub(crate) const VERSION_OVERRIDE: &str = "RUSTC_OVERRIDE_VERSION_STRING";
 
 impl Host {
     /// the version string rustc hashes into every crate's id: the first line `rustc -vV` prints,
-    /// after `rustc ` (rustc 1.99.0 `rustc_driver_impl/src/lib.rs`), which a build of the same
-    /// release by someone else prints differently.
+    /// after `rustc ` (`version_at_macro_invocation`, `rustc_driver_impl/src/lib.rs`, the same at
+    /// 1.99.0 and 1.100.0), which a build of the same release by someone else prints differently.
     pub(crate) fn crate_id_version(&self) -> Result<&str, RustError> {
         self.version
             .lines()
@@ -355,21 +375,26 @@ impl Host {
             })
     }
 
-    /// what the toolchain's rustc prints for `-vV` and for `--print cfg`, for [`Host::read`] and
-    /// for the plan cache to keep.
+    /// what the toolchain's rustc prints for `-vV`, and for `--print cfg` with the flags `configs`
+    /// give it, for [`Host::read`] and for the plan cache to keep, with those flags. the flags and
+    /// the cfg decide each other, since a `cfg(...)` table applies by the cfg the flags print, so
+    /// they're settled as Cargo 1.99.0 and 1.100.0 settle them (`target_info.rs`,
+    /// `TargetInfo::new`): the flags without the cfg tables, the cfg they print, the flags again
+    /// with that cfg, and one more print when they changed.
     async fn probe(
         dir: &StoreDir,
         toolchain: &Toolchain,
         caller: &ask::Caller,
-    ) -> Result<(String, String), RustError> {
+        configs: &rustflags::Configs,
+    ) -> Result<Probed, RustError> {
         let rustc = toolchain.rustc_program(dir);
-        let run = |args: &'static [&'static str]| {
+        let run = |args: Vec<String>| {
             let rustc = rustc.clone();
             async move {
                 // the variable changes the version rustc prints and never the one it hashes into
                 // a crate's id, and no unit's rustc sees the caller's environment.
                 let mut command = caller.command(Path::new(&rustc));
-                command.env_remove(VERSION_OVERRIDE).args(args);
+                command.env_remove(VERSION_OVERRIDE).args(&args);
                 let output =
                     shikumi_parallel::process::output(command)
                         .await
@@ -386,32 +411,70 @@ impl Host {
                 Ok(String::from_utf8_lossy(&output.stdout).into_owned())
             }
         };
-        tokio::try_join!(run(&["-vV"]), run(&["--print", "cfg"]))
-    }
-
-    /// the host as what [`Host::probe`] printed says.
-    fn read(version: String, cfg: &str) -> Result<Self, RustError> {
-        let triple = version
-            .lines()
-            .find_map(|line| line.strip_prefix("host: "))
-            .ok_or_else(|| RustError::Tool {
-                tool: "rustc".to_owned(),
-                detail: "`rustc -vV` named no host".to_owned(),
-            })?
-            .to_owned();
-        let cfg = cfg
-            .lines()
-            .map(|line| match line.split_once('=') {
-                Some((name, value)) => (name.to_owned(), Some(value.trim_matches('"').to_owned())),
-                None => (line.to_owned(), None),
-            })
-            .collect();
-        Ok(Self {
-            triple,
+        let printing = |flags: &[String]| {
+            run(["--print", "cfg"]
+                .into_iter()
+                .map(str::to_owned)
+                .chain(flags.iter().cloned())
+                .collect())
+        };
+        let version = run(vec!["-vV".to_owned()]).await?;
+        let triple = triple_of(&version)?;
+        let mut rustflags = configs.flags(&triple, None)?;
+        let mut cfg = printing(&rustflags).await?;
+        let again = configs.flags(&triple, Some(&cfg_of(&cfg)))?;
+        if again != rustflags {
+            rustflags = again;
+            cfg = printing(&rustflags).await?;
+        }
+        Ok(Probed {
             version,
             cfg,
+            rustflags,
         })
     }
+
+    /// the host as what [`Host::probe`] printed says, with the flags it printed the cfg with.
+    fn read(probed: Probed) -> Result<Self, RustError> {
+        Ok(Self {
+            triple: triple_of(&probed.version)?,
+            cfg: cfg_of(&probed.cfg),
+            version: probed.version,
+            rustflags: probed.rustflags,
+        })
+    }
+}
+
+/// what [`Host::probe`] gives: `rustc -vV` and `rustc --print cfg` as printed, and the flags the
+/// cfg was printed with, which every unit's rustc takes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Probed {
+    pub(crate) version: String,
+    pub(crate) cfg: String,
+    pub(crate) rustflags: Vec<String>,
+}
+
+/// the host triple `rustc -vV` names.
+fn triple_of(version: &str) -> Result<String, RustError> {
+    version
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .map(str::to_owned)
+        .ok_or_else(|| RustError::Tool {
+            tool: "rustc".to_owned(),
+            detail: "`rustc -vV` named no host".to_owned(),
+        })
+}
+
+/// `rustc --print cfg` as names and values.
+fn cfg_of(cfg: &str) -> Vec<(String, Option<String>)> {
+    cfg.lines()
+        .map(|line| match line.split_once('=') {
+            Some((name, value)) => (name.to_owned(), Some(value.trim_matches('"').to_owned())),
+            None => (line.to_owned(), None),
+        })
+        .collect()
 }
 
 /// the workspace at `manifest` as a plan of the units the selection's Cargo command would build:
@@ -535,6 +598,7 @@ mod tests {
             .iter()
             .chain(cfg!(target_os = "linux").then_some(&LLD_LINK))
             .chain(cfg!(target_os = "linux").then_some(&LINK_RPATH))
+            .chain(cfg!(target_os = "linux").then_some(&LINK_ARGS))
             .map(|&name| name.to_owned())
             .collect();
         assert_eq!(linked, read);

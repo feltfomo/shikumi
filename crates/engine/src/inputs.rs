@@ -41,13 +41,28 @@ pub(crate) fn on_disk(inputs: &[Input], owned: bool) -> HashMap<StorePath, PathB
         .collect()
 }
 
+/// the added inputs another step of the build adds rather than [`place`]: those the owned sandbox
+/// shows from their trees on disk, added before any unit runs, and those a program may list, added
+/// in the batch before the first compile.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Apart<'a> {
+    pub(crate) on_disk: &'a HashMap<StorePath, PathBuf>,
+    pub(crate) listed: &'a BTreeSet<StorePath>,
+}
+
+impl Apart<'_> {
+    fn holds(&self, path: &StorePath) -> bool {
+        self.on_disk.contains_key(path) || self.listed.contains(path)
+    }
+}
+
 /// the paths [`place`] adds or builds for `inputs`, by `valid`, what the build's hold found: each
 /// added path the store lacks, and each fetched derivation's output it lacks, apart from those
-/// in `on_disk`.
+/// `apart` holds.
 pub(crate) fn placing(
     inputs: &[Input],
     valid: &BTreeSet<StorePath>,
-    on_disk: &HashMap<StorePath, PathBuf>,
+    apart: Apart<'_>,
 ) -> BTreeSet<StorePath> {
     inputs
         .iter()
@@ -55,7 +70,7 @@ pub(crate) fn placing(
             Input::Added { address, .. } => address.path(),
             Input::Fetched(drv) => output(drv),
         })
-        .filter(|path| !valid.contains(*path) && !on_disk.contains_key(*path))
+        .filter(|path| !valid.contains(*path) && !apart.holds(path))
         .cloned()
         .collect()
 }
@@ -66,9 +81,9 @@ pub(crate) fn placing(
 pub(crate) fn adding(
     inputs: &[Input],
     valid: &BTreeSet<StorePath>,
-    on_disk: &HashMap<StorePath, PathBuf>,
+    apart: Apart<'_>,
 ) -> BTreeSet<StorePath> {
-    let mut adding = placing(inputs, valid, on_disk);
+    let mut adding = placing(inputs, valid, apart);
     adding.extend(inputs.iter().filter_map(|input| match input {
         Input::Fetched(drv) if !valid.contains(output(drv)) && !valid.contains(drv.path()) => {
             Some(drv.path().clone())
@@ -146,7 +161,7 @@ fn fetches_at_once(operations: Option<NonZeroUsize>, fetches: NonZeroUsize) -> N
 }
 
 /// adds every input the store lacks, by `valid`, what the build's hold found, apart from those
-/// in `on_disk`, and builds every fetch whose output it lacks, the two side by side, since
+/// `apart` holds, and builds every fetch whose output it lacks, the two side by side, since
 /// neither reads the other. each fetch is a build of its own, started as soon as there's room for
 /// it, so a unit that reads one fetch waits for that one alone. `chain` is what released the
 /// hold's answer; each path is sent to `placing` with what released it once the store has it,
@@ -155,7 +170,7 @@ pub(crate) async fn place<T>(
     store: &Arc<T>,
     inputs: &[Input],
     valid: &BTreeSet<StorePath>,
-    on_disk: &HashMap<StorePath, PathBuf>,
+    apart: Apart<'_>,
     trace: &Arc<Trace>,
     chain: &mut Chain,
     mut placing: Placing,
@@ -169,7 +184,7 @@ where
     for input in inputs {
         match input {
             Input::Added { address, .. } => {
-                if !valid.contains(address.path()) && !on_disk.contains_key(address.path()) {
+                if !valid.contains(address.path()) && !apart.holds(address.path()) {
                     let source = nar_of(input).expect("an added input has a NAR");
                     sent += source.nar_size;
                     adds.push(source);
@@ -281,6 +296,25 @@ pub(crate) async fn add_shown<T: StoreTransport>(
     Ok(sent)
 }
 
+/// what adds each input at `listed`, by its place in `inputs`, that `valid`, what the build's hold
+/// found, says the store lacks: the sources a program may list, which the batch before the first
+/// compile adds beside the listed units' outputs.
+pub(crate) fn listed_sources(
+    inputs: &[Input],
+    listed: &[usize],
+    valid: &BTreeSet<StorePath>,
+) -> Vec<SourceNar> {
+    listed
+        .iter()
+        .map(|&at| &inputs[at])
+        .filter(|input| match input {
+            Input::Added { address, .. } => !valid.contains(address.path()),
+            Input::Fetched(_) => false,
+        })
+        .filter_map(nar_of)
+        .collect()
+}
+
 /// what adds `input` to the store, if it's an added one.
 fn nar_of(input: &Input) -> Option<SourceNar> {
     match input {
@@ -334,7 +368,12 @@ mod tests {
         let inputs =
             [&missing, &drv_held, &output_held].map(|drv| Input::Fetched(Box::new(drv.clone())));
         let valid = BTreeSet::from([drv_held.path().clone(), output(&output_held).clone()]);
-        let adding = adding(&inputs, &valid, &HashMap::new());
+        let (on_disk, listed) = (HashMap::new(), BTreeSet::new());
+        let apart = Apart {
+            on_disk: &on_disk,
+            listed: &listed,
+        };
+        let adding = adding(&inputs, &valid, apart);
         assert_eq!(
             adding,
             BTreeSet::from([
@@ -345,7 +384,59 @@ mod tests {
             "the build's added paths for its fetches"
         );
         // the units wait only on what they read: a fetch's output, never its `.drv`.
-        assert!(!placing(&inputs, &valid, &HashMap::new()).contains(missing.path()));
+        assert!(!placing(&inputs, &valid, apart).contains(missing.path()));
+    }
+
+    fn added(name: &str) -> Input {
+        let bytes = name.as_bytes().to_vec();
+        let address = StoreDir::default()
+            .source_address(
+                &StoreName::new(name).unwrap(),
+                Sha256::digest(&bytes),
+                shikumi_derivation::References::default(),
+            )
+            .unwrap();
+        Input::Added {
+            address,
+            nar_size: 1,
+            nar: Arc::new(move || {
+                let bytes = bytes.clone();
+                shikumi_transport::produced(move |out| out.write_all(&bytes))
+            }),
+            tree: None,
+        }
+    }
+
+    fn path_of(input: &Input) -> StorePath {
+        match input {
+            Input::Added { address, .. } => address.path().clone(),
+            Input::Fetched(drv) => output(drv).clone(),
+        }
+    }
+
+    // a source a program may list goes in the batch before the first compile, with the listed
+    // units' outputs, never in the hold's placing beside the units: the store has it before any
+    // compile starts, and nothing adds it twice. one the store has goes in neither.
+    #[test]
+    fn a_listed_input_is_added_by_the_batch_and_not_beside_the_units() {
+        let inputs = [added("listed"), added("plain"), added("held")];
+        let valid = BTreeSet::from([path_of(&inputs[2])]);
+        let on_disk = HashMap::new();
+        let listed = BTreeSet::from([path_of(&inputs[0]), path_of(&inputs[2])]);
+        let apart = Apart {
+            on_disk: &on_disk,
+            listed: &listed,
+        };
+        assert_eq!(
+            placing(&inputs, &valid, apart),
+            BTreeSet::from([path_of(&inputs[1])]),
+            "what the hold's placing adds beside the units"
+        );
+        let batch: Vec<StorePath> = listed_sources(&inputs, &[0, 2], &valid)
+            .iter()
+            .map(|source| source.address.path().clone())
+            .collect();
+        assert_eq!(batch, [path_of(&inputs[0])], "what the batch adds");
     }
 
     fn runtime() -> tokio::runtime::Runtime {
@@ -367,12 +458,16 @@ mod tests {
             .iter()
             .map(|drv| Input::Fetched(Box::new(drv.clone())))
             .collect();
-        let paths = placing(&inputs, &BTreeSet::new(), &HashMap::new());
+        let (valid, on_disk, listed) = (BTreeSet::new(), HashMap::new(), BTreeSet::new());
+        let apart = Apart {
+            on_disk: &on_disk,
+            listed: &listed,
+        };
+        let paths = placing(&inputs, &valid, apart);
         let (sending, placed) = placings(paths);
-        let (valid, on_disk) = (BTreeSet::new(), HashMap::new());
         runtime().block_on(async {
             let mut chain = Chain::start();
-            let placed_all = place(store, &inputs, &valid, &on_disk, trace, &mut chain, sending);
+            let placed_all = place(store, &inputs, &valid, apart, trace, &mut chain, sending);
             let (placed_all, ()) = tokio::join!(placed_all, checking(placed));
             placed_all.unwrap();
         });

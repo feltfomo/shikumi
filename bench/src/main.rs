@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 
 use shikumi_bench::bar::BarFixture;
-use shikumi_bench::baseline::{self, BaselineConfig};
+use shikumi_bench::baseline::{self, BaselineConfig, CargoTools};
 use shikumi_bench::cargo_path::CargoPath;
 use shikumi_bench::counts::Counted;
 use shikumi_bench::fixture::checkout::{Checkout, Checkouts};
@@ -633,7 +633,7 @@ struct ShikumiParts {
 impl ShikumiArgs {
     fn parts(self, toolchain: Toolchain) -> Result<ShikumiParts, String> {
         // what the measured checkout builds is the one shikumi and toolchain a run may measure.
-        let built = shikumi_bench::identity::Built::of(&self.checkout, toolchain)?;
+        let built = shikumi_bench::identity::Built::of(&self.checkout, toolchain, &self.toolchain)?;
         built.check(&self.shikumi, &self.toolchain)?;
         let name = self
             .machine
@@ -1023,8 +1023,6 @@ struct CompareArgs {
     shikumi: ShikumiArgs,
     #[command(flatten)]
     workspace: WorkspaceArgs,
-    #[arg(help = CARGO, long, default_value = "cargo")]
-    cargo: PathBuf,
     #[arg(
         help = "The editing scenario whose edit is made before the compared builds, by its record name",
         long,
@@ -1057,8 +1055,8 @@ fn compare_rustc(args: CompareArgs) -> Result<(), String> {
         workspace: args.workspace.generate()?,
         edit: args.scenario,
         crate_name: args.crate_name,
+        cargo: CargoTools::of(&shikumi.toolchain)?,
         shikumi,
-        cargo: args.cargo,
         work_dir,
         memory: memory(),
     };
@@ -1096,8 +1094,6 @@ struct BarArgs {
         long
     )]
     cargo_paths: Option<PathBuf>,
-    #[arg(help = CARGO, long, default_value = "cargo")]
-    cargo: PathBuf,
     #[arg(
         help = concat!(
             "Build both sides with the checkout's comparison-toolchain, whose rustc is the ",
@@ -1214,7 +1210,7 @@ impl SecondArgs {
             self.second_toolchain,
         ) {
             (Some(checkout), Some(shikumi), Some(toolchain)) => {
-                let built = shikumi_bench::identity::Built::of(&checkout, package)?;
+                let built = shikumi_bench::identity::Built::of(&checkout, package, &toolchain)?;
                 built.check(&shikumi, &toolchain)?;
                 if Some(&built) == first.run.built.as_ref() {
                     return Err("--second-checkout builds what --checkout does".to_owned());
@@ -2496,17 +2492,14 @@ fn bar(command: BarCommand) -> Result<(), String> {
     shikumi.run.placement = shikumi_bench::placement::Placement::new(args.place)?
         .named()
         .cloned();
-    // a comparison's Cargo builds run the same timer Shikumi's do: its toolchain's rustc.
-    let cargo_rustc =
-        (toolchain == Toolchain::Comparison).then(|| shikumi.toolchain.join("rustc/bin/rustc"));
+    let cargo = CargoTools::of(&shikumi.toolchain)?;
     let second = args.second.shikumi(&shikumi, toolchain)?;
     let shikumi = std::iter::once(shikumi).chain(second).collect();
     let bar = shikumi_bench::bar::Bar {
         fixture,
         rounds: args.rounds,
         counted_rounds: args.counted_rounds,
-        cargo: args.cargo,
-        cargo_rustc,
+        cargo,
         work_dir,
         shikumi,
         traces: args.traces,

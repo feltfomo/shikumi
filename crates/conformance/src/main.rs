@@ -2,25 +2,24 @@
 //! against a live daemon through one store transport per run: the Nix CLI on the PATH, the
 //! daemon's socket, or `ssh-ng`. it's meant to run as an untrusted user, which it checks, so the
 //! daemon re-derives every content address it's sent rather than taking it on trust.
-//!
-//! with `--collect-garbage` it ends by collecting garbage over the whole store, so it belongs on a
-//! throwaway store such as a conformance VM's. it prints one line per check and exits 0 when every
-//! check passes, 1 when one fails and 2 when the run itself can't finish.
 
 mod cases;
 mod clock;
 mod cutoff;
 mod engine;
+mod linking;
 mod memory;
 mod netzero;
 mod owner;
 mod probes;
 mod push;
+mod registry_listing;
 mod report;
 mod roots;
 mod rust;
 mod stamp;
 mod store;
+mod warm_rmeta;
 mod watch;
 mod windows;
 mod worktree_paths;
@@ -111,10 +110,17 @@ struct Args {
     /// the unwrapped rustc the engine's opt-level 0 case compiles with, as its package's path.
     #[arg(long)]
     rustc: PathBuf,
-    /// the Rust toolchain directory `shikumi build` builds with, as the flake's rust-toolchain
-    /// package makes it, which the Rust backend's case plans and builds with.
+    /// each Rust toolchain directory Shikumi builds with, as the flake makes them, the one
+    /// `shikumi build` builds with unless told otherwise first. the Rust backend's cases that hold
+    /// what a toolchain's rustc does run with each; the rest with the first.
+    #[arg(long, required = true)]
+    rust_toolchain: Vec<PathBuf>,
+    /// ripgrep's source at the commit the warm-against-fresh case builds, nix/ripgrep.nix's.
     #[arg(long)]
-    rust_toolchain: PathBuf,
+    ripgrep: PathBuf,
+    /// that source's registry crates as Cargo's directory source, nix/ripgrep.nix's.
+    #[arg(long)]
+    ripgrep_vendor: PathBuf,
     /// a part of a run this harness starts as a process of its own; never given by hand.
     #[arg(long = engine::CHILD, value_enum, hide = true)]
     child: Option<engine::Child>,
@@ -321,10 +327,64 @@ async fn common<T: StoreTransport>(
     Ok(())
 }
 
-/// the toolchain the Rust backend's case builds with.
-fn rust_toolchain(args: &Args, dir: &StoreDir) -> Result<shikumi_rust::Toolchain, HarnessError> {
-    shikumi_rust::Toolchain::from_links(&args.rust_toolchain, dir)
-        .map_err(|error| HarnessError::Usage(error.to_string()))
+/// the rustc a toolchain directory names, as a report names it.
+fn rustc_of(toolchain: &shikumi_rust::Toolchain, dir: &StoreDir) -> String {
+    dir.display(&toolchain.rustc).to_string()
+}
+
+/// every toolchain given, parsed once; the first is the one `shikumi build` builds with unless
+/// told otherwise.
+struct Toolchains {
+    default: shikumi_rust::Toolchain,
+    others: Vec<shikumi_rust::Toolchain>,
+}
+
+impl Toolchains {
+    fn parse(args: &Args, dir: &StoreDir) -> Result<Self, HarnessError> {
+        let mut all = args
+            .rust_toolchain
+            .iter()
+            .map(|root| {
+                shikumi_rust::Toolchain::from_links(root, dir)
+                    .map_err(|error| HarnessError::Usage(error.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if all.is_empty() {
+            return Err(HarnessError::Usage(
+                "no Rust toolchain given: pass --rust-toolchain".to_owned(),
+            ));
+        }
+        let default = all.remove(0);
+        Ok(Self {
+            default,
+            others: all,
+        })
+    }
+
+    /// every toolchain, the default first.
+    fn all(&self) -> impl Iterator<Item = &shikumi_rust::Toolchain> {
+        std::iter::once(&self.default).chain(&self.others)
+    }
+}
+
+/// the Rust backend's cases and its linking cases, under each toolchain, through `store`.
+async fn rust_cases<T: StoreTransport + Send + Sync + 'static>(
+    store: &Arc<T>,
+    context: &engine::Context<'_>,
+    toolchains: &Toolchains,
+    report: &mut Report,
+) -> Result<(), HarnessError> {
+    for toolchain in toolchains.all() {
+        report.note(
+            "rust",
+            "the toolchain the next cases build with",
+            rustc_of(toolchain, context.dir),
+        );
+        rust::run(store.clone(), context, toolchain, report).await?;
+        watch::step("rust-linking");
+        linking::run(store.clone(), context, toolchain, report).await?;
+    }
+    Ok(())
 }
 
 /// the engine cases' tools, as store paths.
@@ -397,8 +457,8 @@ async fn as_child(
             engine::as_interrupt_child(Choice::Derivations, store, context).await
         }
         engine::Child::Memory if on_socket => {
-            let toolchain = rust_toolchain(args, dir)?;
-            memory::child(store, context, &toolchain, &args.socket).await
+            let toolchains: Vec<_> = Toolchains::parse(args, dir)?.all().cloned().collect();
+            memory::child(store, context, &toolchains, &args.socket).await
         }
         engine::Child::Memory => Err(HarnessError::Usage(
             "the memory child builds through the daemon's socket, so it runs on the socket"
@@ -460,13 +520,16 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
             )));
             watch::step("engine");
             engine::run(store.clone(), &context, report).await?;
+            // the toolchains are read where the Rust cases begin, so an earlier failure stays the
+            // run's own.
+            let toolchains = Toolchains::parse(&args, &dir)?;
             watch::step("rust");
-            let toolchain = rust_toolchain(&args, &dir)?;
-            rust::run(store.clone(), &context, &toolchain, report).await?;
+            rust_cases(&store, &context, &toolchains, report).await?;
+            let toolchain = &toolchains.default;
             watch::step("rust-build-time");
-            stamp::run(store.clone(), &context, &toolchain, report).await?;
+            stamp::run(store.clone(), &context, toolchain, report).await?;
             watch::step("rust-clock");
-            clock::run(store.clone(), &context, &toolchain, report).await?;
+            clock::run(store.clone(), &context, toolchain, report).await?;
             watch::step("windows");
             windows::run(store.clone(), &context, report).await?;
             watch::step("net-zero");
@@ -522,16 +585,30 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
             );
             watch::step("engine");
             engine::run(engines.clone(), &context, report).await?;
+            // the toolchains are read where the Rust cases begin, so an earlier failure stays the
+            // run's own.
+            let toolchains = Toolchains::parse(&args, &dir)?;
             if engines.local() {
                 watch::step("rust");
-                let toolchain = rust_toolchain(&args, &dir)?;
-                rust::run(engines.clone(), &context, &toolchain, report).await?;
+                rust_cases(&engines, &context, &toolchains, report).await?;
+                let toolchain = &toolchains.default;
                 watch::step("rust-build-time");
-                stamp::run(engines.clone(), &context, &toolchain, report).await?;
+                stamp::run(engines.clone(), &context, toolchain, report).await?;
                 watch::step("rust-clock");
-                clock::run(engines.clone(), &context, &toolchain, report).await?;
+                clock::run(engines.clone(), &context, toolchain, report).await?;
                 watch::step("rust-worktree-paths");
-                worktree_paths::run(engines.clone(), &context, &toolchain, report).await?;
+                worktree_paths::run(engines.clone(), &context, toolchain, report).await?;
+                // a large workspace's builds, so one transport's, which is the user's.
+                if args.transport == Transport::Socket {
+                    let ripgrep = warm_rmeta::Ripgrep {
+                        source: &args.ripgrep,
+                        vendor: &args.ripgrep_vendor,
+                    };
+                    for toolchain in toolchains.all() {
+                        watch::step("warm-rmeta");
+                        warm_rmeta::run(&engines, &context, toolchain, &ripgrep, report).await?;
+                    }
+                }
             }
             watch::step("windows");
             windows::run(engines.clone(), &context, report).await?;
@@ -559,11 +636,11 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
                 netzero::run(builds, close, &context, report).await?;
                 // the Rust backend's whole build talks to the daemon's socket itself.
                 if args.transport == Transport::Socket {
-                    let toolchain = rust_toolchain(&args, &dir)?;
+                    let toolchain = &toolchains.default;
                     watch::step("owner-window");
-                    owner::window(&context, &toolchain, &args.socket, report).await?;
+                    owner::window(&context, toolchain, &args.socket, report).await?;
                     watch::step("owner-ownerless");
-                    owner::ownerless(&context, &toolchain, &args.socket, report).await?;
+                    owner::ownerless(&context, toolchain, &args.socket, report).await?;
                     watch::step("memory");
                     memory::run(&context, report).await?;
                 }
@@ -639,6 +716,9 @@ struct Ingest {
     args: shikumi_rust::cli::IngestArgs,
 }
 
+/// prints one line per check and exits 0 when every check passes, 1 when one fails and 2 when the
+/// run itself can't finish. with `--collect-garbage` it ends by collecting garbage over the whole
+/// store, so it belongs on a throwaway store such as a conformance VM's.
 fn main() -> ExitCode {
     if std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new(shikumi_rust::cli::INGEST))

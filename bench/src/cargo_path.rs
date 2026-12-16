@@ -2,10 +2,6 @@
 //! writes: what Shikumi's path is held beside, in the same terms where the report can say them.
 //! where a bar takes it from is on docs/bench/bar.md, under Cargo's critical path. a
 //! line per build lives beside the timing records, never in them.
-//!
-//! the report names, for each unit, when rustc ran and which units its end, or its metadata, let
-//! start; it doesn't name when Cargo found a unit ready, nor what Cargo did between units, nor
-//! what ran before its clock started or after its last unit.
 
 use schemars::{JsonSchema, Schema};
 use serde::{Deserialize, Serialize};
@@ -150,6 +146,10 @@ fn ns(seconds: f64) -> u64 {
 }
 
 impl Report {
+    /// reads the report Cargo 1.99.0 and 1.100.0 write (src/compiler/timings/), which names, for
+    /// each unit, when rustc ran and which units its end, or its metadata, let start; it doesn't
+    /// name when Cargo found a unit ready, nor what Cargo did between units, nor what ran before
+    /// its clock started or after its last unit.
     fn read(html: &str) -> Result<Self, ContractError> {
         let refuse = |detail: &str| ContractError::new(format!("Cargo's timing report {detail}"));
         let data = html
@@ -290,8 +290,8 @@ impl Report {
 mod tests {
     use super::*;
 
-    /// a report as Cargo 1.99.0 writes one, cut to what the reader reads: its unit data, with the
-    /// fields it passes over, and the line that says its jobs.
+    /// a report as Cargo 1.99.0 and 1.100.0 write one, cut to what the reader reads: its unit data,
+    /// with the fields it passes over, and the line that says its jobs.
     fn report(jobs: u32, units: &str) -> String {
         format!(
             "<td>Max concurrency:</td><td>2 (jobs={jobs} ncpu=16)</td>\n\
@@ -317,8 +317,9 @@ mod tests {
 
     const MS: u64 = 1_000_000;
 
-    // Cargo 1.99.0 writes `"sections": null` for a unit it has no sections for, as for the test
-    // harnesses a tests build runs, and the report still reads: such a unit has no metadata time.
+    // Cargo 1.99.0 and 1.100.0 write `"sections": null` for a unit it has no sections for, as for
+    // the test harnesses a tests build runs, and the report still reads: such a unit has no
+    // metadata time.
     #[test]
     fn a_unit_without_sections_reads_as_one_with_no_metadata() {
         let without = r#"{"i": 1, "name": "c1", "version": "0.1.0", "mode": "test",
@@ -380,6 +381,83 @@ mod tests {
         // c42's run, from 0.25 s to 0.45 s, and c7's up to its metadata at 0.15 s.
         assert_eq!(spent(&path, tool), 200 * MS + 100 * MS);
         assert_eq!(path.iter().map(|(_, ns)| ns).sum::<u64>(), 500 * MS);
+    }
+
+    // the page the toolchain's own Cargo writes for a real build reads, with both readers: two
+    // libraries, `b` started by `a`'s metadata, as Cargo pipelines them. under each toolchain the
+    // flake builds with, so a Cargo whose page has another shape fails here.
+    #[test]
+    fn a_real_build_s_timing_page_reads() {
+        let root = std::env::var_os(shikumi_rust::TOOLCHAIN_VARIABLE)
+            .expect("SHIKUMI_RUST_TOOLCHAIN isn't set; run the tests in `nix develop`");
+        let dir = shikumi_derivation::StoreDir::default();
+        let toolchain = shikumi_rust::Toolchain::from_links(std::path::Path::new(&root), &dir)
+            .expect("the toolchain directory reads");
+        let work = tempfile::tempdir().unwrap();
+        let ws = work.path().join("ws");
+        for (name, code, deps) in [
+            ("a", "pub fn a() -> u64 { 1 }\n", ""),
+            (
+                "b",
+                "pub fn b() -> u64 { a::a() + 1 }\n",
+                "a = { path = \"../a\" }\n",
+            ),
+        ] {
+            std::fs::create_dir_all(ws.join(name).join("src")).unwrap();
+            std::fs::write(
+                ws.join(name).join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+                     [dependencies]\n{deps}"
+                ),
+            )
+            .unwrap();
+            std::fs::write(ws.join(name).join("src/lib.rs"), code).unwrap();
+        }
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"3\"\n",
+        )
+        .unwrap();
+        // a home of its own, so no configuration of the machine's reaches the build.
+        let built = std::process::Command::new(&toolchain.cargo)
+            .args(["build", "--offline", "--timings", "-j2"])
+            .current_dir(&ws)
+            .env("CARGO_HOME", work.path().join("home"))
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_BUILD_RUSTFLAGS")
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let html =
+            std::fs::read_to_string(ws.join("target/cargo-timings/cargo-timing.html")).unwrap();
+        let read = Report::read(&html).unwrap();
+        assert_eq!((read.units.len(), read.jobs), (2, 2));
+        let (first, second) = if read.released[0].is_some() {
+            (1, 0)
+        } else {
+            (0, 1)
+        };
+        let (by, at) = read.released[second].expect("one unit was let start by the other");
+        assert_eq!(by, first);
+        assert_eq!(
+            Some(at),
+            read.units[first].metadata,
+            "the second library didn't start from the first's metadata"
+        );
+        let chain = crate::cores::chain(&html, 0).unwrap();
+        let names: Vec<&str> = chain.iter().map(|(name, ..)| name.as_str()).collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(
+            names
+                .iter()
+                .all(|name| name.starts_with('a') || name.starts_with('b'))
+        );
     }
 
     // a report that's missing what the path needs is refused, naming what it lacks.

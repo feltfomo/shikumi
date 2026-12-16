@@ -1,7 +1,7 @@
 //! a workspace member's `[lints]` as the lint flags Cargo gives each of its units, from its
-//! manifest as [`crate::manifests`] reads it. the reading and the flags follow Cargo 1.99.0
-//! (rust-lang/rust b940084d7 `src/tools/cargo`): `lints_to_rustflags` and `lints_inherit_with` in
-//! `src/workspace/parser/mod.rs` and the `TomlLint` types in
+//! manifest as [`crate::manifests`] reads it. the reading and the flags follow Cargo 1.99.0 and
+//! 1.100.0 (`src/tools/cargo` of rust-lang/rust b940084d7 and 0ef1bc386): `lints_to_rustflags` and
+//! `lints_inherit_with` in `src/workspace/parser/mod.rs` and the `TomlLint` types in
 //! `crates/cargo-util-schemas/src/manifest/mod.rs`.
 
 use std::cmp::Reverse;
@@ -176,9 +176,9 @@ mod tests {
             .collect())
     }
 
-    // the flags and their order are Cargo 1.99.0's for the same table: priority first, then the
-    // lint's name from the end of the alphabet, so a group like `all` at the default priority
-    // comes after the lints it holds.
+    // the flags and their order are Cargo 1.99.0's and 1.100.0's for the same table: priority
+    // first, then the lint's name from the end of the alphabet, so a group like `all` at the
+    // default priority comes after the lints it holds.
     #[test]
     fn a_members_inherited_lints_give_cargos_flags_in_cargos_order() {
         let root = tempfile::tempdir().unwrap();

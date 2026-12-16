@@ -1,11 +1,6 @@
-//! what a backend gives the engine: its units, which units each one reads the output of, a way to
-//! make a unit's action once those outputs are known, a guess of each unit's cost before it runs,
-//! the pairs of units the owned sandbox may run as one process, the warm state a unit's program
-//! keeps between runs, and what a unit's runs read of a source its action exposes more of than
-//! that, and the nodes a unit's program finds what its direct inputs reach through. a unit's
-//! inputs are content addressed, so its
-//! action, and with it its derivation and identity, exist only once every input has finished;
-//! that's what makes the schedule dataflow.
+//! what a backend gives the engine, each part at its method of [`Plan`]. a unit's inputs are
+//! content addressed, so its action, and with it its derivation and identity, exist only once every
+//! input has finished; that's what makes the schedule dataflow.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -64,10 +59,25 @@ pub struct Warm {
     /// backend's words; a run that left none, as one stopped part way through, left nothing worth
     /// keeping.
     pub reads: PathBuf,
+    /// where its program leaves its work until the work is placed, if it works so: what a run left
+    /// there is removed before any run is seeded from the directory, and kept for a run again that
+    /// places it.
+    pub work: Option<WarmWork>,
     /// the environment the program's own work sees, which a seed's recorded reads are checked
     /// against: what the sandbox gives the program, and what the program adds for the work it
     /// runs, such as a build script's variables for rustc.
     pub env: BTreeMap<String, String>,
+}
+
+/// the work a unit's program keeps in its warm directory until it's placed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarmWork {
+    /// the path, inside the directory, it works in.
+    pub path: PathBuf,
+    /// the variable, set empty, that runs the program to place what its tool finished there,
+    /// rather than run the tool; when the engine sets it is docs/architecture/memory-root.md, "A
+    /// filesystem that fills".
+    pub place: String,
 }
 
 /// a unit the engine writes rather than runs: a file naming what a program reading one of the
@@ -122,6 +132,97 @@ pub enum Input {
     },
     /// a fixed-output derivation's output, such as a download, built when it's missing.
     Fetched(Box<StoreDerivation>),
+}
+
+/// the sources [`Plan::listed`] names.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Listed {
+    /// the plan's inputs among them, by their places in [`Plan::inputs`]: each is an added one.
+    pub inputs: Vec<usize>,
+    /// the units whose outputs are among them, by their places in the plan.
+    pub units: Vec<usize>,
+}
+
+/// [`Listed`] checked against its plan, with which units wait for its batch.
+#[derive(Debug, Default)]
+pub(crate) struct Listing {
+    pub(crate) inputs: Vec<usize>,
+    pub(crate) units: Vec<usize>,
+    /// by unit, whether it starts only once the batch has landed: one that compiles, and that no
+    /// listed unit reads, however indirectly, since a listed unit waiting on it would never start.
+    pub(crate) waits: Vec<bool>,
+}
+
+impl Listing {
+    /// `listed` checked against the plan's `units` and its `inputs`, with `compiles` saying which
+    /// units run a compiler. linear in units and edges.
+    pub(crate) fn new(
+        units: &[Unit],
+        inputs: &[Input],
+        listed: Listed,
+        compiles: impl Fn(usize) -> bool,
+    ) -> Result<Self, EngineError> {
+        let Listed {
+            inputs: mut listed_inputs,
+            units: mut listed_units,
+        } = listed;
+        for listed in [&mut listed_inputs, &mut listed_units] {
+            listed.sort_unstable();
+            listed.dedup();
+        }
+        for &input in &listed_inputs {
+            match inputs.get(input) {
+                Some(Input::Added { .. }) => {}
+                Some(Input::Fetched(drv)) => {
+                    return Err(EngineError::Plan(format!(
+                        "the plan lists {}, a fetch, among the sources its programs list; only an \
+                         added input is one",
+                        drv.path()
+                    )));
+                }
+                None => {
+                    return Err(EngineError::Plan(format!(
+                        "the plan lists its input {input} among the sources its programs list, \
+                         and it has {} inputs",
+                        inputs.len()
+                    )));
+                }
+            }
+        }
+        if let Some(&unit) = listed_units.iter().find(|&&unit| unit >= units.len()) {
+            return Err(EngineError::Plan(format!(
+                "the plan lists unit {unit}'s output among the sources its programs list, and it \
+                 has {} units",
+                units.len()
+            )));
+        }
+        if listed_inputs.is_empty() && listed_units.is_empty() {
+            return Ok(Self {
+                waits: vec![false; units.len()],
+                ..Self::default()
+            });
+        }
+        let mut below = vec![false; units.len()];
+        let mut stack = listed_units.clone();
+        while let Some(unit) = stack.pop() {
+            if !std::mem::replace(&mut below[unit], true) {
+                stack.extend(&units[unit].inputs);
+            }
+        }
+        let waits = (0..units.len())
+            .map(|unit| !below[unit] && compiles(unit))
+            .collect();
+        Ok(Self {
+            inputs: listed_inputs,
+            units: listed_units,
+            waits,
+        })
+    }
+
+    /// whether the build has a batch to add before its first compile.
+    pub(crate) fn batches(&self) -> bool {
+        !self.inputs.is_empty() || !self.units.is_empty()
+    }
 }
 
 /// a directory laid out as an added input's NAR, with whatever keeps it from changing or going.
@@ -191,6 +292,8 @@ pub struct ToolRun {
     /// for a fused pair's run, from the program reading the tool's notice that the metadata is
     /// written to its saying the metadata is released, inside the tool's run.
     pub release: Option<(u64, u64)>,
+    /// whether the tool exited with success.
+    pub finished: bool,
 }
 
 /// a backend's units and their actions.
@@ -264,6 +367,21 @@ pub trait Plan: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// the sources a program of the plan's may list, such as a build script reading its package's
+    /// directory. the owned sandbox shows each at its store path, since only a store path lists as
+    /// a derivation's does on every filesystem, so the build adds those the store lacks in one
+    /// batch before any unit [`Plan::compiles`] starts. none for a plan whose programs list no
+    /// source.
+    fn listed(&self) -> Listed {
+        Listed::default()
+    }
+
+    /// whether `unit`'s program runs a compiler. such a unit starts only once every source
+    /// [`Plan::listed`] names is in the store; one that only copies or unpacks starts beside them.
+    fn compiles(&self, _unit: usize) -> bool {
+        true
+    }
+
     /// whether a warm directory whose run read `reads` suits work given `env`, and if not, why:
     /// the variable whose value changed, for the warning that says it.
     fn suits(&self, _env: &BTreeMap<String, String>, _reads: &str) -> Result<(), String> {
@@ -313,11 +431,8 @@ pub(crate) struct Graph {
     pub(crate) order: Vec<usize>,
     /// each unit's height: the summed [`Plan::cost`] of the units on the costliest chain of
     /// dependents from it to a unit nothing reads, itself included, a pair's units each the taller
-    /// of the two, since the pair asks for one build slot for both. a free slot goes to the
-    /// tallest unit waiting, the one with the most work still behind it: the critical-path
-    /// priority of Hu's list scheduling, weighted, linear in units and edges, where Cargo's own, a
-    /// sum over every transitive dependent (`src/cargo/util/dependency_queue.rs`,
-    /// `queue_finished`, at Cargo's rust-1.80.0 branch), grows with their product on a wide graph.
+    /// of the two, since the pair asks for one build slot for both. why a free slot goes by it is
+    /// docs/architecture/scheduling.md, "Build slots go to the critical chain".
     pub(crate) heights: Vec<u32>,
 }
 
@@ -385,10 +500,11 @@ impl Graph {
     }
 }
 
-/// checks that every pair can run as one process. a pair runs as one process started once the metadata unit can
-/// start, so everything the codegen unit reads has to be there by then: its inputs are among the
-/// metadata unit's. reading the metadata unit's own output would make the codegen unit's action,
-/// and so the process's command, wait for the metadata the process is still to write.
+/// checks that every pair can run as one process. a pair runs as one process started once the
+/// metadata unit can start, so everything the codegen unit reads has to be there by then: its
+/// inputs are among the metadata unit's. reading the metadata unit's own output would make the
+/// codegen unit's action, and so the process's command, wait for the metadata the process is still
+/// to write.
 fn check_pairs(units: &[Unit], pairs: &[Pair]) -> Result<(), EngineError> {
     let mut paired = vec![false; units.len()];
     // the metadata unit's inputs, marked while its pair is checked and cleared after, so each
