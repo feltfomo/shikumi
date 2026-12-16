@@ -17,7 +17,10 @@ disagree, this file wins.
 
 ## Worktrees
 
-Worktrees live outside the checkout, never inside it.
+The repository is worked with jj. Each agent that writes has its own jj workspace, outside the
+checkout and never inside it, made from the main checkout with `jj workspace add`. There are no Git
+worktrees, branches or merge commits: changes land on `main` in a straight line. jj's own commands
+are where to look, and Git is for reading.
 
 ## Protected invariants
 
@@ -39,7 +42,7 @@ These hold for every change. Relaxing one is a design decision, not something a 
 ## Commits
 
 Subject `area: message`, lowercase, imperative. A body is a blank line then `- ` bullets, one imperative
-sentence per change. No attribution trailers. Stage by name.
+sentence per change. No attribution trailers. What a jj change holds is what lands.
 
 ## Gates
 
@@ -69,7 +72,9 @@ for the current system:
   generated workspace. Every test has a deadline, set in `.config/nextest.toml`: one still running
   past it is ended and fails by name. The run goes through `repo-check writes`, which gives the
   tests every XDG directory in a scratch home of its own, leaves HOME as it is, and fails the check
-  naming each path a test created, changed or removed in the source tree or `/dev/shm`.
+  naming each path a test created, changed or removed in the source tree or `/dev/shm`. Under each
+  toolchain the flake supports beyond its first, it runs `rdeps(shikumi-rust)` again. Before the tests, it strips
+  the `[target]` tables nixpkgs' cargo setup hook writes into the build's Cargo config.
 - `links`: every relative link in a tracked Markdown file reaches a tracked path, and a fragment into a
   Markdown file names one of its headings or HTML anchors.
 - `private-names`: no tracked file or path contains a protected name. The names are held only as salted
@@ -211,8 +216,8 @@ derivation Nix built for it, each output they name, and every derivation under t
 check a failed build stopped, to `.runtime/gate/added` in the checkout it ran in, which a run that
 frees its own store paths gives the standing instructions' recorder as its list of what it added.
 
-The checks, and the gate's entry, see only what Git tracks, so a new file needs
-`git add --intent-to-add` before the gate sees it. For quick passes while working, run the same tools
+The checks, and the gate's entry, see only what Git tracks, so a new file is seen once a jj
+command, such as `jj status`, has run since. For quick passes while working, run the same tools
 inside `nix develop`: `cargo nextest run`, `cargo clippy --all-targets`, and
 `git ls-files -z | cargo run -q -p repo-check -- links` (or `names`, `history`, `length`, `attributes`, `pipes`,
 `errexit`, `removal`, `spawns`, `blocking`, `sleeps`, `threads`, `machine`, `manifests` or `test-modules`), and `cargo run -q -p repo-check --
