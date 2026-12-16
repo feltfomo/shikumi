@@ -739,6 +739,8 @@ pub(crate) struct Probe {
     /// the unit that fails as its work begins after its admission, if one does, so a test can
     /// fail a run whatever its store builds.
     pub(crate) failing: std::sync::Mutex<Option<usize>>,
+    /// how many times the engine's builds asked the gatherer for their listed sources' batch.
+    pub(crate) batches: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(test)]

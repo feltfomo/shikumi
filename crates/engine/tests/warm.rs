@@ -22,6 +22,8 @@ mod config;
 mod locks;
 #[path = "common/memory.rs"]
 mod memory;
+#[path = "common/programs.rs"]
+mod programs;
 #[path = "common/world.rs"]
 mod world;
 
@@ -1223,7 +1225,14 @@ enum Fills {
     /// the metadata from there, says it finished, and then places 16 MiB and the work; told to
     /// place, it places the work alone.
     Placing,
+    /// its tool writes a token of its own run into the metadata and says it's written, waits for
+    /// the test to let it go, carrying [`RELEASED_THEN_FILLS`], and then writes 16 MiB before its
+    /// rlib holds the same token, all before it would say it finished.
+    AfterRelease,
 }
+
+/// what an [`Fills::AfterRelease`] codegen unit's program waits carrying.
+const RELEASED_THEN_FILLS: &str = "a-pair-released-then-filled";
 
 /// a test unit's tool's run, read from the line it says it finished in.
 fn finished_tool(line: &str) -> Option<shikumi_engine::ToolRun> {
@@ -1329,6 +1338,14 @@ impl Plan for Paired {
             );
             let placed_after = format!("{bb} cp {work}/lib.rlib $out/lib.rlib");
             tool_then_place(&bb, (&placed, &tool, &placed_after))
+        } else if self.fills == Fills::AfterRelease {
+            let waits = programs::waiting(RELEASED_THEN_FILLS).replace("{bb}", &bb);
+            format!(
+                "token=token:$({bb} od -An -N8 -tx8 /dev/urandom | {bb} tr -d ' '); : {tag}; \
+                 {bb} mkdir -p $out; echo $token > $out/lib.rmeta; echo 'metadata written'; \
+                 {waits}{bb} dd if=/dev/zero of=$out/fill bs=1M count=16 || exit 1; \
+                 echo $token > $out/lib.rlib"
+            )
         } else {
             let fills = if self.fills == Fills::BeforeRelease {
                 format!("{bb} dd if=/dev/zero of=$out/fill bs=1M count=16 || exit 1; ")
@@ -1645,6 +1662,126 @@ fn a_pair_that_fills_memory_runs_again_on_disk_as_one_process_inside() {
             );
         }
     });
+}
+
+// a pair whose process released its metadata, which the metadata unit took, and then failed in
+// memory for want of room before its tool finished runs its tool again on disk: the metadata a
+// dependent compiled against and the rlib come from two runs, so the pair isn't recorded as one
+// compile and runs again at the next build. the run again releases nothing, and no run's release
+// line reaches what the codegen unit printed.
+#[test]
+fn a_pair_whose_run_fills_memory_after_its_release_is_not_recorded_as_one_compile() {
+    shikumi_testing::passes_with_memory(
+        "a_pair_whose_run_fills_memory_after_its_release_is_not_recorded_as_one_compile_inside",
+        8 << 20,
+    );
+}
+
+#[test]
+#[ignore = "run in a namespace of its own by a_pair_whose_run_fills_memory_after_its_release_is_not_recorded_as_one_compile"]
+fn a_pair_whose_run_fills_memory_after_its_release_is_not_recorded_as_one_compile_inside() {
+    shikumi_testing::in_memory_of_its_own();
+    let world = World::new();
+    let released = |root: &Path| files_named(root, "lib.rmeta") >= 2;
+    let (built, again) = std::thread::scope(|scope| {
+        let letting = scope.spawn(|| {
+            // the first run waits once the metadata unit has its release, its own output's copy
+            // and the released one both in memory, then fills it; its run again on disk goes on.
+            let first = shikumi_testing::within(std::time::Duration::from_secs(60), || {
+                programs::program(RELEASED_THEN_FILLS).is_some()
+                    && released(Path::new(shikumi_testing::MEMORY))
+            });
+            // each later run of the program, the run again and the next build's, is let go as
+            // it starts; a next build that reuses the pair runs none.
+            let mut pid = programs::program(RELEASED_THEN_FILLS);
+            programs::let_go(RELEASED_THEN_FILLS);
+            let mut later = 0;
+            while shikumi_testing::within(std::time::Duration::from_secs(60), || {
+                programs::program(RELEASED_THEN_FILLS).is_some_and(|now| Some(now) != pid)
+            }) {
+                pid = programs::program(RELEASED_THEN_FILLS);
+                programs::let_go(RELEASED_THEN_FILLS);
+                later += 1;
+                if later == 2 {
+                    break;
+                }
+            }
+            (first, later)
+        });
+        let (built, again) = runtime().block_on(async {
+            let sessions = world.sessions("a");
+            let engine = world.engine(Some(sessions.clone())).await;
+            world.built(&engine, Paired::new(&world.store, "one")).await;
+            let in_memory = engine_in_memory(&world, sessions.clone()).await;
+            let two = || Paired::new(&world.store, "two").filling(Fills::AfterRelease);
+            let (_, built) = world.built(&in_memory, two()).await;
+            let (_, again) = world.built(&engine, two()).await;
+            (built, again)
+        });
+        let (first, later) = letting.join().unwrap();
+        assert!(
+            first && later >= 1,
+            "the pair's first run never held after its release, or never ran again"
+        );
+        (built, again)
+    });
+    assert!(built.filled, "the pair's run didn't fill memory");
+    let token = |nar: &str| {
+        let at = nar.find("token:")?;
+        Some(nar[at..].split_whitespace().next()?.to_owned())
+    };
+    let (metadata, codegen) = runtime().block_on(async {
+        (
+            String::from_utf8_lossy(&world.nar(&built.units[0].output).await).into_owned(),
+            String::from_utf8_lossy(&world.nar(&built.units[1].output).await).into_owned(),
+        )
+    });
+    assert_ne!(
+        token(&metadata),
+        token(&codegen),
+        "the metadata and the rlib come from one run, so the test didn't make two"
+    );
+    assert!(
+        !matches!(
+            built.units[1].outcome,
+            Outcome::Ran {
+                run: Run::OwnedSandbox { fused: true, .. },
+                ..
+            }
+        ),
+        "the codegen unit says its pair ran as one process: {:?}",
+        built.units[1].outcome
+    );
+    assert!(
+        again
+            .units
+            .iter()
+            .all(|unit| unit.outcome != Outcome::Reused),
+        "the pair built by two runs was reused whole, as one compile"
+    );
+    assert!(
+        built
+            .printed
+            .iter()
+            .all(|(_, printed)| !printed.contains("metadata written")),
+        "a release line reached what the units printed: {:?}",
+        built.printed
+    );
+}
+
+/// how many files named `name` are under `root`, a directory a build is writing.
+fn files_named(root: &Path, name: &str) -> usize {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => files_named(&entry.path(), name),
+            Ok(_) => usize::from(entry.file_name() == name),
+            Err(_) => 0,
+        })
+        .sum()
 }
 
 // a pair whose process released its metadata, which the metadata unit took, and whose tool then

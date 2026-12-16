@@ -86,9 +86,12 @@ run's session goes back to the worktree as any failed compile's does, minus the 
 unfinished, which rustc removes only when a later compile loads a session or finishes its own. The run
 again seeds from it, and a run with no session starts empty both times. A run with no session whose
 tool finished runs it again the same way: its work was in its output, in memory, so nothing on disk
-holds it to place, and both runs start empty, so they give the same outputs. A fused pair's process
-is one run either way, and its metadata unit takes the one release its pair's runs make, so a pair is
-never built by two runs of its tool.
+holds it to place, and both runs start empty, so they give the same outputs.
+
+A fused pair releases once: its metadata unit takes the first release either run makes, and a run again after a run that
+released hands nothing over. A run that released and then failed before its tool finished leaves a
+pair built by two runs of its tool, which isn't recorded as one compile, so it runs as one at its
+next build.
 
 Either reading fills the build's memory: every run that starts after it goes to disk, and its
 hand-over moves those outputs into the handed directory on disk. The next build decides afresh. The

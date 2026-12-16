@@ -177,14 +177,17 @@ pub(crate) enum Handoff {
 const RELEASED: &str = "released";
 
 /// a running codegen unit's promise to its metadata unit: when its program writes `line`, `files`
-/// inside its output are complete and stay as they are. a run that fails in memory for want of
-/// room tells the metadata unit so, and its run again on disk releases on a clone of `to`, so the
-/// pair is one process again.
+/// inside its output are complete and stay as they are. a pair releases once: a run that fails in
+/// memory for want of room before it released tells the metadata unit so, and its run again on
+/// disk releases on a clone of `to`; one that released first leaves the metadata unit with that
+/// release, and its run again has no `to`.
 #[derive(Debug, Clone)]
 pub(crate) struct Release {
     pub(crate) line: String,
     pub(crate) files: Vec<String>,
-    pub(crate) to: mpsc::Sender<Handoff>,
+    pub(crate) to: Option<mpsc::Sender<Handoff>>,
+    /// set once a run of the pair has handed its metadata unit a release, shared by every clone.
+    pub(crate) handed: Arc<AtomicBool>,
 }
 
 /// a run in the owned sandbox that failed, and whether its program's tool had finished by then,
@@ -1486,8 +1489,16 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             ran
         };
         let ran = match release {
-            None => lent.slot().run(spec, None).await.map(engine_s),
-            Some(Release { line, files, to }) => {
+            None
+            | Some(Release {
+                line: _, to: None, ..
+            }) => lent.slot().run(spec, None).await.map(engine_s),
+            Some(Release {
+                line,
+                files,
+                to: Some(to),
+                handed: handing_over,
+            }) => {
                 let (seen, said) = oneshot::channel();
                 let watch = Watch {
                     line: line.into_bytes(),
@@ -1514,11 +1525,14 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                             monotonic_ns(),
                         );
                         let handed = match handed {
-                            Ok((number, dir)) => Handoff::Released {
-                                number,
-                                dir,
-                                said: span,
-                            },
+                            Ok((number, dir)) => {
+                                handing_over.store(true, Ordering::Release);
+                                Handoff::Released {
+                                    number,
+                                    dir,
+                                    said: span,
+                                }
+                            }
                             Err(why) => Handoff::Failed(why),
                         };
                         let _ = to.try_send(handed);

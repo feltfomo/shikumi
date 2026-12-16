@@ -543,6 +543,12 @@ where
             done.produced.output.clone()
         })
         .collect();
+    #[cfg(test)]
+    shared
+        .core
+        .probe
+        .batches
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (told, landed) = oneshot::channel();
     // the gatherer is gone only once the build failed, and that failure is the build's.
     let _ = shared
@@ -2838,8 +2844,12 @@ where
     let mut stopping = shared.stopping.subscribe();
     // a unit that waits for the batch is held back while it's ready and the batch hasn't landed,
     // with where it was found ready, and started once it has, released by the batch's add. what
-    // released the batch is `landed`, which a run with nothing listed starts with.
+    // released the batch is `landed`, which a run with nothing listed, or with no unit left to
+    // wait for it, starts with: a build whose waiting units were all reused asks for none.
     let Batch { listing, sources } = batch;
+    let waits_left = |done: &[Option<Done>]| {
+        (0..units.len()).any(|unit| listing.waits[unit] && done[unit].is_none())
+    };
     let mut sources = Some(sources);
     let mut is_listed = vec![false; units.len()];
     for &unit in &listing.units {
@@ -2848,7 +2858,8 @@ where
     let mut listed_left = (0..units.len())
         .filter(|&unit| is_listed[unit] && done[unit].is_none())
         .count();
-    let mut landed: Option<Chain> = (!listing.batches()).then(|| held.clone());
+    let mut landed: Option<Chain> =
+        (!listing.batches() || !waits_left(&done)).then(|| held.clone());
     let mut asked: Option<oneshot::Receiver<Chain>> = None;
     let mut held_back: Vec<(usize, (Option<u64>, u32))> = Vec::new();
     let mut waiting: Vec<usize> = units
@@ -3073,7 +3084,7 @@ where
         done[unit] = Some(finished);
         if is_listed[unit] {
             listed_left -= 1;
-            if listed_left == 0 && landed.is_none() {
+            if listed_left == 0 && landed.is_none() && waits_left(&done) {
                 let sources = sources.take().expect("the batch is asked for once");
                 asked = Some(ask_batch(shared, &listing.units, &done, sources, held).await);
             }
@@ -3415,7 +3426,12 @@ where
         // process a build slot of its own, each in the same order; a fused pair's one process is
         // the codegen unit's, whose task owns it. before either, the unit is admitted.
         let admission = self.admit(unit, &mut chain).await;
-        let release = releasing.map(|(line, files, to)| Release { line, files, to });
+        let release = releasing.map(|(line, files, to)| Release {
+            line,
+            files,
+            to: Some(to),
+            handed: Arc::default(),
+        });
         let made = Made {
             unit,
             action: &action,
@@ -3691,7 +3707,9 @@ where
         };
         match core.owned.as_ref().filter(|_| sandboxed) {
             Some(owned) => {
-                let fused = release.is_some();
+                // whether the pair's metadata and this unit's output come from two runs of its
+                // tool: a run that released and then failed before its tool finished runs it again.
+                let mut split = false;
                 // the warm directory a run that failed after its tool finished kept, for its run
                 // again, which places that work.
                 let mut finished_work: Option<crate::warm::WarmDir> = None;
@@ -3701,13 +3719,18 @@ where
                         queue: &core.slots,
                         priority: build_slot.priority,
                     };
-                    // a fused pair's run again on disk releases again, so it's one process too. a
-                    // run again that places releases only to a metadata unit still waiting: one
-                    // that took the failed run's release has what the placed work goes with.
-                    let again_release = match &finished_work {
-                        Some(_) => release.clone().filter(|release| !release.to.is_closed()),
-                        None => release.clone(),
-                    };
+                    // a pair releases once: a run again after a run that released hands nothing
+                    // over, and its program's line still leaves its log.
+                    let again_release = release.clone().map(|release| {
+                        if release.handed.load(std::sync::atomic::Ordering::Acquire) {
+                            Release {
+                                to: None,
+                                ..release
+                            }
+                        } else {
+                            release
+                        }
+                    });
                     let claimed = (
                         again_release,
                         build_slot,
@@ -3774,6 +3797,10 @@ where
                                 Some(_) => shikumi_trace::Again::Placed,
                                 None => shikumi_trace::Again::Ran,
                             };
+                            split |= finished_work.is_none()
+                                && release.as_ref().is_some_and(|release| {
+                                    release.handed.load(std::sync::atomic::Ordering::Acquire)
+                                });
                             self.trace.again(name, how);
                         }
                         Err(tried) => {
@@ -3797,7 +3824,10 @@ where
                 Ok(Produced {
                     output,
                     outcome: Outcome::Ran {
-                        run: Run::OwnedSandbox { fused, seeded },
+                        run: Run::OwnedSandbox {
+                            fused: release.is_some() && !split,
+                            seeded,
+                        },
                         provenance: Provenance::Asserted,
                     },
                     sent: 0,
@@ -4629,8 +4659,9 @@ async fn irreproducible<T: StoreTransport + Send + Sync + 'static>(
 
 /// records the partner of each pair this build ran as one compile, as (codegen output, metadata
 /// output): fused in the owned sandbox, where the codegen unit's process released the metadata
-/// unit's files, or each unit built as a derivation, from an empty start, which gives the bytes a
-/// fused run from one does (the conformance checks' `rust-executor-identity` holds that). a pair
+/// unit's files and its output comes from that run of its tool, or each unit built as a
+/// derivation, from an empty start, which gives the bytes a fused run from one does (the
+/// conformance checks' `rust-executor-identity` holds that). a pair
 /// with any other outcome records none, so it runs as one at its next build. a row is a fact about
 /// its codegen output, so it needn't share a transaction with the outputs' records: one written
 /// without them names nothing a lookup finds.
@@ -4651,7 +4682,10 @@ where
                     run: Run::OwnedSandbox { fused: true, .. },
                     ..
                 },
-                Outcome::Ran { .. },
+                Outcome::Ran {
+                    run: Run::OwnedSandbox { fused: true, .. },
+                    ..
+                },
             ) | (
                 Outcome::Ran {
                     run: Run::Derivation,
@@ -4869,10 +4903,12 @@ mod tests {
 
     use crate::common;
 
-    /// one unit, writing a file and reading nothing.
+    /// one unit, writing a file and reading nothing; with `listed`, its output is a source a
+    /// program may list, and a second unit compiles reading it.
     struct One {
         units: Vec<Unit>,
         store: common::Store,
+        listed: bool,
     }
 
     impl Plan for One {
@@ -4880,10 +4916,17 @@ mod tests {
             &self.units
         }
 
-        fn action(&self, _unit: usize, _inputs: &[StorePath]) -> Result<Action, String> {
+        fn listed(&self) -> crate::Listed {
+            crate::Listed {
+                inputs: Vec::new(),
+                units: if self.listed { vec![0] } else { Vec::new() },
+            }
+        }
+
+        fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {
             let script = format!("{} echo lib > $out", self.store.busybox_program());
-            Ok(Action::new(
-                StoreName::new("unit-0").map_err(|e| e.to_string())?,
+            let action = Action::new(
+                StoreName::new(self.units[unit].name.clone()).map_err(|e| e.to_string())?,
                 Family::new("test").map_err(|e| e.to_string())?,
                 Work::Compile,
                 Writes::Directory,
@@ -4895,22 +4938,37 @@ mod tests {
             )
             .arg("sh")
             .arg("-c")
-            .arg(Template::text(self.store.in_directory(&script))))
+            .arg(Template::text(self.store.in_directory(&script)));
+            Ok(inputs
+                .iter()
+                .fold(action, |action, input| action.input(input.clone())))
         }
     }
 
-    /// a one-unit plan built twice by one engine, each build traced: the first runs its unit, and
-    /// the second's walk reuses it. `plant` sets the engine's test probe before each, given which.
-    fn built_twice(plant: impl Fn(&crate::Probe, usize)) -> [shikumi_trace::Finished; 2] {
+    /// a [`One`] plan built twice by one engine, each build traced: the first runs its units, and
+    /// the second's walk reuses them. `plant` is given the engine's test probe before each, given
+    /// which, and once more after both, given 2. the plan lists its first unit if `listed` says
+    /// so.
+    fn built_twice(
+        listed: bool,
+        plant: impl Fn(&crate::Probe, usize),
+    ) -> [shikumi_trace::Finished; 2] {
         let directory = tempfile::tempdir().unwrap();
         let store = common::Store::new();
         let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+        let reader = listed.then(|| Unit {
+            name: "unit-1".to_owned(),
+            inputs: vec![0],
+        });
         let plan = Arc::new(One {
-            units: vec![Unit {
+            units: std::iter::once(Unit {
                 name: "unit-0".to_owned(),
                 inputs: Vec::new(),
-            }],
+            })
+            .chain(reader)
+            .collect(),
             store: store.clone(),
+            listed,
         });
         runtime().block_on(async {
             let (engine, fallback) = Engine::new(
@@ -4939,6 +4997,7 @@ mod tests {
                 }
                 traced.push(Arc::into_inner(trace).unwrap().finish().unwrap());
             }
+            plant(engine.probe(), 2);
             traced.try_into().unwrap()
         })
     }
@@ -4946,7 +5005,7 @@ mod tests {
     /// the second of two builds, its end work and any run set-up held until its set-aside's job has
     /// started: a set-aside that waited on either never starts, and the test hangs to its deadline.
     fn built_holding_for_the_set_aside() -> shikumi_trace::Finished {
-        let [_, finished] = built_twice(|probe, build| {
+        let [_, finished] = built_twice(false, |probe, build| {
             probe
                 .hold_for_set_aside
                 .store(build == 1, std::sync::atomic::Ordering::SeqCst);
@@ -5238,7 +5297,7 @@ mod tests {
     #[test]
     fn a_build_with_a_unit_to_run_still_sets_up_its_run() {
         const HELD_NS: u64 = 100_000_000;
-        let [first, _] = built_twice(|probe, _| {
+        let [first, _] = built_twice(false, |probe, _| {
             probe
                 .set_up_delay_ns
                 .store(HELD_NS, std::sync::atomic::Ordering::Relaxed);
@@ -5252,6 +5311,25 @@ mod tests {
         assert!(
             set_up.len() == 1 && set_up[0] >= HELD_NS,
             "the build that ran its unit set up as {set_up:?}"
+        );
+    }
+
+    // a build whose listed units are all reused compiles nothing that waits for the listed
+    // sources, so it asks for no batch, while the build that made them asked for one.
+    #[test]
+    fn a_build_whose_listed_units_are_all_reused_asks_for_no_batch() {
+        use std::sync::atomic::Ordering;
+        let asked = std::sync::Mutex::new(Vec::new());
+        built_twice(true, |probe, _| {
+            asked
+                .lock()
+                .unwrap()
+                .push(probe.batches.swap(0, Ordering::Relaxed));
+        });
+        assert_eq!(
+            asked.into_inner().unwrap(),
+            [0, 1, 0],
+            "the batches asked before either build, by the first and by the second"
         );
     }
 }

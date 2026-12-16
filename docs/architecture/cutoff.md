@@ -159,7 +159,7 @@ which give the bytes a fused run does. The walk keeps a pair's hits only where b
 and the codegen output's recorded partner is the metadata output found beside it; otherwise both run
 from this build's actions, fused in the owned sandbox. At a unit's own lookup, once it's a task, the
 metadata unit offers what it found and the codegen unit decides for both by the same record. A pair
-with no record, built before partners were recorded or one whose units ran apart, runs as one once.
+with no record, one whose units ran apart or came from two runs of its tool, runs as one once.
 
 The check costs one indexed read of the partner row per pair both of whose units were found, in one
 read per group the walk takes, and reads no output's bytes, so it grows with the units looked up,
