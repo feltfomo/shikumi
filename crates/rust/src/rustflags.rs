@@ -2,7 +2,8 @@
 //! 1.100.0 resolve them (`src/compiler/build_context/target_info.rs`, `extra_args` and
 //! `rustflags_from_target`), from the configs inside the workspace's repository alone. a flag
 //! from anywhere else, a variable of the caller's or a config outside the repository, would put
-//! the machine into every unit's action, so it's refused by name rather than applied or dropped.
+//! the machine into every unit's action, so where Cargo would apply it, it's refused by name
+//! rather than applied or dropped.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -12,13 +13,37 @@ use toml::{Table, Value};
 
 use crate::RustError;
 
-/// the caller's variables that set rustflags: Cargo's own two, and the config keys' variable forms
+/// a variable of the caller's that sets rustflags, by what it applies to: Cargo's own two take the
+/// place of every config's, and the config keys' variable forms are those keys
 /// (`src/context/mod.rs`, `get_env`: every `CARGO_<KEY>` is the config key `<key>`).
-fn sets_flags(name: &str) -> bool {
-    name == "RUSTFLAGS"
-        || name == "CARGO_ENCODED_RUSTFLAGS"
-        || name == "CARGO_BUILD_RUSTFLAGS"
-        || (name.starts_with("CARGO_TARGET_") && name.ends_with("_RUSTFLAGS"))
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Variable {
+    Every,
+    Build,
+    /// `target.<key>.rustflags`, by the key as its variable writes it: upper case, with `-` and
+    /// `.` as `_`.
+    Target(String),
+}
+
+impl Variable {
+    fn of(name: &str) -> Option<Self> {
+        match name {
+            "RUSTFLAGS" | "CARGO_ENCODED_RUSTFLAGS" => Some(Self::Every),
+            "CARGO_BUILD_RUSTFLAGS" => Some(Self::Build),
+            _ => name
+                .strip_prefix("CARGO_TARGET_")
+                .and_then(|rest| rest.strip_suffix("_RUSTFLAGS"))
+                .map(|key| Self::Target(key.to_owned())),
+        }
+    }
+
+    /// the refusal of the variable `name`, which this build would take its flags from.
+    fn refused(name: &str) -> RustError {
+        RustError::Workspace(format!(
+            "{name} is set in the environment, which no unit's build sees: move its flags into \
+             `build.rustflags` in the repository's .cargo/config.toml"
+        ))
+    }
 }
 
 /// one config file's rustflags: `build.rustflags`, and each `[target.<key>]` table's by its key.
@@ -36,12 +61,22 @@ enum Flags {
     Split(Vec<String>),
 }
 
-/// the rustflags of every config inside the repository that Cargo reads, in the order Cargo merges
-/// their lists: the file it reads last first (`src/context/config_value.rs`, `merge_helper`, which
-/// puts a later file's list before what it merges into).
+/// the rustflags of every config Cargo reads, in the order Cargo merges their lists: the file it
+/// reads last first (`src/context/config_value.rs`, `merge_helper`, which puts a later file's list
+/// before what it merges into). a config outside `repository`, or a variable of the caller's, is
+/// kept to be refused once a build would take flags from it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Configs {
-    files: Vec<(PathBuf, File)>,
+    files: Vec<Config>,
+    variables: Vec<(String, Variable)>,
+    repository: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Config {
+    path: PathBuf,
+    file: File,
+    outside: bool,
 }
 
 /// a config of Cargo's in `directory`: `config`, else `config.toml` (`src/context/mod.rs`,
@@ -63,21 +98,21 @@ pub(crate) fn repository(root: &Path) -> PathBuf {
 }
 
 impl Configs {
-    /// reads the configs Cargo reads from `cwd` up, then in `home`, keeping those under
-    /// `repository` and refusing a variable in `environment` or a config outside `repository`
-    /// that sets rustflags, by name.
+    /// reads the configs Cargo reads from `cwd` up, then in `home`, and the variables in
+    /// `environment` that set rustflags, refusing by name a variable that takes the place of every
+    /// config's.
     pub(crate) fn read<'a>(
         cwd: &Path,
         home: &Path,
         repository: &Path,
         environment: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Result<Self, RustError> {
+        let mut variables = Vec::new();
         for (name, _) in environment {
-            if sets_flags(name) {
-                return Err(RustError::Workspace(format!(
-                    "{name} is set in the environment, which no unit's build sees: move its flags \
-                     into `build.rustflags` in the repository's .cargo/config.toml"
-                )));
+            match Variable::of(name) {
+                Some(Variable::Every) => return Err(Variable::refused(name)),
+                Some(variable) => variables.push((name.to_owned(), variable)),
+                None => {}
             }
         }
         let mut walked: Vec<PathBuf> = cwd
@@ -98,23 +133,37 @@ impl Configs {
             if file == File::default() {
                 continue;
             }
-            if !normalize(&path).starts_with(normalize(repository)) {
-                return Err(RustError::Workspace(format!(
-                    "{} sets rustflags outside the repository at {}, which Shikumi doesn't apply: \
-                     move them into the repository's .cargo/config.toml",
-                    path.display(),
-                    repository.display()
-                )));
-            }
-            files.push((path, file));
+            let outside = !normalize(&path).starts_with(normalize(repository));
+            files.push(Config {
+                path,
+                file,
+                outside,
+            });
         }
-        Ok(Self { files })
+        Ok(Self {
+            files,
+            variables,
+            repository: repository.to_owned(),
+        })
+    }
+
+    /// refuses the first variable `applies` says this build would take flags from.
+    fn variable(&self, applies: impl Fn(&Variable) -> bool) -> Result<(), RustError> {
+        match self
+            .variables
+            .iter()
+            .find(|(_, variable)| applies(variable))
+        {
+            Some((name, _)) => Err(Variable::refused(name)),
+            None => Ok(()),
+        }
     }
 
     /// the flags every unit takes on `triple` whose `rustc --print cfg` is `cfg`, or none yet:
     /// the matching `[target]` tables' joined, the triple's then each `cfg(...)` key's in key
-    /// order, else `build.rustflags` (Cargo's `extra_args` without its variables, and
-    /// `src/context/target.rs`, `load_target_cfgs`, which sorts the keys).
+    /// order, else `build.rustflags` (Cargo's `extra_args`, and `src/context/target.rs`,
+    /// `load_target_cfgs`, which sorts the keys). a value from outside the repository is refused
+    /// by name where Cargo would apply it, and only there.
     pub(crate) fn flags(
         &self,
         triple: &str,
@@ -123,11 +172,13 @@ impl Configs {
         let mut keys: Vec<&str> = self
             .files
             .iter()
-            .flat_map(|(_, file)| file.targets.keys().map(String::as_str))
+            .flat_map(|config| config.file.targets.keys().map(String::as_str))
             .filter(|key| key.starts_with("cfg("))
             .collect();
         keys.sort_unstable();
         keys.dedup();
+        let named = triple.to_uppercase().replace(['-', '.'], "_");
+        self.variable(|variable| *variable == Variable::Target(named.clone()))?;
         let mut flags = self.joined(&format!("target.{triple}.rustflags"), |file| {
             file.targets.get(triple)
         })?;
@@ -141,13 +192,15 @@ impl Configs {
             }
         }
         if flags.is_empty() {
+            self.variable(|variable| *variable == Variable::Build)?;
             flags = self.joined("build.rustflags", |file| file.build.as_ref())?;
         }
         Ok(flags)
     }
 
     /// one key's value across the files, as Cargo merges it: lists joined in merge order, and a
-    /// string split, which Cargo merges with nothing else.
+    /// string split, which Cargo merges with nothing else. a file outside the repository that
+    /// sets it is refused, since this build would take its flags.
     fn joined(
         &self,
         key: &str,
@@ -156,8 +209,19 @@ impl Configs {
         let set: Vec<(&PathBuf, &Flags)> = self
             .files
             .iter()
-            .filter_map(|(path, file)| of(file).map(|flags| (path, flags)))
-            .collect();
+            .filter_map(|config| of(&config.file).map(|flags| (config, flags)))
+            .map(|(config, flags)| {
+                if config.outside {
+                    return Err(RustError::Workspace(format!(
+                        "{} sets {key} outside the repository at {}, which Shikumi doesn't apply: \
+                         move it into the repository's .cargo/config.toml",
+                        config.path.display(),
+                        self.repository.display()
+                    )));
+                }
+                Ok((&config.path, flags))
+            })
+            .collect::<Result<_, _>>()?;
         match set.as_slice() {
             [(_, Flags::Split(flags))] => Ok(flags.clone()),
             set => set
@@ -176,36 +240,58 @@ impl Configs {
     }
 }
 
-/// one config file's rustflags, refusing an `include` of a file that sets them, whose place in
-/// Cargo's merge this doesn't follow.
+/// one config file's rustflags, refusing a file it includes, at any depth, that sets them, whose
+/// place in Cargo's merge this doesn't follow.
 fn read_file(path: &Path) -> Result<File, RustError> {
     let table = parse(path)?;
     let file = file_of(path, &table)?;
-    if let Some(Value::Array(includes)) = table.get("include") {
-        let directory = path.parent().unwrap_or(Path::new("/"));
-        for include in includes {
-            let named = match include {
-                Value::String(named) => Some(named),
-                Value::Table(include) => match include.get("path") {
-                    Some(Value::String(named)) => Some(named),
-                    _ => None,
-                },
-                _ => None,
-            };
-            let Some(named) = named else { continue };
-            let included = normalize(&directory.join(named));
-            if included.is_file() && file_of(&included, &parse(&included)?)? != File::default() {
-                return Err(RustError::Workspace(format!(
-                    "{} sets rustflags in a config {} includes, which Shikumi doesn't apply: set \
-                     them in {} itself",
-                    included.display(),
-                    path.display(),
-                    path.display()
-                )));
-            }
+    follow_includes(path, &table, &mut |included| {
+        if !included.is_file() {
+            return Ok(None);
+        }
+        let table = parse(included)?;
+        if file_of(included, &table)? != File::default() {
+            return Err(RustError::Workspace(format!(
+                "{} sets rustflags in a config {} includes, which Shikumi doesn't apply: set them \
+                 in {} itself",
+                included.display(),
+                path.display(),
+                path.display()
+            )));
+        }
+        Ok(Some(table))
+    })?;
+    Ok(file)
+}
+
+/// walks the configs a Cargo config `table`, read from `path`, includes, and theirs in turn, as
+/// Cargo 1.99.0 and 1.100.0 load them (`src/context/mod.rs`, `load_includes`, `include_paths`,
+/// `ConfigInclude`): each a string or a table's `path`, relative to the including config's
+/// directory. `each` reads one and gives back its table to walk on, or none to stop there.
+pub(crate) fn follow_includes<E>(
+    path: &Path,
+    table: &Table,
+    each: &mut impl FnMut(&Path) -> Result<Option<Table>, E>,
+) -> Result<(), E> {
+    let Some(Value::Array(includes)) = table.get("include") else {
+        return Ok(());
+    };
+    let directory = path.parent().unwrap_or(Path::new("/"));
+    for include in includes {
+        let named = match include {
+            Value::String(named) => named,
+            Value::Table(include) => match include.get("path") {
+                Some(Value::String(named)) => named,
+                _ => continue,
+            },
+            _ => continue,
+        };
+        let included = normalize(&directory.join(named));
+        if let Some(table) = each(&included)? {
+            follow_includes(&included, &table, each)?;
         }
     }
-    Ok(file)
+    Ok(())
 }
 
 fn parse(path: &Path) -> Result<Table, RustError> {
@@ -449,8 +535,9 @@ mod tests {
         );
     }
 
-    // a flag from the caller's variables or a config outside the repository is refused, naming
-    // where it's set, and a config outside that sets none is read as Cargo reads it.
+    // a flag from the caller's variables or a config outside the repository that this build would
+    // take is refused, naming where it's set, and a config outside that sets none is read as Cargo
+    // reads it.
     #[test]
     fn rustflags_from_outside_the_repository_are_refused_by_name() {
         let root = tempfile::tempdir().unwrap();
@@ -468,23 +555,34 @@ mod tests {
                 .unwrap(),
             ["-Cx"]
         );
-        for name in [
-            "RUSTFLAGS",
-            "CARGO_ENCODED_RUSTFLAGS",
-            "CARGO_BUILD_RUSTFLAGS",
-            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
-        ] {
+        let triple = "x86_64-unknown-linux-gnu";
+        let flags = |environment: &[(&str, &str)]| {
+            Configs::read(&repo, &home, &repo, environment.iter().copied())
+                .and_then(|configs| configs.flags(triple, Some(&cfg())))
+        };
+        for name in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"] {
             let error = Configs::read(&repo, &home, &repo, [(name, "")]).unwrap_err();
             assert!(error.to_string().starts_with(name), "{error}");
         }
+        for name in [
+            "CARGO_BUILD_RUSTFLAGS",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+        ] {
+            let error = flags(&[(name, "")]).unwrap_err();
+            assert!(error.to_string().starts_with(name), "{error}");
+        }
+        assert_eq!(
+            flags(&[("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS", "")]).unwrap(),
+            ["-Cx"]
+        );
         write(root.path(), ".cargo/config.toml", "[net]\noffline = true\n");
-        assert!(Configs::read(&repo, &home, &repo, std::iter::empty()).is_ok());
+        assert_eq!(flags(&[]).unwrap(), ["-Cx"]);
         write(
             root.path(),
             ".cargo/config.toml",
             "[target.'cfg(all())']\nrustflags = [\"-Cy\"]\n",
         );
-        let error = Configs::read(&repo, &home, &repo, std::iter::empty()).unwrap_err();
+        let error = flags(&[]).unwrap_err();
         assert!(
             error
                 .to_string()
@@ -493,8 +591,69 @@ mod tests {
         );
         std::fs::remove_file(root.path().join(".cargo/config.toml")).unwrap();
         write(&home, "config.toml", "[build]\nrustflags = \"-Cz\"\n");
-        let error = Configs::read(&repo, &home, &repo, std::iter::empty()).unwrap_err();
+        let error = flags(&[]).unwrap_err();
         assert!(error.to_string().contains("home/config.toml"), "{error}");
+    }
+
+    // a config outside the repository is refused only for flags Cargo would give this build: a
+    // table for another target is read as Cargo reads it, and a matching one is refused by name.
+    #[test]
+    fn outside_rustflags_are_refused_only_where_cargo_would_apply_them() {
+        let root = tempfile::tempdir().unwrap();
+        let (repo, home) = (root.path().join("repo"), root.path().join("home"));
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        write(
+            &repo,
+            ".cargo/config.toml",
+            "[build]\nrustflags = [\"-Cx\"]\n",
+        );
+        write(
+            root.path(),
+            ".cargo/config.toml",
+            "[target.aarch64-unknown-linux-gnu]\nrustflags = [\"-Cy\"]\n\
+             [target.'cfg(windows)']\nrustflags = [\"-Cw\"]\n",
+        );
+        let cfg = cfg();
+        let configs = Configs::read(&repo, &home, &repo, std::iter::empty()).unwrap();
+        assert_eq!(
+            configs
+                .flags("x86_64-unknown-linux-gnu", Some(&cfg))
+                .unwrap(),
+            ["-Cx"]
+        );
+        write(
+            root.path(),
+            ".cargo/config.toml",
+            "[target.'cfg(unix)']\nrustflags = [\"-Cy\"]\n",
+        );
+        let error = Configs::read(&repo, &home, &repo, std::iter::empty())
+            .and_then(|configs| configs.flags("x86_64-unknown-linux-gnu", Some(&cfg)))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&root.path().join(".cargo/config.toml").display().to_string()),
+            "{error}"
+        );
+    }
+
+    // Cargo follows an included config's own includes, so rustflags two includes deep are
+    // refused as one include deep are.
+    #[test]
+    fn rustflags_two_includes_deep_are_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let (repo, home) = (root.path().join("repo"), root.path().join("home"));
+        write(&repo, ".cargo/config.toml", "include = [\"one.toml\"]\n");
+        write(&repo, ".cargo/one.toml", "include = [\"two.toml\"]\n");
+        write(
+            &repo,
+            ".cargo/two.toml",
+            "[build]\nrustflags = [\"-Cdeep\"]\n",
+        );
+        let error = Configs::read(&repo, &home, &repo, std::iter::empty())
+            .and_then(|configs| configs.flags("t", None))
+            .unwrap_err();
+        assert!(error.to_string().contains("two.toml"), "{error}");
     }
 
     #[test]

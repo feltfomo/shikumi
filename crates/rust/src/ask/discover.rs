@@ -244,11 +244,23 @@ impl Discovery<'_> {
         }
     }
 
-    /// a config file's own reads: the files it includes, and the paths it patches with (Cargo
-    /// 1.99.0 and 1.100.0 `src/context/mod.rs`, `load_includes`, `include_paths`, `ConfigInclude`;
-    /// `src/context/value.rs`, `Definition::root`).
+    /// a config file's reads: its own, and every config it includes and theirs.
     fn config(&mut self, path: &Path, bytes: &[u8]) -> Result<(), Unkeyed> {
         let table = parse(path, bytes)?;
+        self.config_reads(path, &table)?;
+        crate::rustflags::follow_includes(path, &table, &mut |included| {
+            let Some(bytes) = self.content(included)? else {
+                return Ok(None);
+            };
+            let table = parse(included, &bytes)?;
+            self.config_reads(included, &table)?;
+            Ok(Some(table))
+        })
+    }
+
+    /// one config file's own reads, the paths it patches with (Cargo 1.99.0 and 1.100.0
+    /// `src/context/value.rs`, `Definition::root`), or what makes the plan unkeyed.
+    fn config_reads(&mut self, path: &Path, table: &Table) -> Result<(), Unkeyed> {
         if table.contains_key("paths") {
             return Err(Unkeyed::Overrides);
         }
@@ -257,28 +269,10 @@ impl Discovery<'_> {
         {
             return Err(Unkeyed::Target);
         }
-        if rustflags_name_a_file(&table) {
+        if rustflags_name_a_file(table) {
             return Err(Unkeyed::ArgumentFile);
         }
         let directory = path.parent().unwrap_or(Path::new("/"));
-        if let Some(Value::Array(includes)) = table.get("include") {
-            for include in includes {
-                let named = match include {
-                    Value::String(named) => Some(named),
-                    Value::Table(include) => match include.get("path") {
-                        Some(Value::String(named)) => Some(named),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                if let Some(named) = named {
-                    let included = normalize(&directory.join(named));
-                    if let Some(bytes) = self.content(&included)? {
-                        self.config(&included, &bytes)?;
-                    }
-                }
-            }
-        }
         if let Some(Value::Table(patches)) = table.get("patch") {
             let root = directory.parent().unwrap_or(Path::new("/"));
             for source in patches.values() {

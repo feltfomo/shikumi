@@ -135,11 +135,14 @@ Cargo gives them: the matching `[target.<triple>]` and `[target.'cfg(...)']` tab
 repository is the nearest directory above the workspace's root that holds `.git`, or the workspace's
 root when none does.
 
-Rustflags from anywhere else refuse the plan, naming where they're set and saying to move them into
-the repository's config: `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS` or a
-`CARGO_TARGET_<triple>_RUSTFLAGS` variable, a config above the repository or in Cargo's home, and
-a config a repository's config includes. So does a rustflags string merged with another config's
-value, which Cargo merges only as lists.
+Rustflags from anywhere else refuse the plan where Cargo would apply them to this build, naming
+where they're set and saying to move them into the repository's config. `RUSTFLAGS` and
+`CARGO_ENCODED_RUSTFLAGS` always refuse it. From a config above the repository or in Cargo's home,
+a matching `[target.<triple>]` or `[target.'cfg(...)']` table refuses it, and `build.rustflags`
+does when no target table matches; the `CARGO_TARGET_<triple>_RUSTFLAGS` variable for this build's
+target refuses it, and `CARGO_BUILD_RUSTFLAGS` when no target table matches. Rustflags in a config
+a repository's config includes, at any depth, refuse it too, and so does a rustflags string merged
+with another config's value, which Cargo merges only as lists.
 
 ### Generic supplier
 
