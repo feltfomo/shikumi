@@ -1,10 +1,5 @@
-//! the context cache's stat cache: `shikumi-stat`'s, deriving nothing from the files it hashes,
-//! kept in the cache directory. an entry is kept for as long as Git tracks its file, whichever
-//! command last saw it, so one that reads part of the keyed set leaves the rest for the next.
-//!
-//! an evaluation copies only regular files, so the registry sees a file as one or as absent: a
-//! symlink is absent here, as a directory is, which is what `Seen` holds that the shared one
-//! doesn't.
+//! the context cache's stat cache. it's `shikumi-stat`'s, deriving nothing from the files it
+//! hashes, and kept in the cache directory.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -18,6 +13,10 @@ pub(crate) use shikumi_stat::{nanos, used};
 pub(crate) type Fresh = shikumi_stat::Fresh<()>;
 
 /// a keyed file as the evaluation will see it.
+///
+/// an evaluation copies only regular files, so the registry sees a file as one or as absent. a
+/// symlink is absent here, as a directory is, which is what this holds that `shikumi_stat::Seen`
+/// doesn't.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Seen {
     /// a regular file, its digest, and whether it's executable, which its store copy keeps.
@@ -31,7 +30,7 @@ pub(crate) enum Seen {
 pub(crate) struct StatCache(shikumi_stat::StatCache<Nothing>);
 
 impl StatCache {
-    /// the cache at `path` for the checkout at `root`, in `boot`; one that's missing, unreadable,
+    /// the cache at `path` for the checkout at `root`, in `boot`. one that's missing, unreadable,
     /// for another root or from another boot starts empty.
     pub(crate) fn load(path: PathBuf, root: &str, boot: &shikumi_stat::Boot) -> Self {
         Self(shikumi_stat::StatCache::load_in(path, root, boot))
@@ -54,7 +53,8 @@ impl StatCache {
     }
 
     /// keeps the entry of every file `tracked` says Git still tracks, with the fresh ones in
-    /// place, and writes the cache when anything changed.
+    /// place, and writes the cache when anything changed. an entry is kept whichever command last
+    /// saw it, so one that reads part of the keyed set leaves the rest for the next.
     pub(crate) fn save(self, tracked: impl Fn(&str) -> bool, fresh: Fresh) {
         self.0.save(tracked, fresh);
     }
@@ -74,9 +74,9 @@ mod tests {
     }
 
     // a command that sees the whole keyed set hashes a project file, which is then rewritten at
-    // the same size in the tick that run read it: its entry keeps the file's stat beside the old
+    // the same size in the tick that run read it. its entry keeps the file's stat beside the old
     // digest, racy. a command that sees only part of the set, as `context` does, keeps the entry
-    // for Git still tracks the file, and writes the cache for what it hashed. the next command
+    // because Git still tracks the file, and writes the cache for what it hashed. the next command
     // that reads the project file hashes it again rather than serving the old digest. a test
     // can't make a rewrite keep ctime, so it writes the racy entry into the cache itself.
     #[test]

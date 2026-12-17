@@ -1,6 +1,6 @@
 # the gate's checks on the declaration layer and the registry document. each runs in the Nix build
-# sandbox, where there's no daemon: the producer evaluates from its own private store under the
-# check's cache directory, and nix-unit and the control evaluations get a store of their own under
+# sandbox, where there's no daemon. the producer evaluates from its own private store under the
+# check's cache directory. nix-unit and the control evaluations get a store of their own under
 # the build's temporary directory. every fixture the producer reads is first made a Git repository
 # with a lock by `tests/repository.sh`. each check takes only the files it reads, so editing a unit
 # test reruns `declarations` alone.
@@ -57,7 +57,7 @@ let
       ]
     ) (builtins.attrNames (import (planted + "/entries.nix")));
 
-  # what every run needs: Nix and Shikumi keep their caches under the build's own directory, since
+  # what every run needs. Nix and Shikumi keep their caches under the build's own directory, since
   # the sandbox has no home.
   prelude = ''
     set -euo pipefail
@@ -68,11 +68,10 @@ let
   # the space each check that runs the producer may take, on a tmpfs of its own over its build
   # directory, which `tests/space.sh` mounts and says why. the space is memory, not the build space
   # the rest of the gate shares, so these checks neither fill it nor depend on what else is in it.
-  # what fills theirs is the private stores, each with its own byte copy of nixpkgs, and on Lix a
+  # what fills theirs is the private stores. each has its own byte copy of nixpkgs, and on Lix a
   # twin of it, whose hard links take an inode each. a budget covers every store the check can hold
-  # at once, whatever order its steps finish in, with room for nixpkgs to grow; a check that
-  # outgrows its budget fails with ENOSPC and says so. on Darwin, whose build sandbox has no
-  # namespaces, the same steps run without the bound, and the Linux checks hold their budget.
+  # at once, whatever order its steps finish in, with room for nixpkgs to grow. a check that
+  # outgrows its budget fails with ENOSPC and says so.
   space = {
     # three stores at once: the shared cache, the `caches` cases' second one, and one of the steps
     # in `alone`, beside a control store per planted case that holds no nixpkgs.
@@ -102,18 +101,14 @@ let
           nativeBuildInputs = attributes.nativeBuildInputs ++ [ pkgs.util-linux ];
         }
       )
-      (
-        if pkgs.stdenv.hostPlatform.isLinux then
-          ''
-            bash ${./declarations/tests/space.sh} ${budget.bytes} ${budget.inodes} \
-              bash ${pkgs.writeText "${name}-body" command}
-          ''
-        else
-          command
-      );
+      ''
+        bash ${./declarations/tests/space.sh} ${budget.bytes} ${budget.inodes} \
+          bash ${pkgs.writeText "${name}-body" command}
+      '';
 
-  # the harness that makes a repository of a fixture, for checks that run the producer: `nixpkgs`
-  # for the lock, the planted cases' `built.nix`, and a directory outside every repository.
+  # the harness that makes a repository of a fixture, for checks that run the producer. it's given
+  # `nixpkgs` for the lock, the planted cases' `built.nix`, and a directory outside every
+  # repository.
   repositories = ''
     nixpkgs=${nixpkgs}
     nixpkgs_hash=${nixpkgsHash}
@@ -150,13 +145,13 @@ in
       ''
         shikumi registry reference > generated.md
         diff -u ${referencePage} generated.md || {
-          echo "docs/capabilities/declarations-reference.md is stale; regenerate it with shikumi registry reference" >&2
+          echo "docs/reference/declarations.md is stale; regenerate it with shikumi registry reference" >&2
           exit 1
         }
         touch $out
       '';
 
-  # the CLI end to end, on one implementation: the serialized declarations are what differ between
+  # the CLI end to end, on one implementation. the serialized declarations are what differ between
   # implementations, and the `registry-no-builds-*` checks hold those on each. this holds the exit
   # codes, where each output goes, and the rendered findings as a person sees them.
   registry-cli =
@@ -175,21 +170,19 @@ in
         ${prelude}
         ${repositories}
         mkdir -p $out
-        ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
-          # a budget holds by its own mount, not by what else the build space holds: a write past
-          # a budget of 1 MiB fails with ENOSPC, and space.sh names the budget it outgrew.
-          status=0
-          bash ${./declarations/tests/space.sh} 1m 1k \
-            dd if=/dev/zero of=over bs=1M count=2 2> $out/over-budget.stderr || status=$?
-          if [ "$status" -eq 0 ] \
-            || ! grep -q 'No space left on device' $out/over-budget.stderr \
-            || ! grep -q 'outgrew the budget set in nix/declarations-checks.nix' $out/over-budget.stderr; then
-            echo "a write past its space budget didn't fail with ENOSPC naming the budget (exit $status):" >&2
-            cat $out/over-budget.stderr >&2
-            exit 1
-          fi
-          echo "space: a write past its budget fails with ENOSPC and names the budget"
-        ''}
+        # a budget holds by its own mount, not by what else the build space holds. a write past a
+        # budget of 1 MiB fails with ENOSPC, and space.sh names the budget it outgrew.
+        status=0
+        bash ${./declarations/tests/space.sh} 1m 1k \
+          dd if=/dev/zero of=over bs=1M count=2 2> $out/over-budget.stderr || status=$?
+        if [ "$status" -eq 0 ] \
+          || ! grep -q 'No space left on device' $out/over-budget.stderr \
+          || ! grep -q 'outgrew the budget set in nix/declarations-checks.nix' $out/over-budget.stderr; then
+          echo "a write past its space budget didn't fail with ENOSPC naming the budget (exit $status):" >&2
+          cat $out/over-budget.stderr >&2
+          exit 1
+        fi
+        echo "space: a write past its budget fails with ENOSPC and names the budget"
         for fixture in basic broken failures; do
           repository ${fixtures}/$fixture repos/$fixture
         done
@@ -273,8 +266,8 @@ in
   #
   # the planted leak's declarations write the name of the directory they're evaluated from, and a
   # listing of the repository's directory, into the document. the producer evaluates from the store
-  # copy of the keyed files, whose listing holds only keyed files and whose name is its content's,
-  # which the checker refuses as the repository's location; so both worktrees give the same
+  # copy of the keyed files. its listing holds only keyed files, and its name is its content's,
+  # which the checker refuses as the repository's location. so both worktrees give the same
   # findings, the location's alone. the control evaluates the same declarations from each checkout
   # itself, without the copy, and has to give the two different answers, so the plant does reach
   # the location and the listing.
@@ -379,7 +372,7 @@ in
         mkdir -p $out repo
         cd repo
         git() { repository_git . "$@"; }
-        # a well-formed hash per pin; nothing is fetched, so it needn't be any tree's.
+        # a well-formed hash per pin. nothing is fetched, so it needn't be any tree's.
         hash() { printf 'sha256-%sAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' "$1"; }
         pin() {
           shikumi lock pin "$1" "https://example.invalid/$1-$2.tar.gz" --hash "$(hash "$3")" >> $out/pins

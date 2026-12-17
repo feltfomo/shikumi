@@ -1,7 +1,6 @@
-//! findings rendered for people, the way rustc renders its errors: the code and the sentence, the
-//! file, line and column, the line of the user's file with the field underlined, and a fix where
-//! there is one. the same findings serialize as JSON inside the registry document; this is only
-//! their text form.
+//! findings rendered as text for people, the way rustc renders its errors.
+//! docs/architecture/declarations.md, "The diagnostic model", says what a rendered finding shows.
+//! the same findings serialize as JSON inside the registry document.
 //!
 //! written here rather than taken from a snippet crate because every span is one attribute name on
 //! one line, which the evaluator places by its start alone. underlining that name, given the
@@ -115,9 +114,9 @@ fn snippet(
     writeln!(text, "{gutter} |").unwrap();
     writeln!(text, "{:>width$} | {source}", line.get()).unwrap();
     if let Some((start, name)) = underline(source, column.get() as usize, names) {
-        // the gap keeps the line's tabs, so the carets sit under the name in any tab width, and
-        // gives every other character the columns a terminal draws it in: two for a wide one,
-        // such as a CJK character or most emoji, and none for a combining mark.
+        // the gap keeps the line's tabs, so the carets sit under the name in any tab width. every
+        // other character gets the columns a terminal draws it in: two for a wide one, such as a
+        // CJK character or most emoji, and none for a combining mark.
         let mut gap = String::with_capacity(start);
         for c in source[..start].chars() {
             if c == '\t' {
@@ -130,12 +129,13 @@ fn snippet(
     }
 }
 
-/// the byte offset of the name to underline, and the name. the evaluator gives the column,
-/// counted in bytes from 1, where the attribute path that defined the field starts, so a field set
-/// as `steps.build.exec` has the position of `steps`. the innermost name of the finding's path that
-/// appears in that attribute path is underlined; failing that, the attribute path's first name.
-/// where no name starts at the column, as at the token a syntax error stopped on, the one
-/// character there is.
+/// the byte offset of the name to underline, and the name.
+///
+/// the evaluator gives the column, counted in bytes from 1, where the attribute path that defined
+/// the field starts. so a field set as `steps.build.exec` has the position of `steps`. the
+/// innermost name of the finding's path that appears in that attribute path is underlined, or
+/// failing that the attribute path's first name. where no name starts at the column, as at the
+/// token a syntax error stopped on, the one character there is underlined.
 fn underline<'s>(source: &'s str, column: usize, names: &[&str]) -> Option<(usize, &'s str)> {
     let start = column.checked_sub(1)?;
     let rest = source.get(start..)?;

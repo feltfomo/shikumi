@@ -1,19 +1,7 @@
-//! the checker: the one place a declaration is judged. it reads the serialized manifest, catalog and
-//! declarations, checks every value against the manifest's fields, the catalog's record, the
-//! declaration record and the repository's extension schemas, applies the rules that span projects
-//! and the rules on each shell's packages and variables, and returns the registry document: every
-//! project when nothing is wrong, or every finding at once when something is. nothing is thrown;
-//! each finding is collected with its code, the field's path and the nearest source position the
-//! evaluator gave, so one pass reports all of them. a declaration whose evaluation failed becomes a
-//! finding too, placed at the user's own code, and the projects around it are still checked.
-//!
-//! cost is linear in the size of the declarations: one visit per serialized node, one sort of the
-//! manifest's directories for overlaps, one walk of each ordering graph for loops, one map per name
-//! space for duplicates and per shell for variables, one lookup per package picked, and per system
-//! one visit to each package the shell's picks reach. each project is checked on its own on Rayon's
-//! pool, and the findings are put back in name order, so the document is the same however the work
-//! was split. a finding's path is a stack pushed and popped on the way down, so locating one copies
-//! nothing until the finding is made.
+//! the checker, the one place a declaration is judged. it reads the serialized manifest, catalog
+//! and declarations, and returns the registry document. that's every project when nothing is
+//! wrong, or every finding at once when something is. docs/architecture/declarations.md says what
+//! it checks against, in "Checking happens in Rust", and what that costs, in "Cost".
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -38,7 +26,7 @@ use crate::layer::{CATALOG, DECLARATION, MANIFEST, STORE_NAMES};
 use crate::vocabulary::{self, Key, ManifestField, Presence, Record, Type, names};
 
 /// how many of the places in the user's code that led to a failure are shown after the one it
-/// happened at; a recursion through the user's code can pass a handful of places many times.
+/// happened at. a recursion through the user's code can pass a handful of places many times.
 const RELATED_FRAMES: usize = 8;
 /// how many of Shikumi's own frames a Shikumi bug names.
 const INTERNAL_FRAMES: usize = 4;
@@ -93,6 +81,8 @@ struct Checker<'a> {
     findings: Vec<Diagnostic>,
     /// the project the findings being made belong to.
     project: Option<Identifier>,
+    /// the path of the value being checked, pushed and popped on the way down, so locating a
+    /// finding copies nothing until the finding is made.
     path: Vec<Segment>,
     /// where the repository's one overlay is, for a finding about a second one.
     overlay: Option<Location>,
@@ -343,8 +333,8 @@ impl<'a> Checker<'a> {
             Cataloged::Absent | Cataloged::Unread => None,
         };
 
-        // built once per composition: the repository's extension schemas are the same for every
-        // project.
+        // built once per composition, since the repository's extension schemas are the same for
+        // every project.
         let record = vocabulary::declaration(&extensions);
         let listed: Vec<(Identifier, &RelativePath, Option<&Evaluated<Declaration>>)> =
             declarations
@@ -368,7 +358,7 @@ impl<'a> Checker<'a> {
             .collect::<Result<_, CheckError>>()?;
         let (findings, checked): (Vec<_>, Vec<_>) = each.into_iter().unzip();
         self.findings.extend(findings.into_iter().flatten());
-        // `checked` is in name order; the index finds a project by name in one lookup.
+        // `checked` is in name order, and the index finds a project by name in one lookup.
         let index: HashMap<&str, usize> = checked
             .iter()
             .enumerate()
@@ -510,8 +500,8 @@ impl<'a> Checker<'a> {
         read
     }
 
-    // every required field of `record` an attribute set leaves out, each as a finding; whether
-    // there was one.
+    // every required field of `record` an attribute set leaves out, each as a finding, and
+    // whether there was one.
     fn missing(
         &mut self,
         record: &Record,
@@ -583,7 +573,7 @@ impl<'a> Checker<'a> {
         self.path.clear();
     }
 
-    // a focused composition names a listed project; anything else focuses on nothing.
+    // a focused composition names a listed project. anything else focuses on nothing.
     fn focus(&mut self, directories: &Directories) -> Option<Identifier> {
         let focus = self.declarations.focus.as_deref()?;
         match identifier(focus) {
@@ -798,7 +788,7 @@ impl<'a> Checker<'a> {
             }
             Some(Evaluated::Value(declaration)) if !declaration.factory => {
                 let kind = declaration.value.kind();
-                // a function that comes back is one that asked for an argument it isn't given; a
+                // a function that comes back is one that asked for an argument it isn't given. a
                 // callable set is a function to whoever wrote it, so it gets the same help.
                 let help = if matches!(declaration.value, Node::Function {} | Node::CallableSet {})
                 {
@@ -1023,8 +1013,8 @@ impl<'a> Checker<'a> {
     }
 
     // a shell gets each environment variable from one place. its first definition, in the order
-    // the sources come, keeps it, and each later one is reported against its own declaration;
-    // a definition is located only once it's reported or pointed at.
+    // the sources come, keeps it, and each later one is reported against its own declaration. a
+    // definition is located only once it's reported or pointed at.
     fn environment(&mut self, sources: &[Source<'_, 'a>]) {
         let mut defined: BTreeMap<&Variable, &Source<'_, 'a>> = BTreeMap::new();
         for source in sources {
@@ -1053,10 +1043,10 @@ impl<'a> Checker<'a> {
     }
 
     // two different packages on one shell's path under one name. the packages each source picks
-    // are walked through what they propagate, breadth first in the order picked, and the first
-    // package to go by a name, whether as its name or as its program, keeps it; a later, different
-    // one is reported against the pick that brought it, pointing at the pick that brought the
-    // first. a package reached again is the same package, so each is visited once per system.
+    // are walked through what they propagate, breadth first in the order picked. the first package
+    // to go by a name, whether as its name or as its program, keeps it. a later, different one is
+    // reported against the pick that brought it, pointing at the pick that brought the first. a
+    // package reached again is the same package, so each is visited once per system.
     fn conflicts(&mut self, sources: &[Source<'_, 'a>], system: &str, read: &'a CatalogRead) {
         let mut claims: HashMap<&'a str, Claim<'a>> = HashMap::new();
         let mut seen: HashSet<&'a str> = HashSet::new();
@@ -1518,7 +1508,7 @@ impl<'a> Checker<'a> {
     }
 
     // checks one value against its type and returns it as the document would carry it, or None
-    // when anything in it is wrong; every finding is collected on the way.
+    // when anything in it is wrong. every finding is collected on the way.
     fn value<'h>(&mut self, ty: &Type, node: &'h Node, here: Here<'h>) -> Option<Value> {
         match ty {
             Type::Scalar(scalar) => self
@@ -1609,7 +1599,7 @@ impl<'a> Checker<'a> {
                     None
                 }
             }
-            // text, empty included, since an empty variable is a value; or where in a catalog
+            // text, empty included, since an empty variable is a value, or where in a catalog
             // package the variable points.
             Type::EnvValue(location) => match node {
                 Node::String { value, context } => match self.text_problem(value, *context) {
@@ -1734,7 +1724,7 @@ impl<'a> Checker<'a> {
     }
 
     // an attribute set's fields, each name held to `name`'s rule and each value checked by `each`
-    // under its name; a value whose name breaks the rule isn't read.
+    // under its name. a value whose name breaks the rule isn't read.
     fn entries<'h>(
         &mut self,
         fields: &'h BTreeMap<String, Field>,
@@ -2101,7 +2091,7 @@ mod tests {
     use crate::document::ShowPath;
 
     // the tracked fixtures hold the repository root as `@root@`, since every checkout puts it
-    // somewhere else; the checker sees it back where a string held it.
+    // somewhere else. the checker sees it back where a string held it.
     const ROOT: &str = "/repo";
 
     fn checked(declarations: &Declarations, root: &str) -> Document {
@@ -2513,7 +2503,7 @@ mod tests {
         )
     }
 
-    // the failures fixture is what `shikumi registry declarations` serializes on CppNix 2.35; the
+    // the failures fixture is what `shikumi registry declarations` serializes on CppNix 2.35. the
     // `registry-no-builds-*` checks hold every implementation's classification of it to the same
     // reference, and `registry-cli` holds the CLI to this document and rendering.
     #[test]
@@ -2877,11 +2867,10 @@ mod tests {
         );
     }
 
-    // a command line never reaches the document, so the checks that keep text out of it don't
-    // apply: it may run a program from the store.
-    // a command runs what its shell's packages put on the path, and those come from the catalog,
-    // so a command line that names a store path runs a package the catalog doesn't hold, whether
-    // the path still carries its context or was written as text.
+    // a command line never reaches the document. a command runs what its shell's packages put on
+    // the path, and those come from the catalog, so a command line that names a store path runs a
+    // package the catalog doesn't hold, whether the path still carries its context or was written
+    // as text.
     #[test]
     fn a_command_line_that_names_a_store_path_is_refused_and_one_that_runs_by_name_is_kept_out() {
         let with = |exec: Value| {

@@ -1,8 +1,9 @@
 //! the `shikumi.registry` document: its types, its published schema, the diagnostics it carries,
 //! and the one refusal every consumer goes through. [`Registry::try_from`] a [`Document`], or
-//! [`Registry::from_json`], is the only way to get a [`Registry`], so a document carrying a
+//! [`Registry::from_json`], is the only way to get a [`Registry`]. so a document carrying a
 //! diagnostic, an unknown field or another version never reaches a consumer, whichever entry point
-//! read it.
+//! read it. this is also the one definition of a shell's sources and of who claims a name, which
+//! the checker reads too.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -19,12 +20,7 @@ use crate::graph;
 
 contract_name!(SchemaName, "shikumi.registry");
 
-contract_version!(
-    /// the document's version.
-    Version,
-    1,
-    0
-);
+contract_version!(Version, 1, 0);
 
 /// a project as the document carries it: the serde shape of the vocabulary's
 /// [`vocabulary::document_project`], whose descriptions its schema takes. each extension
@@ -91,6 +87,7 @@ impl EnvValue {
 
 /// the repository's catalog: the systems its package set is read for, every package a shell or
 /// step may use, and the one overlay's entries.
+///
 /// the serde shape of the vocabulary's [`vocabulary::document_catalog`], whose descriptions its
 /// schema takes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -234,8 +231,8 @@ pub enum Severity {
 }
 
 closed_set! {
-    /// what kind of rule a finding broke, as a stable name programs can match on. the message says it
-    /// for people and is free to change; a code isn't.
+    /// what kind of rule a finding broke, as a stable name programs can match on. the message says
+    /// it for people and may change. a code doesn't.
     Code {
         Missing = "missing": "a required field has no value",
         Type = "type": "a value of the wrong kind, such as a string where a list belongs",
@@ -344,12 +341,12 @@ pub struct Related {
 pub struct Diagnostic {
     pub severity: Severity,
     pub code: Code,
-    /// the project the finding belongs to; null for one about the manifest as a whole or a
-    /// manifest entry whose name isn't an identifier.
+    /// the project the finding belongs to. it's null for a finding about the manifest as a whole,
+    /// or about a manifest entry whose name isn't an identifier.
     #[serde(deserialize_with = "Option::deserialize")]
     pub project: Option<Identifier>,
-    /// the field's path inside the declaration or manifest; empty for a finding about the whole
-    /// file or composition.
+    /// the field's path inside the declaration or manifest. it's empty for a finding about the
+    /// whole file or composition.
     pub path: Vec<Segment>,
     pub location: Location,
     /// what's wrong with the field, as a phrase the path reads before.
@@ -384,7 +381,7 @@ impl fmt::Display for Diagnostic {
 }
 
 /// every project a repository composes, as Shikumi's checker accepted them, or every finding that
-/// refused them. serde reads this shape; the rules that span its fields are checked in the
+/// refused them. serde reads this shape. the rules that span its fields are checked in the
 /// conversion to [`Registry`], so a consumer can only act on a document through them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -402,8 +399,8 @@ pub struct Document {
     /// diagnostic.
     #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) catalog: Option<Catalog>,
-    /// the global composition's remainder; null in a focused one, and when the document carries a
-    /// diagnostic.
+    /// the global composition's remainder. it's null in a focused one, and when the document
+    /// carries a diagnostic.
     #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) remainder: Option<Remainder>,
     pub(crate) diagnostics: Vec<Diagnostic>,
@@ -603,12 +600,10 @@ impl Project {
 }
 
 /// the sources of one composition's shell. the global shell holds every project and every
-/// toolchain; a focused one holds the focused project, the toolchains it defines and those it
+/// toolchain. a focused one holds the focused project, the toolchains it defines and those it
 /// imports, each from its owner. either way they come in one order: every toolchain, by its
-/// project's name and then its own, and then every project, by name. a rule that keeps the first of
-/// two definitions keeps the same one in a focused shell as in the global shell, and reports the
-/// other at the same place; and since every project that uses a toolchain shares it, a clash
-/// between a toolchain and a project is reported at the project, whatever the names.
+/// project's name and then its own, then every project, by name.
+/// docs/architecture/declarations.md, "Toolchains and shells", says what rests on that order.
 pub fn shell<'p>(
     projects: impl IntoIterator<Item = (&'p Identifier, &'p Project)>,
     focus: Option<&Identifier>,
@@ -653,10 +648,11 @@ where
     claims
 }
 
-// the first rule on packages, toolchains and variables the document can decide that it breaks: a
-// package outside the catalog, a toolchain two projects define, an import its project doesn't
-// define, or a variable the composition's shell gets twice. a conflict between two packages needs
-// the catalog's package graph, which the document doesn't carry, so the checker alone holds it.
+// the first rule on packages, toolchains and variables the document can decide that it breaks.
+// those rules are a package outside the catalog, a toolchain two projects define, an import its
+// project doesn't define, and a variable the composition's shell gets twice. a conflict between
+// two packages needs the catalog's package graph, which the document doesn't carry, so the checker
+// alone holds it.
 fn unresolved_package_or_toolchain(
     projects: &BTreeMap<Identifier, Project>,
     catalog: Option<&Catalog>,
@@ -744,7 +740,6 @@ fn first_loop(projects: &BTreeMap<Identifier, Project>) -> Option<String> {
     None
 }
 
-/// the published JSON schema of the document.
 pub fn schema() -> Schema {
     schemars::schema_for!(Document)
 }
@@ -753,7 +748,7 @@ pub fn schema() -> Schema {
 pub enum RegistryError {
     /// the bytes aren't a document of this schema and version.
     Malformed(serde_json::Error),
-    /// the document carries diagnostics: the declarations are refused, every finding with them.
+    /// the document carries diagnostics, so the declarations are refused, with every finding.
     Refused(Vec<Diagnostic>),
     /// the document parses but breaks a rule that spans its fields.
     Contract(String),
@@ -836,7 +831,7 @@ mod tests {
         })
     }
 
-    // the tracked schema is generated from the types; this fails when one drifts, and
+    // the tracked schema is generated from the types, and this fails when one drifts.
     // `shikumi registry schema > crates/registry/schema/registry.schema.json` regenerates it.
     #[test]
     fn tracked_schema_matches_the_types() {
@@ -847,9 +842,9 @@ mod tests {
         );
     }
 
-    // every field of a vocabulary type, against the matching part of the published schema: a
-    // record's carried fields are its properties, no more and no fewer, and an attribute set's or
-    // a list's elements follow theirs. reports each place the two disagree.
+    // each place a vocabulary type and the matching part of the published schema disagree. a
+    // record's carried fields are its properties, no more and no fewer. an attribute set's or a
+    // list's elements follow theirs.
     fn disagreements(ty: &vocabulary::Type, schema: &Value, defs: &Value, at: &str) -> Vec<String> {
         use vocabulary::Type;
         let schema = match schema.get("$ref").and_then(Value::as_str) {
@@ -882,8 +877,6 @@ mod tests {
                     }
                 }
             }
-            // a map keyed by a checked name is written with `patternProperties`, any other with
-            // `additionalProperties`.
             // a variable's value is text or the location record it carries.
             Type::EnvValue(location) => {
                 let branch = schema["anyOf"]
@@ -895,6 +888,8 @@ mod tests {
                 let record = Type::Record(location.clone());
                 found.extend(disagreements(&record, branch, defs, at));
             }
+            // a map keyed by a checked name is written with `patternProperties`, any other with
+            // `additionalProperties`.
             Type::Attrs { element, .. } => {
                 let entry = schema["patternProperties"]
                     .as_object()
@@ -911,7 +906,7 @@ mod tests {
     }
 
     // the vocabulary is the one definition of what a project holds, and `Project` is its serde
-    // shape; this holds every field of one to the other, all the way down.
+    // shape. this holds every field of one to the other, all the way down.
     #[test]
     fn the_document_holds_exactly_the_fields_the_vocabulary_defines() {
         let schema = serde_json::to_value(schema()).unwrap();

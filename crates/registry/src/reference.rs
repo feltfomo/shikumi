@@ -1,7 +1,6 @@
-//! the declarations reference page, rendered from the vocabulary: the declaration record Shikumi
-//! checks, the manifest, the catalog, the constructors a repository writes extension schemas with,
-//! and the finding codes. `docs/capabilities/declarations-reference.md` is this page as tracked, and the gate's
-//! `declarations-reference` check fails when the two differ.
+//! the declarations reference page, rendered from the vocabulary. `docs/reference/declarations.md`
+//! is this page as tracked, and the gate's `declarations-reference` check fails when the two
+//! differ.
 
 use std::fmt::Write as _;
 
@@ -15,7 +14,7 @@ const INTRODUCTION: &str = "\
 What a project's declaration and the repository's manifest may contain, and the finding codes the
 checker reports. `shikumi registry reference` generates this page from the vocabulary the checker
 checks with, so it can't describe anything else; regenerate it rather than editing it.
-[The declarations capability page](declarations.md) says how declarations work.
+[The declarations capability page](../capabilities/declarations.md) says how declarations work.
 ";
 
 // the text before a definition's table, naming each file, field and placeholder from its own
@@ -85,7 +84,38 @@ pub fn page() -> String {
     for code in Code::ALL {
         writeln!(text, "| `{code}` | {} |", code.meaning()).unwrap();
     }
-    text
+    wrapped(&text)
+}
+
+/// the widest a prose line of the page runs, the docs' width.
+const WIDTH: usize = 100;
+
+/// `text` with each prose line past [`WIDTH`] broken at its spaces, filling each line as far as it
+/// goes. a table row or a heading can't break, so it stays whole.
+fn wrapped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches('\n');
+        if body.chars().count() <= WIDTH || body.starts_with('|') || body.starts_with('#') {
+            out.push_str(line);
+            continue;
+        }
+        let mut width = 0;
+        for word in body.split(' ') {
+            let length = word.chars().count();
+            if width > 0 && width + 1 + length > WIDTH {
+                out.push('\n');
+                width = 0;
+            } else if width > 0 {
+                out.push(' ');
+                width += 1;
+            }
+            out.push_str(word);
+            width += length;
+        }
+        out.push_str(&line[body.len()..]);
+    }
+    out
 }
 
 fn table(text: &mut String, record: &Type) {
@@ -106,8 +136,8 @@ fn table(text: &mut String, record: &Type) {
 }
 
 // every field of a record, depth first in the record's order, with its path as the page writes it
-// and its type as the page shows it: a record's fields follow it, and so do those of a record each
-// entry of an attribute set holds, under `<name>`.
+// and its type as the page shows it. a record's fields follow it. so do the fields of the record
+// each entry of an attribute set holds, under the key's placeholder, such as `<name>`.
 fn walk(prefix: &str, ty: &Type, visit: &mut impl FnMut(&str, &str, &Field)) {
     let Type::Record(record) = ty else {
         return;
@@ -159,8 +189,8 @@ mod tests {
         missing
     }
 
-    // the page is generated, and the gate compares the tracked page with the generator; this holds
-    // the generator to the definitions, so a field the checker reads can't be left off the page.
+    // the gate compares the tracked page with the generator. this holds the generator to the
+    // definitions, so a field the checker reads can't be left off the page.
     #[test]
     fn every_field_of_every_definition_has_a_row_with_its_description() {
         assert_eq!(missing_rows(&page()), Vec::<String>::new());
@@ -217,5 +247,23 @@ mod tests {
         for code in Code::ALL {
             assert!(page.contains(&format!("| `{code}` |")), "{code}");
         }
+    }
+
+    // a prose line past the width breaks at its spaces, each line filled as far as it goes, and a
+    // table row stays whole however long.
+    #[test]
+    fn prose_wraps_at_the_width_and_tables_stay_whole() {
+        let words = vec!["word"; 30].join(" ");
+        let row = format!("| {words} |");
+        let text = wrapped(&format!("{words}\n{row}\nshort\n"));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0].len(), 99);
+        assert_eq!(lines[1], ["word"; 10].join(" "));
+        assert_eq!(&lines[2..], [row.as_str(), "short"]);
+        assert!(
+            page()
+                .lines()
+                .all(|line| line.len() <= WIDTH || line.starts_with('|'))
+        );
     }
 }

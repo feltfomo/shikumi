@@ -1,8 +1,8 @@
 # the module adapter: modules for NixOS, Home Manager and flake-parts whose `shikumi.projects`
 # option takes `shikumi.project` results, so a module system can carry declarations to whoever
-# composes them. it only carries them. an entry has exactly one definition and comes back out as the
-# very value that went in, with no merging, no priorities and no schema of its own; the checker reads
-# it like any other declaration. each module takes the module system's own `lib`, not the one
+# composes them. it only carries them. an entry has exactly one definition and comes back out as
+# the very value that went in, with no merging, no priorities and no schema of its own. the checker
+# reads it like any other declaration. each module takes the module system's own `lib`, not the one
 # Shikumi runs on.
 { isProject }:
 let

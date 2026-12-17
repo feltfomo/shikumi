@@ -1,7 +1,7 @@
 # composition: reads the manifest, names each listed project's declaration file and the catalog's,
 # and serializes the manifest and each project's declaration for the checker. nothing here decides
-# whether a declaration is right; the checker, in Rust, owns that, and every value reaches it as it
-# was written. what this file does decide is which files to read, so it guards only that: a
+# whether a declaration is right. the checker, in Rust, owns that, and every value reaches it as it
+# was written. what this file does decide is which files to read, so it guards only that. a
 # manifest entry that doesn't name exactly one file inside the repository is read as having none.
 #
 # each project's declaration is a value of its own, so whoever evaluates them can evaluate each one
@@ -9,10 +9,7 @@
 # through `forced`, so a failure in it reads as the user's. which projects a composition holds is
 # the caller's to choose, from `files` and the projects each declaration's `dependsOn` and
 # toolchain imports serialize to. the catalog is read apart from all of them, by `catalog.nix`.
-#
-# cost grows linearly with the projects composed: one import and one serialization per declaration.
-# `read` takes a declaration file `files` named and reads the manifest no more, so evaluating some
-# projects apart costs the same however many the manifest lists.
+# docs/architecture/declarations.md, under Cost, says what composing costs.
 {
   serialize,
   isProject,
@@ -59,7 +56,7 @@ let
 
   # the file named `name` in a directory the manifest gives. path addition normalizes `.`, `..`,
   # doubled and trailing slashes, so a directory written any other way than plainly names a
-  # different file than it says, and none is read; the checker reports the entry itself. a
+  # different file than it says, and none is read. the checker reports the entry itself. a
   # directory where the file belongs isn't read either, since importing it would read its
   # `default.nix`. the file comes back relative to the root, or null.
   fileIn =
@@ -81,12 +78,14 @@ let
 
   declaredCatalog = if isAttrs manifestValue then forced (manifestValue.catalog or null) else null;
 
-  # one project's serialized declaration, read from its file.
+  # one project's serialized declaration, read from a file `files` named. it doesn't read the
+  # manifest again, so evaluating some projects apart costs the same however many the manifest
+  # lists.
   read =
     file:
     let
       declaration = call arguments (importing (root + "/${file}"));
-      # the mark is the user's value; reading it is the factory's.
+      # the mark is the user's value. reading it is the factory's.
       factory = seq (forced (declaration._type or null)) (isProject declaration);
     in
     {

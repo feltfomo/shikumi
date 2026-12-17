@@ -1,19 +1,8 @@
 # the scope every file a declaration's evaluation reaches is evaluated in: each user file, each file
-# one of them imports, and nixpkgs, whose `lib` and package set a user file is handed and whose own
-# importers, `callPackage` and `evalModules` among them, take a user's path. its `builtins` lacks
-# the builtins the layer table withholds, which read outside the keyed files whatever pure and
-# restricted mode allow: Determinate Nix's `getFlake` takes a locked reference to any flake, commit
-# or directory on the host. `import`, `scopedImport` and `builtins` itself are replaced, so a file
-# reached any of those ways is evaluated in the scope too, and the global names an evaluator gives
-# a withheld builtin are shadowed, since a scope can add names but not remove them.
-#
-# `scopedImport` evaluates a file again on every import, where `import` evaluates it once (cppnix
-# 2.35.3 src/libexpr/primops.cc:266-288 against src/libexpr/eval.cc:1147-1175, determinate 3.24.2
-# primops.cc:270-289 against eval.cc:1198-1235, lix 2.95.4 lix/libexpr/primops.cc:234-260 against
-# eval.cc:939-975, lix 2.96.0 primops.cc:240-264 against eval.cc:919-952), and nixpkgs imports many
-# of its files more than once. so a file under nixpkgs or the repository's copy is imported through
-# a lazy mirror of its tree, one `readDir` per directory a path goes through and one value per
-# file, as `import` itself keeps one. any other path is imported in the scope without the mirror.
+# one of them imports, and nixpkgs. its `builtins` lacks the builtins the layer table withholds.
+# `import`, `scopedImport` and `builtins` itself are replaced, so a file reached any of those ways
+# is evaluated in the scope too. docs/architecture/declarations.md, under One scope for everything
+# a declaration reaches, says why nixpkgs is in it and why those builtins are withheld.
 { nixpkgs, withheld }:
 let
   real = builtins;
@@ -21,7 +10,8 @@ let
   kept = removeAttrs real names;
 
   # reaching a withheld builtin by any name gives the evaluator's own missing-attribute error,
-  # which the producer reads as a refused read.
+  # which the producer reads as a refused read. a global name is shadowed too, since a scope can
+  # add names but not remove them.
   shadows = real.listToAttrs (
     real.concatMap (
       builtin:
@@ -47,7 +37,7 @@ let
 
   # a lookup-path entry whose path names a scheme, `flake:`, `channel:` or a URL, reaches the
   # fetchers `fetchTree` stands for, through `findFile` or `<...>`, which a declaration can give
-  # its own `__nixPath`. where `fetchTree` is withheld such an entry is refused the same way;
+  # its own `__nixPath`. where `fetchTree` is withheld such an entry is refused the same way.
   # nixpkgs' own `<nix/fetchurl.nix>` still resolves, since every implementation finds a `nix/`
   # path among its own files once no lookup-path entry holds it (cppnix 2.35.3
   # src/libexpr/eval.cc:3306-3307, determinate 3.24.2 eval.cc:3509-3510, lix 2.95.4
@@ -118,7 +108,14 @@ let
   };
 
   # an import function that keeps each file under one of `trees` once, and imports anything else
-  # in the scope without a mirror.
+  # in the scope without a mirror. `scopedImport` evaluates a file again on every import, where
+  # `import` evaluates it once (cppnix 2.35.3 src/libexpr/primops.cc:266-288 against
+  # src/libexpr/eval.cc:1147-1175, determinate 3.24.2 primops.cc:270-289 against
+  # eval.cc:1198-1235, lix 2.95.4 lix/libexpr/primops.cc:234-260 against eval.cc:939-975, lix
+  # 2.96.0 primops.cc:240-264 against eval.cc:919-952). nixpkgs imports many of its files more than
+  # once, so a file under nixpkgs or the repository's copy goes through a lazy mirror of its tree.
+  # that's one `readDir` per directory a path goes through and one value per file, as `import`
+  # itself keeps one.
   cachedIn =
     trees: path:
     let

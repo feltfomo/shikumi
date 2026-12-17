@@ -1,19 +1,8 @@
 //! reading an evaluation failure out of the evaluator's error. this is the one place that parses an
-//! evaluator's text, which isn't a contract Shikumi controls, so it reads only what CppNix,
-//! Determinate Nix and Lix print alike under `--show-trace`, and the `registry-no-builds-*` checks
-//! hold every kind it names to one classification on each of them.
-//!
-//! every implementation prints `error:`, then one frame per line that starts with `… `, outermost
-//! first, each followed by `at FILE:LINE:COLUMN:` where it has a position and a snippet of the
-//! source, and finally `error: MESSAGE`, with the failure's own position after it where it has one.
-//! the frames are split by file: a frame in the repository is the user's, a frame in the declaration
-//! layer is Shikumi's, and any other frame, such as one in nixpkgs' `lib`, is neither's to fix and
-//! is dropped.
-//!
-//! the kind is read from the evaluator's message only where a user can't have written it: a thrown
-//! error is recognized by its frame before anything is read from its message, which is the user's
-//! own text. a message this module doesn't recognize keeps its kind unrecognized and its text,
-//! rather than being guessed at.
+//! evaluator's text, which isn't a contract Shikumi controls. so it reads only what CppNix,
+//! Determinate Nix and Lix print alike under `--show-trace`. the `registry-no-builds-*` checks hold
+//! every kind it names to one classification on each of them. docs/architecture/declarations.md,
+//! "Failure", says whose a failure is.
 
 use std::num::NonZeroU32;
 
@@ -62,9 +51,8 @@ const TYPE_MESSAGES: [&str; 5] = [
 /// implementation puts before it.
 const INVALID_UTF8: &str = "[json.exception.type_error.316] ";
 
-/// where the evaluated files lie, so each frame can be told apart, and taken out of a message:
-/// the repository's root, the declaration layer's directory and the nixpkgs Shikumi runs on, each
-/// as the evaluator prints it.
+/// where the evaluated files lie, as the evaluator prints them, so each frame can be told apart
+/// and taken out of a message. `nixpkgs` is the nixpkgs Shikumi runs on.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Places<'a> {
     pub(crate) root: &'a str,
@@ -155,7 +143,7 @@ pub(crate) fn classify(stderr: &str, places: Places<'_>) -> Classified {
         None => kind(&error),
     };
     // a failure is Shikumi's only when it never passed through the user's files and Shikumi's own
-    // code ran where it happened: outside every forcing of a user's value, or called from inside
+    // code ran where it happened, outside every forcing of a user's value or called from inside
     // one. text that isn't valid UTF-8 is the user's data, which Shikumi's `toJSON` only rejects.
     // a failure with no frame anywhere, like the evaluator running out of stack, says nothing
     // either way and isn't called Shikumi's. Shikumi's frames are kept only for a bug's report, so
@@ -185,6 +173,11 @@ enum Placed {
 
 /// what an error's frames and message say the failure was, and the part of the message that says
 /// it for that kind.
+///
+/// the kind is read from the evaluator's message only where a user can't have written it. so a
+/// thrown error is recognized by its frame before anything is read from its message, which is the
+/// user's own text. a message this doesn't recognize keeps its kind unrecognized and its text,
+/// rather than being guessed at.
 fn kind(error: &Error<'_>) -> (FailureKind, String) {
     let message = error.message.as_str();
     let innermost = error.frames.last().map(|frame| frame.description);
@@ -228,7 +221,7 @@ fn kind(error: &Error<'_>) -> (FailureKind, String) {
 }
 
 /// the file inside the repository's copy a failure couldn't find, which is one the copy doesn't
-/// hold: Lix says it got no status for it, CppNix and Determinate Nix that it doesn't exist.
+/// hold. Lix says it got no status for it, and CppNix and Determinate Nix that it doesn't exist.
 fn unkeyed<'m>(message: &'m str, root: &str) -> Option<&'m str> {
     if !NOT_FOUND.iter().any(|said| message.contains(said)) {
         return None;
@@ -283,6 +276,9 @@ enum Owner {
     Shikumi(InternalFrame),
 }
 
+/// whose a position is: the user's in the repository, and Shikumi's in the declaration layer. a
+/// position anywhere else, such as in nixpkgs' `lib`, is neither's to fix, and its frame is
+/// dropped.
 fn place(position: &Position<'_>, places: Places<'_>) -> Option<Owner> {
     let line = NonZeroU32::new(position.line)?;
     let column = NonZeroU32::new(position.column)?;
@@ -318,6 +314,11 @@ fn located(json: &str) -> Option<FieldAt> {
 }
 
 /// an error as printed: its frames, outermost first, its message and its own position.
+///
+/// every implementation prints `error:`, then one frame per line that starts with `… `, outermost
+/// first. each frame is followed by `at FILE:LINE:COLUMN:` and a snippet of the source where it has
+/// a position. last comes `error: MESSAGE`, with the failure's own position after it where it has
+/// one.
 struct Error<'s> {
     frames: Vec<Frame<'s>>,
     message: String,

@@ -152,7 +152,7 @@
       "type": "object",
       "properties": {
         "factory": {
-          "description": "whether the file returned a `shikumi.project` result; when it didn't, `value` is what it\nreturned instead.",
+          "description": "whether the file returned a `shikumi.project` result. when it didn't, `value` is what it\nreturned instead.",
           "type": "boolean"
         },
         "value": {
@@ -391,7 +391,7 @@
           ]
         },
         {
-          "description": "an attribute set with `__functor`, which Nix applies as a function; at 1.1.",
+          "description": "an attribute set with `__functor`, which Nix applies as a function. the contract has it from\nversion 1.1.",
           "type": "object",
           "properties": {
             "kind": {

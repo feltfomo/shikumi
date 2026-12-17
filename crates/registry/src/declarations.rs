@@ -1,9 +1,8 @@
-//! the `shikumi.declarations` contract: the manifest, the catalog as each system reads it, and every
-//! composed declaration as the declaration layer serialized them, or why evaluating one failed,
-//! which is what the checker reads. every value arrives as a tagged node saying what kind of Nix
-//! value it was, and every attribute with the source position the evaluator gave it, so a value of
-//! the wrong kind is something to report rather than something that failed to parse. what the
-//! values mean is the checker's; this module only reads the shape.
+//! the `shikumi.declarations` contract, which the checker reads. it holds the manifest, the catalog
+//! as each system reads it, and every composed declaration as the declaration layer serialized it,
+//! or why evaluating one failed. every value arrives as a tagged node, so a value of the wrong kind
+//! is something to report rather than something that failed to parse. this module reads only the
+//! shape. what the values mean is the checker's.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
@@ -18,13 +17,7 @@ use crate::document::{Location, Position, Segment};
 
 contract_name!(DeclarationsName, "shikumi.declarations");
 
-contract_version!(
-    /// the serialized declarations' version.
-    DeclarationsVersion,
-    1,
-    1,
-    reads_minors_from = 0
-);
+contract_version!(DeclarationsVersion, 1, 1, reads_minors_from = 0);
 
 /// the manifest and the declarations of every project the composition holds, as the declaration
 /// layer serialized them.
@@ -41,7 +34,7 @@ pub struct Declarations {
     /// the catalog the manifest declares, or null where it declares none.
     #[serde(deserialize_with = "Option::deserialize")]
     pub catalog: Option<Catalog>,
-    /// every composed project by its manifest name; null where the manifest's entry names no
+    /// every composed project by its manifest name. it's null where the manifest's entry names no
     /// declaration file.
     pub projects: BTreeMap<String, Option<Evaluated<Declaration>>>,
 }
@@ -92,7 +85,7 @@ pub struct Failed {
 pub struct Failure {
     pub kind: FailureKind,
     /// what the evaluator said, with the repository's location taken out of it. for a thrown
-    /// error, it's the text that was thrown; for an undefined variable, the variable's name.
+    /// error, it's the text that was thrown. for an undefined variable, it's the variable's name.
     pub message: String,
     pub origin: Origin,
 }
@@ -183,7 +176,7 @@ pub struct Manifest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Declaration {
-    /// whether the file returned a `shikumi.project` result; when it didn't, `value` is what it
+    /// whether the file returned a `shikumi.project` result. when it didn't, `value` is what it
     /// returned instead.
     pub factory: bool,
     pub value: Node,
@@ -194,7 +187,7 @@ pub struct Declaration {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = require_every_property)]
 pub struct Catalog {
-    /// the catalog's file, or null where the directory the manifest names holds none; then no
+    /// the catalog's file, or null where the directory the manifest names holds none. then no
     /// system is read.
     #[serde(deserialize_with = "Option::deserialize")]
     pub file: Option<RelativePath>,
@@ -264,7 +257,8 @@ pub enum Node {
         fields: BTreeMap<String, Field>,
     },
     Function {},
-    /// an attribute set with `__functor`, which Nix applies as a function; at 1.1.
+    /// an attribute set with `__functor`, which Nix applies as a function. the contract has it from
+    /// version 1.1.
     CallableSet {},
     /// a derivation or anything else with an `outPath`, which stands for a store path.
     Derivation {},
@@ -331,7 +325,6 @@ impl At {
     }
 }
 
-/// the published JSON schema of the serialized declarations.
 pub fn schema() -> Schema {
     schemars::schema_for!(Declarations)
 }

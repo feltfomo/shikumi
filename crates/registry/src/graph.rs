@@ -1,10 +1,6 @@
 //! loops in the two orderings a declaration states: projects' `dependsOn` and a project's steps'
-//! `after`. each is a graph over names, and nothing downstream can order one with a loop in it, so
-//! the checker refuses a loop and the registry document's contract does too.
-//!
-//! cost is linear in nodes plus edges: Tarjan's strongly connected components, iterative so a long
-//! chain of dependencies can't overflow the stack, then one breadth-first walk inside each component
-//! that holds a loop, to name one loop through it.
+//! `after`. each is a graph over names. nothing downstream can order one with a loop in it, so the
+//! checker refuses a loop, and the registry document's contract does too.
 
 /// an edge to node `to`, written at position `at` of its node's own list, so a finding can point
 /// at the entry that made it.
@@ -18,10 +14,14 @@ use std::collections::HashMap;
 
 const UNSEEN: usize = usize::MAX;
 
-/// one loop through each strongly connected component that holds one: a node with an edge to
-/// itself, or two or more nodes that reach each other. each loop is its nodes in order, each with
-/// the edge it leaves by, starting from the component's lowest node; the loops come in the order of
-/// their first nodes.
+/// one loop through each strongly connected component that holds one. such a component is a node
+/// with an edge to itself, or two or more nodes that reach each other. each loop is its nodes in
+/// order, each with the edge it leaves by, starting from the component's lowest node. the loops
+/// come in the order of their first nodes.
+///
+/// cost is linear in nodes plus edges. Tarjan's algorithm finds the components, iteratively, so a
+/// long chain of dependencies can't overflow the stack. then one breadth-first walk inside each
+/// component that holds a loop names one loop through it.
 pub(crate) fn cycles(graph: &[Vec<Edge>]) -> Vec<Vec<(usize, Edge)>> {
     let count = graph.len();
     let mut index = vec![UNSEEN; count];

@@ -1,26 +1,11 @@
 # the catalog: the one place a repository's packages come from. its file is called with `lib` and
 # names every package a shell or step may use under `packages`, each by its attribute path in the
-# pinned nixpkgs; `overrides` is the one overlay, an entry per nixpkgs attribute, each with why it
-# exists and what lets it go. the catalog never sees a package set, so a package that differs from
-# nixpkgs' can only come from an override: there's no `pkgs.extend` or `.override` to reach for,
-# and an entry means the same attribute on every system.
+# pinned nixpkgs. `overrides` is the one overlay, an entry per nixpkgs attribute, each with why it
+# exists and what lets it go. the catalog never sees a package set, so there's no `pkgs.extend` or
+# `.override` to reach for, and an entry means the same attribute on every system.
 #
-# what comes back for the checker, `read`, is, for one system, the catalog's value serialized like any
-# declaration, which package each catalog name resolves to in that system's package set with the
-# overlay applied, and what every package reachable from them is called and propagates. a package
-# is known by its `name`, which nixpkgs makes from its `pname` and `version`, and the checker
-# compares the `pname` and `meta.mainProgram` it's given: that's what evaluation can see of what a
-# package puts on the path. nothing here forces a package's `outPath` or `drvPath`, so no store path
-# is computed and nothing is built or read from a build. `context`, the toolchain context, resolves
-# the same packages to store paths, in an evaluation of its own.
-#
-# the overlay is built from the entries the catalog declares, which can't see the package set they
-# change. an entry whose `package` isn't a function is left out of it, and the checker reports the
-# entry; one that is gets `final` and `prev` as an overlay function does.
-#
-# cost: one evaluation of the pinned nixpkgs per system for each of `read` and `context`, whatever
-# the number of projects, and one visit to each package reachable from the catalog through
-# propagation.
+# docs/architecture/declarations.md, under The catalog and Toolchain context, says what `read` and
+# `context` answer and what they cost.
 {
   lib,
   forced,
@@ -49,11 +34,12 @@ let
     ;
 
   # every attribute through which a package carries another into whatever depends on it. which of
-  # them reach a shell's path depends on how the shell takes the package: as a build input, on a
-  # native build, every one of the six does; as a `mkShell` package, only `propagatedBuildInputs`,
-  # `depsHostHostPropagated` and `depsTargetTargetPropagated` do; and `propagatedUserEnvPkgs`
-  # reaches a user environment built from it. the rule reads all of them, so a conflict is found
-  # however the shell takes its packages.
+  # them reach a shell's path depends on how the shell takes the package.
+  # - as a build input, on a native build, every one of the six does.
+  # - as a `mkShell` package, only `propagatedBuildInputs`, `depsHostHostPropagated` and
+  #   `depsTargetTargetPropagated` do.
+  # - `propagatedUserEnvPkgs` reaches a user environment built from it.
+  # the rule reads all of them, so a conflict is found however the shell takes its packages.
   propagation = [
     "propagatedBuildInputs"
     "propagatedNativeBuildInputs"
@@ -92,6 +78,9 @@ let
 
   text = value: if isString (forced value) then unsafeDiscardStringContext value else null;
 
+  # a package is known by its `name`, which nixpkgs makes from its `pname` and `version`. the
+  # checker compares the `pname` and `meta.mainProgram` it's given, which is what evaluation can see
+  # of what a package puts on the path.
   describe =
     package:
     let
@@ -124,6 +113,9 @@ let
       field = name: if isAttrs declared then forced (declared.${name} or null) else null;
       attrsIn = value: if isAttrs value then value else { };
 
+      # the overlay is built from the entries the catalog declares, which can't see the package set
+      # they change. an entry whose `package` isn't a function is left out of it, and the checker
+      # reports the entry. one that is gets `final` and `prev` as an overlay function does.
       overrides = lib.filterAttrs (
         _: entry: isAttrs (forced entry) && isFunction (forced (entry.package or null))
       ) (attrsIn (field "overrides"));
@@ -136,7 +128,7 @@ let
       };
 
       # each entry's package, or nothing where its path names no package on this system. an alias
-      # nixpkgs has removed throws, which counts as naming none; the checker reports the entry.
+      # nixpkgs has removed throws, which counts as naming none. the checker reports the entry.
       resolve =
         path:
         if isString (forced path) && !builtins.hasContext path then

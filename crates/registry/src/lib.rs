@@ -1,7 +1,11 @@
-//! the registry document, `shikumi.registry`: its contract and the refusal every consumer shares;
-//! the serialized declarations it's produced from; the checker that judges them; producing it from
-//! a repository through the host's evaluator, from the context cache's store copies; the toolchain
-//! context; and the read-only viewer the `shikumi` CLI registers as its `registry` subcommand.
+//! the registry document, `shikumi.registry`, and everything that makes and reads it:
+//!
+//! - its contract, and the refusal every consumer shares;
+//! - the serialized declarations it's produced from, and the checker that judges them;
+//! - producing it from a repository through the host's evaluator, from the context cache's store
+//!   copies;
+//! - the toolchain context;
+//! - the read-only viewer the `shikumi` CLI registers as its `registry` subcommand.
 
 pub mod check;
 mod context;

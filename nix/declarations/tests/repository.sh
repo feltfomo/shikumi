@@ -1,6 +1,6 @@
-# the checks' one way of making a repository from a tracked fixture or planted case: Shikumi reads
+# the checks' one way of making a repository from a tracked fixture or planted case. Shikumi reads
 # only what Git tracks, under a lock, so each becomes a Git repository with its lock pinning the
-# nixpkgs the checks run on. sourced by the checks, after setting:
+# nixpkgs the checks run on. the checks source it after setting these.
 #
 # - `nixpkgs` and `nixpkgs_hash`: the nixpkgs source tree and its NAR hash, which every lock pins.
 #   the producer finds that tree where it already is, so nothing is fetched.

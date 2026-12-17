@@ -1,22 +1,8 @@
 # what the producer evaluates through the host's `nix-instantiate`, once per request. `root` is
 # the repository, as a path: the producer's store copy of its keyed files. `nixpkgs` is the source
 # tree whose `lib` the layer runs on and whose package set the catalog reads, and the only nixpkgs
-# the evaluation sees. `request` is JSON, one of:
-#
-# - `{ "plan": { } }`: the serialized manifest, each listed project's declaration file, and the
-#   catalog's file and systems. no declaration is read, and no package set.
-# - `{ "catalog": { "file": <file>, "system": <system> } }`: the catalog read for one system, or
-#   null for a system the pinned nixpkgs doesn't know. no declaration is read.
-# - `{ "context": { "file": <file>, "system": <system> } }`: the toolchain context for one system,
-#   each catalog entry's package as its store path, or null for a system the pinned nixpkgs doesn't
-#   know. no declaration is read, and nothing is built.
-# - `{ "evaluate": [{ "name": <name>, "file": <file> }] }`: those projects' serialized declarations,
-#   read from the files the plan gave them, in the order asked. the manifest isn't read.
-# - `{ "locate": { "name": <name>, "file": <file> } }`: one project's serialized declaration, with
-#   every string in it written out as JSON under a frame that names its field, so an evaluator that
-#   can't write one says where it is.
-#
-# the answer is the `shikumi.evaluation` contract the producer reads.
+# the evaluation sees. `request` is the JSON `Request` in crates/registry/src/evaluation.rs writes,
+# which says what each answers. the answer is the `shikumi.evaluation` contract the producer reads.
 {
   nixpkgs,
   root,
@@ -42,7 +28,7 @@ let
   };
 
   # the frame that names a project in a trace, around everything its answer forces. the name is
-  # JSON, so any name reads back exactly; the frame's text is the layer table's.
+  # JSON, so any name reads back exactly. the frame's text is the layer table's.
   within = name: addErrorContext "${layer.frames.project} ${toJSON name}";
 
   # every project is written out as JSON inside the frame that names it, so a failure anywhere in

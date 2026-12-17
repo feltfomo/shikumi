@@ -1,7 +1,7 @@
-//! one run of the producer over one checkout: what Git tracks there, its lock, the cache and the
-//! files seen so far, and the parts of a composition, each from the cache or from a copy of its
-//! files evaluated against a store database of its own. how parts are keyed, copied and shared
-//! between runs is in docs/architecture/context-cache.md.
+//! one run of the producer over one checkout. it holds what Git tracks there, its lock, the cache
+//! and the files seen so far. it gives the parts of a composition, each from the cache or from a
+//! copy of its files evaluated against a store database of its own.
+//! docs/architecture/context-cache.md says how parts are keyed, copied and shared between runs.
 //!
 //! the plan's part is evaluated before the others' files are known, since the plan names them.
 
@@ -54,8 +54,8 @@ struct Staged<'a> {
 }
 
 /// makes everything below the staged tree at `top` read-only at Nix's canonical time, as a store
-/// path is, `top` itself left writable for its rename: `files` side by side on Rayon, then the
-/// directories that hold them, each depth once every deeper one is settled, since a read-only
+/// path is, leaving `top` itself writable for its rename. `files` go side by side on Rayon, then
+/// the directories that hold them, each depth once every deeper one is settled, since a read-only
 /// directory refuses changes to its entries. a part's files are known from staging, so no walk
 /// reads the tree back to find them.
 fn settle_within(top: &Path, files: &[&str]) -> io::Result<()> {
@@ -369,7 +369,7 @@ impl<'p> Session<'p> {
                 });
             }
         };
-        // the projects' copy holds the manifest and every project's and the catalog's directory;
+        // the projects' copy holds the manifest and every project's and the catalog's directory.
         // the catalog's holds its directory alone, so editing a declaration leaves its key alone.
         let catalog_directory = plan
             .catalog
@@ -654,9 +654,9 @@ impl<'p> Session<'p> {
         })
     }
 
-    /// whether this evaluator reads a store at its real location, so a declaration's `./.` is where
-    /// the copy lies on disk: asked of the evaluator once, with `inputs`, and kept with its
-    /// identity.
+    /// whether this evaluator reads a store at its real location, so a declaration's `./.` is
+    /// where the copy lies on disk. it's asked of the evaluator once, with `inputs`, and kept with
+    /// its identity.
     fn reads_at_real_location(&self, inputs: &Inputs) -> Result<bool, ProduceError> {
         let key = Fact::ReadsAtRealLocation {
             evaluator: &self.identity,
@@ -692,9 +692,9 @@ impl<'p> Session<'p> {
         // no collection runs from before the first root until every copy has landed. each root
         // names a path that isn't valid until its copy lands, and a collection skips such a root
         // (cppnix 2.35.3 src/libstore/gc.cc:217-228, determinate 3.24.2 gc.cc:296-305, lix 2.95.4
-        // and 2.96.0 lix/libstore/gc.cc:263-273); the copying evaluation's own temporary root ends
-        // when it exits. under this hold a collection either ends before the roots, or starts
-        // after the copies and finds every root valid.
+        // and 2.96.0 lix/libstore/gc.cc:263-273). the copying evaluation's own temporary root ends
+        // when it exits. docs/architecture/context-cache.md, "How runs share the cache", says why
+        // this hold is enough.
         let _held = self.cache.between_collections()?;
         let stock = match self.stocked {
             Some(_) => None,
@@ -743,18 +743,16 @@ impl<'p> Session<'p> {
     }
 
     /// puts each staged keyed copy in the private store and registers it there, as a copying
-    /// evaluation would leave it. the staged tree is the copy, hashed already from the bytes
-    /// staging read, so having an evaluation read, hash and write every file again is work the
-    /// run would wait on for nothing: the tree is made canonical and renamed into place, each part
-    /// on Rayon's pool, and the store's database loads every registration at once. runs placing
-    /// the same path take turns under its copy lock.
+    /// evaluation would leave it. docs/architecture/context-cache.md, "Keyed copies are placed,
+    /// not copied", says why no evaluation copies them. runs placing the same path take turns
+    /// under its copy lock.
     ///
     /// a path counts as there only when the store's database holds it as valid. a tree on disk at
-    /// one it doesn't is what an interrupted collection or a cleaned database leaves, and a valid
-    /// path is never hashed again, so registering it would have evaluation trust whatever it
-    /// holds. such a tree is deleted and the copy placed, as Nix's own add deletes it (cppnix
-    /// 2.35.3 libstore/local-store.cc:1266-1278, determinate 3.24.2 1562-1577, lix 2.95.4
-    /// 1302-1313, lix 2.96.0 1312-1323).
+    /// a path the database doesn't hold is what an interrupted collection or a cleaned database
+    /// leaves. a valid path is never hashed again, so registering such a tree would have
+    /// evaluation trust whatever it holds. so it's deleted and the copy placed, as Nix's own add
+    /// deletes it (cppnix 2.35.3 libstore/local-store.cc:1266-1278, determinate 3.24.2 1562-1577,
+    /// lix 2.95.4 1302-1313, lix 2.96.0 1312-1323).
     fn place(&self, staged: &[Staged<'_>]) -> Result<(), ProduceError> {
         if staged.is_empty() {
             return Ok(());
@@ -787,7 +785,7 @@ impl<'p> Session<'p> {
                         .map_err(self.writing("deleting an unregistered", &target))?;
                 }
                 // a directory moves to another parent only while it's writable, since its `..`
-                // changes; so what it holds is made canonical first, and the directory itself once
+                // changes. so what it holds is made canonical first, and the directory itself once
                 // it's in place.
                 settle_within(scratch, &staged.files).map_err(self.writing("placing", scratch))?;
                 std::fs::rename(scratch, &target).map_err(self.writing("placing", &target))?;
@@ -1127,7 +1125,7 @@ impl Evaluate for Evaluator<'_> {
             Some(twin) => {
                 let (here, there) = shikumi_parallel::thread::beside(|scope| {
                     // std's scoped spawn panicked on a thread that couldn't start, and this
-                    // keeps that: no evaluation error names it.
+                    // keeps that, since no evaluation error names it.
                     let there = scope
                         .start("twin", || self.run(&twin.inputs, request))
                         .expect("the twin's evaluation gets a thread");
@@ -1155,7 +1153,7 @@ impl Evaluate for Evaluator<'_> {
             Printed::Answer(output.stdout)
         } else {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            // a signal leaves nothing on stderr to say so; the status does.
+            // a signal leaves nothing on stderr to say so, but the status does.
             Printed::Error(if stderr.trim().is_empty() {
                 format!("the evaluator exited with {}", output.status)
             } else {
@@ -1185,8 +1183,8 @@ enum StageFailure {
     Write { path: PathBuf, error: io::Error },
 }
 
-/// a staged file's work, its whole time from `began` on `clock` with what `staging`'s kinds don't
-/// name as its other work: one file's part of a stage's [`shikumi_trace::Staging`], all zero
+/// a staged file's work, its whole time from `began` on `clock`, with what `staging`'s kinds don't
+/// name as its other work. it's one file's part of a stage's [`shikumi_trace::Staging`], all zero
 /// where the stage isn't measured.
 fn file_work(
     staging: shikumi_trace::Staging,
@@ -1552,7 +1550,7 @@ mod tests {
             nixpkgs: copy("nixpkgs"),
         });
         // the evaluator's answer to where it read a store, written once the cache's store is
-        // known; the identity the session keeps is the file it saw at open.
+        // known. the identity the session keeps is the file it saw at open.
         let located = format!("{}/x", utf8(session.cache.store()).unwrap());
         std::fs::write(
             &nix_instantiate,
@@ -1587,8 +1585,8 @@ mod tests {
 
     // a measured stage of six planted files, two in each of three project directories under two
     // groups, and its root marker, on a pool of two workers, gets back its seven files and two
-    // threads with each kind of work it did counted, one directory call a file; an unmeasured
-    // stage stages the same and says nothing; a file that changed since its key is refused.
+    // threads with each kind of work it did counted, one directory call a file. an unmeasured
+    // stage stages the same and says nothing. a file that changed since its key is refused.
     #[test]
     fn a_measured_stage_gets_its_files_and_its_work_by_kind_back() {
         use std::io::Write as _;

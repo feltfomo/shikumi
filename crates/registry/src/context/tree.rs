@@ -1,4 +1,4 @@
-//! the NAR hash and size of a store copy, computed before the copy is made: the evaluation enters
+//! the NAR hash and size of a store copy, computed before the copy is made. the evaluation enters
 //! each copy by its hash, the copying evaluation checks the copy against it, and an evaluation's
 //! own store registers the copy with both. the NAR streams from disk into the hash through a
 //! buffer, so neither a file nor the NAR is ever whole in memory.
@@ -27,9 +27,10 @@ pub(crate) fn directory(directory: &Path) -> io::Result<Nar> {
 mod tests {
     use super::*;
 
-    // `nix-hash --type sha256 --sri` of this tree on Lix 2.95.4: a directory, a regular file, an
-    // executable and a symlink, the four things a NAR distinguishes. a different value means the
-    // NAR hashed here isn't Nix's, so every copy would be entered by a hash its store refuses.
+    // the expected value is `nix-hash --type sha256 --sri` of this tree on Lix 2.95.4. the tree
+    // holds a directory, a regular file, an executable and a symlink, the four things a NAR
+    // distinguishes. a different value means the NAR hashed here isn't Nix's, so every copy would
+    // be entered by a hash its store refuses.
     #[test]
     fn a_directory_hashes_as_nix_hashes_it() {
         let root = tempfile::tempdir().unwrap();
@@ -54,7 +55,7 @@ mod tests {
         );
     }
 
-    // a keyed part's copy far larger than the buffer is hashed through it: the process's peak
+    // a keyed part's copy far larger than the buffer is hashed through it, so the process's peak
     // memory grows by nowhere near its size. the file is sparse, so writing it costs no disk.
     #[test]
     fn a_large_copy_is_hashed_without_being_held_in_memory() {

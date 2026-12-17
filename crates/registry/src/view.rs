@@ -1,8 +1,6 @@
-//! the read-only registry viewer, as a subcommand a CLI registers: the project list, one project's
-//! detail, the whole document, the findings, the serialized declarations, the toolchain context,
-//! the published schemas and the declarations reference. it reads only what the producer hands it,
-//! so it refuses exactly the declarations every other entry point refuses, and renders their
-//! findings against the repository's own files.
+//! the read-only registry viewer, as a subcommand a CLI registers, with one view per variant of
+//! `View`. it reads only what the producer hands it, so it refuses exactly the declarations every
+//! other entry point refuses. it renders their findings against the repository's own files.
 
 use std::fmt::Write as _;
 use std::io::{self, Write};
@@ -400,7 +398,7 @@ pub enum ViewError {
     Argument(String),
     NoSuchProject(Identifier),
     Produce(ProduceError),
-    /// the declarations are refused; their findings are already rendered.
+    /// the declarations are refused, and their findings are already rendered.
     Refused(usize),
     Write(io::Error),
 }

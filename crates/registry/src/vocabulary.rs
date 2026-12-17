@@ -1,19 +1,13 @@
 //! the type vocabulary declarations are checked against, as data. a repository writes its
-//! extension schemas with `shikumi.lib.types`, whose constructors build tagged attribute sets; they
-//! reach the checker serialized like any other value and become a [`Type`] here. Shikumi's own
-//! declaration record is a [`Type`] too, built in [`declaration`], so one vocabulary describes
+//! extension schemas with `shikumi.lib.types`, whose constructors build tagged attribute sets.
+//! they reach the checker serialized like any other value and become a [`Type`] here. Shikumi's
+//! own declaration record is a [`Type`] too, built in [`declaration`], so one vocabulary describes
 //! both, and the reference page is rendered from it.
 //!
 //! the manifest is described here too, by [`ManifestField`], and so is the catalog, in
-//! [`catalog`], so the checker, the names a misspelt field is matched against and the reference
-//! page all read the one definition of each. the names of the fields are in [`names`], which the
+//! [`catalog`]. the checker, the names a misspelt field is matched against and the reference page
+//! all read the one definition of each. the names of the fields are in [`names`], which the
 //! records and the checker both use.
-//!
-//! a repository can only name the public kinds. [`Type::Command`], [`Type::Function`],
-//! [`Type::AttributePath`], [`Type::EnvValue`], [`Type::Schema`] and [`Type::SecondOverlay`] have
-//! no constructor in `shikumi.lib.types` and aren't read from a schema here: a command line and a
-//! function never reach the document, and the others are Shikumi's own. an attribute set a
-//! repository declares is keyed by identifiers.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -24,7 +18,15 @@ pub use crate::contract::Scalar;
 use crate::contract::{ATTRIBUTE_ACCEPTS, VARIABLE_ACCEPTS, is_attribute, is_variable};
 use crate::declarations::Node;
 use crate::document::Restart;
+use shikumi_closed::ClosedSet;
 
+/// a type in the vocabulary.
+///
+/// a repository can only name the public kinds. [`Type::Command`], [`Type::Function`],
+/// [`Type::AttributePath`], [`Type::EnvValue`], [`Type::Schema`] and [`Type::SecondOverlay`] have
+/// no constructor in `shikumi.lib.types`, and [`Type::from_schema`] reads none of them. a command
+/// line and a function never reach the document, and the others are Shikumi's own. an attribute
+/// set a repository declares is keyed by identifiers.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Type {
     Scalar(Scalar),
@@ -42,7 +44,7 @@ pub enum Type {
     /// a command line: non-blank text that never reaches the document, and names no store path,
     /// since a command runs what its shell's packages put on the path.
     Command,
-    /// a function, such as what an overlay entry builds with; it never reaches the document.
+    /// a function, such as what an overlay entry builds with. it never reaches the document.
     Function,
     /// a package's attribute path in the pinned nixpkgs, which the catalog resolves.
     AttributePath,
@@ -111,9 +113,9 @@ impl Key {
     }
 }
 
-/// a record's fields in the order they're shown, and an index by name: a repository's
-/// `extensions` record has a namespace per schema, which grows with the teams sharing it, and the
-/// checker looks up every attribute a declaration sets.
+/// a record's fields in the order they're shown, and an index by name. the index is there because
+/// a repository's `extensions` record has a namespace per schema, which grows with the teams
+/// sharing it, and the checker looks up every attribute a declaration sets.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Record {
     fields: Vec<(String, Field)>,
@@ -149,7 +151,7 @@ impl Record {
 pub struct Field {
     pub ty: Type,
     pub presence: Presence,
-    /// what the field is for, on Shikumi's own records; a repository's schema carries none.
+    /// what the field is for, on Shikumi's own records. a repository's schema carries none.
     pub description: Option<&'static str>,
 }
 
@@ -163,7 +165,7 @@ pub enum Presence {
     Default(Empty),
 }
 
-/// the values a field can default to: Shikumi's records default only to nothing at all, so a
+/// the values a field can default to. Shikumi's records default only to nothing at all, so a
 /// default is never a value someone has to know was chosen for them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Empty {
@@ -200,7 +202,7 @@ impl Type {
         let tag = string(&fields.get("_tag")?.value)?;
         let only = |names: &[&str]| fields.keys().all(|key| names.contains(&key.as_str()));
         let scalar = |ty: Self| only(&["_tag"]).then_some(ty);
-        if let Some(&kind) = Scalar::ALL.iter().find(|kind| kind.tag() == tag) {
+        if let Some(kind) = Scalar::find_by(Scalar::tag, tag) {
             return scalar(Self::Scalar(kind));
         }
         match tag {
@@ -360,30 +362,21 @@ pub mod names {
     pub const SYSTEMS: &str = "systems";
 }
 
-/// a field of the manifest. this is the one definition of the manifest's shape: [`manifest`] is
-/// built from it, the checker matches each field the manifest sets against it, and the reference
-/// page renders it, so a field added here reaches all three.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ManifestField {
-    Projects,
-    Extensions,
-    Catalog,
+shikumi_closed::closed_set! {
+    /// a field of the manifest. this is the one definition of the manifest's shape. [`manifest`]
+    /// is built from it, the checker matches each field the manifest sets against it, and the
+    /// reference page renders it, so a field added here reaches all three.
+    pub enum ManifestField (name: &'static str) {
+        Projects => { name: "projects" },
+        Extensions => { name: "extensions" },
+        Catalog => { name: "catalog" },
+    }
 }
 
 impl ManifestField {
-    pub const ALL: &'static [Self] = &[Self::Projects, Self::Extensions, Self::Catalog];
-
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Projects => "projects",
-            Self::Extensions => "extensions",
-            Self::Catalog => "catalog",
-        }
-    }
-
     /// the field a manifest attribute's name is, if it's one.
     pub fn named(name: &str) -> Option<Self> {
-        Self::ALL.iter().copied().find(|field| field.name() == name)
+        Self::find_by(Self::name, name)
     }
 
     pub fn field(self) -> Field {
@@ -448,23 +441,17 @@ pub fn document_value(value: Value, directory: &RelativePath) -> Value {
     Value::Object(fields)
 }
 
-/// every definition the reference page renders as a table, in the page's order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Definition {
-    Declaration,
-    PackageLocation,
-    Manifest,
-    Catalog,
+shikumi_closed::closed_set! {
+    /// every definition the reference page renders as a table, in the page's order.
+    pub enum Definition {
+        Declaration,
+        PackageLocation,
+        Manifest,
+        Catalog,
+    }
 }
 
 impl Definition {
-    pub const ALL: &'static [Self] = &[
-        Self::Declaration,
-        Self::PackageLocation,
-        Self::Manifest,
-        Self::Catalog,
-    ];
-
     /// the definition itself, with no extension schemas.
     pub fn record(self) -> Type {
         match self {
@@ -913,10 +900,10 @@ mod tests {
         }
     }
 
-    // `crates/registry/fixtures/vocabulary.json` is what the Nix constructors build for the schema
-    // in `nix/declarations/tests/vocabulary.nix`, which uses every one of them, and the names
-    // `shikumi.lib.types` has; the `declarations` check holds the Nix side to it, and these tests
-    // hold the reader and the reference page to it, so the two halves can't drift apart.
+    // `crates/registry/fixtures/vocabulary.json` holds what the Nix constructors build for the
+    // schema in `nix/declarations/tests/vocabulary.nix`, which uses every one of them, and the
+    // names `shikumi.lib.types` has. the `declarations` check holds the Nix side to it. these
+    // tests hold the reader and the reference page to it.
     fn tracked() -> Value {
         serde_json::from_str(include_str!("../fixtures/vocabulary.json")).unwrap()
     }

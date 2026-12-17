@@ -939,6 +939,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "shikumi-closed",
  "shikumi-contract",
  "shikumi-derivation",
  "shikumi-descriptors",

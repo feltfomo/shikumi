@@ -1,15 +1,14 @@
 //! the twin of a private store: the same copies at another location, for an evaluator that reads a
 //! store at its real location, as Lix does (lix 2.95.4 libstore/local-fs-store.hh:70-74 and
-//! libexpr/eval.cc:566-572, 2.96.0 local-fs-store.hh:70-74 and eval.cc:563-569). what the twin is
-//! for, and how evaluations use it, are in
-//! docs/architecture/context-cache.md.
+//! libexpr/eval.cc:566-572, 2.96.0 local-fs-store.hh:70-74 and eval.cc:563-569).
+//! docs/architecture/context-cache.md says what the twin is for and how evaluations use it.
 //!
-//! the twin is real directories holding hard links to the store's files, not links to the store:
+//! the twin is real directories holding hard links to the store's files, not links to the store.
 //! every implementation refuses a store whose root, or a directory above it, is a symlink (cppnix
 //! 2.35.3 libstore/local-store.cc:186-197, determinate 3.24.2 246-256, lix 2.95.4 and 2.96.0
-//! 160-173), and Lix reads a symlinked store path at the copy it points to (lix 2.95.4
-//! libexpr/eval.cc:503-515, 2.96.0 500-512), outside the twin, which pure mode refuses. a hard link
-//! shares its file's filesystem, so the twin lies in the cache beside the store, at a path of
+//! 160-173). Lix reads a symlinked store path at the copy it points to (lix 2.95.4
+//! libexpr/eval.cc:503-515, 2.96.0 500-512), outside the twin, which pure mode refuses. a hard
+//! link shares its file's filesystem, so the twin lies in the cache beside the store, at a path of
 //! another depth and length.
 
 use std::fs::File;
@@ -54,10 +53,10 @@ impl Twin {
     }
 
     /// mirrors each of `paths`, store paths whose copies lie under `store`, into the twin, unless
-    /// it's there already. a copy is mirrored under a name of this process's and renamed into place,
-    /// so a run that finds it there finds it whole. it's mirrored in turn, under its lock, so runs
-    /// that start together don't each stage a whole tree of it, an inode per file, beside the
-    /// others for all but one to throw away: the next finds it there.
+    /// it's there already. a copy is mirrored under a name of this process's and renamed into
+    /// place, so a run that finds it there finds it whole. one run at a time mirrors a copy, under
+    /// its lock, so runs that start together don't each stage a tree of it, an inode per file, for
+    /// all but one to throw away. the next run finds it there.
     pub(crate) fn mirror(&self, store: &Path, paths: &[&str]) -> Result<(), CacheError> {
         let directory = store_directory(&self.root);
         std::fs::create_dir_all(&directory).map_err(io_at("making", &directory))?;
@@ -75,7 +74,7 @@ impl Twin {
             let source = store_directory(store).join(name);
             let mirrored = link_tree(&source, &staging).and_then(|()| {
                 match std::fs::rename(&staging, &target).map_err(io_at("mirroring", &target)) {
-                    // another run mirrored the same copy first; either is the same tree.
+                    // another run mirrored the same copy first. either is the same tree.
                     Err(_) if target.exists() => {
                         let _ = shikumi_tree::remove_tree(&staging);
                         Ok(())
@@ -97,8 +96,8 @@ impl Twin {
     }
 
     /// moves every mirrored copy whose original `store` doesn't hold out of the root, and what a
-    /// run that died left mirroring, one rename each, for [`Twin::remove_aside`]; a miss pays a
-    /// rename per copy where removing it is one per file. returns each move that failed.
+    /// run that died left mirroring, one rename each, for [`Twin::remove_aside`]. a miss pays a
+    /// rename per copy, where removing it is one per file. returns each move that failed.
     pub(crate) fn set_aside(&self, store: &Path) -> Vec<super::UpkeepFailed> {
         let directory = store_directory(&self.root);
         super::sweep(&directory);
@@ -306,7 +305,7 @@ mod tests {
         assert!(keyed(twin.root(), "aaaa").1.join("d.nix").exists());
     }
 
-    // a copy the store has let go goes from the twin with the next maintenance; one a live run is
+    // a copy the store has let go goes from the twin with the next maintenance. one a live run is
     // still mirroring stays.
     #[test]
     fn a_copy_the_store_lost_is_pruned() {
@@ -328,7 +327,7 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, [mirroring, keyed(twin.root(), "bbbb").1]);
-        // the miss moved the lost copy aside whole; the lane removes it, with no run sharing the
+        // the miss moved the lost copy aside whole. the lane removes it, with no run sharing the
         // store's collection lock.
         let aside = cache.path().join("twins/0123456789abcdef/aside");
         assert_eq!(std::fs::read_dir(&aside).unwrap().count(), 1);

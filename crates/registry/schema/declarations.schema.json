@@ -26,7 +26,7 @@
       "$ref": "#/$defs/Evaluated"
     },
     "projects": {
-      "description": "every composed project by its manifest name; null where the manifest's entry names no\ndeclaration file.",
+      "description": "every composed project by its manifest name. it's null where the manifest's entry names no\ndeclaration file.",
       "type": "object",
       "additionalProperties": {
         "anyOf": [
@@ -86,7 +86,7 @@
       "type": "object",
       "properties": {
         "file": {
-          "description": "the catalog's file, or null where the directory the manifest names holds none; then no\nsystem is read.",
+          "description": "the catalog's file, or null where the directory the manifest names holds none. then no\nsystem is read.",
           "anyOf": [
             {
               "$ref": "#/$defs/RelativePath"
@@ -151,7 +151,7 @@
       "type": "object",
       "properties": {
         "factory": {
-          "description": "whether the file returned a `shikumi.project` result; when it didn't, `value` is what it\nreturned instead.",
+          "description": "whether the file returned a `shikumi.project` result. when it didn't, `value` is what it\nreturned instead.",
           "type": "boolean"
         },
         "value": {
@@ -238,7 +238,7 @@
           "$ref": "#/$defs/FailureKind"
         },
         "message": {
-          "description": "what the evaluator said, with the repository's location taken out of it. for a thrown\nerror, it's the text that was thrown; for an undefined variable, the variable's name.",
+          "description": "what the evaluator said, with the repository's location taken out of it. for a thrown\nerror, it's the text that was thrown. for an undefined variable, it's the variable's name.",
           "type": "string"
         },
         "origin": {
@@ -526,7 +526,7 @@
           ]
         },
         {
-          "description": "an attribute set with `__functor`, which Nix applies as a function; at 1.1.",
+          "description": "an attribute set with `__functor`, which Nix applies as a function. the contract has it from\nversion 1.1.",
           "type": "object",
           "properties": {
             "kind": {

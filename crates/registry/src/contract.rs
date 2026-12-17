@@ -1,5 +1,5 @@
-//! the strings this crate's contracts are checked as, each rule written once: the predicate, the
-//! refusal and the schema's pattern. the machinery that turns them into contract types, and the
+//! the strings this crate's contracts are checked as. each rule is written once, as the predicate,
+//! the refusal and the schema's pattern. the machinery that turns them into contract types, and the
 //! names and versions every contract carries, is `shikumi-contract`'s.
 
 use std::borrow::Cow;
@@ -69,79 +69,48 @@ pub(crate) fn is_attribute_path(value: &str) -> bool {
     value.split('.').all(is_attribute)
 }
 
-/// the string kinds a declaration is checked as. each one's rule is written once, here: the
-/// predicate, what a value of another kind is told it must be, and the phrase that says what it
-/// accepts, which the checker's refusals, the contract's own errors and schemas, and the reference
-/// page all quote.
-macro_rules! scalars {
-    ($($variant:ident {
-        tag: $tag:literal,
-        expected: $expected:literal,
-        accepts: $accepts:expr,
-        valid: $valid:expr,
-    })*) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub enum Scalar {
-            $($variant,)*
-        }
-
-        impl Scalar {
-            pub const ALL: &'static [Self] = &[$(Self::$variant),*];
-
-            /// the constructor's name in `shikumi.lib.types`, which is also its schema's tag.
-            pub fn tag(self) -> &'static str {
-                match self {
-                    $(Self::$variant => $tag,)*
-                }
-            }
-
-            /// the kind of value it is, as a type finding names it.
-            pub fn expected(self) -> &'static str {
-                match self {
-                    $(Self::$variant => $expected,)*
-                }
-            }
-
-            /// what it accepts, as a noun phrase.
-            pub fn accepts(self) -> &'static str {
-                match self {
-                    $(Self::$variant => $accepts,)*
-                }
-            }
-
-            pub fn valid(self, value: &str) -> bool {
-                match self {
-                    $(Self::$variant => $valid(value),)*
-                }
-            }
-        }
-    };
+shikumi_closed::closed_set! {
+    /// the string kinds a declaration is checked as, each kind's rule written once, here. `tag` is
+    /// the constructor's name in `shikumi.lib.types`, which is also its schema's tag. `expected` is
+    /// the kind of value it is, as a type finding names it. `accepts` is what it accepts, as a noun
+    /// phrase, which the checker's refusals, the contract's errors and schemas, and the reference
+    /// page quote. `check` is its predicate.
+    pub enum Scalar (
+        tag: &'static str,
+        expected: &'static str,
+        accepts: &'static str,
+        check: fn(&str) -> bool,
+    ) {
+        Text => {
+            tag: "text",
+            expected: "text",
+            accepts: TEXT_ACCEPTS,
+            check: is_text,
+        },
+        Identifier => {
+            tag: "identifier",
+            expected: "an identifier",
+            accepts: IDENTIFIER_ACCEPTS,
+            check: is_identifier,
+        },
+        Path => {
+            tag: "path",
+            expected: "a path string",
+            accepts: "a normalized path relative to the repository root: no leading or trailing slash, no empty, `.` or `..` part",
+            check: is_relative_path,
+        },
+        Glob => {
+            tag: "glob",
+            expected: "a pattern string",
+            accepts: "a non-blank pattern relative to the repository root, with no leading slash and no `..` part",
+            check: is_glob,
+        },
+    }
 }
 
-scalars! {
-    Text {
-        tag: "text",
-        expected: "text",
-        accepts: TEXT_ACCEPTS,
-        valid: is_text,
-    }
-    Identifier {
-        tag: "identifier",
-        expected: "an identifier",
-        accepts: IDENTIFIER_ACCEPTS,
-        valid: is_identifier,
-    }
-    Path {
-        tag: "path",
-        expected: "a path string",
-        accepts: "a normalized path relative to the repository root: no leading or trailing slash, no empty, `.` or `..` part",
-        valid: is_relative_path,
-    }
-    Glob {
-        tag: "glob",
-        expected: "a pattern string",
-        accepts: "a non-blank pattern relative to the repository root, with no leading slash and no `..` part",
-        valid: is_glob,
+impl Scalar {
+    pub fn valid(self, value: &str) -> bool {
+        (self.check())(value)
     }
 }
 
@@ -251,11 +220,12 @@ impl<T: Clone + JsonSchema> JsonSchema for NonEmpty<T> {
     }
 }
 
-/// a struct whose `Option` fields serde reads through `Option::deserialize` needs each of them
+/// makes every property of a struct's schema required, each keeping its nullable schema.
+///
+/// serde reads such a struct's `Option` fields through `Option::deserialize`, which needs each one
 /// present, as an explicit `null` where it doesn't apply. schemars leaves an `Option` out of
 /// `required`, and its own `required` attribute drops `null` from the field's schema too
-/// (schemars_derive 1.2.3 src/schema_exprs.rs:185-188 and 729-738), so the struct says so itself:
-/// every property is required, and each keeps its nullable schema.
+/// (schemars_derive 1.2.3 src/schema_exprs.rs:185-188 and 729-738).
 pub(crate) fn require_every_property(schema: &mut Schema) {
     let Some(properties) = schema.get("properties").and_then(|p| p.as_object()) else {
         return;
@@ -283,7 +253,7 @@ mod tests {
     }
 
     // each checked string's rule is written twice, as the predicate the contract checks with and
-    // as the pattern its schema publishes; these samples, at each rule's edges, hold the two to one
+    // as the pattern its schema publishes. these samples, at each rule's edges, hold the two to one
     // answer.
     #[test]
     fn every_schema_pattern_accepts_what_its_predicate_accepts() {

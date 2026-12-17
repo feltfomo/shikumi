@@ -1,8 +1,8 @@
-//! the context cache: what each part of a composition evaluated to, kept under a key of everything
-//! its evaluation could read or be changed by, and the private store those evaluations read their
-//! copies from, with its roots, its locks, its temporaries and the maintenance that bounds them.
-//! what a key covers, how runs share the store, where everything lives, what maintenance keeps and
-//! what each step costs are in docs/architecture/context-cache.md.
+//! the context cache. it keeps what each part of a composition evaluated to, under a key of
+//! everything its evaluation could read or be changed by. it also owns the private store those
+//! evaluations read their copies from, with its roots, its locks, its temporaries and the
+//! maintenance that bounds them. docs/architecture/context-cache.md says what a key covers, how
+//! runs share the store, where everything lives, what maintenance keeps and what each step costs.
 //!
 //! every file here that another run could read while it's written is written under a name from
 //! `owned` and renamed into place, so a reader sees the old file or the new one.
@@ -35,7 +35,7 @@ use self::twin::Twin;
 use crate::layer::STORE_NAMES;
 use crate::produce::Setting;
 
-/// the cache's layout version: a change to what an entry holds or how a key is built moves it to a
+/// the cache's layout version. a change to what an entry holds or how a key is built moves it to a
 /// directory of its own, so an older Shikumi's entries are never read as a newer one's.
 const LAYOUT: &str = "context-v2";
 
@@ -51,7 +51,7 @@ const STAT_CACHES: usize = 256;
 const COPIES: usize = 8;
 
 /// how many keyed copies a private store gathers before a miss collects it itself, rather than
-/// leaving it to the upkeep lane: a user who never builds has no lane, and pays a collection at
+/// leaving it to the upkeep lane. a user who never builds has no lane, and pays a collection at
 /// most once per this many copies, never unbounded growth.
 pub(crate) const HARD_COPIES: usize = 64;
 
@@ -65,9 +65,9 @@ const UNUSED: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// the directory under a user's cache directory that Shikumi's cache is in.
 const NAME: &str = "shikumi";
 
-/// the cache's own directories, under `<cache>/shikumi/<layout>`: entries, stat caches, the private
-/// stores and their twins, the evaluator's empty configuration directory, its own cache directory
-/// and the runs' temporaries.
+// the cache's own directories, under `<cache>/shikumi/<layout>`. besides entries, stat caches, the
+// private stores and their twins, they're the evaluator's empty configuration directory, its own
+// cache directory and the runs' temporaries.
 const ENTRIES: &str = "entries";
 const STORES: &str = "stores";
 const TWINS: &str = "twins";
@@ -87,8 +87,8 @@ const COPYING: &str = "nix/var/shikumi/copying";
 /// the mark of the last run that used a private store, under its root.
 const USED: &str = "used";
 
-/// under a private store's state directory: each run's roots, the toolchain sources' pins, and the
-/// lock a collection holds alone.
+// under a private store's state directory: each run's roots, the toolchain sources' pins, and the
+// lock a collection holds alone.
 const RUN_ROOTS: &str = "gcroots/shikumi/run";
 const PINS: &str = "gcroots/shikumi/pins";
 const GC_LOCK: &str = "gc.lock";
@@ -99,7 +99,7 @@ pub(crate) fn store_directory(root: &Path) -> PathBuf {
 }
 
 /// the evaluator the cache is keyed by. a store path names one build of one version, and a program
-/// built anywhere else changes its stat when it's rebuilt; its default settings, its builtins and
+/// built anywhere else changes its stat when it's rebuilt. its default settings, its builtins and
 /// `builtins.nixVersion` all come with the binary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Identity {
@@ -273,7 +273,7 @@ impl Cache {
         create(&state.join(PINS))?;
         create(&store.join(COPYING))?;
         // opening a store is using it, so no other evaluator's maintenance takes it while this run
-        // fills it; a run that can't mark it only lets it age.
+        // fills it. a run that can't mark it only lets it age.
         let _ = std::fs::write(store.join(USED), []);
         Ok(Self {
             dir: std::fs::canonicalize(&dir).unwrap_or(dir),
@@ -326,10 +326,10 @@ impl Cache {
         )
     }
 
-    /// a command running `program` with the evaluator's whole environment: an empty configuration
-    /// directory and no user configuration files, so no `nix.conf` sets anything, and its own cache
-    /// and temporary directories inside Shikumi's cache. nothing else of the caller's reaches it, so
-    /// `builtins.getEnv` reads nothing.
+    /// a command running `program` with the evaluator's whole environment. that's an empty
+    /// configuration directory and no user configuration files, so no `nix.conf` sets anything,
+    /// and its own cache and temporary directories inside Shikumi's cache. nothing else of the
+    /// caller's reaches it, so `builtins.getEnv` reads nothing.
     pub(crate) fn command(&self, program: &Path) -> Command {
         let mut command = shikumi_descriptors::command(program);
         command
@@ -467,22 +467,21 @@ impl Cache {
     /// roots `path` in the private store until the root is dropped.
     pub(crate) fn root(&self, path: &str) -> Result<Root, CacheError> {
         let link = self.state.join(RUN_ROOTS).join(owned("root"));
-        // the link is made under a shared hold of the collection lock, which a collection holds
-        // alone from before it reads the roots until it has deleted everything, so it either ends
-        // before the link, and whatever it took is copied in again, or starts after it and keeps
-        // the path. a link made while a collection runs is one that collection never reads, and a
-        // copy the run then finds valid goes from under its evaluation.
+        // the link is made under a shared hold of the collection lock. a link made while a
+        // collection runs is one that collection never reads, and a copy the run then finds valid
+        // would go from under its evaluation. docs/architecture/context-cache.md, "How runs share
+        // the cache", says why the hold keeps the path.
         let _held = self.between_collections()?;
         std::os::unix::fs::symlink(path, &link).map_err(io_at("rooting a copy at", &link))?;
         Ok(Root(link))
     }
 
-    /// a shared hold of the private store's collection lock, which a collection holds alone from
-    /// before it reads the roots until it has deleted everything: until it's dropped, no collection
-    /// runs. every implementation takes the lock with `flock`, and a copying evaluation asks it for
-    /// a shared hold only, without waiting, to write its temporary root (cppnix 2.35.3
+    /// a shared hold of the private store's collection lock. a collection holds the lock alone from
+    /// before it reads the roots until it has deleted everything, so until the hold is dropped, no
+    /// collection runs. every implementation takes the lock with `flock`, and a copying evaluation
+    /// asks it for a shared hold only, without waiting, to write its temporary root (cppnix 2.35.3
     /// libstore/gc.cc:105 and 394-395, determinate 3.24.2 gc.cc:150 and 474-475, lix 2.95.4 and
-    /// 2.96.0 gc.cc:151 and 633-636), so a copy made under this hold proceeds, and only a
+    /// 2.96.0 gc.cc:151 and 633-636). so a copy made under this hold proceeds, and only a
     /// collection waits for it.
     pub(crate) fn between_collections(&self) -> Result<HeldOff, CacheError> {
         // shared through the lock's queue, so the lane's upkeep sees a run that waits for it as
@@ -522,7 +521,7 @@ impl Cache {
     pub(crate) fn pin(&self, path: &str) -> Result<(), CacheError> {
         let name = Path::new(path).file_name().unwrap_or_default();
         let pins = self.state.join(PINS);
-        // a link of this run's own, renamed over the pin, which replaces it in one step: runs that
+        // a link of this run's own, renamed over the pin, replaces it in one step. so runs that
         // pin the same nixpkgs at once each leave the pin in place rather than racing to remove
         // and recreate it.
         let fresh = pins.join(owned(".pin"));
@@ -571,18 +570,16 @@ impl Cache {
 
     /// bounds everything the cache keeps, after a run that evaluated: entries and stat caches,
     /// what a process that died left, toolchain sources and stores no run uses, and, once enough
-    /// have gathered, the store's keyed copies. every step is best effort: what one leaves, the
-    /// next run's maintenance takes. a collection that fails is returned, so a cache that can't
-    /// collect says so rather than growing without a word.
+    /// have gathered, the store's keyed copies. every step is best effort, and what one leaves,
+    /// the next run's maintenance takes. a collection that fails is returned, so a cache that
+    /// can't collect says so rather than growing without a word.
     #[cfg(test)]
     pub(crate) fn maintain(&self, nix_store: &Path) -> Vec<UpkeepFailed> {
         self.maintain_timed(nix_store, &|_, run| run())
     }
 
-    /// [`Cache::maintain`], each step run through `time`, which a traced run gives a span, in
-    /// this order: the two evictions, the six sweeps, the temporary state's sweep, forgetting
-    /// what no run uses, the collection past the hard bound, setting the twin's dead copies aside.
-    /// below the bound the collection and the removal are the upkeep lane's, so a miss pays
+    /// [`Cache::maintain`], each step run through `time`, which a traced run gives a span. below
+    /// the hard bound, the collection and the twin's removal are the upkeep lane's, so a miss pays
     /// neither.
     pub(crate) fn maintain_timed(
         &self,
@@ -616,7 +613,7 @@ impl Cache {
         }
         time(CacheUpkeep, &mut || state::sweep(&self.temporary));
         time(CacheUpkeep, &mut || self.forget_unused());
-        // the lane collects with the collector this run used: no evaluator is at hand there.
+        // the lane collects with the collector this run used, since no evaluator is at hand there.
         let _ = std::fs::write(
             self.state.join(COLLECTOR),
             nix_store.as_os_str().as_encoded_bytes(),
@@ -624,8 +621,8 @@ impl Cache {
         let mut noted: Vec<UpkeepFailed> = Vec::new();
         let copies = self.copies();
         // the lock is taken alone without waiting and let go before the collection takes it
-        // itself, so a run whose shared hold comes in between makes the collection wait for that
-        // run's copies, as the architecture's context-cache.md says.
+        // itself. docs/architecture/context-cache.md, "When a collection starts", says what a run
+        // whose shared hold comes in between does.
         if copies > HARD_COPIES && self.uncontended() {
             time(GarbageCollection, &mut || {
                 noted.push(UpkeepFailed::CollectedInline {
@@ -724,9 +721,9 @@ impl Cache {
             .collect()
     }
 
-    /// whether no run holds collections off: the collection lock can be taken alone at once. one
-    /// that can't now is left to a later run's maintenance, rather than queued behind every copy in
-    /// flight.
+    /// whether no run holds collections off, so the collection lock can be taken alone at once. a
+    /// collection that can't start now is left to a later run's maintenance, rather than queued
+    /// behind every copy in flight.
     fn uncontended(&self) -> bool {
         self.gc_lock()
             .is_ok_and(|lock| flock(&lock, libc::LOCK_EX | libc::LOCK_NB).is_ok())
@@ -948,10 +945,10 @@ fn sweep(directory: &Path) {
     }
 }
 
-/// whether a process is running: signal 0 checks it exists without sending anything, and a
+/// whether a process is running. signal 0 checks it exists without sending anything, and a
 /// process of another user's still exists, though it refuses the signal.
 fn alive(pid: libc::pid_t) -> bool {
-    // SAFETY: signal 0 sends nothing; `kill` only checks the process.
+    // SAFETY: signal 0 sends nothing, so `kill` only checks the process.
     let sent = unsafe { libc::kill(pid, 0) };
     sent == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
@@ -1153,7 +1150,7 @@ mod tests {
         });
     }
 
-    // a program built outside the store keeps its path across a rebuild; its stat doesn't.
+    // a program built outside the store keeps its path across a rebuild, but not its stat.
     #[test]
     fn a_rebuilt_evaluator_at_the_same_path_misses() {
         misses(|parts| parts.evaluator.size += 1);
@@ -1290,8 +1287,8 @@ mod tests {
         held
     }
 
-    // a hit reads entries and nothing else, so it can't wait on a collection in another run, however
-    // long that holds what a collection holds.
+    // a hit reads entries and nothing else, so it can't wait on a collection in another run,
+    // however long that holds what a collection holds.
     #[test]
     fn a_hit_doesnt_wait_on_a_collection() {
         let base = tempfile::tempdir().unwrap();
@@ -1310,9 +1307,9 @@ mod tests {
         reading.join().unwrap();
     }
 
-    // a collection reads the roots once, when it starts, so a root made while it runs is one it never
-    // sees: a copy the run then finds already valid would be deleted under its evaluation. rooting
-    // waits for a running collection, and is made at once with none running.
+    // a collection reads the roots once, when it starts, so a root made while it runs is one it
+    // never sees. a copy the run then finds already valid would be deleted under its evaluation.
+    // rooting waits for a running collection, and is made at once with none running.
     #[test]
     fn a_root_isnt_made_while_a_collection_runs() {
         let base = tempfile::tempdir().unwrap();
@@ -1473,7 +1470,7 @@ mod tests {
     }
 
     // a collection that fails comes back naming the store, the exit and what the collector said
-    // last, and its line says the copies gather until one works; one that works returns nothing.
+    // last, and its line says the copies gather until one works. one that works returns nothing.
     #[test]
     fn a_failed_collection_says_so() {
         let base = tempfile::tempdir().unwrap();
@@ -1566,9 +1563,9 @@ mod tests {
         );
     }
 
-    // collection doesn't wait for every other run to finish, which with many worktrees or agents is
-    // never, so copies can't gather without bound while others run: a run that only holds roots, its
-    // copies landed, doesn't keep it from starting.
+    // collection doesn't wait for every other run to finish, which with many worktrees or agents
+    // is never, so copies can't gather without bound while others run. a run that only holds
+    // roots, its copies landed, doesn't keep it from starting.
     #[test]
     fn collection_runs_while_other_runs_hold_roots() {
         let base = tempfile::tempdir().unwrap();
@@ -1581,8 +1578,9 @@ mod tests {
         assert!(collected.contains("--gc"), "no collection: {collected:?}");
     }
 
-    // a run holding collections off, its copies still landing, isn't queued behind: maintenance leaves
-    // the copies to a later run rather than start a collection that would wait for those copies.
+    // a run holding collections off, its copies still landing, isn't queued behind. maintenance
+    // leaves the copies to a later run rather than start a collection that would wait for those
+    // copies.
     #[test]
     fn no_collection_starts_while_a_run_holds_collections_off() {
         let base = tempfile::tempdir().unwrap();
@@ -1605,8 +1603,8 @@ mod tests {
         );
     }
 
-    // two runs adding one path take turns: the second's copy starts once the first has landed, so it
-    // finds the path valid rather than writing it again under the first's readers. runs adding
+    // two runs adding one path take turns. the second's copy starts once the first has landed, so
+    // it finds the path valid rather than writing it again under the first's readers. runs adding
     // different paths don't wait on each other.
     #[test]
     fn copies_of_one_path_take_turns() {
@@ -1642,8 +1640,8 @@ mod tests {
         drop(waiting.join().unwrap());
     }
 
-    // another evaluator's store that a run has just made, before anything marks it used, is that run's
-    // to fill, not one that's gone unused.
+    // another evaluator's store that a run has just made, before anything marks it used, is that
+    // run's to fill, not one that's gone unused.
     #[test]
     fn a_store_just_made_isnt_taken_as_unused() {
         let base = tempfile::tempdir().unwrap();
@@ -1659,9 +1657,9 @@ mod tests {
         assert!(other.exists());
     }
 
-    // a run that died leaves its staging, its stores' databases, its roots and whatever it was writing
-    // to rename into place, each named for its process; the next maintenance takes them, and leaves a
-    // live run's.
+    // a run that died leaves its staging, its stores' databases, its roots and whatever it was
+    // writing to rename into place, each named for its process. the next maintenance takes them,
+    // and leaves a live run's.
     #[test]
     fn what_a_dead_run_left_is_swept() {
         let base = tempfile::tempdir().unwrap();
@@ -1724,7 +1722,7 @@ mod tests {
     }
 
     // a private store of another evaluator that no run has used for long is removed whole, its
-    // read-only copies included; a used one stays.
+    // read-only copies included. a used one stays.
     #[test]
     fn an_unused_store_is_removed() {
         let base = tempfile::tempdir().unwrap();
@@ -1749,7 +1747,7 @@ mod tests {
         assert!(opened.store().exists());
     }
 
-    // a stat cache whose checkout is read on every run, and never changes, is the one to keep; one
+    // a stat cache whose checkout is read on every run, and never changes, is the one to keep. one
     // read long ago goes first, though its file is newer.
     #[test]
     fn eviction_keeps_the_stat_cache_read_last() {
@@ -1793,7 +1791,7 @@ mod tests {
         assert_eq!(kept, STAT_CACHES);
     }
 
-    // every run pins the nixpkgs it reads, and runs side by side pin the same one at once; none of
+    // every run pins the nixpkgs it reads, and runs side by side pin the same one at once. none of
     // them may fail for another having just pinned it.
     #[test]
     fn runs_pinning_one_nixpkgs_at_once_all_succeed() {

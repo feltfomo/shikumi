@@ -1,16 +1,14 @@
 //! where a private store keeps its state: its database, its roots, its collection lock and, while
-//! a collection runs, the socket a copy hands its temporary root to. when and why the state moves
-//! out of the store, how long a moved directory lives and what removes it, and what happens when
-//! the temporary directory is cleaned, are in
-//! docs/architecture/context-cache.md.
+//! a collection runs, the socket a copy hands its temporary root to.
+//! docs/architecture/context-cache.md says when and why the state moves out of the store, how long
+//! a moved directory lives, what removes it, and what happens when the temporary directory is
+//! cleaned.
 //!
-//! the move is for Lix 2.95, which connects to a socket path longer than a socket address holds
+//! the move is for Lix 2.95. it connects to a socket path longer than a socket address holds
 //! through a helper whose failure isn't the error its collection-socket retry catches (lix 2.95.4
-//! libutil/unix-domain-socket.cc:67-73 against libstore/gc.cc:164-174); Lix 2.96 reports it as that
-//! error (lix 2.96.0 unix-domain-socket.cc:93-95). the moved state is a real directory, not a link
-//! to the store's: a collection's reading of the roots is only defined for the state directory
-//! itself. a moved directory and its store each name the other, so whichever outlives the other
-//! can be found and removed.
+//! libutil/unix-domain-socket.cc:67-73 against libstore/gc.cc:164-174). Lix 2.96 reports it as
+//! that error (lix 2.96.0 unix-domain-socket.cc:93-95). a moved directory and its store each name
+//! the other, so whichever outlives the other can be found and removed.
 
 use std::ffi::CString;
 use std::io;
@@ -117,7 +115,7 @@ fn belongs(directory: &Path) -> Option<PathBuf> {
         .map(|store| PathBuf::from(std::ffi::OsString::from_vec(store)))
 }
 
-/// removes `directory` if it's this user's and names `store` as its own; one that isn't is
+/// removes `directory` if it's this user's and names `store` as its own. one that isn't is
 /// another's to remove.
 fn remove_if_its(store: &Path, directory: &Path) {
     if this_users(directory) && belongs(directory).as_deref() == Some(store) {
@@ -140,6 +138,8 @@ fn this_users_alone(directory: &Path) -> bool {
 }
 
 /// a new directory of this user's alone in `temporary`, named for this process and naming `store`.
+/// it's a real directory, not a link to the store's, since a collection's reading of the roots is
+/// only defined for the state directory itself.
 fn made(store: &Path, temporary: &Path) -> io::Result<PathBuf> {
     let template = temporary.join(format!("{PREFIX}-{}-XXXXXX", std::process::id()));
     let template = CString::new(template.into_os_string().into_vec())

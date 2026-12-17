@@ -1,7 +1,7 @@
-//! every evaluation's command line, built in one place, so every one gets the same refusals and the
-//! copying evaluation differs from them only where the settings table says. what each refusal keeps
-//! a declaration from is in docs/architecture/declarations.md and
-//! context-cache.md.
+//! every evaluation's command line, built in one place. so every one gets the same refusals, and
+//! the copying evaluation differs from them only where the settings table says.
+//! docs/architecture/declarations.md and context-cache.md say what each refusal keeps a
+//! declaration from.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -102,12 +102,12 @@ pub(crate) enum Run<'a> {
     Locate { inputs: &'a Inputs },
 }
 
-/// what the evaluator is entered through: each store copy it reads, by its path and NAR hash, which
-/// `builtins.path` turns into a path pure mode lets it read without reading anything else. the
-/// root is handed over as the path its marker file evaluates to, which is the copy's root wherever
-/// the evaluator really reads it from: Lix reads a store under another root at its real location,
-/// and a declaration's `./.` says so (lix 2.95.4 libexpr/primops.cc:172-174 and eval.cc:566-572,
-/// 2.96.0 primops.cc:179-182 and eval.cc:563-569).
+/// what the evaluator is entered through. each store copy it reads is entered by its path and NAR
+/// hash, which `builtins.path` turns into a path pure mode lets it read without reading anything
+/// else. the root is handed over as the path its marker file evaluates to. that's the copy's root
+/// wherever the evaluator really reads it from, since Lix reads a store under another root at its
+/// real location, and a declaration's `./.` says so (lix 2.95.4 libexpr/primops.cc:172-174 and
+/// eval.cc:566-572, 2.96.0 primops.cc:179-182 and eval.cc:563-569).
 fn entry_expression() -> String {
     format!(
         r#"{{ layer, layerHash, nixpkgs, nixpkgsHash, root, rootHash, request }}:
@@ -267,9 +267,9 @@ mod tests {
             .collect()
     }
 
-    // the store evaluation reads is the private one under the evaluation's own database; builds go
-    // to `dummy://`, which builds nothing; and every setting of the table is on the command line,
-    // pure mode among them.
+    // the store evaluation reads is the private one under the evaluation's own database. builds go
+    // to `dummy://`, which builds nothing. every setting of the table is on the command line, pure
+    // mode among them.
     #[test]
     fn evaluation_can_reach_no_store_and_nothing_that_builds_or_runs() {
         let base = tempfile::tempdir().unwrap();

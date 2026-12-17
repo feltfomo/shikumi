@@ -1,26 +1,12 @@
 # turns any value a declaration or manifest holds into a tagged tree the checker reads, with the
-# source position of every attribute. it never throws on a value of the wrong kind: a function, a
+# source position of every attribute. it never throws on a value of the wrong kind. a function, a
 # path or a derivation becomes a node that says what it was, so Rust can report it. the only things
 # that stop it are those Nix itself can't get past, such as a `throw` inside the value.
 #
-# positions come from `builtins.unsafeGetAttrPos`, which CppNix, Determinate Nix and Lix answer
-# alike: the start of the attribute path that defined the attribute, in the file that wrote it, so
-# an attribute brought in by `import` and `//` keeps the position in its own file. a position is
-# null, and the checker falls back to the nearest enclosing field, where the evaluator has none to
-# give: list elements, attributes `builtins.mapAttrs` creates, and attributes whose position lies
-# outside the repository, such as the ones nixpkgs' `genAttrs` makes, which point into nixpkgs.
-# files are relative to the repository root, so the result doesn't depend on where the checkout is.
-#
-# cost is linear in the size of the value: one visit per value and one position lookup per
-# attribute, plus one count of each top-level field, stopped at `budget`. a value that refers to
-# itself or shares one value many times, such as a package set, is finite to Nix but unbounded or
-# exponential to walk, so a top-level field that holds more than `budget` values, or nests deeper
-# than `maxDepth`, becomes one `too-large` node instead of being walked, carrying both limits so
-# the checker's finding states them from here.
-#
 # every value is first forced through `forced` as it's counted, so a failure in a value the user
-# wrote reads as the user's even where the evaluator gives it no position, and one in this file's
-# own code, outside that frame, reads as Shikumi's.
+# wrote reads as the user's even where the evaluator gives it no position. one in this file's own
+# code, outside that frame, reads as Shikumi's. docs/architecture/declarations.md, under Cost, says
+# what serializing costs.
 { lib, forced }:
 let
   inherit (builtins)
@@ -35,6 +21,10 @@ let
     unsafeGetAttrPos
     ;
 
+  # a value that refers to itself or shares one value many times, such as a package set, is finite
+  # to Nix but unbounded or exponential to walk. so a top-level field that holds more than `budget`
+  # values, or nests deeper than `maxDepth`, becomes one `too-large` node instead of being walked.
+  # the node carries both limits, so the checker's finding states them from here.
   maxDepth = 32;
   budget = 100000;
 
@@ -71,7 +61,8 @@ root:
 let
   prefix = "${root}/";
 
-  # a file inside the repository, relative to its root, or null for one outside it.
+  # a file inside the repository, relative to its root, or null for one outside it. so the result
+  # doesn't depend on where the checkout is.
   relative =
     file:
     if file == root then
@@ -81,6 +72,11 @@ let
     else
       null;
 
+  # `unsafeGetAttrPos` gives the start of the attribute path that defined the attribute, in the
+  # file that wrote it, alike on CppNix, Determinate Nix and Lix. so an attribute brought in by
+  # `import` and `//` keeps the position in its own file. the position is null where the
+  # evaluator has none inside the repository, and the checker falls back to the nearest enclosing
+  # field. docs/architecture/declarations.md, under Positions, names those cases.
   position =
     set: name:
     let

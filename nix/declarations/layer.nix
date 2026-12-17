@@ -1,9 +1,10 @@
-# the declaration layer, wired together once: `lib`, the `shikumi.lib` that `default.nix` hands to
-# whoever imports the layer, and what only the producer asks for: the toolchain context, and the
-# table the layer shares with the registry's Rust. the caller
-# hands over the nixpkgs source tree: nothing here reads `<nixpkgs>` or evaluates through a flake,
-# so the one place that picks nixpkgs is whoever imports the layer. declarations run on its `lib`,
-# and the catalog reads its package set.
+# the declaration layer, wired together once. it gives `lib`, the `shikumi.lib` that `default.nix`
+# hands to whoever imports the layer. it also gives what only the producer asks for, the toolchain
+# context and the table the layer shares with the registry's Rust.
+#
+# the caller hands over the nixpkgs source tree. nothing here reads `<nixpkgs>` or evaluates
+# through a flake, so the one place that picks nixpkgs is whoever imports the layer. declarations
+# run on its `lib`, and the catalog reads its package set.
 { nixpkgs }:
 let
   # the names the layer and the registry's Rust share: each file's name and arguments, the frames
@@ -33,8 +34,8 @@ let
     };
   };
 
-  # what a file the layer reads is offered: exactly the arguments the table names for it, so an
-  # argument the table names and nothing here provides fails rather than being left out.
+  # what a file the layer reads is offered, which is exactly the arguments the table names for it.
+  # an argument the table names and nothing here provides fails rather than being left out.
   offered = file: available: lib.genAttrs layer.${file}.arguments (name: available.${name});
 
   compose = import ./compose.nix {

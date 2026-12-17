@@ -3,11 +3,11 @@
 //! document to the shared refusal.
 //!
 //! every evaluation reads a store copy of exactly the files the context cache keys, in pure mode,
-//! against a store of its own that holds only what it was given; the repository's lock pins the
+//! against a store of its own that holds only what it was given. the repository's lock pins the
 //! nixpkgs it runs on. `session` runs one composition through the cache, `jobs` runs its
-//! evaluations, and `command` builds each one's command line.
-//! how the evaluator processes end with a run, and why none is tied to its parent's death, are in
-//! docs/architecture/declarations.md, under Isolation.
+//! evaluations, and `command` builds each one's command line. docs/architecture/declarations.md,
+//! "Isolation", says how the evaluator processes end with a run, and why none is tied to its
+//! parent's death.
 
 mod command;
 mod jobs;
@@ -94,8 +94,9 @@ impl Producer {
         self.trace.is_some()
     }
 
-    /// runs `run` as one span of `step` in the trace, where there is one, the next step of the
-    /// run's one sequence: its steps run one after another, each on what the last one left.
+    /// runs `run` as one span of `step` in the trace, where there is one. the span is the next
+    /// step of the run's one sequence, whose steps run one after another, each on what the last
+    /// one left.
     pub(crate) fn timed<T>(&self, step: shikumi_trace::Step, run: impl FnOnce() -> T) -> T {
         self.timed_detailed(step, || (run(), shikumi_trace::SpanDetail::default()))
     }
@@ -118,9 +119,9 @@ impl Producer {
     }
 
     /// the producer an installed `shikumi` runs with. its package sets `SHIKUMI_NIX` to the
-    /// declaration layer it ships, `nix-instantiate` comes from the caller's `PATH`, since the
-    /// host's evaluator is the one that reads a repository's Nix, and the context cache is the
-    /// user's. its stat caches are vouched for by `machine`'s boot, as its binary made it.
+    /// declaration layer it ships. `nix-instantiate` comes from the caller's `PATH`, since the
+    /// host's evaluator is the one that reads a repository's Nix. the context cache is the user's,
+    /// and its stat caches are vouched for by `machine`'s boot, as its binary made it.
     pub fn from_environment(machine: &shikumi_stat::Machine) -> Result<Self, ProduceError> {
         let layer = std::env::var_os("SHIKUMI_NIX")
             .filter(|value| !value.is_empty())
@@ -195,8 +196,8 @@ impl Producer {
         let mut session = self.timed(shikumi_trace::Step::State, || Session::open(self, root))?;
         let parallelism = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
         let result = work(&mut session, parallelism);
-        // the run's result stands whatever the upkeep after it met; a collection that failed
-        // is the one thing it says of it, on stderr, as `shikumi` says everything it warns of.
+        // the run's result stands whatever the upkeep after it met. a collection that failed is
+        // the one thing it says of it, on stderr, as `shikumi` says everything it warns of.
         for failed in session.close() {
             eprintln!("shikumi: {failed}");
         }
@@ -230,11 +231,11 @@ pub enum ProduceError {
         program: PathBuf,
         error: io::Error,
     },
-    /// the layer printed something that isn't an evaluation answer: a Shikumi bug, since the layer
-    /// writes nothing else.
+    /// the layer printed something that isn't an evaluation answer. that's a Shikumi bug, since
+    /// the layer writes nothing else.
     Answer(serde_json::Error),
-    /// the layer answered the named request with something other than what it asked for: a
-    /// Shikumi bug.
+    /// the layer answered the named request with something other than what it asked for, which
+    /// is a Shikumi bug.
     Unanswered(String),
     Check(check::CheckError),
     Document(RegistryError),

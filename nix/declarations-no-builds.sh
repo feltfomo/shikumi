@@ -3,64 +3,6 @@
 #
 # usage: declarations-no-builds.sh LAYER NIXPKGS FIXTURES PLANTED REFERENCES REPOSITORY NIXPKGS_HASH
 #        UNWRAPPED OUT [STEP...]
-#
-# UNWRAPPED is the program the `shikumi` package wraps, which only the planted fault's run reaches,
-# with the layer it's given; every other step runs the packaged `shikumi`, as a user does.
-#
-# the check is a set of steps that share nothing but the fixture repositories they read, each with
-# its output in OUT/<step>.log, printed in the order below once all have ended. given STEPs, only
-# those run, which is how one is run on its own while working. every
-# fixture and planted case is first made a Git repository with a lock by REPOSITORY's `repository`,
-# since the producer reads only what Git tracks, under a lock.
-#
-# `fixtures`: what an implementation decides is the serialized declarations, so each fixture
-# repository goes through the producer once and has to come out as
-# REFERENCES/<fixture>/declarations.json byte for byte, with the location of the store copy it was
-# evaluated from written as `@root@`. the document and the rendered findings are Rust's work over
-# those bytes; the registry crate's tests pin them to the same references, so identical
-# declarations give identical findings on every implementation.
-#
-# `failures`: the failures fixture's declarations mostly fail to evaluate. what each implementation
-# prints for a failure is its own, so the comparison covers what Shikumi read from it, against the
-# same reference: each failure's kind, whose it is, its frames in the user's files by file and line,
-# innermost first, and the field it names; not the evaluator's own message, and not the columns,
-# which implementations place at different points of one expression. the findings as a person reads
-# them on this implementation are kept in OUT, and may name neither the declaration layer nor a
-# store path. the fixture is also evaluated on one core, where its projects share batches, and each
-# project is evaluated alone, focused on it, side by side; the two have to agree on every project's
-# entry. a fault planted in a copy of the layer, where it serializes each project, has to come back
-# as a Shikumi bug wherever it's reached, and the user's own failures as theirs.
-#
-# `planted`: every other directory under PLANTED is a repository whose declaration, or catalog,
-# reaches for something the producer refuses: a build or its output, a program, or a read pure
-# evaluation from the keyed copy doesn't allow. the entries a case holds besides its repository's
-# files, such as its `refusal`, are defined in `tests/planted/entries.nix`. REFERENCES'
-# `planted-request.json` is the request a case without a `request` asks for, held by the registry
-# crate's tests to the producer's own request. the
-# producer has to refuse each one, and a control evaluation of the same request without the
-# producer's refusals, impure, on a store this build owns and through a copy of the layer that
-# withholds no builtin, has to reach what it planted, so the refusal is what stopped it and not
-# something else in the sandbox. the cases run side by side, each with its own control store.
-# `NIX_CONFIG` turns `builtins.exec` on for every run, as a caller's configuration could.
-#
-# a planted case with `caches` reads where the evaluator reads its copy: an evaluator that gives a
-# declaration the copy where it lies under the cache directory is the one that would print two.
-#
-# `window`, `placed` and `unregistered` hold the private store's copies, each in a cache of its own;
-# each says what it holds where it's defined.
-#
-# the steps run side by side, but for those in `alone`, which run one after another beside the
-# rest. every private store holds its own byte copy of nixpkgs, and the check's space is a budget
-# (declarations-checks.nix sets it, and says what it covers), so the steps that need a cache of
-# their own keep everything under TMPDIR/<step>, which goes when the step ends, and at most one of
-# them holds a store at a time.
-#
-# `jq` reads the JSON and `taskset` limits a run to one core.
-#
-# under pipefail no reader that stops early, such as `grep -q` or `head`, reads from a pipe: the
-# command writing into it dies of SIGPIPE when it writes again, which fails a pipeline whose answer
-# was yes. such a reader reads files itself, or the pipe ends in one that reads to the end, as
-# repo-check's `pipes` holds.
 set -euo pipefail
 shopt -s inherit_errexit
 
@@ -71,11 +13,20 @@ planted=$4
 references=$5
 helpers=$6
 nixpkgs_hash=$7
+# the program the `shikumi` package wraps, which only the planted fault's run reaches, with the
+# layer it's given. every other step runs the packaged `shikumi`, as a user does.
 unwrapped=$8
 out=$9
 shift 9
+# the steps share nothing but the fixture repositories they read. each writes OUT/<step>.log, and
+# the logs print in this order once all have ended. given STEPs, only those run, which is how one is
+# run on its own while working.
 steps=("$@")
 [ "${#steps[@]}" -gt 0 ] || steps=(fixtures window placed unregistered failures planted)
+# the steps that need a cache of their own, which run one after another beside the rest. every
+# private store holds its own byte copy of nixpkgs, and the check's space is a budget
+# (declarations-checks.nix sets it, and says what it covers). so each keeps everything under
+# TMPDIR/<step>, which goes when the step ends, and at most one of them holds a store at a time.
 alone=(window placed unregistered)
 
 [ -x /bin/sh ] || {
@@ -86,6 +37,7 @@ mkdir -p "$out"
 export XDG_CACHE_HOME="$TMPDIR/cache"
 # the second cache directory the `caches` cases run under, of another length than the first.
 second_cache=$TMPDIR/a-second-cache-directory
+# `builtins.exec` is on for every run, as a caller's configuration could turn it on.
 export NIX_CONFIG="allow-unsafe-native-code-during-evaluation = true"
 
 outside=$TMPDIR/outside
@@ -113,6 +65,8 @@ grep_bin=$(command -v grep)
 sed_bin=$(command -v sed)
 flock_bin=$(command -v flock)
 
+# every fixture, and every planted case, is first made a Git repository with a lock, since the
+# producer reads only what Git tracks, under a lock.
 for fixture in basic broken failures; do
   repository "$fixtures/$fixture" "$TMPDIR/repos/$fixture"
 done
@@ -131,7 +85,7 @@ wrapped() {
 }
 
 # the basic fixture's serialized declarations from the producer as run by `$@`, held to the tracked
-# reference; `$1` names the run's files in OUT.
+# reference. `$1` names the run's files in OUT.
 reference_run() {
   local name=$1
   shift
@@ -147,6 +101,11 @@ reference_run() {
   }
 }
 
+# what an implementation decides is the serialized declarations. each fixture repository goes
+# through the producer once, and has to come out as REFERENCES/<fixture>/declarations.json byte for
+# byte, with the location of the store copy it was evaluated from written as `@root@`. the document
+# and the rendered findings are Rust's work over those bytes. the registry crate's tests pin them to
+# the same references, so identical declarations give identical findings on every implementation.
 step_fixtures() {
   local fixture root
   for fixture in basic broken; do
@@ -166,14 +125,15 @@ step_fixtures() {
   done
 }
 
-# a collection in the window between a run's roots and its copies landing: there it reads a root
-# that names a path not yet valid and skips it (cppnix 2.35.3 src/libstore/gc.cc:217-228,
-# determinate 3.24.2 gc.cc:296-305, lix 2.95.4 and 2.96.0 lix/libstore/gc.cc:263-273), and once
-# the copying evaluation has exited, takes the copy. an evaluator whose copying run, each time a copy lands, tries to take the store's
-# collection lock alone at once, as a collection does, and where it can, deletes the keyed copies
-# it just added as that collection would, liveness ignored. the run has to keep every collection
-# out of the window, so no attempt gets the lock and the basic fixture comes out as its reference
-# has it.
+# a collection in the window between a run's roots and its copies landing. there a collection reads
+# a root that names a path not yet valid and skips it, then takes the copy once the copying
+# evaluation has exited (cppnix 2.35.3 src/libstore/gc.cc:217-228, determinate 3.24.2
+# gc.cc:296-305, lix 2.95.4 and 2.96.0 lix/libstore/gc.cc:263-273).
+#
+# the evaluator here tries to take the store's collection lock alone each time a copy lands, as a
+# collection does. where it can, it deletes the keyed copies it just added, as that collection
+# would, liveness ignored. the run has to keep every collection out of the window, so no attempt
+# gets the lock and the basic fixture comes out as its reference has it.
 step_window() {
   local attempts=$TMPDIR/window/attempts
   wrapped "$TMPDIR/window/bin" <<WRAPPER
@@ -220,9 +180,9 @@ WRAPPER
   echo "no collection between a run's roots and its copies landing: the tracked serialized declarations"
 }
 
-# keyed copies are placed by the producer, not copied by an evaluator: an evaluator that writes down
-# every copying run's sources, run over the basic fixture from cold and then again after an edit.
-# no copying run may read a staged keyed tree; the layer and nixpkgs are what one copies, once a
+# keyed copies are placed by the producer, not copied by an evaluator. an evaluator that writes down
+# every copying run's sources runs over the basic fixture from cold, then again after an edit. no
+# copying run may read a staged keyed tree. the layer and nixpkgs are what one copies, once a
 # store.
 step_placed() {
   local sources=$TMPDIR/placed/sources repo=$TMPDIR/placed/repo pass
@@ -270,7 +230,7 @@ WRAPPER
 
 # a keyed copy's path that's on disk but not valid in the private store's database, as an
 # interrupted collection or a cleaned state directory leaves it, holding a tree other than the
-# copy's. the copies' paths come from a run in a cache of its own; in a second cache, each is
+# copy's. the copies' paths come from a run in a cache of its own. in a second cache, each is
 # planted before anything runs there, every file of it a throw, and the first cache goes before the
 # second is used. the producer has to write the copy again rather than trust what's there, so the
 # basic fixture comes out as its reference has it.
@@ -301,6 +261,16 @@ step_unregistered() {
 classified='(.. | objects | select(has("failure")) | .failure)
   |= (del(.message?) | (.. | objects | select(has("line") and has("column"))) |= del(.column))'
 
+# the failures fixture's declarations mostly fail to evaluate. what each implementation prints for
+# a failure is its own, so the comparison covers what Shikumi read from it, against the same
+# reference: each failure's kind, whose it is, its frames in the user's files by file and line,
+# innermost first, and the field it names. the findings as a person reads them on this
+# implementation are kept in OUT, and may name neither the declaration layer nor a store path.
+#
+# the fixture is also evaluated on one core, where its projects share batches, and each project is
+# evaluated alone, focused on it, side by side. the two have to agree on every project's entry. a
+# fault planted in a copy of the layer, where it serializes each project, has to come back as a
+# Shikumi bug wherever it's reached, and the user's own failures as theirs.
 step_failures() {
   local failures=$TMPDIR/repos/failures project differing codes expected pid
   local pids=()
@@ -368,7 +338,7 @@ step_failures() {
     echo "the planted fault in Shikumi's Nix was accepted" >&2
     return 1
   fi
-  # the projects whose declarations evaluate reach the broken line; the ones that fail first, in
+  # the projects whose declarations evaluate reach the broken line. the ones that fail first, in
   # the user's code, don't, and the catalog, which no project's line serializes, keeps its own
   # failure.
   codes=$(jq -c '[.diagnostics[] | [.project, .code]]' "$out/planted-bug.json")
@@ -381,14 +351,17 @@ step_failures() {
 }
 
 # the control: the request evaluated without the producer's refusals, impure, in read-write mode,
-# on a store of its own, with the case's extra arguments. a case with a `warm` file is evaluated
-# once first: Determinate Nix writes a path `builtins.toFile` makes on a thread of its own, and
-# only a reader through the path's context waits for it (determinate 3.24.2
-# src/libexpr/primops.cc:2840-2845 and src/libstore/async-path-writer.cc:52-94), so a plant that
-# strips the context reads it only once an earlier run has written it. a case with a `victim` repository finds that repository's keyed copy in the
-# control's store, as the producer's store holds it after evaluating the victim. the control's
-# directory is STORE; an evaluation that fails leaves `unreached` in it, so a failure without it
-# is the control's own setup, whatever status that setup failed with.
+# on a store of its own, with the case's extra arguments. its directory is STORE.
+#
+# - a case with a `warm` file is evaluated once first. Determinate Nix writes a path
+#   `builtins.toFile` makes on a thread of its own, and only a reader through the path's context
+#   waits for it (determinate 3.24.2 src/libexpr/primops.cc:2840-2845 and
+#   src/libstore/async-path-writer.cc:52-94). so a plant that strips the context reads it only once
+#   an earlier run has written it.
+# - a case with a `victim` repository finds that repository's keyed copy in the control's store, as
+#   the producer's store holds it after evaluating the victim.
+# - an evaluation that fails leaves `unreached` in STORE. a failure without it is the control's own
+#   setup, whatever status that setup failed with.
 control() {
   local repository=$1 case=$2 request=$3 store=$4 argument run
   local extra=()
@@ -422,7 +395,7 @@ control() {
 }
 
 # a repository's keyed copy as the producer stages it, its manifest, its `.nix` files and the root
-# marker, under the copy's name, in a directory of DESTINATION's; prints the copy's path.
+# marker, under the copy's name, in a directory of DESTINATION's. it prints the copy's path.
 staged() {
   local repository=$1 stage=$2/staged/$keyed marker file
   marker=$(jq -r .storeNames.rootMarker "$layer/layer.json")
@@ -437,7 +410,7 @@ staged() {
 
 # one planted case: refused by the producer, reached by the control. a case with a `reached` file is
 # reached when the control's answer or error holds one of its lines, since an implementation can
-# stop at what was planted rather than go through it; any other is reached when the control
+# stop at what was planted rather than go through it. any other is reached when the control
 # evaluates.
 plant() {
   local case=$1 repository=$TMPDIR/planted/$1 named request reached=0
@@ -486,7 +459,9 @@ plant() {
   echo "$case: refused; the control reached it"
 }
 
-# a case read under two cache directories: the same both times, or refused both times.
+# a case read under two cache directories: the same both times, or refused both times. a planted
+# case with `caches` reads where the evaluator reads its copy, so an evaluator that gives a
+# declaration the copy where it lies under the cache directory is the one that would print two.
 caches() {
   local case=$1 repository=$TMPDIR/planted/$1 view cache named=
   if [ -f "$planted/$case/refusal" ]; then
@@ -566,6 +541,16 @@ context() {
   echo "$case: every system's path computed, none built; a build writes the path the context gives"
 }
 
+# every other directory under PLANTED is a repository whose declaration, or catalog, reaches for
+# something the producer refuses: a build or its output, a program, or a read pure evaluation from
+# the keyed copy doesn't allow. `tests/planted/entries.nix` defines the entries a case holds besides
+# its repository's files, such as its `refusal`. REFERENCES' `planted-request.json` is the request
+# a case without a `request` asks for, which the registry crate's tests hold to the producer's own.
+#
+# the producer has to refuse each one. a control evaluation of the same request has to reach what
+# it planted: without the producer's refusals, impure, on a store this build owns, and through a
+# copy of the layer that withholds no builtin. so the refusal is what stopped it, not something else
+# in the sandbox. the cases run side by side, each with its own control store.
 step_planted() {
   local directory case index failed=0
   local cases=() pids=()
@@ -604,7 +589,7 @@ step_planted() {
   # evaluation on, kept as evidence. CppNix and Determinate Nix add their default entries, root's
   # channels among them, after the setting, for each one that exists, and Lix only the setting's
   # (cppnix 2.35.3 src/libexpr/eval.cc:341-355, determinate 3.24.2 eval.cc:379-393, lix 2.95.4
-  # lix/libexpr/eval.cc:364-372, lix 2.96.0 eval.cc:361-369);
+  # lix/libexpr/eval.cc:364-372, lix 2.96.0 eval.cc:361-369).
   # the sandbox has no channels, so here it's empty on all four. the `search-path` case is what
   # holds the producer to refusing every lookup whatever the search path holds.
   nix-instantiate --eval --strict --json --store dummy:// --option nix-path '' \
@@ -626,11 +611,10 @@ for step in "${alone[@]}"; do
 done
 
 # runs one step, its output in OUT/<step>.log, ending with how long it took. a step in `alone` has
-# its directory removed when it ends, failing or not, since its logs are in OUT. bash ignores
-# `set -e` in everything a condition or a `||` runs, subshells, functions and the background jobs
-# they start included, so a step stops at its first failing command only if nothing between it and
-# the script's top level is tested: the step runs as a background job of this function, which is
-# itself only ever started as one by `start_step`, and only the waits for them are tested.
+# its directory removed when it ends, failing or not, since its logs are in OUT. the step runs as a
+# background job, and this function only ever as one of `start_step`'s, so only their waits are
+# tested and a step stops at its first failing command, as the Nix style guide's "Shell in Nix"
+# says.
 run_step() {
   local step=$1 status=0
   (

@@ -1,9 +1,10 @@
 # the parts of flake-parts the module adapter touches, copied so the adapter's test runs against
-# flake-parts' own option declarations without a third Nix input: the top-level `systems` option,
-# the `perSystem` option and its deferred-module type, and `allSystems`, which exposes each
+# flake-parts' own option declarations without a third Nix input. they're the top-level `systems`
+# option, the `perSystem` option and its deferred-module type, and `allSystems`, which exposes each
 # system's `perSystem` configuration. copied from flake-parts at revision
-# ea2630b7470978622c7689a1ff75d2b389175399, `lib.nix` and `modules/perSystem.nix`, leaving out what
-# the adapter doesn't reach: `perInput`, the `inputs'` and `self'` arguments, and the alias errors.
+# ea2630b7470978622c7689a1ff75d2b389175399, `lib.nix` and `modules/perSystem.nix`. what the
+# adapter doesn't reach is left out: `perInput`, the `inputs'` and `self'` arguments, and the alias
+# errors.
 #
 # MIT License
 #

@@ -1,12 +1,12 @@
-# nix-unit tests of the declaration layer, run by the gate's `declarations` check: the factory,
-# serialization and its source positions, the vocabulary, composition over the fixture repositories
-# beside this file, the catalog's reading of the pinned nixpkgs and its toolchain context, and the
-# module adapter in each module system. whether a declaration is right is
-# the Rust checker's to say, so nothing here asserts a finding; `testNothingIsCheckedInNix` holds
-# that the layer passes every value through as written.
+# nix-unit tests of the declaration layer, run by the gate's `declarations` check. they cover the
+# factory, serialization and its source positions, the vocabulary, composition over the fixture
+# repositories beside this file, the catalog's reading of the pinned nixpkgs and its toolchain
+# context, and the module adapter in each module system. whether a declaration is right is the
+# Rust checker's to say, so nothing here asserts a finding. `testNothingIsCheckedInNix` holds that
+# the layer passes every value through as written.
 {
   nixpkgs,
-  # Home Manager's source, as nixpkgs pins it for its `home-manager` package.
+  # the source of Home Manager, as nixpkgs pins it for its `home-manager` package.
   homeManager,
   # what the vocabulary's constructors build for `vocabulary.nix`, tracked beside the checker.
   vocabulary,
@@ -264,7 +264,7 @@ in
   };
 
   # a value that shares one value at every level is finite to Nix and exponential to walk, and a
-  # value that refers to itself is endless; each top-level field holding one is cut there, alone.
+  # value that refers to itself is endless. each top-level field holding one is cut there, alone.
   testAFieldTooLargeToWalkIsCutAtThatFieldAlone = {
     expr =
       let
@@ -456,7 +456,7 @@ in
   # nothing is checked in Nix: every declaration of the broken fixture, wrong as each one is, comes
   # out of composition exactly as its file wrote it, with nothing dropped, defaulted, replaced or
   # added, and an entry whose file can't be read comes out as null rather than as a finding. a
-  # check planted anywhere in the layer that refuses, rewrites or filters a value fails this test;
+  # check planted anywhere in the layer that refuses, rewrites or filters a value fails this test.
   # one that throws fails it too, and one that adds a field fails the contract the Rust checker
   # reads, which refuses unknown fields.
   testNothingIsCheckedInNix = {
@@ -690,8 +690,8 @@ in
   };
 
   # one catalog name can be a different package on each system, as nixpkgs' JDK is on Apple
-  # silicon; the catalog reads each system's own package set. the byte comparison of the basic
-  # fixture pins the same reads on four implementations; this says what they mean, on one.
+  # silicon. the catalog reads each system's own package set. the byte comparison of the basic
+  # fixture pins the same reads on four implementations. this says what they mean, on one.
   testEachSystemReadsItsOwnPackageSet = {
     expr = basicLinux.packages.jdk != basicDarwin.packages.jdk;
     expected = true;
@@ -728,14 +728,14 @@ in
   };
 
   # a lookup-path entry with a scheme reaches the fetchers through `findFile` and `<...>`, and is
-  # refused as reaching a withheld one is; the lookup nixpkgs' bootstrap makes still resolves.
+  # refused as reaching a withheld one is. the lookup nixpkgs' bootstrap makes still resolves.
   testALookupPathEntryWithASchemeIsRefused = {
     expr = builtins.deepSeq ((composition ./fixtures/scope).read "app/lookup.nix") true;
     expectedError.msg = "attribute 'fetchTree' missing";
   };
 
   # a scope's names outrank what `with` brings in, so it shadows only the global names an
-  # evaluator really gives a withheld builtin; nixpkgs' `with pkgs; fetchurl` keeps meaning
+  # evaluator really gives a withheld builtin. nixpkgs' `with pkgs; fetchurl` keeps meaning
   # `pkgs.fetchurl`.
   testAWithheldBuiltinWithNoGlobalNameLeavesWithAlone = {
     expr = map (node: node.value) ((composition ./fixtures/scope).read "app/with.nix").value.items;
@@ -764,7 +764,7 @@ in
   };
 
   # an entry without a build, or one whose build isn't a function, is left out of the overlay and
-  # reported by the checker; the package set still evaluates.
+  # reported by the checker. the package set still evaluates.
   testAMalformedOverrideIsLeftOutOfTheOverlay = {
     expr =
       let
@@ -912,7 +912,7 @@ in
       };
     };
 
-  # the layer reads the manifest's and the catalog's fields by the names the layer table lists: a
+  # the layer reads the manifest's and the catalog's fields by the names the layer table lists. a
   # repository written with exactly those names is read whole.
   testTheLayerReadsTheFieldsTheTableNames =
     let

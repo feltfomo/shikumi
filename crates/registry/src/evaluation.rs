@@ -1,9 +1,6 @@
 //! the `shikumi.evaluation` contract: what one evaluation of the declaration layer's `produce.nix`
-//! answers, and the requests that ask for it. the producer plans a composition with one evaluation
-//! and evaluates its projects and its catalog in others, so each answer holds part of what the
-//! `shikumi.declarations` document assembles: the manifest, each listed project's declaration file
-//! and the catalog's, some projects' declarations in the order they were asked for, or the catalog
-//! as one system reads it.
+//! answers, and the requests that ask for it. each answer holds one part of what the
+//! `shikumi.declarations` document assembles.
 
 use std::collections::BTreeMap;
 
@@ -15,13 +12,7 @@ use crate::declarations::{CatalogRead, Declaration, Manifest};
 
 contract_name!(EvaluationName, "shikumi.evaluation");
 
-contract_version!(
-    /// an evaluation answer's version.
-    EvaluationVersion,
-    1,
-    1,
-    reads_minors_from = 0
-);
+contract_version!(EvaluationVersion, 1, 1, reads_minors_from = 0);
 
 /// one evaluation's answer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -146,18 +137,24 @@ pub struct Project {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Request<'a> {
-    /// the manifest and its files; no declaration is read.
+    /// the serialized manifest, each listed project's declaration file, and the catalog's file and
+    /// systems. no declaration is read, and no package set.
     Plan {},
+    /// those projects' serialized declarations, read from the files the plan gave them, in the
+    /// order asked. the manifest isn't read.
     Evaluate(&'a [Project]),
-    /// one project, with every string in its declaration written out under a frame that names
-    /// its field.
+    /// one project's serialized declaration, with every string in it written out as JSON under a
+    /// frame that names its field, so an evaluator that can't write one says where it is.
     Locate(&'a Project),
-    /// the catalog, read for one system.
+    /// the catalog read for one system, or null for a system the pinned nixpkgs doesn't know. no
+    /// declaration is read.
     Catalog {
         file: &'a RelativePath,
         system: &'a str,
     },
-    /// the toolchain context of the catalog, for one system.
+    /// the toolchain context for one system, each catalog entry's package as its store path, or
+    /// null for a system the pinned nixpkgs doesn't know. no declaration is read, and nothing is
+    /// built.
     Context {
         file: &'a RelativePath,
         system: &'a str,
@@ -169,7 +166,7 @@ impl Request<'_> {
         serde_json::to_string(self).expect("a request always serializes")
     }
 
-    /// the request's name: the one key `produce.nix` reads it by.
+    /// the one key `produce.nix` reads the request by.
     pub fn name(&self) -> String {
         match serde_json::to_value(self) {
             Ok(serde_json::Value::Object(request)) => {
@@ -202,7 +199,6 @@ impl Request<'_> {
     }
 }
 
-/// the published JSON schema of an evaluation's answer.
 pub fn schema() -> Schema {
     schemars::schema_for!(Evaluation)
 }
@@ -258,8 +254,55 @@ mod tests {
         );
     }
 
+    // `produce.nix` tells a request by its one key. it answers every key a `Request` is written
+    // with, and no other.
+    #[test]
+    fn produce_nix_answers_exactly_the_requests() {
+        let project = Project {
+            name: "a".to_owned(),
+            file: RelativePath::new("a/project.nix").unwrap(),
+        };
+        let file = RelativePath::new("catalog.nix").unwrap();
+        let every = |request: &Request<'_>| match request {
+            Request::Plan {}
+            | Request::Evaluate(_)
+            | Request::Locate(_)
+            | Request::Catalog { .. }
+            | Request::Context { .. } => request.name(),
+        };
+        let requests = [
+            Request::Plan {},
+            Request::Evaluate(std::slice::from_ref(&project)),
+            Request::Locate(&project),
+            Request::Catalog {
+                file: &file,
+                system: "x",
+            },
+            Request::Context {
+                file: &file,
+                system: "x",
+            },
+        ];
+        let written: std::collections::BTreeSet<String> = requests.iter().map(every).collect();
+        let source = include_str!("../../../nix/declarations/produce.nix");
+        let answered: std::collections::BTreeSet<String> = source
+            .split("asked")
+            .skip(1)
+            .filter_map(|after| {
+                let key = after
+                    .strip_prefix(" ? ")
+                    .or_else(|| after.strip_prefix('.'))?;
+                let end = key
+                    .find(|c: char| !c.is_ascii_alphanumeric())
+                    .unwrap_or(key.len());
+                Some(key[..end].to_owned())
+            })
+            .collect();
+        assert_eq!(answered, written);
+    }
+
     // `nix/declarations-no-builds.sh` asks the layer for a planted declaration without the
-    // producer, with the request tracked here; this holds it to the producer's own.
+    // producer, with the request tracked here. this holds it to the producer's own.
     #[test]
     fn the_no_builds_check_asks_for_a_planted_project_as_the_producer_would() {
         let tracked = include_str!("../fixtures/planted-request.json");

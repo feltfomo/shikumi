@@ -1,5 +1,5 @@
 # runs a command with the build directory replaced by a tmpfs of its own, BYTES and INODES in size,
-# for the checks that run the producer: each of their private stores holds a byte copy of nixpkgs,
+# for the checks that run the producer. each of their private stores holds a byte copy of nixpkgs,
 # since the build directory and the store are different filesystems. on a tmpfs of its own a check
 # can't fill the build space its neighbours share, nor be failed by them, and a check that outgrows
 # its budget fails with ENOSPC every time, however busy the machine is.

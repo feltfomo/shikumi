@@ -1,13 +1,13 @@
-//! running a composition's evaluations: each project's declaration in batches, the catalog once per
-//! system and the toolchain context once per system, every job against the evaluator of the copy it
-//! reads, as many evaluator processes at once as the process has cores, and each answer read on
-//! Rayon's pool as it arrives. how a failure is isolated to its project, what that costs, and how
-//! the evaluator processes end with the run are in
-//! docs/architecture/declarations.md, under Isolation and Cost.
+//! running a composition's evaluations: each project's declaration in batches, and the catalog and
+//! the toolchain context once per system. every job runs against the evaluator of the copy it
+//! reads, with as many evaluator processes at once as the process has cores, and each answer is
+//! read on Rayon's pool as it arrives. docs/architecture/declarations.md, "Isolation" and "Cost",
+//! says how a failure is isolated to its project, what that costs, and how the evaluator processes
+//! end with the run.
 //!
-//! a project comes out exactly as it would evaluated alone, however batches split around a failure,
-//! only because the evaluator is pure and a failed evaluation leaves nothing behind; the batching
-//! leans on that and nothing else.
+//! the batching leans on one fact alone: the evaluator is pure, and a failed evaluation leaves
+//! nothing behind. so a project comes out exactly as it would evaluated alone, however batches
+//! split around a failure.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Condvar, Mutex, PoisonError};
@@ -28,7 +28,7 @@ use crate::vocabulary::names;
 const BATCHES_PER_CORE: usize = 4;
 
 /// the most projects one batch holds. a failure evaluates again the projects its batch evaluated
-/// before it, so this bounds what each failure costs whatever the repository's size; a batch this
+/// before it, so this bounds what each failure costs whatever the repository's size. a batch this
 /// size costs a few times what starting its evaluator does.
 const BATCH_PROJECTS: usize = 64;
 
@@ -37,13 +37,13 @@ const BATCH_PROJECTS: usize = 64;
 /// 2.6.23.
 const REQUEST_BYTES: usize = 64 * 1024;
 
-/// what one evaluation printed: its answer, or the error it failed with; or, for an evaluator that
-/// reads a store at its real location, that what it printed under the store and under the store's
-/// twin differ, so what was evaluated depends on where the copy lies.
+/// what one evaluation printed.
 #[derive(Debug)]
 pub(super) enum Printed {
     Answer(Vec<u8>),
     Error(String),
+    /// for an evaluator that reads a store at its real location, what it printed under the store
+    /// and under the store's twin differ, so what was evaluated depends on where the copy lies.
     Moved,
 }
 
@@ -59,8 +59,8 @@ fn moved() -> Failure {
     }
 }
 
-/// one evaluation of the declaration layer against one set of copies. the producer's evaluator runs
-/// `nix-instantiate`; the tests' stands in for it.
+/// one evaluation of the declaration layer against one set of copies. the producer's evaluator
+/// runs `nix-instantiate`, and the tests' stands in for it.
 pub(super) trait Evaluate: Sync {
     fn evaluate(&self, request: &Request<'_>) -> Result<Printed, ProduceError>;
     /// how many evaluator processes one evaluation runs at once.
@@ -83,7 +83,7 @@ fn answer(request: &Request<'_>, printed: &[u8]) -> Result<Answer, ProduceError>
     }
 }
 
-/// the plan, or the manifest's failure: the plan reads no declaration, so its failure is the
+/// the plan, or the manifest's failure. the plan reads no declaration, so its failure is the
 /// manifest's.
 pub(super) fn plan(evaluator: &impl Evaluate) -> Result<Result<Plan, Failure>, ProduceError> {
     let request = Request::Plan {};
@@ -116,7 +116,7 @@ pub(super) fn evaluate_planned<E: Evaluate>(
     projects: Option<&E>,
     catalog: Option<(&E, &[String])>,
 ) -> Result<Composed, ProduceError> {
-    // the catalog is read once per system, beside the first round's projects; a focused
+    // the catalog is read once per system, beside the first round's projects. a focused
     // composition reads it whole too, since its shell's packages come from it.
     let mut catalog_jobs: Vec<Job<'_, E>> = match (&plan.catalog, catalog) {
         (
@@ -162,7 +162,7 @@ pub(super) fn evaluate_planned<E: Evaluate>(
                 }
             }
         }
-        // the catalog's evaluations go first: each reads a whole package set, the slowest
+        // the catalog's evaluations go first, since each reads a whole package set, the slowest
         // evaluations of the run.
         let mut jobs = std::mem::take(&mut catalog_jobs);
         if let Some(evaluator) = projects {
@@ -342,7 +342,7 @@ fn evaluate<E: Evaluate>(
         error: None,
     });
     let changed = Condvar::new();
-    // answers are read on Rayon's pool while the threads go on to the next job; the scope waits
+    // answers are read on Rayon's pool while the threads go on to the next job. the scope waits
     // for every read before it returns.
     rayon::in_place_scope(|reads| {
         shikumi_parallel::thread::beside(|threads| {
@@ -484,9 +484,9 @@ enum SystemAnswer {
     Context(Option<SystemContext>),
 }
 
-/// what running one job came to: a batch's answer, still to be read, or the project it failed in
-/// and the batches left to evaluate without it; or one system's answer, or its failure.
+/// what running one job came to.
 enum Ran<'e, E> {
+    /// a batch's answer, still to be read.
     Answered(Vec<Project>, Vec<u8>),
     Read {
         request: SystemRequest,
@@ -501,6 +501,7 @@ enum Ran<'e, E> {
         system: String,
         failure: Failure,
     },
+    /// the project a batch failed in, and the batches left to evaluate without it.
     Failed {
         project: String,
         failure: Failure,
@@ -591,8 +592,8 @@ fn run_batch<E: Evaluate>(evaluator: &E, batch: Vec<Project>) -> Result<Ran<'_, 
     })
 }
 
-/// a failure on text that isn't UTF-8 names no field; evaluating the project once more with every
-/// string written out under a frame that names its field says which one it is.
+/// a failure on text that isn't UTF-8 names no field. evaluating the project once more, with every
+/// string written out under a frame that names its field, says which one it is.
 fn located(
     evaluator: &impl Evaluate,
     project: &Project,
@@ -1157,7 +1158,7 @@ mod tests {
         assert_eq!(field.at.as_ref().unwrap().file.as_str(), "a/project.nix");
     }
 
-    // a dependency whose declaration can't be read is that dependency's failure; the focused
+    // a dependency whose declaration can't be read is that dependency's failure. the focused
     // project is still evaluated and checked.
     #[test]
     fn a_focused_composition_keeps_its_project_when_a_dependency_fails() {

@@ -1,9 +1,13 @@
-//! what the declaration layer's Nix and the registry's Rust both have to name: the files the layer
-//! reads in a repository, what each is called with, the fields it reads by name, and the frames the
-//! layer puts in an evaluator's trace for `failure.rs` to read. this is the one definition of each. `fixtures/layer.json` is this
-//! table written out, which a test holds to it, and the layer reads the same file beside its own Nix,
-//! `nix/declarations/layer.json`, which the `declarations` check holds to this one. the checker's
-//! messages and the reference page read the table from here.
+//! the one definition of what the declaration layer's Nix and the registry's Rust both name:
+//!
+//! - the files the layer reads in a repository, and what each is called with;
+//! - the fields it reads by name;
+//! - the frames it puts in an evaluator's trace, for `failure.rs` to read;
+//! - the names of its store copies, and the builtins its scope withholds.
+//!
+//! `fixtures/layer.json` is this table written out, which a test holds to it. the layer reads the
+//! same file beside its own Nix, `nix/declarations/layer.json`, which the `declarations` check
+//! holds to this one. the checker's messages and the reference page read the table from here.
 
 use serde::Serialize;
 
@@ -35,14 +39,13 @@ pub const CATALOG: LayerFile = LayerFile {
     arguments: &["lib"],
 };
 
-/// the extension of every Nix file the layer reads, and so of every file in the keyed set an
-/// evaluation may import: each file above ends with it, and the context cache copies only files
-/// that do.
+/// the extension of every Nix file the layer reads, and so of every keyed file an evaluation may
+/// import. each file above ends with it, and the context cache copies only files that do.
 pub const NIX_EXTENSION: &str = "nix";
 
-/// what the files an evaluation may read are, as every message about one it may not read says it.
-/// a macro, so the failure kind's and the finding code's meanings, which are constants, can put it
-/// in their own sentences.
+/// the files an evaluation may read, as every message about one it may not read says it. it's a
+/// macro so the failure kind's and the finding code's meanings, which are constants, can put it in
+/// their own sentences.
 #[macro_export]
 macro_rules! keyed_files {
     () => {
@@ -55,7 +58,7 @@ macro_rules! keyed_files {
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoreNames {
-    /// a copy of keyed files: one part of a composition.
+    /// a copy of one part of a composition's keyed files.
     pub keyed: &'static str,
     /// the copy of the layer's own Nix.
     pub layer: &'static str,
@@ -76,19 +79,17 @@ pub const STORE_NAMES: StoreNames = StoreNames {
 pub struct Withheld {
     pub name: &'static str,
     /// the scope shadows the `__` name of every withheld builtin, and the bare one only where an
-    /// evaluator gives it: a scope's name outranks an attribute `with` brings in, so a bare name
+    /// evaluator gives it. a scope's name outranks an attribute `with` brings in, so a bare name
     /// no evaluator defines would take `pkgs.fetchurl` from nixpkgs' `with pkgs; fetchurl`.
     pub global: bool,
 }
 
-/// the builtins every file a declaration's evaluation reaches is evaluated without, nixpkgs
-/// included, by the layer's scope: every one that reaches a fetcher, on any of the implementations
-/// Shikumi runs on, whether or not that implementation or pure and restricted mode refuse the call
-/// itself, since Determinate Nix's `getFlake` takes a locked reference to any flake, commit or
-/// directory on the host. the scope also refuses a lookup-path entry with a scheme, which reaches
-/// `fetchTree`'s fetchers through `findFile` and `<...>`. the producer reads reaching one, the
-/// evaluator's missing-attribute error, as a refused read. which names are global is each
-/// implementation's `RegisterPrimOp` name or builtins page, as the route table has them.
+/// the builtins the layer's scope withholds from every file a declaration's evaluation reaches,
+/// nixpkgs included: every one that reaches a fetcher on any implementation Shikumi runs on.
+/// docs/architecture/declarations.md, "One scope for everything a declaration reaches", says why
+/// they're withheld even where pure and restricted mode would refuse the call. the producer reads
+/// reaching one, the evaluator's missing-attribute error, as a refused read. which names are
+/// global comes from each implementation's `RegisterPrimOp` name or builtins page.
 pub const WITHHELD: &[Withheld] = &[
     Withheld {
         name: "getFlake",
@@ -120,10 +121,8 @@ pub const WITHHELD: &[Withheld] = &[
     },
 ];
 
-/// the fields the layer's Nix reads by name to know which files to read and how: the manifest's
-/// projects and catalog, the catalog entry's directory and systems, and the catalog's packages and
-/// overrides, with each override's build. the names are the vocabulary's; nix-unit holds the Nix
-/// that reads them to this table.
+/// the fields the layer's Nix reads by name to know which files to read and how. the names are
+/// the vocabulary's. nix-unit holds the Nix that reads them to this table.
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Reads {

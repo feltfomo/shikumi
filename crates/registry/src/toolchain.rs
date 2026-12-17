@@ -1,7 +1,7 @@
-//! the toolchain context, `shikumi.toolchain-context`: each catalog entry's package as the store
-//! path of its output, for every system the manifest names, which is what a backend or a shell
-//! reads of the catalog. it's produced and cached by the context cache, never part of the registry
-//! document, which holds no store path.
+//! the toolchain context's contract, `shikumi.toolchain-context`. it holds each catalog entry's
+//! package as the store path of its output, for every system the manifest names. it's never part
+//! of the registry document, which holds no store path. docs/architecture/declarations.md says who
+//! produces and reads it.
 
 use std::collections::BTreeMap;
 
@@ -13,12 +13,7 @@ use crate::evaluation::SystemContext;
 
 contract_name!(ToolchainContextName, "shikumi.toolchain-context");
 
-contract_version!(
-    /// the toolchain context's version.
-    ToolchainContextVersion,
-    1,
-    0
-);
+contract_version!(ToolchainContextVersion, 1, 0);
 
 /// the toolchain context of every system the manifest names.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -41,7 +36,6 @@ impl ToolchainContext {
     }
 }
 
-/// the published JSON schema of the toolchain context.
 pub fn schema() -> Schema {
     schemars::schema_for!(ToolchainContext)
 }

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "shikumi.registry",
-  "description": "every project a repository composes, as Shikumi's checker accepted them, or every finding that\nrefused them. serde reads this shape; the rules that span its fields are checked in the\nconversion to [`Registry`], so a consumer can only act on a document through them.",
+  "description": "every project a repository composes, as Shikumi's checker accepted them, or every finding that\nrefused them. serde reads this shape. the rules that span its fields are checked in the\nconversion to [`Registry`], so a consumer can only act on a document through them.",
   "type": "object",
   "properties": {
     "catalog": {
@@ -46,7 +46,7 @@
       }
     },
     "remainder": {
-      "description": "the global composition's remainder; null in a focused one, and when the document carries a\ndiagnostic.",
+      "description": "the global composition's remainder. it's null in a focused one, and when the document\ncarries a diagnostic.",
       "anyOf": [
         {
           "$ref": "#/$defs/Remainder"
@@ -80,7 +80,7 @@
       "pattern": "^[A-Za-z_][A-Za-z0-9_'-]*(\\.[A-Za-z_][A-Za-z0-9_'-]*)*$"
     },
     "Catalog": {
-      "description": "the repository's catalog: the systems its package set is read for, every package a shell or\nstep may use, and the one overlay's entries.\nthe serde shape of the vocabulary's [`vocabulary::document_catalog`], whose descriptions its\nschema takes.",
+      "description": "the repository's catalog: the systems its package set is read for, every package a shell or\nstep may use, and the one overlay's entries.\n\nthe serde shape of the vocabulary's [`vocabulary::document_catalog`], whose descriptions its\nschema takes.",
       "type": "object",
       "properties": {
         "overrides": {
@@ -116,7 +116,7 @@
       ]
     },
     "Code": {
-      "description": "what kind of rule a finding broke, as a stable name programs can match on. the message says it\nfor people and is free to change; a code isn't.",
+      "description": "what kind of rule a finding broke, as a stable name programs can match on. the message says\nit for people and may change. a code doesn't.",
       "type": "string",
       "enum": [
         "missing",
@@ -185,14 +185,14 @@
           "$ref": "#/$defs/Text"
         },
         "path": {
-          "description": "the field's path inside the declaration or manifest; empty for a finding about the whole\nfile or composition.",
+          "description": "the field's path inside the declaration or manifest. it's empty for a finding about the\nwhole file or composition.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/Segment"
           }
         },
         "project": {
-          "description": "the project the finding belongs to; null for one about the manifest as a whole or a\nmanifest entry whose name isn't an identifier.",
+          "description": "the project the finding belongs to. it's null for a finding about the manifest as a whole,\nor about a manifest entry whose name isn't an identifier.",
           "anyOf": [
             {
               "$ref": "#/$defs/Identifier"

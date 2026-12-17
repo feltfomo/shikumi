@@ -1,8 +1,7 @@
 //! the keyed file set: exactly the files an evaluation may read from the checkout, each with the
-//! digest the cache key is built from. which files those are, why the lock enters the key as its
-//! pins rather than as files, and what listing them costs are in
-//! docs/architecture/context-cache.md. what's in the set derives from `layer.rs`, the one definition of the
-//! files the layer reads, so the set and what the layer reads can't drift apart.
+//! digest the cache key is built from. docs/architecture/context-cache.md says which files those
+//! are and what listing them costs. what's in the set derives from `layer.rs`, the one definition
+//! of the files the layer reads, so the set and what the layer reads can't drift apart.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -23,7 +22,7 @@ pub(crate) struct Tracked {
 
 impl Tracked {
     /// lists the tracked files under `root` with the `git` on the caller's `PATH`. `root` can be a
-    /// directory inside a larger repository; only what's under it is listed, relative to it.
+    /// directory inside a larger repository. only what's under it is listed, relative to it.
     pub(crate) fn list(root: &Path) -> Result<Self, TrackedError> {
         let output = shikumi_descriptors::command("git")
             .arg("-C")
@@ -71,8 +70,8 @@ impl Tracked {
         })
     }
 
-    /// every tracked file with one of `names`, wherever it is, sorted: what the plan tests for, since
-    /// it looks for each listed project's declaration and the catalog by their names.
+    /// every tracked file with one of `names`, wherever it is, sorted. it's what the plan tests
+    /// for, since the plan looks for each listed project's declaration and the catalog by name.
     pub(crate) fn named(&self, names: &[&str]) -> Vec<String> {
         self.files
             .iter()
@@ -86,8 +85,8 @@ impl Tracked {
             .collect()
     }
 
-    /// every tracked `.nix` file inside one of `directories`, sorted. a directory is a path relative
-    /// to the root, as a declaration file's parent is.
+    /// every tracked `.nix` file inside one of `directories`, sorted. a directory is a path
+    /// relative to the root, as a declaration file's parent is.
     pub(crate) fn keyed<'d>(&self, directories: impl IntoIterator<Item = &'d str>) -> Vec<String> {
         let directories: BTreeSet<&str> = directories.into_iter().collect();
         let inside = |file: &str| {
