@@ -81,7 +81,7 @@ impl From<Scheduling> for RawScheduling {
 pub struct Moment {
     ns: u64,
     counters: Option<Schedstat>,
-    /// the thread it was read on, on any thread; none for a time given without one.
+    /// the thread it was read on, worker or not. none for a time given without one.
     thread: Option<u32>,
 }
 
@@ -128,8 +128,6 @@ pub(crate) fn latest() -> Option<(u64, Schedstat)> {
 }
 
 thread_local! {
-    /// the clock and counters of the latest reading [`Moment::on_this_thread`] took on this
-    /// thread.
     static LATEST: std::cell::Cell<Option<(u64, Schedstat)>> = const { std::cell::Cell::new(None) };
 }
 

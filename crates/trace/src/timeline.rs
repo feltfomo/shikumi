@@ -1,7 +1,7 @@
-//! a build's timeline as its trace records it: each step in its stage, when it was ready to start,
-//! when it started and when it ended, and each stretch a step waited past the late bound placed
-//! on what the trace says was waited on over it, in [`Cause::rank`]'s order. what nothing covers
-//! is unaccounted, so a stretch's parts always add up to it.
+//! a build's timeline as its trace records it. each step has its stage, when it was ready to
+//! start, when it started and when it ended. each stretch a step waited past the late bound is
+//! placed on what the trace says was waited on over it. what nothing covers is unaccounted, so a
+//! stretch's parts always add up to it.
 
 use std::fmt;
 
@@ -61,14 +61,18 @@ pub enum Cause {
 }
 
 impl Cause {
-    /// which cause an instant two lines cover goes to, the lower first. a poll holding its
-    /// worker held everything waiting to run there; a busy poll's own work on its CPU names the
-    /// watched future that held it, so it says more than the held line of the task's whole poll,
-    /// but the rest of a busy poll may have been off its CPU, which the held line's wait for a
-    /// CPU says better. the database's retries, a lock's take and a sleep are each made inside a
-    /// job, so they say more of its time than the job does. a job's run comes before another's
-    /// wait for a thread, and every wait of the build's own before another program's work, which
-    /// the build may not have been waiting on.
+    /// which cause an instant two lines cover goes to, the lower first.
+    ///
+    /// - a poll holding its worker held everything waiting to run there.
+    /// - a busy poll's own work on its CPU names the watched future that held it. so it says more
+    ///   than the held line of the task's whole poll.
+    /// - the rest of a busy poll may have been off its CPU, which the held line's wait for a CPU
+    ///   says better.
+    /// - the database's retries, a lock's take and a sleep are each made inside a job. so they say
+    ///   more of its time than the job does.
+    /// - a job's run comes before another's wait for a thread.
+    /// - every wait of the build's own comes before another program's work, which the build may
+    ///   not have been waiting on.
     fn rank(&self) -> u8 {
         match self {
             Self::Wait {
@@ -163,7 +167,7 @@ impl fmt::Display for Cause {
 pub struct Placed {
     pub late: Late,
     pub stage: Stage,
-    /// each cause and its time, the most first and unaccounted time last; they add up to the
+    /// each cause and its time, the most first and unaccounted time last. they add up to the
     /// stretch, [`Late::past_ns`].
     pub parts: Vec<(Cause, u64)>,
 }
@@ -230,8 +234,8 @@ pub fn place_runs(
 }
 
 /// `stretches` no span covers, each from its start to its end, placed on `waits` as a late step's
-/// stretch is, though on every wait over it, since it's no step's: each cause and its time summed
-/// across them, the most first and unaccounted time last.
+/// stretch is. it's placed on every wait over it, since it's no step's. each cause's time is
+/// summed across them, the most first and unaccounted time last.
 pub fn place_uncovered(waits: &[WaitLine], stretches: &[(u64, u64)]) -> Vec<(Cause, u64)> {
     let covering = Covering::new(&[], waits);
     let mut summed: Vec<(Cause, u64)> = Vec::new();
@@ -255,13 +259,14 @@ struct Covered {
     cause: Cause,
     whose: Whose,
     /// on a busy poll's line, the least its own work ran on its CPU, none where its line doesn't
-    /// say; on every other line, none of it.
+    /// say. none on every other line.
     own: Option<OnCpu>,
 }
 
 impl Covered {
     /// how much of the stretch from `from_ns` to `to_ns` the line's own work surely ran on its
-    /// CPU: its least, less the line's wall outside the stretch, where all of it may have run.
+    /// CPU. that's its least, less the line's wall outside the stretch, where all of it may have
+    /// run.
     fn own_inside(&self, from_ns: u64, to_ns: u64) -> u64 {
         let inside_ns = self
             .end_ns
@@ -282,7 +287,7 @@ impl Covered {
         )
     }
 
-    /// the line's cause for a piece, with `own_ns` of its own work left to give: a busy line
+    /// the line's cause for a piece, with `own_ns` of its own work left to give. a busy line
     /// with none left gives the rest as a poll that ran or was off its CPU.
     fn cause_with(&self, own_ns: u64) -> Cause {
         match &self.cause {
@@ -295,8 +300,8 @@ impl Covered {
         }
     }
 
-    /// the order a piece's covering lines are taken in: by their cause's rank, and among busy
-    /// lines with own work left, the shortest first, since a watched poll inside another is
+    /// the order a piece's covering lines are taken in, by their cause's rank. among busy lines
+    /// with own work left, the shortest goes first, since a watched poll inside another is
     /// shorter and its own work isn't the outer one's.
     fn order(&self, own_ns: u64) -> (u8, u64) {
         match (self.is_busy(), own_ns > 0) {
@@ -310,14 +315,16 @@ impl Covered {
 /// which late steps a covered stretch can be a part of.
 #[derive(Debug)]
 enum Whose {
-    /// any step's: a poll that held its worker held every task waiting to run on it.
+    /// any step's, since a poll that held its worker held every task waiting to run on it.
     Any,
-    /// only a step of the same watched task, or of the task whose poll polled it: a job, a sleep,
-    /// a lock's take or a retry is a wait of the task it was made for, and of a task that awaited
-    /// that one's future inside its own, and of no other, though it runs beside them all.
+    /// only a step of the same watched task, or of the task whose poll polled it. a job, a sleep,
+    /// a lock's take or a retry is a wait of the task it was made for. it's also one of a task
+    /// that awaited that one's future inside its own. it's no other's, though it runs beside them
+    /// all.
     Task(Option<u64>, Option<u64>),
     /// another program's work, as the span at this index times it, for its unit or the whole
-    /// build: a step of that unit, or any step where it's the build's, but never its own span.
+    /// build. a step of that unit takes it, or any step where it's the build's, but never its own
+    /// span.
     Program(usize, Option<Text>),
 }
 
@@ -334,8 +341,8 @@ impl Whose {
     }
 }
 
-/// every stretch a trace's lines cover, by its start, with the longest: a late stretch looks only
-/// among those starting no earlier than its own start less that, so placing every late step costs
+/// every stretch a trace's lines cover, by its start, with the longest. a late stretch looks only
+/// among those starting no earlier than its own start less that. so placing every late step costs
 /// a search and the few lines near each rather than every line of the build.
 pub(crate) struct Covering {
     covered: Vec<Covered>,
@@ -414,7 +421,7 @@ impl Covering {
         self.placed(from_ns, to_ns, |whose| whose.takes(index, unit, task))
     }
 
-    /// a stretch no span covers, from `from_ns` to `to_ns`, placed on every line over it: it's no
+    /// a stretch no span covers, from `from_ns` to `to_ns`, placed on every line over it. it's no
     /// step's, so no line's owner rules it out.
     pub(crate) fn uncovered(&self, from_ns: u64, to_ns: u64) -> Vec<(Cause, u64)> {
         self.placed(from_ns, to_ns, |_| true)
@@ -423,8 +430,8 @@ impl Covering {
     /// the stretch from `from_ns` to `to_ns`, cut where any line `takes` passes starts or ends,
     /// each piece given to the lowest-ranked cause covering all of it, the pieces summed by
     /// cause. a busy line's own work takes no more of the stretch than it surely ran on its CPU
-    /// inside it, a piece split where that runs out; the readings don't say when in the poll it
-    /// ran, so only the sum is placed.
+    /// inside it, and a piece is split where that runs out. the readings don't say when in the
+    /// poll it ran, so only the sum is placed.
     fn placed(
         &self,
         from_ns: u64,
@@ -549,7 +556,7 @@ mod tests {
     }
 
     /// the stage and parts, in whole milliseconds, of the late step `late` in a trace whose first
-    /// span ends at 10 ms and releases it, beside `others` and `waits`; the parts add up to the
+    /// span ends at 10 ms and releases it, beside `others` and `waits`. the parts add up to the
     /// step's stretch.
     fn placed(late: Span, others: Vec<Span>, waits: &[WaitLine]) -> (Stage, Vec<(String, u64)>) {
         let step = late.step();
@@ -618,7 +625,7 @@ mod tests {
 
     // a state step that runs from 10 to 50 ms: its job runs from 10 to 45, taking a lock from 15
     // to 35, and nothing covers its last 5 ms. its run comes back as the lock's, the job's around
-    // the lock, and the unaccounted rest; a span the pick passes over isn't placed.
+    // the lock, and the unaccounted rest. a span the pick passes over isn't placed.
     #[test]
     fn a_step_s_own_run_comes_back_by_what_it_waited_on() {
         let waits = [
@@ -861,10 +868,10 @@ mod tests {
         );
     }
 
-    // a step ready at 10 ms and started at 40: a busy poll from 0 to 20 ran on its CPU at least
-    // 15 ms of its 20, so at least 5 of them inside the stretch, since 10 of its wall are before
-    // it; and a busy poll from 25 to 30 whose line says nothing of its CPU, as a trace from before
-    // lines said. no time off its CPU reads as either one's work.
+    // a step ready at 10 ms and started at 40, beside two busy polls. one, from 0 to 20, ran on
+    // its CPU at least 15 ms of its 20, so at least 5 of them inside the stretch, since 10 of its
+    // wall are before it. the other, from 25 to 30, has a line that says nothing of its CPU, as a
+    // trace from before lines said. no time off its CPU reads as either one's work.
     #[test]
     fn a_busy_poll_s_own_work_inside_a_stretch_is_only_what_its_readings_prove_there() {
         let unread = wait(WaitKind::Busy, 2600, None, (25 * MS, 25 * MS, 30 * MS));

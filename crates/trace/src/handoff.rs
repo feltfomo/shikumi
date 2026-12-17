@@ -1,6 +1,5 @@
-//! each handoff on a build's critical path, where one unit's output releases the next unit, cut at
-//! four moments: the program saying its output is written, the output's release, the dependent's
-//! being ready, and its start. each stretch between says what held it, from the trace's lines.
+//! the critical path read unit by unit, from a trace's lines: each handoff where one unit's output
+//! releases the next, and the path's time inside each unit it runs through.
 
 use crate::release::{Activity, Release, Resource, path, ready_ns};
 use crate::timeline::{Cause, Covering};
@@ -21,7 +20,9 @@ pub enum Written {
     StepEnd,
 }
 
-/// one handoff on the critical path, its moments in monotonic nanoseconds after the trace's start.
+/// one handoff on the critical path, cut at four moments: the program saying its output is
+/// written, the output's release, the dependent's being ready, and its start. each stretch
+/// between says what held it. the moments are monotonic nanoseconds after the trace's start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Handoff {
     pub from: Text,
@@ -50,13 +51,13 @@ impl Handoff {
     }
 }
 
-/// every handoff on the critical path of `spans`, from its start to its end; `units` and `waits`
+/// every handoff on the critical path of `spans`, from its start to its end. `units` and `waits`
 /// are the same trace's.
 pub fn handoffs(spans: &[Span], units: &[UnitLine], waits: &[WaitLine]) -> Vec<Handoff> {
     let legs = path(spans);
     let covering = Covering::new(spans, waits);
     let mut handoffs = Vec::new();
-    // the legs run from the path's end back; each leg after another on the list released it.
+    // the legs run from the path's end back. each leg after another on the list released it.
     for pair in legs.windows(2) {
         let (to_leg, from_leg) = (&pair[0], &pair[1]);
         let (to, from) = (&spans[to_leg.span], &spans[from_leg.span]);
@@ -160,7 +161,7 @@ pub struct Inside {
 }
 
 /// the critical path of `spans` inside each unit it runs through, from its start to its end. a
-/// handoff covers the path between two units; this covers what each unit's own steps and queues
+/// handoff covers the path between two units. this covers what each unit's own steps and queues
 /// hold of it, which a handoff into the unit's first span doesn't see.
 pub fn insides(spans: &[Span]) -> Vec<Inside> {
     let mut legs = path(spans);

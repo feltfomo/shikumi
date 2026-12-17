@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "JournalLine",
-  "description": "one line of a journal. a writer borrows the path it appends; a reader owns what it reads.",
+  "description": "one line of a journal. a writer borrows the path it appends. a reader owns what it reads.",
   "oneOf": [
     {
       "description": "the first line, and only the first.",

@@ -118,8 +118,8 @@ mod tests {
         .unwrap()
     }
 
-    // a build's state and holds are its start's before its units are done and its end's after;
-    // a derivation build is a unit's when it names one and an input when it's a fetch; every
+    // a build's state and holds are its start's before its units are done and its end's after.
+    // a derivation build is a unit's when it names one and an input when it's a fetch. every
     // step has one stage, so none is left out of the timeline.
     #[test]
     fn a_span_s_stage_follows_its_step_and_the_build_s_quiet() {

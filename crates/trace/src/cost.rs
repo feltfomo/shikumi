@@ -1,12 +1,8 @@
 //! the trace's own recording path timed part by part inside each record, for `shikumi-bench
-//! trace-cost`: a record is run through the crate's own code with a mark at each moment between
-//! its parts, the clock read at every mark, beside what the kernel counted of the recording thread
-//! across the records, read as a held line reads it. nothing here is on a build's path, which
-//! passes a mark that does nothing. every reading that's set apart when the thread was switched
-//! out, a repetition, a marked record or a run of pushes, takes its clock and the thread's switches
-//! from one [`Readings`], the machine's in a run, so a test can plant both and check the method's
-//! arithmetic exactly. a whole loop timed beside them, and what the kernel counted across it, are
-//! read from the machine alone.
+//! trace-cost`. a record runs through the crate's own code with a mark at each moment between its
+//! parts, and the clock is read at every mark. beside that, what the kernel counted of the
+//! recording thread across the records is read as a held line reads it. nothing here is on a
+//! build's path, which passes a mark that does nothing.
 
 use std::hint::black_box;
 use std::num::NonZeroUsize;
@@ -16,21 +12,25 @@ use std::time::Instant;
 use crate::parted::{CHUNK, Mark};
 use crate::{Pending, Tags, Times, Trace, Usage, WaitKind};
 
-/// where the method reads its clock and the thread's switches.
+/// where the method reads its clock and the thread's switches. every reading that's set apart
+/// when the thread was switched out, a repetition, a marked record or a run of pushes, reads
+/// both from one of these. a run reads the machine's, and a test plants both to check the
+/// method's arithmetic exactly. a whole loop timed beside them, and what the kernel counted
+/// across it, are read from the machine alone.
 pub(crate) trait Readings {
     fn clock(&self) -> u64;
-    /// the thread's switches so far, voluntary and involuntary: a reading across which they moved
+    /// the thread's switches so far, voluntary and involuntary. a reading across which they moved
     /// holds time the thread spent off its CPU, which a loaded machine's scheduler adds and the
     /// step read doesn't cost. none where they aren't counted, so every reading there is kept.
     fn switches(&self) -> Option<u64>;
-    /// the CPU time the whole process has spent so far, every thread's, in nanoseconds: a step
+    /// the CPU time the whole process has spent so far, every thread's, in nanoseconds. a step
     /// that spreads its work across threads spends more of it than of the clock. none where it
     /// isn't counted.
     fn cpu(&self) -> Option<u64>;
 }
 
-/// the machine's readings: the trace's own clock, and the kernel's count of the thread's switches
-/// and of the process's CPU time.
+/// the machine's readings. they're the trace's own clock, and the kernel's count of the thread's
+/// switches and of the process's CPU time.
 struct Machine;
 
 impl Readings for Machine {
@@ -115,9 +115,9 @@ pub fn kept(count: u32, read_ns: f64, each: impl FnMut(u64)) -> Kept {
     kept_by(&Machine, count, read_ns, each)
 }
 
-/// runs `run` between two clock reads, and gives what it returns beside the reads, or beside none
-/// where the thread was switched out across it: time it spent off its CPU, which the step doesn't
-/// cost.
+/// runs `run` between two clock reads, and gives what it returns beside the reads. it gives none
+/// beside it where the thread was switched out across it, since that's time it spent off its CPU,
+/// which the step doesn't cost.
 fn unswitched<T>(readings: &impl Readings, run: impl FnOnce() -> T) -> (T, Option<(u64, u64)>) {
     let switches = readings.switches();
     let from = readings.clock();
@@ -146,9 +146,9 @@ fn kept_by(readings: &impl Readings, count: u32, read_ns: f64, mut each: impl Fn
     }
 }
 
-/// a step done once over many waits: its wall time a wait, read between two clock reads as
-/// [`Kept`] reads one repetition, and the process's CPU time a wait across it, every thread's that
-/// worked on it.
+/// a step done once over many waits. its wall time a wait is read between two clock reads, as
+/// [`Kept`] reads one repetition. its CPU time a wait is the process's across it, every thread's
+/// that worked on it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Spent {
     pub wall: Kept,
@@ -194,7 +194,7 @@ fn per_wait_by(readings: &impl Readings, count: u32, read_ns: f64, step: impl Fn
 pub struct FinishParts {
     /// the waits whose lines the log gave back.
     pub waits: u32,
-    /// the wait log's take: one merge of every thread's part, in number order, building each
+    /// the wait log's take, one merge of every thread's part, in number order, building each
     /// wait's line as it goes.
     pub take: Spent,
 }
@@ -217,20 +217,20 @@ pub fn finish_parts(trace: &Trace, read_ns: f64) -> FinishParts {
 /// how many marks a record passes.
 const MARKS: usize = Mark::ALL.len();
 
-/// the parts of one record, in order: from the clock read before it to its first mark, between
-/// each mark and the next, each named as [`Mark::ALL`] names the part ending at its mark, and from
-/// its last mark to the clock read after it.
+/// the parts of one record, in order. they run from the clock read before it to its first mark,
+/// between each mark and the next, and from its last mark to the clock read after it. each is
+/// named as [`Mark::part`] names the part ending at its mark.
 pub const PARTS: [&str; MARKS + 1] = {
     let mut parts = ["giving the lock back and returning"; MARKS + 1];
     let mut part = 0;
     while part < MARKS {
-        parts[part] = Mark::ALL[part].1;
+        parts[part] = Mark::ALL[part].part();
         part += 1;
     }
     parts
 };
 
-/// how often a record is marked on many threads: one in this many, the rest left unmarked in the
+/// how often a record is marked on many threads, one in this many, the rest left unmarked in the
 /// same loop. a mark's clock read lands inside the record, inside its lock for some parts, so
 /// marking every record on many threads at once would change what the threads contend on. one
 /// thread contends with nothing and marks every record.
@@ -246,8 +246,8 @@ pub fn mark_every(threads: NonZeroUsize) -> u32 {
 pub struct RecordParts {
     /// the records with no mark read, each read whole: what the parts have to add up to.
     pub plain: Kept,
-    /// the record's line made alone, by the same function the record makes it with: what the
-    /// first part reads inside the record.
+    /// the record's line made alone, by the same function the record makes it with. it's what
+    /// the first part reads inside the record.
     pub line: Kept,
     pub marked: Marked,
 }
@@ -262,7 +262,7 @@ pub struct Marked {
     pub kept: u32,
     /// the marked records across which the thread was switched out, set apart.
     pub switched: u32,
-    /// the loop the marked records ran in, among the unmarked ones, timed whole: its switches
+    /// the loop the marked records ran in, among the unmarked ones, timed whole. its switches
     /// against the plain records' say whether the marks changed what the thread did.
     pub mixed: Timed,
 }
@@ -270,13 +270,14 @@ pub struct Marked {
 /// each thread's [`RecordParts`], when they record into one trace at once.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Records {
-    /// each thread's records: the count asked for, shared out among the threads.
+    /// each thread's records, the count asked for shared out among the threads.
     pub each: u32,
-    /// one clock read, the mean over as many back to back: what each part is less.
+    /// one clock read, the mean over as many back to back. each part is less it.
     pub read_ns: f64,
     pub threads: Vec<RecordParts>,
-    /// the trace's finish after every thread's records: its two wait steps, then the rest of it,
-    /// which builds no wait's line once they're taken, each a wait over the waits the log held.
+    /// the trace's finish after every thread's records, its wait step and then the rest of it.
+    /// the rest builds no wait's line once the waits are taken. each is a wait over the waits the
+    /// log held.
     pub finish: FinishParts,
     pub finish_rest: Spent,
 }
@@ -307,10 +308,10 @@ impl<R: Readings> Stamps<'_, R> {
     }
 }
 
-/// `count` records, every `every`th run through `marked`, which passes each [`Mark`] it reaches to
-/// the stamps it's given, and the rest through `plain`: [`Marked`], a marked record across which
-/// the thread was switched out set apart as [`Kept`] sets a repetition apart. an error names the
-/// first mark a marked record never reached.
+/// [`Marked`] for `count` records, every `every`th run through `marked` and the rest through
+/// `plain`. `marked` passes each [`Mark`] it reaches to the stamps it's given. a marked record
+/// across which the thread was switched out is set apart as [`Kept`] sets a repetition apart. an
+/// error names the first mark a marked record never reached.
 fn parts_of<R: Readings>(
     readings: &R,
     count: u32,
@@ -385,8 +386,8 @@ fn on_threads<T: Send>(
 }
 
 /// [`RecordParts`] for each of `threads` threads recording into one trace at once, over `count`
-/// records shared out among them: the plain records, the line alone, then the mixed loop, each
-/// begun with every other thread's.
+/// records shared out among them. each thread runs the plain records, the line alone, then the
+/// mixed loop, each begun with every other thread's.
 pub fn records(count: u32, threads: NonZeroUsize) -> std::io::Result<Records> {
     let each = (count / u32::try_from(threads.get()).unwrap_or(u32::MAX)).max(1);
     let read_ns = read_ns(count.max(1000));
@@ -439,7 +440,7 @@ fn lines(
     })
 }
 
-/// what the measured records tag their waits with: a job made for watched task 1.
+/// what the measured records tag their waits with, a job made for watched task 1.
 const JOB: Tags = Tags {
     task: Some(1),
     thread: None,
@@ -448,7 +449,7 @@ const JOB: Tags = Tags {
     on_cpu: None,
 };
 
-/// a measured job's times: asked and begun at `at`, ended a nanosecond later.
+/// a measured job's times, asked and begun at `at` and ended a nanosecond later.
 fn job_times(at: u64) -> Times {
     Times {
         asked_ns: at,
@@ -457,7 +458,7 @@ fn job_times(at: u64) -> Times {
     }
 }
 
-/// one thread's [`RecordParts`]: the records a build makes, a job's wait line each, one in
+/// one thread's [`RecordParts`], over the records a build makes, a job's wait line each, one in
 /// `every` marked.
 fn thread_parts(
     count: u32,
@@ -503,8 +504,8 @@ fn thread_parts(
     })
 }
 
-/// a base page's first write, timed: on a page the process just mapped, which the write faults
-/// in, against on one written before.
+/// a base page's first write, timed on a page the process just mapped, which the write faults
+/// in, against one on a page written before.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Touch {
     pub fresh: Kept,
@@ -516,7 +517,7 @@ pub struct Touch {
 pub fn touch(count: u32, read_ns: f64) -> std::io::Result<Touch> {
     let page = page_size()?;
     let length = page * usize::try_from(count.max(1)).unwrap_or(usize::MAX);
-    // SAFETY: an anonymous private mapping of `length` bytes, at an address the kernel picks; its
+    // SAFETY: an anonymous private mapping of `length` bytes, at an address the kernel picks. its
     // result is checked before any of it is touched.
     let mapped = unsafe {
         libc::mmap(
@@ -563,7 +564,7 @@ fn page_size() -> std::io::Result<usize> {
     usize::try_from(size).map_err(|_| std::io::Error::last_os_error())
 }
 
-/// one run of pushes read by [`split_pushes`]: the pushes it named and the rest, each a sum in
+/// one run of pushes read by [`split_pushes`], the pushes it named and the rest. each is a sum in
 /// nanoseconds with every clock read taken off, and a count.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Split {
@@ -573,8 +574,8 @@ struct Split {
     others: u32,
 }
 
-/// a run of pushes split in two by `starts`: the clock is read around each push it names, alone,
-/// and the run of every other push is read whole, so a push too short for its own two clock reads
+/// a run of pushes split in two by `starts`. the clock is read around each push it names, alone,
+/// and the run of every other push is read whole. so a push too short for its own two clock reads
 /// is still read, as the run less the named pushes and their reads. none for a run across which
 /// the thread was switched out, as [`Kept`] sets one apart.
 fn split_pushes(
@@ -600,7 +601,7 @@ fn split_pushes(
     });
     let (first, last) = read?;
     let whole = (last - first) as f64;
-    // the run holds each named push's two reads and the read that ends it; each named interval
+    // the run holds each named push's two reads and the read that ends it. each named interval
     // holds one of its two.
     Some(Split {
         named_ns: named as f64 - f64::from(named_count) * read_ns,
@@ -610,7 +611,7 @@ fn split_pushes(
     })
 }
 
-/// runs of pushes read by [`split_pushes`], added up: the runs kept, and how many were set apart.
+/// runs of pushes read by [`split_pushes`], added up, and how many were set apart.
 #[derive(Debug, Clone, Copy, Default)]
 struct Runs {
     named: f64,
@@ -642,9 +643,9 @@ impl Runs {
     }
 }
 
-/// the log's chunk pushes split by whether each starts a page the chunk hadn't written yet: in a
-/// chunk just allocated, as the log's next chunk is, and in one written through before and
-/// emptied, so its pages are touched. a page-starting push is read alone; the rest are read as
+/// the log's chunk pushes split by whether each starts a page the chunk hadn't written yet. they're
+/// read in a chunk just allocated, as the log's next chunk is, and in one written through before
+/// and emptied, so its pages are touched. a page-starting push is read alone. the rest are read as
 /// the run around them, which is long enough for its clock reads to be a small part of it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChunkPushes {
@@ -654,7 +655,7 @@ pub struct ChunkPushes {
     pub touched_within: f64,
     /// how many of the first chunk's pushes start a page.
     pub page_starts: u32,
-    /// a chunk's pushes: the log's chunk size.
+    /// a chunk's pushes, the log's chunk size.
     pub per_chunk: u32,
     /// the fresh chunks' pushes, all of them.
     pub pushes: u32,
@@ -751,8 +752,8 @@ mod tests {
 
     use super::*;
 
-    /// a planted clock, switch count and CPU time: each read gives the time and then costs `read`
-    /// ns, and the test plants the time, the switches and the CPU spent between reads, so every
+    /// a planted clock, switch count and CPU time. each read gives the time and then costs `read`
+    /// ns. the test plants the time, the switches and the CPU spent between reads, so every
     /// reading of it is exact whatever the machine runs and however the test was built.
     struct Planted {
         now: Cell<u64>,
@@ -807,7 +808,7 @@ mod tests {
 
     /// a planted record whose parts spend `costs`, passing each mark between them to `mark`.
     fn planted(clock: &Planted, costs: [u64; PARTS.len()], mark: &mut dyn FnMut(Mark)) {
-        for (cost, (at, _)) in costs.iter().zip(Mark::ALL) {
+        for (cost, &at) in costs.iter().zip(Mark::ALL) {
             clock.spend(*cost);
             mark(at);
         }
@@ -825,7 +826,7 @@ mod tests {
     }
 
     // each part reads exactly what was spent between its two marks, less one read, and the
-    // parts add up to the same records read with no mark: here a part is spent 0 to 7000 ns, and
+    // parts add up to the same records read with no mark. here a part is spent 0 to 7000 ns, and
     // the third has 3000 ns more spent in it than its planted cost, which it reads too.
     #[test]
     fn each_part_reads_what_was_spent_between_its_marks() {
@@ -850,7 +851,7 @@ mod tests {
     }
 
     // a record across which the thread was switched out is set apart, and the rest read as
-    // before: record 7 spends 2 ms more and is switched out in its fourth part.
+    // before. record 7 spends 2 ms more and is switched out in its fourth part.
     #[test]
     fn a_switched_record_is_set_apart() {
         let clock = Planted::new(READ);
@@ -889,7 +890,7 @@ mod tests {
         );
     }
 
-    // only the marked records among the rest are read, and the rest are run unmarked: one in
+    // only the marked records among the rest are read, and the rest are run unmarked, one in
     // sixteen of 160.
     #[test]
     fn one_record_in_so_many_is_marked() {
@@ -921,11 +922,7 @@ mod tests {
             READ as f64,
             1,
             |_, stamps| {
-                for at in Mark::ALL
-                    .into_iter()
-                    .map(|(at, _)| at)
-                    .filter(|&at| at != Mark::Locked)
-                {
+                for at in Mark::ALL.iter().copied().filter(|&at| at != Mark::Locked) {
                     stamps.mark(at);
                 }
             },
@@ -955,7 +952,7 @@ mod tests {
     }
 
     // pushes too short for their own two reads read exactly what each spent, as the run less the
-    // pushes read alone and every read: every tenth push spends 2000 ns and is read alone, the
+    // pushes read alone and every read. every tenth push spends 2000 ns and is read alone. the
     // rest spend 7 ns, and 3000 ns more is spent in each of the rest, which they read too. a run
     // across which the thread was switched out is set apart.
     #[test]
@@ -998,7 +995,7 @@ mod tests {
         assert_eq!(short.means().1, 7.0);
     }
 
-    // a step done once over many waits reads its time a wait: 30 µs over 1000 waits is 30 ns
+    // a step done once over many waits reads its time a wait. 30 µs over 1000 waits is 30 ns
     // a wait, and the reading is set apart when the thread was switched out across it.
     #[test]
     fn a_step_over_many_waits_reads_its_time_a_wait() {
@@ -1013,7 +1010,7 @@ mod tests {
         assert_eq!((switched.kept, switched.switched), (0, 1));
     }
 
-    // a step spread over threads reads its CPU time beside its wall time: 30 µs on the clock and
+    // a step spread over threads reads its CPU time beside its wall time. 30 µs on the clock and
     // 120 µs of CPU, as four threads working through it at once spend, over 1000 waits is 30 ns
     // and 120 ns a wait.
     #[test]
@@ -1026,7 +1023,7 @@ mod tests {
         assert_eq!((spent.wall.ns, spent.cpu_ns), (30.0, Some(120.0)));
     }
 
-    // the machine's CPU reading counts the CPU a step burns on another thread: one that spins
+    // the machine's CPU reading counts the CPU a step burns on another thread, one that spins
     // until it has run 20 ms on a CPU of its own, however long the machine kept it off one.
     #[cfg(target_os = "linux")]
     #[test]
@@ -1044,7 +1041,7 @@ mod tests {
         assert!(spent.cpu_ns.unwrap() >= 10_000_000.0, "{spent:?}");
     }
 
-    // the finish's two wait steps are each read once, over a trace's recorded waits.
+    // the finish's wait step is read once, over a trace's recorded waits.
     #[test]
     fn the_finish_s_wait_steps_are_each_read_once() {
         let trace = Trace::start();
@@ -1079,7 +1076,7 @@ mod tests {
         assert!(slept.switched >= 1, "{slept:?}");
     }
 
-    // a planted switch reads as one: each repetition sleeps, which the kernel counts as a
+    // a planted switch reads as one. each repetition sleeps, which the kernel counts as a
     // voluntary switch.
     #[cfg(target_os = "linux")]
     #[test]
@@ -1091,7 +1088,7 @@ mod tests {
         assert!(usage.voluntary_switches >= 20, "{slept:?}");
     }
 
-    // a fresh page's first write counts its fault: each of 512 pages just mapped faults once.
+    // a fresh page's first write counts its fault. each of 512 pages just mapped faults once.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_fresh_page_s_first_write_counts_its_fault() {

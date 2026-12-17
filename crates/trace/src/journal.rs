@@ -1,8 +1,6 @@
-//! a build's additions journal: each store path the build adds, appended as it's recorded, so a
-//! build ended before it writes its trace, by a signal, the kernel's OOM killer or a crash, still
-//! names what it added for whoever frees the store. JSON lines with a schema, a header first.
-//! appends aren't synced: a killed process's writes are the kernel's already, and a machine crash
-//! loses the store's own registrations with them.
+//! a build's additions journal, JSON lines with a schema. each store path the build adds is
+//! appended as it's recorded. so a build ended before it writes its trace, by a signal, the
+//! kernel's OOM killer or a crash, still names what it added for whoever frees the store.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -24,7 +22,7 @@ contract_version!(
 /// where the journal's schema is tracked, from the repository's root.
 pub const JOURNAL_SCHEMA_PATH: &str = "crates/trace/schema/journal.schema.json";
 
-/// one line of a journal. a writer borrows the path it appends; a reader owns what it reads.
+/// one line of a journal. a writer borrows the path it appends. a reader owns what it reads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum JournalLine<'a> {
@@ -54,7 +52,6 @@ pub enum JournalError {
         path: PathBuf,
         error: Arc<io::Error>,
     },
-    /// the journal is empty.
     Empty,
     /// the journal's first line isn't its header.
     NoHeader,
@@ -81,7 +78,7 @@ impl fmt::Display for JournalError {
 
 impl std::error::Error for JournalError {}
 
-/// a journal being written, whose appends a failure stops; the first failure is kept for the
+/// a journal being written, whose appends a failure stops. the first failure is kept for the
 /// build to say.
 #[derive(Debug)]
 pub(crate) struct Journal {
@@ -127,7 +124,9 @@ impl Journal {
         })
     }
 
-    /// appends `paths` in one write, so a reader sees each line whole.
+    /// appends `paths` in one write, so a reader sees each line whole. the write isn't synced. a
+    /// killed process's writes are the kernel's already, and a machine crash loses the store's own
+    /// registrations with them.
     pub(crate) fn append<'a>(&self, paths: impl IntoIterator<Item = &'a String>) {
         let mut lines = Vec::new();
         for path in paths {
@@ -178,7 +177,7 @@ fn push_line(into: &mut Vec<u8>, line: &JournalLine<'_>) {
 }
 
 /// the store paths a journal's `text` names, in the order they were added. a last line cut short,
-/// as a write the kill interrupted leaves it, is left out; any other line that isn't one is an
+/// as a write the kill interrupted leaves it, is left out. any other line that isn't one is an
 /// error naming its number.
 pub fn read_journal(text: &str) -> Result<Vec<String>, JournalError> {
     let mut lines = text.split_inclusive('\n').enumerate().peekable();
@@ -211,7 +210,7 @@ pub fn read_journal(text: &str) -> Result<Vec<String>, JournalError> {
 mod tests {
     use super::*;
 
-    // a build killed before it wrote its trace leaves its journal, which names what it added; the
+    // a build killed before it wrote its trace leaves its journal, which names what it added. the
     // next build at the same trace path doesn't overwrite it, and its refusal says what the file
     // is and what reads it, so whoever ran the build can free those paths.
     #[test]
@@ -280,7 +279,7 @@ mod tests {
         }
     }
 
-    // a line cut short at the end, as a kill mid-write leaves it, is left out; one cut short in
+    // a line cut short at the end, as a kill mid-write leaves it, is left out. one cut short in
     // the middle, a second header, or no header is an error naming its line.
     #[test]
     fn a_journal_reads_back_its_whole_lines() {

@@ -1,7 +1,6 @@
-//! what let each step of a build start, and the check that holds a build to it: a step starts as
-//! soon as the data it needs exists, and waits otherwise only for a bounded resource that's full.
-//! the rule, and why it's checked rather than reviewed, is in
-//! docs/architecture/scheduling.md, under No wait without a reason.
+//! what let each step of a build start, and the check that holds a build to it. the rule, and why
+//! it's checked rather than reviewed, is in docs/architecture/scheduling.md, under No wait without
+//! a reason.
 
 use std::collections::HashMap;
 
@@ -12,7 +11,7 @@ use shikumi_contract::Text;
 use crate::{Interval, Moment, Schedstat, Span, Step, UnitLine, WaitKind, WaitLine, WakeLine};
 
 /// a span's place among a trace's spans, in the order they're written, which is the order they
-/// were recorded: a span is recorded when it ends, so whatever released one was recorded first.
+/// were recorded. a span is recorded when it ends, so whatever released one was recorded first.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
@@ -36,27 +35,27 @@ shikumi_contract::closed_set! {
         Connection = "connection",
         /// the state database's write lock.
         WriteLock = "write-lock",
-        /// one of the engine's build slots, which bound how many units' processes run at once: a
+        /// one of the engine's build slots, which bound how many units' processes run at once. a
         /// slot is held only for its process's run.
         BuildSlot = "build-slot",
-        /// the engine's room for units' work around their processes' runs, outside any build slot:
-        /// seeding, setting up, waiting for inputs and addressing and queueing outputs.
+        /// the engine's room for units' work around their processes' runs, outside any build slot.
+        /// that's seeding, setting up, waiting for inputs and addressing and queueing outputs.
         UnitWork = "unit-work",
         /// the engine's bound on units set up, or setting up, and not yet in a build slot, which a
         /// unit that runs a process takes before its unit-work place and gives back as its slot
         /// is granted.
         Admission = "admission",
         /// an admission held on one of the lead places, which go only to a unit more urgent than
-        /// the least urgent holder of an open place; a step queues for it as for an admission,
-        /// and a hold says which kind of place it was.
+        /// the least urgent holder of an open place. a step queues for it as for an admission, and
+        /// a hold says which kind of place it was.
         LeadAdmission = "lead-admission",
-        /// the build's quiet: while any of its units' processes runs, Shikumi does no file work of
+        /// the build's quiet. while any of its units' processes runs, Shikumi does no file work of
         /// its own that can wait, so such work queues for the last one to end.
         Quiet = "quiet",
         /// the lock on one key's warm session in the worktree.
         SessionLock = "session-lock",
-        /// the worktree's ingest lock, which one writer of its generations at a time holds: a build
-        /// writing its own, or an owner writing one a build named for it.
+        /// the worktree's ingest lock, which one writer of its generations at a time holds. that's
+        /// a build writing its own, or an owner writing one a build named for it.
         Ingest = "ingest",
         /// the user's memory root's upkeep, which a build waits for one chunk of before it places
         /// its work.
@@ -68,33 +67,34 @@ shikumi_contract::closed_set! {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Release {
-    /// the command's start: the step needs nothing another step makes.
+    /// the command's start. the step needs nothing another step makes.
     Start,
     /// data another step made, which exists once that step's span ends.
     After { span: SpanId },
     /// data another unit's step wrote part way through its run, as a fused pair's process writes
-    /// its metadata, at `at_ns`: as written, nanoseconds after the trace started, inside a span of
-    /// that step and unit, which may be written later, since the step is still running.
+    /// its metadata. `at_ns` is written as nanoseconds after the trace started. it's inside a span
+    /// of that step and unit, which may be written later, since the step is still running.
     Partway { step: Step, unit: Text, at_ns: u64 },
     /// a bounded resource that was full. as written, both times are nanoseconds after the trace
-    /// started; [`crate::Trace::record`] takes them as monotonic-clock readings.
+    /// started. [`crate::Trace::record`] takes them as monotonic-clock readings.
     Queued {
         resource: Resource,
         asked_ns: u64,
         granted_ns: u64,
         /// the counters of the runtime worker that asked, read beside the ask, which a late
-        /// stretch that ends at the ask is split by; null for an ask made on another thread. a
+        /// stretch that ends at the ask is split by. null for an ask made on another thread. a
         /// trace from before queues said leaves it out.
         #[serde(default)]
         asked_runtime_thread: Option<Schedstat>,
-        /// the same beside the grant, one of its worker's readings; null for a grant made on
+        /// the same beside the grant, one of its worker's readings. null for a grant made on
         /// another thread, such as a pool's thread taking up its job.
         #[serde(default)]
         granted_runtime_thread: Option<Schedstat>,
     },
     /// who held `resource` while the step's queue for it, the `queued` release beside this one,
-    /// waited: the step `span` of the same trace, from `start_ns` to `end_ns`, nanoseconds after
-    /// the trace started as written. it's the queue's detail rather than a reason of its own.
+    /// waited. that's the step `span` of the same trace, from `start_ns` to `end_ns`, nanoseconds
+    /// after the trace started as written. it's the queue's detail rather than a reason of its
+    /// own.
     HeldBy {
         resource: Resource,
         span: SpanId,
@@ -104,9 +104,9 @@ pub enum Release {
 }
 
 impl Release {
-    /// what a step that follows `span` names: the span, where the trace kept it, and otherwise the
-    /// command's start. a span the trace didn't keep was recorded before its start or once it was
-    /// finished, and a step after either is no step the trace keeps.
+    /// what a step that follows `span` names. that's the span, where the trace kept it, and
+    /// otherwise the command's start. a span the trace didn't keep was recorded before its start
+    /// or once it was finished, and a step after either is no step the trace keeps.
     pub fn after(span: Option<SpanId>) -> Self {
         span.map_or(Self::Start, |span| Self::After { span })
     }
@@ -153,7 +153,7 @@ impl Release {
     }
 }
 
-/// what releases the next step of a sequence: the data it waits for, and any resource it queued
+/// what releases the next step of a sequence, the data it waits for and any resource it queued
 /// for since. recording a step through it, with [`crate::Trace::step`] or
 /// [`crate::Trace::time_step`], makes that step the data the next one waits for, so a sequence of
 /// steps names each one's reason without restating it.
@@ -241,8 +241,8 @@ impl Chain {
     }
 
     /// the next step waits for everything each of `others` waits for too, each reason once, in
-    /// one pass: a unit waits for every library below it, so a pairwise check would grow with
-    /// the square of its inputs.
+    /// one pass. a unit waits for every library below it, so a pairwise check would grow with the
+    /// square of its inputs.
     pub fn join_all<'a>(&mut self, others: impl IntoIterator<Item = &'a Chain>) {
         let mut seen: std::collections::HashSet<Release> = self.released.iter().cloned().collect();
         for other in others {
@@ -254,7 +254,7 @@ impl Chain {
         }
     }
 
-    /// `span` was just recorded from this chain: the next step waits for its data alone.
+    /// `span` was just recorded from this chain, so the next step waits for its data alone.
     pub fn followed(&mut self, span: SpanId) {
         self.released.clear();
         self.released.push(Release::After { span });
@@ -266,13 +266,13 @@ impl Chain {
 /// is taken off. a later start means the step waited for something it didn't record.
 pub const SCHEDULING_BOUND_NS: u64 = 5_000_000;
 
-/// whether a step `past_ns` past its recorded reasons is late: what's left once `cpu_wait_ns`,
-/// the time the worker that started it spent runnable and waiting for a CPU across the same
-/// stretch, is taken off
-/// passes [`SCHEDULING_BOUND_NS`]. a wait the operating system imposed isn't one the build made,
-/// and it moves with the machine's load and its scheduler, so it isn't held against the step. a
-/// stretch with no wait recorded, every stretch of a trace written before spans read their
-/// thread's counters among them, is judged by its whole. this is the late rule's one definition.
+/// whether a step `past_ns` past its recorded reasons is late. it is when what's left once
+/// `cpu_wait_ns` is taken off passes [`SCHEDULING_BOUND_NS`]. `cpu_wait_ns` is the time the worker
+/// that started it spent runnable and waiting for a CPU across the same stretch. a wait the
+/// operating system imposed isn't one the build made, and it moves with the machine's load and
+/// its scheduler, so it isn't held against the step. a stretch with no wait recorded, every
+/// stretch of a trace written before spans read their thread's counters among them, is judged by
+/// its whole. this is the late rule's one definition.
 pub fn is_late(past_ns: u64, cpu_wait_ns: Option<u64>) -> bool {
     past_ns.saturating_sub(cpu_wait_ns.unwrap_or(0)) > SCHEDULING_BOUND_NS
 }
@@ -290,16 +290,16 @@ pub struct Late {
     pub allowed_ns: u64,
     /// when it started, or asked.
     pub at_ns: u64,
-    /// the thread that started it, a runtime worker or any other, or the worker that asked; none
+    /// the thread that started it, a runtime worker or any other, or the worker that asked. none
     /// where no thread was read, as for an ask made off the workers, and in a trace from before
     /// workers.
     pub worker: Option<u32>,
     pub counters: Counted,
 }
 
-/// the counters of the worker that started a late step, or asked, at the stretch's ends: its
-/// latest reading by the time the stretch began, taken at `start_ns`, and its reading where it
-/// ended, the step's own start or its ask.
+/// the counters of the worker that started a late step, or asked, at the stretch's ends. one is
+/// its latest reading by the time the stretch began, taken at `start_ns`. the other is its reading
+/// where it ended, the step's own start or its ask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Counted {
     Read {
@@ -313,7 +313,7 @@ pub enum Counted {
 /// why a late stretch has no counters at its ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Unread {
-    /// the worker that ended it had no reading by the time it began: it hadn't timed a step,
+    /// the worker that ended it had no reading by the time it began. it hadn't timed a step,
     /// queued or parked yet.
     NoReading,
     /// its own start wasn't read on a runtime worker.
@@ -348,7 +348,7 @@ impl Late {
         }
     }
 
-    /// the least of its wait for a CPU the readings allow, which is what's taken off: the reading
+    /// the least of its wait for a CPU the readings allow, which is what's taken off. the reading
     /// before the stretch also counts the worker's wait between it and the stretch, which isn't
     /// the stretch's.
     pub fn cpu_wait_ns(&self) -> Option<u64> {
@@ -412,16 +412,16 @@ pub fn late(spans: &[Span], wakes: &[WakeLine]) -> Vec<Late> {
 pub enum Holding {
     /// past the bound even with the most the readings allow taken off.
     Past,
-    /// past the bound with the least taken off and not with the most: the readings also cover
+    /// past the bound with the least taken off and not with the most. the readings also cover
     /// time outside the poll, or none was taken before it, so they can't tell the poll's own wait
     /// for a CPU from the rest.
     Unsure,
 }
 
 /// whether a poll that held its worker `held_ns` is held past [`SCHEDULING_BOUND_NS`] by
-/// [`is_late`]'s rule, with its wait for a CPU anywhere `cpu_wait` allows: none where even the most
-/// brings it under. a poll whose worker had no reading before it could have waited for a CPU its
-/// whole length.
+/// [`is_late`]'s rule, with its wait for a CPU anywhere `cpu_wait` allows. none where even the
+/// most brings it under. a poll whose worker had no reading before it could have waited for a
+/// CPU its whole length.
 pub fn holding(held_ns: u64, cpu_wait: Option<crate::CpuWait>) -> Option<Holding> {
     let (least_ns, most_ns) =
         cpu_wait.map_or((0, held_ns), |wait| (wait.least_ns(), wait.most_ns()));
@@ -457,9 +457,9 @@ impl crate::Bound {
     }
 }
 
-/// a held line, judged: its wait for a CPU, from the line where its hook read it and otherwise
-/// from its worker's readings either side of it in the trace, and whether that leaves it past
-/// the late bound.
+/// a held line, judged. its wait for a CPU comes from the line where its hook read it, and
+/// otherwise from its worker's readings either side of it in the trace. `holding` says whether
+/// that leaves it past the late bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeldLine<'a> {
     pub line: &'a crate::WaitLine,
@@ -467,10 +467,10 @@ pub struct HeldLine<'a> {
     pub holding: Holding,
 }
 
-/// every poll in `waits` that held its worker past [`SCHEDULING_BOUND_NS`] by [`holding`], each
-/// line's wait for a CPU bounded by its worker's readings `spans` and `wakes` give where the line
-/// doesn't carry it, as a trace written before held lines did: a step queued behind that worker
-/// could wait out the poll, so a build with one fails as one with a late step does.
+/// every poll in `waits` that held its worker past [`SCHEDULING_BOUND_NS`] by [`holding`]. where
+/// a line doesn't carry its wait for a CPU, as in a trace written before held lines did, the
+/// worker's readings `spans` and `wakes` give bound it. a step queued behind that worker could
+/// wait out the poll, so a build with one fails as one with a late step does.
 pub fn held<'a>(
     spans: &[Span],
     wakes: &[WakeLine],
@@ -496,8 +496,8 @@ pub fn held<'a>(
         .collect()
 }
 
-/// a poll that held its worker past the late bound, as a reader breaks it down: its hold, on the
-/// worker it held, from where its task was spawned.
+/// a poll that held its worker past the late bound, as a reader breaks it down. it's the hold, on
+/// the worker it held, from where its task was spawned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldStretch {
     pub worker: u32,
@@ -505,7 +505,7 @@ pub struct HeldStretch {
     pub began_ns: u64,
     pub ended_ns: u64,
     pub site: Option<crate::WakeSite>,
-    /// the span of the polled task that covers the hold, which says what the task was doing; none
+    /// the span of the polled task that covers the hold, which says what the task was doing. none
     /// where the hold fell between its task's spans, or the line names no task.
     pub under: Option<(SpanId, Step, Option<Text>)>,
     /// what the worker's thread counted, and from when, where its line says.
@@ -637,17 +637,18 @@ pub fn held_stretches(
 
 /// every step in `spans` that started, or asked for a resource, more than
 /// [`SCHEDULING_BOUND_NS`] after its recorded reasons allow, before any wait for a CPU is taken
-/// off: the steps [`late`] judges, which a reader shows beside the late ones. each one's wait for
-/// a CPU is read from the worker that started it or asked, `wakes` giving that worker's parks.
+/// off. these are the steps [`late`] judges, which a reader shows beside the late ones. each one's
+/// wait for a CPU is read from the worker that started it or asked, `wakes` giving that worker's
+/// parks.
 pub fn past_bound(spans: &[Span], wakes: &[WakeLine]) -> Vec<Late> {
     let readings = Readings::of(spans, wakes);
     let mut late = Vec::new();
-    // each late ask once: several steps of a unit release on the same ask, as its validity query
+    // each late ask once. several steps of a unit release on the same ask, as its validity query
     // and its sandbox's setup both do on its admission, and the first that names it stands for it.
     let mut asks: std::collections::HashSet<(Option<&Text>, Resource, u64, u64)> =
         std::collections::HashSet::new();
     for (index, span) in spans.iter().enumerate() {
-        // resources taken in turn, as a slot and then a token, are released in that order: each
+        // resources taken in turn, as a slot and then a token, are released in that order. each
         // is asked for once the data exists and every resource before it was granted.
         let mut allowed = data_ns(spans, span);
         for release in span.released() {
@@ -699,7 +700,7 @@ pub fn past_bound(spans: &[Span], wakes: &[WakeLine]) -> Vec<Late> {
     late
 }
 
-/// when the last of the data `span` needed existed: the latest end, partway write or start its
+/// when the last of the data `span` needed existed, the latest end, partway write or start its
 /// releases name. `spans` are the trace's, whose releases name earlier spans.
 fn data_ns(spans: &[Span], span: &Span) -> u64 {
     span.released()
@@ -714,7 +715,7 @@ fn data_ns(spans: &[Span], span: &Span) -> u64 {
         .unwrap_or(0)
 }
 
-/// when `span` was ready to start: its data existed and every resource it queued for was
+/// when `span` was ready to start, once its data existed and every resource it queued for was
 /// granted. its lateness is its start less this, as [`past_bound`] judges it.
 pub fn ready_ns(spans: &[Span], span: &Span) -> u64 {
     span.released()
@@ -726,9 +727,9 @@ pub fn ready_ns(spans: &[Span], span: &Span) -> u64 {
         .fold(data_ns(spans, span), u64::max)
 }
 
-/// every reading of a worker's counters a trace holds, each worker's in time order: at its spans'
-/// starts and ends, its asks and grants, and its parks and returns. a trace from before workers
-/// names no thread, and its readings are all the one runtime thread's.
+/// every reading of a worker's counters a trace holds, each worker's in time order. they're taken
+/// at its spans' starts and ends, its asks and grants, and its parks and returns. a trace from
+/// before workers names no thread, and its readings are all the one runtime thread's.
 struct Readings {
     by_thread: HashMap<Option<u32>, Vec<(u64, Schedstat)>>,
 }
@@ -779,7 +780,7 @@ impl Readings {
     /// `thread`'s wait for a CPU across the stretch from `from_ns` to `to_ns`, bounded by its
     /// latest reading at or before the stretch and its earliest at or after it. a reading's clock
     /// is taken before its counters, so one after the stretch can count a wait from between the
-    /// two as the stretch's: a read's length, which no trace records.
+    /// two as the stretch's. that's at most a read's length, which no trace records.
     fn around(&self, thread: u32, (from_ns, to_ns): (u64, u64)) -> Option<crate::CpuWait> {
         let readings = self.by_thread.get(&Some(thread))?;
         let before = readings
@@ -815,7 +816,7 @@ impl Readings {
     }
 }
 
-/// each unit's spans of each step, which a release part way through one names: a release looks
+/// each unit's spans of each step, which a release part way through one names. a release looks
 /// among its own unit's few rather than every span of the build.
 pub(crate) struct Covering<'a> {
     of: std::collections::HashMap<(Step, &'a str), Vec<(usize, &'a Span)>>,
@@ -835,8 +836,9 @@ impl<'a> Covering<'a> {
         Self { of }
     }
 
-    /// the span of `step` for `unit` that `at_ns` falls in, by its place among the spans: after
-    /// its start, since the step had to start before it said anything, and no later than its end.
+    /// the span of `step` for `unit` that `at_ns` falls in, by its place among the spans. it falls
+    /// after its start, since the step had to start before it said anything, and no later than its
+    /// end.
     /// a span can't cover a release at its own start, so following releases part way never
     /// comes back to a span.
     pub(crate) fn covering(&self, step: Step, unit: &Text, at_ns: u64) -> Option<usize> {
@@ -866,7 +868,7 @@ shikumi_contract::closed_set! {
 
 impl Activity {
     /// what a span of `step` is, for a unit's span or, with `build`, one of the whole build's. a
-    /// compile or link counts as its program's here, its tool's run being the unit's apart; a
+    /// compile or link counts as its program's here, its tool's run being the unit's apart. a
     /// unit's output-add in the owned sandbox reads its output on disk, while the build's sends
     /// outputs to the daemon.
     pub(crate) fn of(step: Step, build: bool) -> Self {
@@ -944,16 +946,16 @@ pub enum Critical {
     /// before the build's trace started: the command starting up, which no step of its trace
     /// covers.
     Startup,
-    /// a step's own run: for a compile or a link whose program said when its tool ran, the
+    /// a step's own run. for a compile or a link whose program said when its tool ran, it's the
     /// program's work around the tool.
     Step { step: Step },
     /// the tool a compile or link runs, such as rustc, from its start to its exit as its program
-    /// said: the only time on the path nothing Shikumi does around it can make shorter.
+    /// said. it's the only time on the path nothing Shikumi does around it can make shorter.
     Tool { step: Step },
     /// a compile or link whose program didn't say when its tool ran, so its time can't be told
     /// apart into the tool's and the program's.
     Untimed { step: Step },
-    /// a bounded resource that was full, by what its holders were doing: each instant of the wait
+    /// a bounded resource that was full, by what its holders were doing. each instant of the wait
     /// is shared evenly among the holders then, and each holder's share goes to its activity.
     Held {
         resource: Resource,
@@ -963,16 +965,17 @@ pub enum Critical {
     /// the part of a wait [`Critical::Held`] can't attribute.
     Queued { resource: Resource },
     /// after what released a step, or one of its waits for a resource was granted, before it asked
-    /// for the next resource it waited on: no queue holds that time, so it isn't any resource's.
+    /// for the next resource it waited on. no queue holds that time, so it isn't any resource's.
     Unasked,
     /// between what released a step and its start, within [`SCHEDULING_BOUND_NS`]: the runtime
     /// getting from one step to the next.
     Between,
     /// between what released a step and its start, past [`SCHEDULING_BOUND_NS`], where a wait line
-    /// of the step's task, or of a task that awaited it, covers it: the wait the line names.
+    /// of the step's task, or of a task that awaited it, covers it. it counts as the wait the line
+    /// names.
     Waited { on: WaitKind },
     /// between what released a step and its start, past [`SCHEDULING_BOUND_NS`], where a busy
-    /// poll's line covers it past what its readings show its own work ran: its worker ran it or
+    /// poll's line covers it past what its readings show its own work ran. its worker ran it or
     /// was off its CPU, and the trace can't say which, so it's never the poll's own work.
     Polled,
     /// between what released a step and its start, past [`SCHEDULING_BOUND_NS`]: a wait its trace
@@ -1001,15 +1004,15 @@ pub struct Tail {
 
 impl Critical {
     /// whether the time is a tool's own, the compiler's, the linker's or a build script's, which
-    /// nothing Shikumi does around them can make shorter: the floor a build's wall time is held
-    /// to. a compile's span counts only for the part its tool ran.
+    /// nothing Shikumi does around them can make shorter. that's the floor a build's wall time is
+    /// held to. a compile's span counts only for the part its tool ran.
     pub fn floor(self) -> bool {
         matches!(self, Self::Tool { .. })
     }
 
     /// what a step's run on the path counts as, in the stretch from `from` to `to` of a run of
-    /// `step` whose unit's tool ran over `tool`, if its program said: a compile's or a link's split
-    /// into its tool's part and the rest, and any other step's whole.
+    /// `step` whose unit's tool ran over `tool`, if its program said. a compile's or a link's is
+    /// split into its tool's part and the rest, and any other step's counts whole.
     fn split(step: Step, tool: Option<Interval>, from: u64, to: u64) -> [(Self, u64); 2] {
         let whole = to.saturating_sub(from);
         if !matches!(step, Step::Compile | Step::Link) {
@@ -1040,24 +1043,26 @@ impl Critical {
         }
     }
 
-    /// whether the time is a finding: neither the floor nor a full resource, so Shikumi added it
-    /// and can take it away.
+    /// whether the time is a finding. it is when it's neither the floor nor a full resource, so
+    /// Shikumi added it and can take it away.
     pub fn finding(self) -> bool {
         !self.floor() && !matches!(self, Self::Held { .. } | Self::Queued { .. })
     }
 }
 
-/// a build's critical path, summed by what each stretch was spent on, in [`Critical`]'s order:
-/// `before_ns` from the build's start to its trace's, then from the span that ended last back
-/// through whatever released each span last, then what's left of the build after it until
-/// `wall_ns`, the build's whole time. a span released part way through another counts that one
-/// only up to the release, and a compile or link counts its tool's run, by `units`' lines, apart
-/// from the rest. a wait for a full resource counts as what that resource's holders, by `units`'
-/// holds and the holds `spans`' queues name, were doing over it. a gap past the late bound before
-/// a step's start goes to what `waits` and other programs' spans cover over it, placed as a late
-/// step's stretch is, and only the rest is unrecorded. with `tail`, the time after the
-/// last step is told apart into the trace's writing, the report and the command's exit. the
-/// stretches sum to `wall_ns`, or to the path's end if that's later.
+/// a build's critical path, summed by what each stretch was spent on, in [`Critical`]'s order.
+/// docs/architecture/scheduling.md, under The critical path, says what each stretch counts as.
+///
+/// - `before_ns` runs from the build's start to its trace's.
+/// - the path runs from the span that ended last back through whatever released each span last.
+/// - what's left of the build after it runs until `wall_ns`, the build's whole time. with `tail`,
+///   it's told apart into the trace's writing, the report and the command's exit.
+///
+/// a compile or link counts its tool's run, by `units`' lines, apart from the rest. a wait for a
+/// full resource counts as what its holders, by `units`' holds and the holds `spans`' queues name,
+/// were doing over it. a gap past the late bound before a step's start goes to what `waits` and
+/// other programs' spans cover over it, placed as a late step's stretch is. the stretches sum to
+/// `wall_ns`, or to the path's end if that's later.
 pub fn critical(
     spans: &[Span],
     units: &[UnitLine],
@@ -1144,8 +1149,8 @@ pub fn critical(
 pub struct Leg {
     /// the span's index in the trace's spans.
     pub span: usize,
-    /// where the path leaves the span: its end, or the moment the span after it on the path was
-    /// released, if that's earlier.
+    /// where the path leaves the span. that's its end, or the moment the span after it on the path
+    /// was released, if that's earlier.
     pub until_ns: u64,
     /// when the data that released the span last came, the start of the waits below.
     pub data_ns: u64,
@@ -1165,11 +1170,10 @@ pub struct Wait {
 }
 
 /// `spans`' critical path, walked back from the span that ended last through whatever released
-/// each span last: the data that came last, and the span it leads back to, an earlier one or one
-/// that started earlier, so the walk ends. a step's queues are taken in the order it asked them,
-/// each charged from its ask, or from the grant before it where that's later, to its own grant: a
-/// unit asks for admission and only then for its unit-work place, and the place's wait is only the
-/// part after admission's grant. the legs come back from the path's end to its start.
+/// each span last. that's the data that came last, and the span it leads back to, an earlier one
+/// or one that started earlier, so the walk ends. a step's queues are each charged as
+/// docs/architecture/scheduling.md says, under The critical path. the legs come back from the
+/// path's end to its start.
 pub fn path(spans: &[Span]) -> Vec<Leg> {
     let Some(last) = (0..spans.len()).max_by_key(|&index| spans[index].end_ns()) else {
         return Vec::new();
@@ -1199,7 +1203,7 @@ pub fn path(spans: &[Span]) -> Vec<Leg> {
                     queued.push((asked_ns, granted_ns, resource));
                     continue;
                 }
-                // a holder is attributed apart, by `Holders`; it releases nothing.
+                // a holder is attributed apart, by `Holders`. it releases nothing.
                 Release::HeldBy { .. } => continue,
             };
             if time > data.0 || data.1.is_none() && next.is_some() && time == data.0 {
@@ -1282,7 +1286,7 @@ impl<'a> Holders<'a> {
             }
         }
         // a hold is a fact about its resource, so it accounts for every wait over it, not only the
-        // queue that named it: a waiter's own holder may cover only the end of its wait. several
+        // queue that named it. a waiter's own holder may cover only the end of its wait. several
         // queues can name one hold, so each is counted once.
         let mut named = std::collections::HashSet::new();
         for span in spans {
@@ -1370,7 +1374,7 @@ impl<'a> Holders<'a> {
                     }
                 }
             }
-            // the build's quiet is held by its own steps as well as its units: whatever of the
+            // the build's quiet is held by its own steps as well as its units. whatever of the
             // build's work still runs once its units are done is what a step queued for it waits
             // behind, and the build holds it only while one of them runs.
             if wait.resource == Resource::Quiet {
@@ -1383,7 +1387,7 @@ impl<'a> Holders<'a> {
                 timeline(&running, None, true, wait.from, wait.to, &mut changes);
             }
             // a thread of the pool between its items, or before its first since the group was
-            // submitted, is the pool handing work out: the thread is the pool's, though no unit
+            // submitted, is the pool handing work out. the thread is the pool's, though no unit
             // holds it then.
             if wait.resource == Resource::Core {
                 for held in self.threads.values() {
@@ -1391,7 +1395,7 @@ impl<'a> Holders<'a> {
                     let mut free = wait.from;
                     // after its last item over the wait, a thread is handing out work only if
                     // its next item is the waiter's, which starts on the reading that granted
-                    // the wait; any other thread's time after its last item may be free, so it
+                    // the wait. any other thread's time after its last item may be free, so it
                     // stays the remainder.
                     for &(start, end) in &held[first..] {
                         if start > wait.to {
@@ -1415,7 +1419,7 @@ impl<'a> Holders<'a> {
 }
 
 /// pushes onto `changes` when a holder starts and stops each activity between `from` and `to`, by
-/// `spans`, the holder's, and `tool`, its tool's run: a unit's instant with none of them running
+/// `spans`, the holder's, and `tool`, its tool's run. a unit's instant with none of them running
 /// is idle, while the whole build, with `build`, holds nothing then.
 fn timeline(
     spans: &[&Span],
@@ -1479,9 +1483,9 @@ fn timeline(
     }
 }
 
-/// adds `wait`'s time, by `changes` to what its holders were doing, to each activity: an instant
+/// adds `wait`'s time, by `changes` to what its holders were doing, to each activity. an instant
 /// with holders is shared evenly among them, rounded to whole nanoseconds so the parts of each
-/// stretch between changes sum to it, and an instant with none is the resource's remainder.
+/// stretch between changes sum to it. an instant with none is the resource's remainder.
 fn share(wait: Wait, changes: &mut [(u64, Activity, i32)], add: &mut impl FnMut(Critical, u64)) {
     changes.sort_unstable_by_key(|&(at, _, _)| at);
     let mut doing = [0i32; Activity::COUNT];
@@ -1709,7 +1713,7 @@ mod tests {
     }
 
     // a step that starts 20 ms after what released it, while a job its task started ran for 16
-    // ms of that gap, spent those 16 on the job: only the 4 no wait line covers are unrecorded.
+    // ms of that gap, spent those 16 on the job. only the 4 no wait line covers are unrecorded.
     #[test]
     fn a_gap_a_job_covers_is_the_job_s_not_unrecorded() {
         let spans = [
@@ -1729,7 +1733,7 @@ mod tests {
     }
 
     // a step that starts 20 ms after what released it, while a busy poll covered 16 ms of that
-    // gap and its readings show its own work ran 6 of them: those 6 are the poll's own work, and
+    // gap and its readings show its own work ran 6 of them. those 6 are the poll's own work, and
     // the other 10, which it ran or spent off its CPU, come back under their own name, never as
     // its work.
     #[test]
@@ -1753,7 +1757,7 @@ mod tests {
         assert_eq!(sum(&path), 40 * MS);
     }
 
-    // a unit takes admission, then its unit-work place, so one span's releases queue for both:
+    // a unit takes admission, then its unit-work place, so one span's releases queue for both.
     // each queue is charged from its own ask to its grant, never the whole wait to the one
     // granted last.
     #[test]
@@ -1779,7 +1783,7 @@ mod tests {
 
     /// a planning span, a unit's setup that asked for admission at its release and for its
     /// unit-work place once admitted, and its compile, released by the setup's end, that asked for
-    /// a build slot 5 ms after it: no unit holds anything, so each wait is its queue's remainder.
+    /// a build slot 5 ms after it. no unit holds anything, so each wait is its queue's remainder.
     fn planted_asks() -> [Span; 3] {
         [
             of(Step::Planning, None, 0, 10, vec![Release::Start]),
@@ -1808,7 +1812,7 @@ mod tests {
     }
 
     // two holders at once share each instant evenly, and an instant no hold covers is the
-    // resource's remainder; the parts still sum to the wait, and the path to the build's time.
+    // resource's remainder. the parts still sum to the wait, and the path to the build's time.
     #[test]
     fn holders_at_once_share_the_wait_and_what_none_holds_is_the_remainder() {
         let spans = [
@@ -1868,7 +1872,7 @@ mod tests {
         }
     }
 
-    /// the build's record writes, each queued for the write lock behind the one before: the last
+    /// the build's record writes, each queued for the write lock behind the one before. the last
     /// asks at 20 ms and waits until 70 ms, behind its own holder from 40 ms and, before that,
     /// behind the hold its holder waited for, which ends at 35 ms.
     fn queued_writes() -> Vec<Span> {
@@ -1908,7 +1912,7 @@ mod tests {
     }
 
     // a queue whose holder its trace names waited behind what that holder did, and behind the
-    // holds its holder waited for in turn; only the instants no named hold covers stay the
+    // holds its holder waited for in turn. only the instants no named hold covers stay the
     // resource's remainder.
     #[test]
     fn a_wait_behind_a_named_holder_is_what_the_holder_did() {
@@ -1920,7 +1924,7 @@ mod tests {
         assert_eq!(sum(&path), 80 * MS);
     }
 
-    // queues behind one hold all name it, and it's still one holder: a unit compiling while it
+    // queues behind one hold all name it, and it's still one holder. a unit compiling while it
     // holds the lock beside it shares the instants evenly with it, not a third to two.
     #[test]
     fn a_hold_several_queues_name_is_one_holder() {
@@ -2072,7 +2076,7 @@ mod tests {
     }
 
     // the build's quiet is held by its units until each is done, and by the build's own steps
-    // that still run once they are: a wait for it is what each did, and only what neither holds
+    // that still run once they are. a wait for it is what each did, and only what neither holds
     // is the remainder.
     #[test]
     fn a_wait_for_quiet_is_what_the_units_and_the_build_s_own_steps_did() {
@@ -2122,7 +2126,7 @@ mod tests {
         assert_eq!(sum(&path), 80 * MS);
     }
 
-    // a unit joins the chain of every library below it, which overlap: each reason is kept once,
+    // a unit joins the chain of every library below it, which overlap. each reason is kept once,
     // in the order it was first given, whatever chain gave it.
     #[test]
     fn joining_many_chains_keeps_each_reason_once_in_order() {
@@ -2142,8 +2146,8 @@ mod tests {
         );
     }
 
-    // the planted wait: a step that needs nothing but the command's start, joined behind an
-    // unrelated one, is caught; a step that started when its data and its slot allowed isn't.
+    // the planted wait. a step that needs nothing but the command's start, joined behind an
+    // unrelated one, is caught. a step that started when its data and its slot allowed isn't.
     #[test]
     fn a_step_held_by_something_it_didnt_record_is_late() {
         let ms = 1_000_000;
@@ -2223,7 +2227,7 @@ mod tests {
     }
 
     // a step that takes two resources in turn, as a run takes its slot and then its token, asks
-    // for the second once the first is granted, which isn't late; asking for it later than that
+    // for the second once the first is granted, which isn't late. asking for it later than that
     // is.
     #[test]
     fn a_resource_taken_after_another_is_asked_for_once_the_first_is_granted() {
@@ -2259,8 +2263,9 @@ mod tests {
     }
 
     // a trace whose spans release each other part way at one instant, or a span itself, is one
-    // the reader refuses, and the walk ends on it anyway: each part-way step goes to a span that
-    // started strictly earlier. bounded, so a walk that cycles fails here rather than hanging.
+    // the reader refuses, and the walk ends on it anyway. each part-way step goes to a span that
+    // started strictly earlier. the walk is bounded, so one that cycles fails here rather than
+    // hanging.
     #[test]
     fn a_part_way_release_at_its_own_start_neither_reads_nor_cycles() {
         let unit = |name: &str| Some(Text::new(name).unwrap());
@@ -2292,7 +2297,7 @@ mod tests {
     }
 
     // the path runs back from the span that ended last through whatever released each span
-    // last: a compile released part way through another unit's, a slot queued for, and time no
+    // last. a compile released part way through another unit's, a slot queued for, and time no
     // release accounts for, each named, and the build's end after its last step.
     #[test]
     fn the_critical_path_follows_what_released_each_step_last() {
@@ -2308,7 +2313,7 @@ mod tests {
                 vec![Release::After { span: SpanId(0) }],
             )
             .unwrap(),
-            // released at 30 ms, part way through a's compile; it queued for a slot until 32 ms
+            // released at 30 ms, part way through a's compile. it queued for a slot until 32 ms
             // and started at 40 ms.
             Span::new(
                 Step::Compile,
@@ -2358,7 +2363,7 @@ mod tests {
     }
 
     // once the bench says when the build's trace was written, the time after its last step is
-    // the trace's writing up to then and the command's exit after it; a write timed outside that
+    // the trace's writing up to then and the command's exit after it. a write timed outside that
     // stretch, as two clocks' readings can put one, is held to it, so the path still sums to the
     // build's time.
     #[test]
@@ -2393,7 +2398,7 @@ mod tests {
     }
 
     // a step that starts within the scheduling bound of what released it waited for the runtime
-    // to get to it, which has a row of its own; one that starts later waited for something its
+    // to get to it, which has a row of its own. one that starts later waited for something its
     // trace doesn't say.
     #[test]
     fn a_start_within_the_scheduling_bound_is_the_runtime_between_steps() {
@@ -2421,7 +2426,7 @@ mod tests {
     }
 
     // a compile on the path counts its tool's run apart from the program's work around it, as far
-    // as the path takes the span, and only the tool's part is the floor; a compile whose program
+    // as the path takes the span, and only the tool's part is the floor. a compile whose program
     // said nothing of its tool can't be counted as the compiler's, so it's neither.
     #[test]
     fn a_compile_counts_its_tool_s_run_as_the_floor_and_only_that() {
@@ -2463,7 +2468,7 @@ mod tests {
                 .find(|(found, _)| *found == on)
                 .map_or(0, |(_, ns)| *ns)
         };
-        // b's whole span, 16 ms of it rustc's; a's up to the release, 15 ms of it rustc's.
+        // b's whole span, 16 ms of it rustc's. a's span up to the release, 15 ms of it rustc's.
         assert_eq!(
             spent(Critical::Tool {
                 step: Step::Compile
@@ -2526,7 +2531,7 @@ mod tests {
     }
 
     // the late rule takes the runtime thread's wait for a CPU off the stretch past a step's
-    // reasons: a step 20 ms late that spent all of it waiting for a CPU isn't late, one that
+    // reasons. a step 20 ms late that spent all of it waiting for a CPU isn't late, one that
     // spent it all parked is, and one that spent 12 ms waiting and 8 ms parked is late only
     // because its park alone passes the bound, which 3 ms of park doesn't.
     #[test]
@@ -2715,8 +2720,8 @@ mod tests {
     }
 
     // a step released on one worker and started on another is judged by the wait of the worker
-    // that started it: from that worker's last reading by the time its data existed, its park
-    // here, as the data came, to its start. the releasing worker's counters, which grew by far
+    // that started it. that's from that worker's last reading by the time its data existed, its
+    // park here, as the data came, to its start. the releasing worker's counters, which grew by far
     // more, say nothing of it.
     #[test]
     fn a_late_step_s_wait_for_a_cpu_is_its_own_worker_s() {
@@ -2754,9 +2759,9 @@ mod tests {
     }
 
     // a worker's reading from before a late step's stretch counts its wait for a CPU since then
-    // too: here worker 2 came back at 5 ms and waited 5 ms for a CPU before the step's data was
+    // too. here worker 2 came back at 5 ms and waited 5 ms for a CPU before the step's data was
     // there at 10 ms, then 13 ms of the 20 after. the 7 ms the stretch didn't wait out passes the
-    // bound, so the step is late; taking off all 18 ms the readings count would call it on time.
+    // bound, so the step is late. taking off all 18 ms the readings count would call it on time.
     #[test]
     fn a_wait_for_a_cpu_before_a_late_step_s_stretch_isn_t_taken_off_it() {
         let ms = 1_000_000;
@@ -2786,7 +2791,7 @@ mod tests {
         assert_eq!(late(&spans, &[woke()]).len(), 1);
     }
 
-    // readings either side of a poll give its wait for a CPU exactly where they're at its ends;
+    // readings either side of a poll give its wait for a CPU exactly where they're at its ends.
     // the further out they are, the more of what they count could be another poll's, down to
     // none once the time outside covers it all, and never more than the poll's length.
     #[test]
@@ -2818,7 +2823,7 @@ mod tests {
     }
 
     // a held poll is past the bound when it is even with the most of its wait for a CPU off,
-    // unsure when it is only with the least off, and not held when the least brings it under;
+    // unsure when it is only with the least off, and not held when the least brings it under.
     // with no reading before it, it could have waited its whole length.
     #[test]
     fn a_held_poll_is_past_the_bound_only_as_far_as_its_readings_tell() {
@@ -2832,7 +2837,7 @@ mod tests {
     }
 
     // a held line a trace wrote before held lines carried their wait for a CPU, a poll of 11 ms,
-    // is judged from its worker's parks and returns either side of it: one whose worker waited 8
+    // is judged from its worker's parks and returns either side of it. one whose worker waited 8
     // ms of it is no held poll, and one with nothing to tell it by stays held, unsure.
     #[test]
     fn a_held_line_without_its_wait_is_judged_from_its_worker_s_readings() {

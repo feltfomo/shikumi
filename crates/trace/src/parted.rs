@@ -1,7 +1,6 @@
-//! a log every thread of a build appends to, each thread to a part of its own, every item numbered
-//! from one counter, and the log's owner takes the parts whole, in that order, once it closes the
-//! log. an append takes no lock another thread's append can hold, apart from a thread's first on
-//! a log, which adds its part to the list every first append takes.
+//! a log every thread of a build appends to, each thread to a part of its own. every item is
+//! numbered from one counter. the log's owner closes the log and takes the parts whole, in that
+//! order.
 
 use std::any::Any;
 use std::cell::RefCell;
@@ -9,9 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 /// a log's items, each thread's in a part of its own. a worker's poll appends to the trace's logs
-/// before it ends, so one lock for every thread would hold each worker that appends while a
-/// holder is off its CPU, all of them asleep together for as long as the scheduler keeps the
-/// holder off. a part is taken from outside its thread only as the log closes.
+/// before it ends. one lock for every thread would hold each worker that appends while a holder
+/// is off its CPU, all of them asleep for as long as the scheduler keeps the holder off. a part
+/// is taken from outside its thread only as the log closes.
 #[derive(Debug)]
 pub(crate) struct Parted<T> {
     /// whether the log refuses appends, which logs made by [`Parted::closing_with`] share, so
@@ -41,8 +40,8 @@ impl<T> Default for Parted<T> {
 }
 
 impl<T> Parted<T> {
-    /// a log closed whenever any other log made with `closed` is: a record that spans logs, such
-    /// as a unit's outcome and the span after it, is then the build's in every log or in none,
+    /// a log closed whenever any other log made with `closed` is. so a record that spans logs,
+    /// such as a unit's outcome and the span after it, is the build's in every log or in none,
     /// whichever log a finish takes first.
     pub(crate) fn closing_with(closed: &Arc<AtomicBool>) -> Self {
         Self {
@@ -53,55 +52,31 @@ impl<T> Parted<T> {
     }
 }
 
-/// a moment inside one record, in the order a record passes them, which the cost module reads
-/// its clock at to time each part of the record between them. a build's record passes a mark that
-/// does nothing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Mark {
-    /// the record's line made.
-    Made,
-    /// the append entered the log.
-    Checked,
-    /// this thread's part found.
-    Found,
-    /// the part's lock taken.
-    Locked,
-    /// the closed check under the lock passed.
-    Rechecked,
-    /// the line's number taken.
-    Numbered,
-    /// the line pushed into the part's chunk.
-    Pushed,
-}
-
-impl Mark {
-    /// every mark, in the order a record passes them, which is also their discriminants' order,
-    /// each with the part of the record that ends at it.
-    pub(crate) const ALL: [(Mark, &str); 7] = [
-        (Mark::Made, "making the line"),
-        (Mark::Checked, "entering the log"),
-        (Mark::Found, "finding its part"),
-        (Mark::Locked, "taking its lock"),
-        (Mark::Rechecked, "the closed check under the lock"),
-        (Mark::Numbered, "taking its number"),
-        (Mark::Pushed, "the chunk's push"),
-    ];
-}
-
-// the cost module keeps each mark's reading at its discriminant.
-const _: () = {
-    let mut place = 0;
-    while place < Mark::ALL.len() {
-        assert!(
-            Mark::ALL[place].0 as usize == place,
-            "Mark::ALL lists the marks in the order they're declared"
-        );
-        place += 1;
+shikumi_closed::closed_set! {
+    /// a moment inside one record, in the order a record passes them, which the cost module reads
+    /// its clock at to time each part of the record between them. a build's record passes a mark
+    /// that does nothing. `part` names the part of the record that ends at the mark. the cost
+    /// module keeps each mark's reading at its place in `ALL`.
+    pub(crate) enum Mark (part: &'static str) {
+        /// the record's line made.
+        Made => { part: "making the line" },
+        /// the append entered the log.
+        Checked => { part: "entering the log" },
+        /// this thread's part found.
+        Found => { part: "finding its part" },
+        /// the part's lock taken.
+        Locked => { part: "taking its lock" },
+        /// the closed check under the lock passed.
+        Rechecked => { part: "the closed check under the lock" },
+        /// the line's number taken.
+        Numbered => { part: "taking its number" },
+        /// the line pushed into the part's chunk.
+        Pushed => { part: "the chunk's push" },
     }
-};
+}
 
 impl<T: Send + 'static> Parted<T> {
-    /// appends `item` after every item appended before it, and gives its number from 0; none once
+    /// appends `item` after every item appended before it, and gives its number from 0. none once
     /// the log is closed.
     pub(crate) fn push(self: &Arc<Self>, item: T) -> Option<u64> {
         self.push_marking(item, &mut |_| {})
@@ -113,7 +88,7 @@ impl<T: Send + 'static> Parted<T> {
         item: T,
         mark: &mut impl FnMut(Mark),
     ) -> Option<u64> {
-        // whether the log is closed is read under the part's lock alone: a check before finding
+        // whether the log is closed is read under the part's lock alone. a check before finding
         // the part would only spare a closed log's late appends that search.
         mark(Mark::Checked);
         let mut item = Some(item);
@@ -154,9 +129,8 @@ impl<T: Send + 'static> Parted<T> {
     }
 
     /// appends `item` to `part`, under the part's own lock, which only closing takes from
-    /// another thread. closing marks the log closed and then takes each part's lock, so the lock
-    /// orders the check against it: an item appended before closing looks is the log's, and none
-    /// is appended after.
+    /// another thread. closing marks the log closed and then takes each part's lock. so an item
+    /// appended before closing looks is the log's, and none is appended after.
     fn append_marking(
         &self,
         part: &Part<T>,
@@ -194,8 +168,8 @@ impl<T: Send + 'static> Parted<T> {
 
     /// closes the log, and every log that shares its flag, and gives `each` every item, in the
     /// order they were appended, keeping what it gives back. an item takes its number under its
-    /// part's lock as it's pushed there, so each part already holds its items in number order,
-    /// and this is one merge of the parts.
+    /// part's lock as it's pushed there. so each part holds its items in number order already, and
+    /// this is one merge of the parts.
     pub(crate) fn take_with<U>(&self, mut each: impl FnMut(T) -> Option<U>) -> Vec<U> {
         self.closed.store(true, Relaxed);
         let parts = self.parts.lock().unwrap_or_else(PoisonError::into_inner);
@@ -230,7 +204,7 @@ impl<T: Send + 'static> Parted<T> {
     }
 
     /// runs `run` with the list of parts held, and each part `pick` takes by its place in the
-    /// order threads first appended: an append to a held part, or a thread's first, stops inside
+    /// order threads first appended. an append to a held part, or a thread's first, stops inside
     /// itself until `run` returns.
     #[cfg(test)]
     pub(crate) fn holding_parts<R>(
@@ -270,15 +244,15 @@ impl<T: Send + 'static> Parted<T> {
     }
 }
 
-/// a list that grows by chunks it never moves, so a push copies nothing already in it: a
-/// worker's part of a build's spans runs to thousands, its record pushes one inside a poll, and
-/// a growing `Vec` would copy them all there, as large copies fault in fresh pages.
+/// a list that grows by chunks it never moves, so a push copies nothing already in it. a
+/// worker's part of a build's spans runs to thousands, and its record pushes one inside a poll.
+/// a growing `Vec` would copy them all there, and large copies fault in fresh pages.
 #[derive(Debug)]
 struct Chunked<T> {
     chunks: Vec<Vec<T>>,
 }
 
-/// how many a chunk holds: past it, the next push starts another rather than growing this one.
+/// how many a chunk holds. past it, the next push starts another rather than growing this one.
 pub(crate) const CHUNK: usize = 1024;
 
 impl<T> Chunked<T> {

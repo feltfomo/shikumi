@@ -102,7 +102,7 @@ shikumi_contract::closed_set! {
         /// SQLite committing that transaction, writing its frames to the WAL.
         KeepCommit = "keep-commit",
         /// SQLite checkpointing the WAL into the database inside that commit, at its hook. the
-        /// committer never checkpoints, so no writer makes this step; a reader takes it from the
+        /// committer never checkpoints, so no writer makes this step. a reader takes it from the
         /// traces of minors before 15.7, which split the commit around it.
         KeepCheckpoint = "keep-checkpoint",
         /// syncing the database's WAL to the disk after that commit, where a write in it asked

@@ -1,7 +1,7 @@
 //! the cores a build kept busy and why the rest sat idle, from a trace's spans and wait lines and
-//! the cores the build was given: an idle core while no step was ready is the plan's shape, which
-//! Cargo pays too, and one while a ready step hadn't started is the build's own overhead, its
-//! waiting steps named with what held each, as [`crate::place`] names a late step's.
+//! the cores the build was given. an idle core while no step was ready is the plan's shape, which
+//! Cargo pays too. one while a ready step hadn't started is the build's own overhead. its waiting
+//! steps are named with what held each, as [`crate::place`] names a late step's.
 
 use crate::release::{Activity, path};
 use crate::timeline::{Cause, Covering, timeline};

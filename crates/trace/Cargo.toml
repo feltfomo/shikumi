@@ -13,6 +13,7 @@ libc.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+shikumi-closed.workspace = true
 shikumi-contract.workspace = true
 shikumi-parallel.workspace = true
 tokio.workspace = true
