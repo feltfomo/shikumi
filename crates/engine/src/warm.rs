@@ -1,7 +1,7 @@
-//! the owned sandbox's warm state: where a unit's warm directory comes from before its program
-//! runs, and what's done with the one it leaves. the order a build seeds from, where slots rest,
-//! and their bounds are in docs/architecture/rust-incremental.md, and what a slot's records catch,
-//! and what they don't, under its Integrity.
+//! the owned sandbox's warm state. it owns where a unit's warm directory comes from before its
+//! program runs, and what's done with the one it leaves. docs/architecture/rust-incremental.md
+//! says the order a build seeds from, where slots rest and their bounds. its Integrity section
+//! says what a slot's records catch, and what they don't.
 
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime};
 
 use shikumi_derivation::{Sha256, StoreName};
 use shikumi_parallel::blocking;
+use shikumi_rustc_session::SessionName;
 pub(crate) use shikumi_stat::Counters;
 use shikumi_stat::{Clock, Holds, Kept, Known};
 use shikumi_state::{Database, KeptSession};
@@ -25,10 +26,9 @@ use crate::{Core, EngineError};
 
 /// in a slot or a run's own directory, the session itself.
 pub(crate) const SESSION: &str = "session";
-/// in a slot, a [`SeedRecord`]: what giving its session back needs that the run can change,
-/// written once as the session is taken, so taking it costs one file. it stays until the run is
-/// kept or given back, so the next holder of the key's lock finds one a killed run left and gives
-/// it back first.
+/// in a slot, the [`SeedRecord`], written once as the session is taken, so taking it costs one
+/// file. it stays until the run is kept or given back, so the next holder of the key's lock finds
+/// one a killed run left and gives it back first.
 pub(crate) const SEED: &str = "seed";
 /// beside a key's slot, the file whose lock covers taking, keeping and removing it.
 const LOCK: &str = ".lock";
@@ -36,12 +36,12 @@ const LOCK: &str = ".lock";
 const KEEPING: &str = ".keeping";
 /// in a sessions directory, what the clock that times a kept session's record is read through.
 const CLOCK: &str = ".clock";
-/// how long a slot nothing took, linked from or kept stays: long enough for every
-/// selection and configuration a worktree switches between, and for a deleted worktree's slots
-/// to be adopted, short enough that a toolchain or flag change's orphans go.
+/// how long a slot nothing took, linked from or kept stays. it's long enough for every selection
+/// and configuration a worktree switches between, and for a deleted worktree's slots to be
+/// adopted. it's short enough that a toolchain or flag change's orphans go.
 const UNUSED: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-/// the most slots a worktree keeps, whatever their use: a backstop for a workspace whose keys
-/// change faster than [`UNUSED`] retires them.
+/// the most slots a worktree keeps, whatever their use. it's a backstop for a workspace whose
+/// keys change faster than [`UNUSED`] retires them.
 const SLOTS: usize = 8192;
 
 /// where warm directories come from and go to, for one engine.
@@ -57,8 +57,7 @@ pub(crate) struct WarmStore {
     clock: OnceLock<Option<Arc<Clock>>>,
 }
 
-/// a worktree's sessions directory and the database its slots' records are in: what every look
-/// at a slot works with.
+/// a worktree's sessions directory and the database its slots' records are in.
 #[derive(Debug, Clone)]
 pub(crate) struct Records {
     sessions: crate::Sessions,
@@ -113,8 +112,8 @@ impl Place {
         }
     }
 
-    /// done with: a slot given back to the worktree as [`give_back_slot`] says and let go, and a
-    /// run's own directory removed.
+    /// finishes with the place. a slot is given back to the worktree, as [`give_back_slot`] says,
+    /// and let go. a run's own directory is removed.
     fn finish(self) -> io::Result<()> {
         match self {
             Self::Slot { key, records, lock } => {
@@ -130,7 +129,7 @@ impl Place {
 }
 
 /// warm directories a build couldn't finish or give back where they stood, such as a run whose
-/// task a sibling's failure cancelled. the build gives them back before it returns; one dropped
+/// task a sibling's failure cancelled. the build gives them back before it returns. one dropped
 /// before then gives back what's left as it goes.
 #[derive(Debug, Default)]
 pub(crate) struct Leftovers {
@@ -182,9 +181,10 @@ pub(crate) mod probe {
     }
 }
 
-/// a place a build let go before it finished it, with its key's [`keeping_lock`] for a slot:
-/// held from when it's let go until it's back, so the worktree's next build of the key waits for
-/// the give-back as for a keep in flight, that key alone, rather than running unseeded beside it.
+/// a place a build let go before it finished it, with its key's [`keeping_lock`] for a slot. the
+/// lock is held from when it's let go until it's back. so the worktree's next build of the key
+/// waits for the give-back as for a keep in flight, that key alone, rather than running unseeded
+/// beside it.
 #[derive(Debug)]
 struct LetGo {
     place: Place,
@@ -192,11 +192,10 @@ struct LetGo {
 }
 
 impl LetGo {
-    /// marks `place`'s slot as handed back, with `marked`, the lock a run whose keep was marked
-    /// already holds, where there is one: a second take of it would wait on that one. a run that
-    /// looks at the lock holds it shared for an instant at most, so a take waits for that alone; a
-    /// lock that can't be taken leaves the give-back unmarked, and the next build of the key goes
-    /// on unseeded, as it did before.
+    /// marks `place`'s slot as handed back. `marked` is the lock a run whose keep was marked
+    /// already holds, where there is one, since a second take of it would wait on that one. a lock
+    /// that can't be taken leaves the give-back unmarked, and the next build of the key goes on
+    /// unseeded.
     fn of(place: Place, marked: Option<File>) -> Self {
         let keeping = match (&place, marked) {
             (_, Some(marked)) => Some(marked),
@@ -283,7 +282,7 @@ impl Drop for Leftovers {
             self.seen.handed.store(true, Ordering::SeqCst);
             Arc::clone(&self.seen)
         };
-        // only a dropped build gets here with places left; nothing is left to await the work,
+        // only a dropped build gets here with places left. nothing is left to await the work,
         // and a failure leaves what the next holder of the key gives back.
         shikumi_sandbox::after_drop(move || {
             #[cfg(test)]
@@ -322,8 +321,8 @@ impl WarmDir {
         self.place().dir().join(SESSION)
     }
 
-    /// where the run's program finds its session, which the run binds there: it sees the slot
-    /// through the bind, wherever its output is.
+    /// where the run's program finds its session. the run binds the slot there, so the program
+    /// sees it wherever its output is.
     pub(crate) fn bound_at(&self) -> &Path {
         &self.warm.bound_at
     }
@@ -344,15 +343,15 @@ impl Drop for WarmDir {
 }
 
 /// a taken session's files, by name and by inode, and their digests. rustc keeps a work product
-/// it reuses by hard-linking the old session's file into its new session under a name of the new
-/// session's: 1.99.0 links the old session's files in as it starts (`copy_files`,
-/// `rustc_incremental/src/persist/fs.rs`), and 1.100.0 links each one it reuses
+/// it reuses by hard-linking the old session's file into its new session under a new name.
+/// 1.99.0 links the old session's files in as it starts (`copy_files`,
+/// `rustc_incremental/src/persist/fs.rs`). 1.100.0 links each one it reuses
 /// (`rustc_codegen_ssa/src/back/write.rs`). so a work product kept from the seed is one of the
-/// seed's inodes under a name the seed didn't have; the old session's own files, under the seed's
+/// seed's inodes under a name the seed didn't have. the old session's own files, under the seed's
 /// names, aren't. a keep records a file the seed holds by the digest the seed's record has, since
-/// rustc never writes into a file it inherited (`save_in`,
-/// `rustc_incremental/src/persist/file_format.rs`, the same at both, removes a file before writing
-/// it again).
+/// rustc never writes into a file it inherited. `save_in` in
+/// `rustc_incremental/src/persist/file_format.rs`, the same at both, removes a file before
+/// writing it again.
 #[derive(Debug, Default)]
 pub(crate) struct Seeded {
     inodes: HashSet<u64>,
@@ -416,7 +415,7 @@ struct SeedRecord {
     /// the seed's finished rustc sessions, each by its path in the session. rustc works in a
     /// session of its own and lets the one it was given go only once it has finished its own
     /// (`rustc_incremental/src/persist/fs.rs`, its header, at 1.99.0 and 1.100.0). so these are
-    /// what the run leaves unless rustc finished a session of its own; 1.100.0 may have emptied
+    /// what the run leaves unless rustc finished a session of its own. 1.100.0 may have emptied
     /// one it couldn't use, keeping its name (`invalidate_old_session_dir`).
     sessions: Vec<String>,
     /// the seed's reads file, which the Rust builder removes as its run starts: where it goes in
@@ -467,7 +466,7 @@ impl SeedRecord {
     }
 }
 
-/// a file's contents, `None` when it isn't there; any other failure is an error.
+/// a file's contents, `None` when it isn't there. any other failure is an error.
 fn read_if_there(file: &Path) -> io::Result<Option<String>> {
     match fs::read_to_string(file) {
         Ok(text) => Ok(Some(text)),
@@ -499,8 +498,8 @@ impl Records {
         self.sessions.dir.join(key.to_hex())
     }
 
-    /// the boot the records are read and taken in; none where it can't be named, which leaves
-    /// no record's stats vouching for anything.
+    /// the boot the records are read and taken in. it's none where it can't be named, which
+    /// leaves no record's stats vouching for anything.
     fn boot(&self) -> Option<String> {
         self.database.boot().id().ok()
     }
@@ -510,7 +509,7 @@ impl Records {
         clock_in(&self.sessions.dir)
     }
 
-    /// the record of `key`'s slot, if one is kept and reads; the row is returned either way.
+    /// the record of `key`'s slot, if one is kept and reads. the row is returned either way.
     fn read(&self, key: &Sha256) -> io::Result<Option<(KeptSession, Option<Kept>)>> {
         let (dir, key) = (self.sessions.dir.clone(), *key);
         let row = self
@@ -545,9 +544,9 @@ impl Records {
         Ok(recorded)
     }
 
-    /// what [`Records::record`] writes for `key`'s session, walked and hashed but not written:
-    /// the walk and the hashing are timed, its hashes' counters read as `counters` says, the rest
-    /// of the parts left for whoever writes the row.
+    /// what [`Records::record`] writes for `key`'s session, walked and hashed but not written.
+    /// the walk and the hashing are timed, and its hashes' counters are read as `counters` says.
+    /// the rest of the parts are left for whoever writes the row.
     fn hashed(
         &self,
         key: &Sha256,
@@ -636,14 +635,13 @@ fn check(records: &Records, key: &Sha256, clock: &Clock) -> io::Result<Checked> 
 }
 
 /// gives the session in `key`'s slot back to the worktree, under the key's lock, which the caller
-/// holds. a session taken as a seed whose finished sessions are still the seed's is as rustc found
-/// it, or as 1.100.0 left it after emptying it, which the next compile starts over from
-/// (`rustc_incremental/src/persist/fs.rs`, its header and `invalidate_old_session_dir`). so it gets
-/// back the seed's reads file the builder removed and is recorded again, from what's there, its
-/// files by the seed's digests, so one written after that is a miss. one where rustc finished
-/// another isn't the seed any more, and its reads aren't known, and a session no seed record names,
-/// an empty start's, is no session the worktree had: either sets the slot aside. a slot with no
-/// session keeps nothing.
+/// holds. a session taken as a seed whose finished sessions are still the seed's is as rustc
+/// found it, or as 1.100.0 left it after emptying it, which the next compile starts over from
+/// (`rustc_incremental/src/persist/fs.rs`, its header and `invalidate_old_session_dir`). so it
+/// gets back the seed's reads file the builder removed. it's recorded again from what's there,
+/// its files by the seed's digests, so one written after that is a miss. the slot is set aside
+/// where rustc finished another session, whose reads aren't known, and where no seed record names
+/// the session, as an empty start's. a slot with no session keeps nothing.
 fn give_back_slot(records: &Records, key: &Sha256, clock: &Clock) -> io::Result<()> {
     let slot = records.slot(key);
     // a record a crash cut short can't say what the seed was, so its session only goes.
@@ -701,8 +699,8 @@ impl WarmStore {
         self.own = own;
     }
 
-    /// the build's clock in its sessions directory, opened once; none where it can't be, which
-    /// leaves each keep to open its own.
+    /// the build's clock in its sessions directory, opened once. it's none where it can't be,
+    /// which leaves each keep to open its own.
     fn clock(&self) -> Option<Arc<Clock>> {
         let records = self.records.as_ref()?;
         self.clock
@@ -726,11 +724,11 @@ impl WarmStore {
         self.own.at(placement).join(crate::unique_name(""))
     }
 
-    /// the sessions directories kept on the blocking pool after a build: the sessions an older
-    /// layout kept beside the worktree's roots set aside there for its remover, and, after one
-    /// that `ran` a unit, [`bound`] on the worktree's slots and on every gone worktree's. a build
-    /// that ran none kept no slot, so it can't have taken the directory past its cap, and leaves
-    /// the look at every slot to the next build that does.
+    /// tidies the sessions directories on the blocking pool after a build. the sessions an older
+    /// layout kept beside the worktree's roots are set aside there for their remover. after a
+    /// build that `ran` a unit, [`bound`] runs on the worktree's slots and on every gone
+    /// worktree's. a build that ran none kept no slot, so it can't have taken the directory past
+    /// its cap.
     pub(crate) async fn tidy(&self, ran: bool) -> io::Result<()> {
         let Some(records) = self.records.clone() else {
             return Ok(());
@@ -752,12 +750,11 @@ impl WarmStore {
 }
 
 /// sets aside the slots in `records`' sessions directory nothing took, linked from or kept
-/// within `unused` of `now`, then, past `cap`, the ones used longest ago, each under its
-/// key's lock, into `aside`, a sessions directory on the same filesystem, and forgets its record
-/// and removes its lock file. a slot whose lock a run holds is in use, and stays. a slot's use is
-/// its record's; one with none was never kept, and is the oldest. the bound doesn't depend on any
-/// one build's units, so selections of different sizes, or packages of one worktree built apart,
-/// keep each other's sessions.
+/// within `unused` of `now`. past `cap`, the ones used longest ago go too. each goes under its
+/// key's lock into `aside`, a sessions directory on the same filesystem, with its record
+/// forgotten and its lock file removed. a slot whose lock a run holds is in use, and stays. a
+/// slot's use is its record's, and one with none was never kept, so it's the oldest. returns how
+/// many went. docs/architecture/rust-incremental.md#bounds says why no build's units set it.
 pub(crate) fn bound(
     records: &Records,
     aside: &Path,
@@ -817,7 +814,7 @@ pub(crate) fn bound(
 
 /// [`bound`] on the sessions directory of every worktree that's gone, by the same age, into
 /// `records`' own sessions directory's set-aside, since no build of a gone worktree removes
-/// anything: its slots are there to be adopted until they're too old, and the directory goes
+/// anything. its slots are there to be adopted until they're too old, and the directory goes
 /// once they have.
 fn bound_gone(records: &Records, now: SystemTime) -> io::Result<()> {
     let directories = records
@@ -868,20 +865,18 @@ pub(crate) fn key_lock(sessions: &Path, key: &str) -> PathBuf {
 }
 
 /// the lock file a keep handed to the worktree's owner holds, beside its key's lock, until the
-/// key's lock has gone: held, it says the key's holder is a keep in flight, which a run may wait
-/// for, and never a run, which it may not. only a keep ever holds it, so a run waiting on it can't
-/// wait on another run, and a holder that dies lets it go.
+/// key's lock has gone. held, it says the key's holder is a keep in flight, which a run may wait
+/// for, and never a run, which it may not. only a keep or a give-back ever holds it, so a run
+/// waiting on it can't wait on another run, and a holder that dies lets it go.
 pub(crate) fn keeping_lock(sessions: &Path, key: &str) -> PathBuf {
     sessions.join(format!("{key}{KEEPING}"))
 }
 
 /// marks `warm`'s slot as a keep in flight with its key's [`keeping_lock`], taken exclusively, as
-/// its run ends and while it still holds the key: the build's end hands its keeps over with their
-/// marks already taken, so it waits on none of them, however many the build made, and the
-/// worktree's next build finds every keep it handed marked. a run that looks at the lock holds it
-/// shared for an instant at most, so the take waits for that and never fails for it. a lock that
-/// can't be taken at all leaves the keep unmarked, and comes back as a warning naming it, since a
-/// run that then finds the key held goes on unseeded.
+/// its run ends and while it still holds the key. so the build's end hands its keeps over already
+/// marked, and waits on none of them, however many the build made. a lock that can't be taken
+/// leaves the keep unmarked, and comes back as a warning naming it, since a run that then finds
+/// the key held goes on unseeded.
 pub(crate) async fn mark(mut warm: WarmDir) -> (WarmDir, Option<String>) {
     let path = match &warm.place {
         Some(Place::Slot { key, records, .. }) => {
@@ -908,10 +903,10 @@ pub(crate) async fn mark(mut warm: WarmDir) -> (WarmDir, Option<String>) {
     }
 }
 
-/// whether the key whose slot is held is held by a keep in flight, waiting for that keep if it is:
-/// true once the keep has let go, false at once where no keep holds it, a run then holding the
-/// key. it only ever takes the keeping lock shared, so it never stands in the way of a keep
-/// marking itself. it blocks, so async code calls it off the runtime's workers.
+/// whether the key whose slot is held is held by a keep in flight, waiting for that keep if it is.
+/// it's true once the keep has let go, and false at once where no keep holds it, since a run then
+/// holds the key. it only ever takes the keeping lock shared, so it never stands in the way of a
+/// keep marking itself. it blocks, so async code calls it off the runtime's workers.
 fn waited_for_keep(sessions: &Path, key: &str) -> io::Result<bool> {
     let lock = shikumi_state::lock::open(&keeping_lock(sessions, key))?;
     match lock.try_lock_shared() {
@@ -934,16 +929,18 @@ struct Recorded {
     parts: KeepParts,
 }
 
-/// when each part of a keep ran, from and to on the monotonic clock: the walk that stats the
-/// session's files, the hashing of what the run wrote, with where that hashing went over the
-/// pool's threads, the session's row written to the state database, split as the committer timed
-/// it, and the start of the hashed files' writeback.
+/// when each part of a keep ran, from and to on the monotonic clock.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct KeepParts {
+    /// the walk that stats the session's files.
     pub(crate) walk: (u64, u64),
+    /// the hashing of what the run wrote.
     pub(crate) hash: (u64, u64),
+    /// where that hashing went over the pool's threads.
     pub(crate) hashing: Option<shikumi_trace::Spread>,
+    /// the session's row written to the state database, split as the committer timed it.
     pub(crate) written: shikumi_state::WriteTimes,
+    /// the start of the hashed files' writeback.
     pub(crate) writeback: (u64, u64),
 }
 
@@ -966,10 +963,10 @@ impl KeepParts {
     }
 }
 
-/// every file and link under `dir`, relative to it, with the stat the walk took of it: what a
-/// session's record is taken of. rustc loads whatever session directory it's given without
-/// checking its contents (`rustc_incremental/src/persist/load.rs` checks only the compiler, its
-/// options and, at 1.100.0, that each work product's file exists), so this is all that's checked.
+/// every file and link under `dir`, relative to it, with the stat the walk took of it. a
+/// session's record is taken of these. rustc loads whatever session directory it's given without
+/// checking its contents, so this is all that's checked. `rustc_incremental/src/persist/load.rs`
+/// checks only the compiler, its options and, at 1.100.0, that each work product's file exists.
 pub(crate) fn files(dir: &Path) -> io::Result<Listed> {
     let mut entries = Vec::new();
     walk(dir, Path::new(""), &mut entries)?;
@@ -1007,8 +1004,9 @@ fn walk(top: &Path, rel: &Path, out: &mut Vec<(PathBuf, fs::Metadata)>) -> io::R
     Ok(())
 }
 
-/// links a tree: each file hard-linked, each link and directory made as it is. a session's files
-/// are never written in place once kept, by rustc or by Shikumi, so a link shares them safely.
+/// links a tree. each file is hard-linked, and each link and directory made as it is. a
+/// session's files are never written in place once kept, by rustc or by Shikumi, so a link
+/// shares them safely.
 fn link_tree(from: &Path, to: &Path) -> io::Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
@@ -1027,9 +1025,9 @@ fn link_tree(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// starts the writeback of `names`, files of the session at `session` that a keep hashed, and
-/// doesn't wait for it: a hint that has the kernel flush what rustc wrote while the machine has
-/// time, rather than leaving it all for whatever forces it under the next build. nothing waits
-/// on it, and its result decides nothing.
+/// doesn't wait for it. it's a hint that has the kernel flush what rustc wrote while the machine
+/// has time, rather than leaving it all for whatever forces it under the next build. nothing
+/// waits on it, and its result decides nothing.
 fn start_writeback(session: &Path, names: &[String]) {
     #[cfg(target_os = "linux")]
     for name in names {
@@ -1114,9 +1112,9 @@ fn take(records: &Records, key: &Sha256, reads: &Path, clock: &Clock) -> io::Res
 
 /// seeds `key`'s slot, which holds no session and whose lock the caller holds, from the newest
 /// slot of the key another worktree kept that checks out and no run holds, under that slot's
-/// lock. a gone worktree's slot is adopted, renamed into this one with its record; a live one's is
-/// linked, its files shared with this slot's, and its record taken again, since the links moved
-/// its files' ctimes.
+/// lock. a gone worktree's slot is adopted, renamed into this one with its record. a live one's
+/// is linked, its files shared with this slot's, and its record taken again, since the links
+/// moved its files' ctimes.
 fn borrow(records: &Records, key: &Sha256, reads: &Path, clock: &Clock) -> io::Result<Found> {
     let donors = {
         let key = *key;
@@ -1210,11 +1208,7 @@ fn finished(session: &Path) -> io::Result<Vec<String>> {
 }
 
 /// the rustc sessions in the incremental directory `session`, each by its path there and whether
-/// it's finished: rustc keeps a crate's sessions in a directory of its own, each `s-` and its
-/// stem, and one still being written ends in `-working` (`rustc_incremental/src/persist/fs.rs`,
-/// the same at 1.99.0 and 1.100.0).
-// the engine reads these names itself, as shikumi-rust-builder's `SessionName` does, since it
-// takes no Rust crate.
+/// it's finished. rustc keeps a crate's sessions in a directory of its own.
 fn sessions_in(session: &Path) -> io::Result<Vec<(String, bool)>> {
     let mut found = Vec::new();
     for crate_dir in fs::read_dir(session)? {
@@ -1224,9 +1218,10 @@ fn sessions_in(session: &Path) -> io::Result<Vec<(String, bool)>> {
         }
         for entry in fs::read_dir(crate_dir.path())? {
             let name = entry?.file_name().to_string_lossy().into_owned();
-            if name.starts_with("s-") && !name.ends_with(".lock") {
+            let kind = SessionName::of(&name);
+            if kind.is_session() {
                 let path = format!("{}/{name}", crate_dir.file_name().to_string_lossy());
-                found.push((path, !name.ends_with("-working")));
+                found.push((path, kind != SessionName::Working));
             }
         }
     }
@@ -1234,9 +1229,9 @@ fn sessions_in(session: &Path) -> io::Result<Vec<(String, bool)>> {
 }
 
 /// where a run of `key` works on its session, and what it found to seed from, in the order it
-/// looked: its key's slot, seeded from the slot's own session or, where that's missing or doesn't
-/// check out, from another worktree's; a directory of its own, `own`, where another run holds the
-/// key or there's no worktree.
+/// looked. that's its key's slot, seeded from the slot's own session, or from another worktree's
+/// where that's missing or doesn't check out. it's `own`, a directory of its own, where another
+/// run holds the key or there's no worktree.
 fn place(
     (records, own): (Option<Records>, PathBuf),
     (key, reads): (&Sha256, &Path),
@@ -1275,10 +1270,10 @@ fn place(
 }
 
 impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
-    /// a run's warm directory for `warm`: its key's slot, or a directory of its own where
-    /// `placement` puts runs, as [`place`] says. it never fails: when warm state can't be had at
+    /// a run's warm directory for `warm`, its key's slot or a directory of its own where
+    /// `placement` puts runs, as [`place`] says. it never fails. when warm state can't be had at
     /// all, the unit runs without a warm directory and the build is told why. seeding is a step of
-    /// `chain`'s sequence from `start`, the moment the caller took as the unit's work began, so
+    /// `chain`'s sequence from `start`, the moment the caller took as the unit's work began. so
     /// what the caller does to ready the seed, such as asking the plan for `warm`, is inside the
     /// step rather than between spans.
     pub(crate) async fn seed<P: Plan>(
@@ -1299,7 +1294,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             blocking(move || place((records, own), (&key, &reads), clock)).await
         };
         // a key its own worktree's keep in flight holds is waited for, that keep alone, and placed
-        // again: never a run's, which holds the key without its keeping lock.
+        // again. a key a run holds isn't, since a run holds the key without its keeping lock.
         let placed = match (placed, context.store.records.as_ref()) {
             (Ok((_, found)), Some(records)) if matches!(found[..], [Ok(Found::Held)]) => {
                 let (sessions, hex) = (records.sessions.dir.clone(), warm.key.to_hex());
@@ -1407,7 +1402,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             }
         }
         // what a run left in its program's work, as one stopped part way, never reaches a run
-        // seeded from its session: only a run again that places takes it, and that run isn't
+        // seeded from its session. only a run again that places takes it, and that run isn't
         // seeded.
         if dir.seed != Seed::Empty
             && let Some(work) = &dir.warm.work
@@ -1443,9 +1438,9 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         Some(dir)
     }
 
-    /// empties a warm directory a seed was refused for, so the run starts with nothing: a slot's
-    /// session, which no seed record names once it's refused, goes aside whole with its record,
-    /// and a run's own directory goes.
+    /// empties a warm directory a seed was refused for, so the run starts with nothing. a slot's
+    /// session, which no seed record names once it's refused, goes aside whole with its record.
+    /// a run's own directory goes.
     async fn clear<P>(&self, dir: &WarmDir, context: &Context<'_, P>) {
         let slot = match dir.place() {
             Place::Slot { key, records, .. } => Some((*key, records.clone())),
@@ -1475,7 +1470,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
     }
 
     /// gives a run's taken seed back to its worktree and lets go of its key, or removes the run's
-    /// own directory: what a run that failed, or left nothing to keep, does.
+    /// own directory. a run that failed, or left nothing to keep, ends this way.
     pub(crate) async fn give_back<P>(&self, context: &Context<'_, P>, mut dir: WarmDir) {
         let place = dir.take();
         if let Err(error) = blocking(move || place.finish()).await {
@@ -1483,10 +1478,10 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         }
     }
 
-    /// what's done with a run's warm directory once its program succeeded: kept as the
-    /// worktree's session for the key, its record taken. a run that left nothing to keep, as one
-    /// stopped part way through doesn't, gives back what it took instead; a failure here is
-    /// reported, never the build's. the keep is a step of `chain`, the run's.
+    /// keeps a run's warm directory once its program succeeded, as the worktree's session for the
+    /// key, with its record taken. a run that left no reads file, as one stopped part way through,
+    /// gives back what it took instead. a failure here is reported, never the build's. the keep is
+    /// a step of `chain`, the run's.
     pub(crate) async fn finish<P: Plan>(
         &self,
         context: &Context<'_, P>,
@@ -1546,9 +1541,8 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
     }
 }
 
-/// makes the session in `key`'s slot its worktree's and lets the key go: removes the seed record
-/// a run takes in the slot, records the session, each file the seed held by the seed's digest
-/// and every other hashed, starts the hashed files' writeback, then lets go of `lock`. returns the
+/// makes the session in `key`'s slot its worktree's, and lets the key go once it's recorded. each
+/// file the seed held is recorded by the seed's digest, and every other is hashed. returns the
 /// work products it kept from `seeded`, which the one walk that records the session counts.
 fn keep_slot(
     records: &Records,
@@ -1580,7 +1574,7 @@ fn keep_slot(
 /// lock, so the build returns without it and no other run takes the slot in between. the lock's
 /// open file goes to the owner across its exec. an owner killed before its [`HandedKeep::prepare`]
 /// leaves the slot as a killed run's keep does, with the run's seed record in it, which the next
-/// holder of the key gives back first; one killed after it leaves no seed record, since prepare
+/// holder of the key gives back first. one killed after it leaves no seed record, since prepare
 /// removes it before hashing, so the slot reads as one no run has taken.
 #[derive(Debug)]
 pub struct HandedKeep {
@@ -1589,7 +1583,8 @@ pub struct HandedKeep {
     /// the worktree's sessions directory, where the key's lock is.
     sessions: PathBuf,
     lock: File,
-    /// the key's [`keeping_lock`], let go once `lock` has gone; none where it couldn't be had.
+    /// the key's [`keeping_lock`], let go once `lock` has gone. it's none where it couldn't be
+    /// had.
     keeping: Option<File>,
     key: Sha256,
     /// the name of the run's output, which its unit's spans go by in the owner's trace.
@@ -1600,8 +1595,8 @@ pub struct HandedKeep {
     seed: Seed,
 }
 
-/// a [`HandedKeep`] on a command line: what a build writes for the owner it starts, and what the
-/// owner reads back, one argument per field in the order [`KEEP_FIELDS`] gives.
+/// a [`HandedKeep`] on a command line, which a build writes for the owner it starts and the owner
+/// reads back. it's one argument per field, in the order [`KeepField::ALL`] gives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeepArgs {
     /// the descriptor the keep's lock is at in the process given the arguments.
@@ -1618,48 +1613,26 @@ pub struct KeepArgs {
     pub seed: Seed,
 }
 
-/// a field of [`KeepArgs`], by its place on the command line, which is its discriminant.
-#[derive(Debug, Clone, Copy)]
-enum KeepField {
-    Lock,
-    Keeping,
-    At,
-    Sessions,
-    Key,
-    Name,
-    Reads,
-    Seed,
+shikumi_closed::closed_set! {
+    /// a field of [`KeepArgs`], by its place on the command line, which is its discriminant.
+    enum KeepField {
+        Lock,
+        Keeping,
+        At,
+        Sessions,
+        Key,
+        Name,
+        Reads,
+        Seed,
+    }
 }
 
 /// what [`KeepField::Keeping`] says of a keep handed without a keeping lock.
 const NO_KEEPING: &str = "none";
 
-const KEEP_FIELDS: [KeepField; 8] = [
-    KeepField::Lock,
-    KeepField::Keeping,
-    KeepField::At,
-    KeepField::Sessions,
-    KeepField::Key,
-    KeepField::Name,
-    KeepField::Reads,
-    KeepField::Seed,
-];
-
-// [`KeepArgs::parse`] reads each field from the slot its discriminant names.
-const _: () = {
-    let mut place = 0;
-    while place < KEEP_FIELDS.len() {
-        assert!(
-            KEEP_FIELDS[place] as usize == place,
-            "KEEP_FIELDS lists the fields in the order they're declared"
-        );
-        place += 1;
-    }
-};
-
 impl KeepArgs {
     pub fn to_args(&self) -> [std::ffi::OsString; HandedKeep::ARGS] {
-        KEEP_FIELDS.map(|field| match field {
+        std::array::from_fn(|place| match KeepField::ALL[place] {
             KeepField::Lock => self.lock.to_string().into(),
             KeepField::Keeping => self
                 .keeping
@@ -1724,7 +1697,8 @@ impl WarmDir {
     }
 
     /// this run's keep, taken out for the worktree's owner, which leaves the warm directory
-    /// nothing to give back; none, and the directory as it was, when it isn't in its key's slot.
+    /// nothing to give back. it's none, with the directory as it was, when it isn't in its key's
+    /// slot.
     pub(crate) fn hand(&mut self, name: &StoreName) -> Option<HandedKeep> {
         let Some(Place::Slot { key, records, lock }) = self
             .place
@@ -1752,7 +1726,7 @@ impl HandedKeep {
     }
 
     /// how many command-line arguments [`HandedKeep::args`] gives.
-    pub const ARGS: usize = KEEP_FIELDS.len();
+    pub const ARGS: usize = KeepField::ALL.len();
 
     /// the lock file of the run's key, which the run's keep lets go.
     pub fn key_lock(&self) -> PathBuf {
@@ -1828,10 +1802,10 @@ impl HandedKeep {
     }
 
     /// readies the run's keep in its key's slot, as a build's keep does, in the worktree whose
-    /// roots are `worktree`, its record in `database`: walks and hashes its session, for
-    /// [`keep_prepared`] to write and finish, or gives the slot back for a run that left nothing
-    /// saying what it read and lets the key go. it reads and writes the slot, so its caller runs it
-    /// only where file work may run, and keeps beside each other may be readied at once. `clock` is
+    /// roots are `worktree`, its record in `database`. it walks and hashes the session for
+    /// [`keep_prepared`] to write and finish. a run that left nothing saying what it read gets its
+    /// slot given back and its key let go instead. it reads and writes the slot, so its caller runs
+    /// it only where file work may run, and may ready keeps beside each other at once. `clock` is
     /// that of the sessions directory the slot is in, and `counters` says whether its hashes read
     /// their counters.
     pub(crate) fn prepare(
@@ -1894,7 +1868,7 @@ impl HandedKeep {
 
 #[cfg(test)]
 impl HandedKeep {
-    /// a keep handed for `key`'s slot among `sessions`, holding the key's lock as its run did: its
+    /// a keep handed for `key`'s slot among `sessions`, holding the key's lock as its run did. its
     /// session has a file of each of `sizes` bytes and the file saying what it read.
     pub(crate) fn planted(sessions: &Path, key: Sha256, sizes: &[usize]) -> Self {
         let hex = key.to_hex();
@@ -1934,16 +1908,14 @@ pub(crate) struct Prepared {
 }
 
 /// writes the rows of `prepared`, in order, in transactions of `database` that each end once
-/// `bound_ns` has passed since they began, so a build waiting on any one key waits for no more than
-/// that past its own row, however dear a row turns out. as each transaction commits it lets each of
-/// its keeps' key's lock go and then its keeping lock, so a run waiting on the keeping lock finds
-/// the key free, and starts each one's writeback. returns each keep's work products kept from its
-/// seed and when its parts ran, in `prepared`'s order. a write that fails lets every key not yet
-/// written go as it is, for the next holder to give back.
+/// `bound_ns` has passed since they began. as each transaction commits it lets each of its keeps'
+/// key's lock go and then its keeping lock, so a run waiting on the keeping lock finds the key
+/// free, and starts each one's writeback. returns each keep's work products kept from its seed and
+/// when its parts ran, in `prepared`'s order. a write that fails lets every key not yet written go
+/// as it is, for the next holder to give back.
 ///
-/// it runs on the caller's thread alone. its caller hashes the rest of a pass on the data-parallel
-/// pool meanwhile, and a job handed to that pool from here would wait behind every hash queued
-/// there, holding the keys and the next transaction until the pass's last hash.
+/// it runs on the caller's thread alone, never through the data-parallel pool.
+/// docs/architecture/rust-incremental.md#lifecycle says why, and why the bound.
 pub(crate) fn keep_prepared(
     database: &Database,
     prepared: Vec<Prepared>,
@@ -1961,7 +1933,7 @@ pub(crate) fn keep_prepared(
             })
             .map_err(state)?;
         rows = rest;
-        // each key goes once its row is written, before any writeback: the writeback is a hint
+        // each key goes once its row is written, before any writeback. the writeback is a hint
         // that reads nothing the key guards, so no key waits on another keep's.
         let written: Vec<(PathBuf, Recorded, Seeded)> = prepared
             .by_ref()
@@ -1999,7 +1971,7 @@ pub(crate) fn keep_prepared(
 
 /// writes `rows` in order with `write` until `bound_ns` has passed on `now` since it began, one row
 /// at least, and gives back how many it wrote and the rows it left. a row's cost is known only once
-/// it's written, so the bound is checked before each row after the first: a transaction runs past
+/// it's written, so the bound is checked before each row after the first. a transaction runs past
 /// it by its last row at most, never by the cost an earlier transaction's rows predicted.
 fn written_until<R, E>(
     bound_ns: u64,
@@ -2220,7 +2192,7 @@ mod tests {
         assert_eq!(SeedRecord::read(directory.path()).unwrap(), None);
     }
 
-    /// holds `key`'s lock from another process until the returned child is killed: the shell
+    /// holds `key`'s lock from another process until the returned child is killed. the shell
     /// takes the lock on a descriptor of its own and becomes `sleep`, so the one process holds it.
     fn held_elsewhere(sessions: &Path, key: &str) -> std::process::Child {
         let lock = sessions.join(format!("{key}{LOCK}"));
@@ -2369,7 +2341,7 @@ mod tests {
 
     // a slot a build lets go unfinished is given back with its key's keeping lock held, from when
     // it's let go until it's back and its key's lock is free, so the worktree's next build of the
-    // key waits for that give-back as for a keep in flight; a run that holds the key marks nothing,
+    // key waits for that give-back as for a keep in flight. a run that holds the key marks nothing,
     // so a build finding it held still goes on without waiting.
     #[test]
     fn a_slot_let_go_is_given_back_under_its_keeping_lock() {
@@ -2412,7 +2384,7 @@ mod tests {
     }
 
     // a run whose keep was marked, let go before it's kept, hands its own mark to the give-back
-    // rather than taking the lock again, which would wait on that mark for ever; the mark goes
+    // rather than taking the lock again, which would wait on that mark for ever. the mark goes
     // once the slot is back.
     #[test]
     fn a_marked_run_let_go_is_given_back_under_its_own_mark() {
@@ -2453,7 +2425,7 @@ mod tests {
 
     // a run that fails leaves the session it took as rustc leaves one, the seed's finished session
     // as it was and a working one beside it, its reads file removed as the builder removes it, and
-    // gives it back with that file: it seeds the next run, which reads the seed's bytes, while a
+    // gives it back with that file. it seeds the next run, which reads the seed's bytes, while a
     // file written after it was given back is still a miss. one where rustc finished a session of
     // its own isn't the seed any more, and goes.
     #[test]
@@ -2506,7 +2478,7 @@ mod tests {
         );
     }
 
-    // a holder killed with the session in its slot left its seed record there: the next holder
+    // a holder killed with the session in its slot left its seed record there. the next holder
     // gives the session back as the killed run's finish would have before it takes it, so it
     // seeds as the worktree's session.
     #[test]
@@ -2527,7 +2499,7 @@ mod tests {
         );
     }
 
-    // a key another run holds is that run's whatever its process looks like from here: a run goes
+    // a key another run holds is that run's whatever its process looks like from here. a run goes
     // to a directory of its own, and the bound leaves the slot, until the holder ends.
     #[test]
     fn a_key_another_run_holds_is_passed_over() {
@@ -2553,7 +2525,7 @@ mod tests {
     }
 
     // slots nothing used for longer than the bound's age go whatever their number, and past the
-    // cap the ones used longest ago go too; the bound reads no build's size.
+    // cap the ones used longest ago go too. the bound reads no build's size.
     #[test]
     fn slots_go_by_their_last_use_not_by_a_build_s_size() {
         let directory = tempfile::tempdir().unwrap();
@@ -2684,7 +2656,7 @@ mod tests {
     }
 
     // a keep reaches its owner as a command line, which the build writes and the owner reads by
-    // one table: whatever each field holds, the owner reads the keep the build handed, and a
+    // one table. whatever each field holds, the owner reads the keep the build handed, and a
     // command line one argument short is refused rather than read into the wrong fields.
     #[test]
     fn a_handed_keep_reads_back_as_the_keep_it_was_written_from() {
@@ -2722,7 +2694,7 @@ mod tests {
     }
 
     // the owner adopts a key's lock the build left open across its exec, and a program the owner
-    // starts must not inherit it: it would hold the key past the owner's own end.
+    // starts must not inherit it, since it would hold the key past the owner's own end.
     #[test]
     fn an_adopted_lock_closes_across_the_owner_s_own_execs() {
         let directory = tempfile::tempdir().unwrap();
@@ -2741,7 +2713,7 @@ mod tests {
     }
 
     /// this process and every process under it that has the file at `path` open, by pid and
-    /// name: a lock on an open file stays held while any copy of it is open, in this process or
+    /// name. a lock on an open file stays held while any copy of it is open, in this process or
     /// in a child that inherited one.
     fn openers(path: &Path) -> Vec<(u32, String)> {
         let Ok(wanted) = std::fs::canonicalize(path) else {
@@ -2785,7 +2757,7 @@ mod tests {
     // give-back, its keys alone, and seeds from them, as a build stopped and started again at once
     // does. the slow build is dropped once its units hold both keys, so the next build arrives
     // inside the give-back whatever either takes. each wait names itself on stderr as it's
-    // entered, which nextest prints for a test past its deadline: a hang says which wait, and for
+    // entered, which nextest prints for a test past its deadline. a hang says which wait, and for
     // the arriving build's, who held each key's keeping lock, and whether the dropped build's
     // give-back had run. it's here rather than among the warm integration tests to read the
     // leftovers' probe.
@@ -2837,7 +2809,7 @@ mod tests {
                 Chain::start(),
             );
             tokio::pin!(building);
-            // a bound for printing what holds each key, never for failing: the build may take as
+            // a bound for printing what holds each key, never for failing. the build may take as
             // long as it takes, and a hang is still nextest's deadline's.
             let again = loop {
                 tokio::select! {

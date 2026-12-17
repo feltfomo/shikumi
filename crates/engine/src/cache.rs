@@ -1,9 +1,13 @@
-//! Shikumi's own cache as the engine reads and fills it: the leases readers hold, and the lock
-//! that keeps a release from passing a lease, stable names, the hand-over's record of rows, the
-//! owner's landing, eviction and sweep, and publishing to the store what something asks it for.
-//! the cache's layout and index are `shikumi-state`'s `cache` module; the two tiers, who writes
-//! what and when, and what each lock keeps are in
-//! docs/architecture/cache.md.
+//! what the engine does in Shikumi's own cache. it owns:
+//!
+//! - the leases readers hold, and the lock that keeps a release from passing one
+//! - stable names
+//! - the hand-over's record of rows
+//! - the owner's landing, eviction and sweep
+//! - publishing to the store what something asks it for
+//!
+//! `shikumi-state`'s `cache` module owns the layout and the index. docs/architecture/cache.md says
+//! what each tier holds, who writes what and when, and what each lock keeps.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
@@ -16,10 +20,10 @@ use shikumi_state::{CacheDir, Cached, CopyStats, Database, lock};
 
 use crate::{EngineError, Plan};
 
-/// a lease on the cache's copies, held from before its holder reads where they are until it's done
-/// with them: one file named for no path, listing the paths, so a build leasing thousands holds one
-/// descriptor. the file is locked before it's renamed into the leases directory, so the owner finds
-/// only whole lists, each locked while its holder lives.
+/// a lease on the cache's copies, held from before its holder reads where they are until it's
+/// done with them. it's one file, named for no path, that lists the paths, so a build leasing
+/// thousands holds one descriptor. the file is locked before it's renamed into the leases
+/// directory, so the owner finds only whole lists, each locked while its holder lives.
 #[derive(Debug)]
 pub(crate) struct Lease {
     held: File,
@@ -27,10 +31,8 @@ pub(crate) struct Lease {
 }
 
 /// one writer's own directory in the cache's landing directory, where it makes what it then
-/// renames to a stable name or into the leases. it's locked for as long as the writer lives, so
-/// the sweep removes only what a writer that's gone left; it's made and locked under the
-/// landing's shared lock, which the sweep takes whole, so the sweep never finds one not yet
-/// locked. what's still in it when the writer is done goes with it.
+/// renames to a stable name or into the leases. what's still in it when the writer is done goes
+/// with it. docs/architecture/cache.md#landing says how its lock keeps the sweep out of it.
 #[derive(Debug)]
 pub(crate) struct Writing {
     dir: PathBuf,
@@ -159,10 +161,8 @@ impl Leasing {
         &self.cache
     }
 
-    /// the rows of whichever of `paths` the cache is home to, each added to the lease. both are
-    /// done under the leases directory's shared lock, which the owner takes whole to release a
-    /// copy: a release either comes first, and the read finds where the copy went, or sees the
-    /// lease and keeps the copy the read found.
+    /// the rows of whichever of `paths` the cache is home to, each added to the lease, both under
+    /// the leases directory's shared lock. docs/architecture/cache.md#leases says why.
     pub fn read(
         &self,
         database: &Database,
@@ -265,11 +265,11 @@ pub(crate) fn releasing<R>(
     release(&leased(cache).map_err(io)?)
 }
 
-/// `cached`'s stable name, made now if it has none: a link to its front-tier copy, until the
-/// owner lands it there. it's made under the path's lock, so two builds that name one path name
-/// it once. whatever else is there for a row in the front tier is replaced by the link: a link an
-/// earlier build left to a copy since replaced, or a copy landed for a row since forgotten,
-/// whose bytes failed their check.
+/// `cached`'s stable name. for a row in the front tier it's a link to its front-tier copy until
+/// the owner lands it, made now if it isn't there. it's made under the path's lock, so two builds
+/// that name one path name it once. whatever else is at the name for a row in the front tier is
+/// replaced by the link. that's a link an earlier build left to a copy since replaced, or a copy
+/// landed for a row since forgotten, whose bytes failed their check.
 pub fn name(cache: &CacheDir, cached: &Cached) -> io::Result<PathBuf> {
     cache.make()?;
     let named = cache.named(&cached.path);
@@ -287,12 +287,12 @@ pub fn name(cache: &CacheDir, cached: &Cached) -> io::Result<PathBuf> {
     Ok(named)
 }
 
-/// puts what's at `made`, under a temporary name in a writer's landing directory, at the stable
-/// name `named`, under its path's lock, which the caller holds. whatever is there, a link to a
-/// front-tier copy or a copy no row stands for, is swapped for it whole, so the name's readers
-/// never see it gone. this is the one way anything reaches a stable name: what's put here is the
-/// whole copy, and where a record follows, the caller has synced it and syncs the names
-/// directory after the rename, so no record ever precedes its bytes.
+/// puts what's at `made`, a temporary name in a writer's landing directory, at the stable name
+/// `named`. the caller holds the path's lock. whatever is there, a link to a front-tier copy or a
+/// copy no row stands for, is swapped for it whole, so the name's readers never see it gone.
+/// this is the one way anything reaches a stable name. where a record follows, the caller has
+/// synced the copy, and syncs the names directory after the rename, so no record precedes its
+/// bytes.
 pub(crate) fn put_named(made: &Path, named: &Path) -> io::Result<()> {
     match std::fs::symlink_metadata(named) {
         Ok(_) => {
@@ -313,9 +313,9 @@ pub(crate) fn put_named(made: &Path, named: &Path) -> io::Result<()> {
 /// what landing one path came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Landing {
-    /// its copy is at its stable name, recorded; `front`, the copy it came from, no lease names
-    /// and no build can read there any more, so the caller removes it. `synced` is how many of
-    /// the copy's files and directories were synced before its name: that the landing reached
+    /// its copy is at its stable name, recorded. no lease names `front`, the copy it came from,
+    /// and no build can read it there any more, so the caller removes it. `synced` is how many of
+    /// the copy's files and directories were synced before its name. it says the landing reached
     /// each one's sync, not that the kernel wrote it.
     Landed { front: PathBuf, synced: usize },
     /// it had landed already, a later build's copy replaced the one asked for, or a live build's
@@ -324,7 +324,8 @@ pub(crate) enum Landing {
     /// its front-tier copy doesn't hold its recorded stats or the hash it's addressed with, so
     /// it's forgotten, and its unit runs again where a build wants it.
     Changed,
-    /// the disk tier's filesystem has no room for it; it stays in the front tier.
+    /// the disk tier's filesystem, at the cache's root, has no room for it. it stays in the front
+    /// tier.
     Full(PathBuf),
 }
 
@@ -336,12 +337,13 @@ pub(crate) struct Landed {
     pub(crate) whole_filesystem: Option<PathBuf>,
 }
 
-/// where a landing stopped, in a test of what a crash there leaves.
 #[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Stop {
-    Copied,
-    Renamed,
+shikumi_closed::closed_set! {
+    /// where a landing stopped, in a test of what a crash there leaves.
+    pub(crate) enum Stop {
+        Copied,
+        Renamed,
+    }
 }
 
 /// lands each of `paths` whose row still names a front-tier copy in the disk tier, as one batch,
@@ -391,7 +393,7 @@ fn land_until(
         .map(|path| lock::take(&cache.lock(path), |_| {}).map_err(io(&cache.lock(path))))
         .collect::<Result<Vec<_>, _>>()?;
     let rows = database.read(|read| read.cached(paths))?;
-    // checked again before the rename, under the leases' lock; this one spares the copy.
+    // checked again before the rename, under the leases' lock. this read spares the copy.
     let leased = leased(cache).map_err(io(&cache.leases()))?;
     let landing: Vec<(usize, &Cached, &PathBuf)> = paths
         .iter()
@@ -503,11 +505,9 @@ fn land_until(
     Ok(done(landings))
 }
 
-/// syncs every file and directory of the copy at `copy`, deepest first, so its bytes are on disk
-/// before anything names it, and returns how many it synced. a symlink has nothing of its own to
-/// sync: the directory holding it is synced. each copy is synced in the thread that made it, side
-/// by side with the others, rather than the whole filesystem at once, which would wait on every
-/// other program's writes too.
+/// syncs every file and directory of the copy at `copy`, deepest first, and returns how many it
+/// synced. a symlink has nothing of its own to sync, so the directory holding it is synced.
+/// docs/architecture/cache.md#landing says why each copy is synced alone, never its filesystem.
 fn sync_copy(copy: &Path) -> io::Result<usize> {
     let kind = std::fs::symlink_metadata(copy)?.file_type();
     if kind.is_symlink() {
@@ -523,9 +523,8 @@ fn sync_copy(copy: &Path) -> io::Result<usize> {
     Ok(synced + 1)
 }
 
-/// syncs the stable names' directory, so a rename into it is on disk before a record naming what
-/// it put there: syncing each copy first makes the copy's bytes durable, not the directory entry
-/// the rename makes after.
+/// syncs the stable names' directory, so a rename into it is on disk before a record names what
+/// it put there. syncing a copy makes its bytes durable, not the entry the rename makes after.
 pub(crate) fn sync_names(cache: &CacheDir) -> io::Result<()> {
     File::open(cache.names())?.sync_all()?;
     #[cfg(test)]
@@ -568,8 +567,8 @@ fn copy_hashing(from: &Path, to: &Path) -> io::Result<shikumi_derivation::Sha256
 }
 
 /// restores the NAR `nar` reads into `to`, hashing every byte it reads, what follows the NAR's
-/// end included, so the hash is of exactly what was read; the one way a copy is made from a NAR
-/// and held to its hash.
+/// end included, so the hash is of exactly what was read. it's the one way a copy is made from a
+/// NAR and held to its hash.
 fn restore_hashing(nar: impl Read, to: &Path) -> io::Result<shikumi_derivation::Sha256> {
     let mut reading = HashingReader {
         inner: io::BufReader::with_capacity(1 << 20, nar),
@@ -580,7 +579,6 @@ fn restore_hashing(nar: impl Read, to: &Path) -> io::Result<shikumi_derivation::
     Ok(reading.hashing.finish().0)
 }
 
-/// a reader that hashes what it reads.
 struct HashingReader<R> {
     inner: R,
     hashing: Hashing<io::Sink>,
@@ -594,11 +592,11 @@ impl<R: Read> Read for HashingReader<R> {
     }
 }
 
-/// publishes in the store each of `wanted` the store lacks that Shikumi's cache holds, with what
-/// it refers to that the cache holds too, each from its copy, in one add, each path after those it
-/// refers to: what something asks the store for, such as a confirmation's inputs. `wanted` is held
-/// in `hold` first. returns what it added and what of `wanted` neither the store nor the cache
-/// has.
+/// publishes in the store each of `wanted` the store lacks and Shikumi's cache holds, from its
+/// copy. what it refers to that the cache holds goes too, in one add, every path after those it
+/// refers to. `wanted` is what something asks the store for, such as a confirmation's inputs,
+/// and it's held in `hold` first. returns what it added, and what of `wanted` neither the store
+/// nor the cache has.
 pub(crate) async fn publish<T: shikumi_transport::StoreTransport>(
     store: &T,
     (database, cache, dir): (&Database, &CacheDir, &shikumi_derivation::StoreDir),
@@ -670,12 +668,12 @@ pub(crate) async fn publish<T: shikumi_transport::StoreTransport>(
     Ok((added, missing))
 }
 
-/// makes valid in the store each binary `unit`'s output runs at its store path, as an
-/// integration test starts the binary `CARGO_BIN_EXE_<name>` names, before it runs: an owned
+/// makes valid in the store each binary `unit`'s output runs at its store path, before it runs.
+/// an integration test starts the binary `CARGO_BIN_EXE_<name>` names at that path. an owned
 /// build homes a fresh output in Shikumi's cache, never at its store path, so the path names
-/// nothing until it's published from its copy. `outputs` are the build's, by unit; `hold` keeps
+/// nothing until it's published from its copy. `outputs` are the build's, by unit. `hold` keeps
 /// what's published while the caller runs the unit. a binary the store has is left as it is, so
-/// this is a test run's cost, once per binary's bytes, never a build's. returns what it added.
+/// this costs a test run once per binary's bytes, and never costs a build. returns what it added.
 pub async fn ready_to_run<T: shikumi_transport::StoreTransport + Send + Sync + 'static, P: Plan>(
     engine: &crate::Engine<T>,
     plan: &P,
@@ -748,14 +746,11 @@ pub struct Evicting {
     pub to_store: bool,
 }
 
-/// which landed paths eviction lets go of, to keep the cache's disk tier within its bound, the
-/// smaller of a tenth of its filesystem's size and half of what's free there counting the disk
-/// tier's own bytes as free, unless `bound` overrides it: least recently used first, by the times
-/// in the state database, never a path a registered worktree's kept generations, or the set a
-/// build named for its owner, list. the store is asked which of them it holds. a worktree whose
-/// generations directory is gone leaves the registry first. what's kept past the bound because
-/// generations list it is said by name, and fails nothing. the owner's upkeep lets each go, in its
-/// lane, as [`evict_one`] does.
+/// which landed paths eviction lets go of to keep the cache's disk tier within its bound, which
+/// `bound` overrides, with the warnings it has to give. the store is asked which of them it
+/// holds. the owner's upkeep lets each go, in its lane, as [`evict_one`] does.
+/// docs/architecture/cache.md#eviction says how the bound is read, the order paths go in, what's
+/// never chosen and what's warned of.
 pub async fn plan_eviction<T: shikumi_transport::StoreTransport>(
     store: &T,
     database: &Database,
@@ -841,11 +836,11 @@ pub async fn plan_eviction<T: shikumi_transport::StoreTransport>(
     ))
 }
 
-/// lets `evicting` go, unless a live build leases it or it isn't what the plan chose any more:
-/// its record becomes the store's, or goes with the action rows naming it, and its row goes, with
-/// no build able to lease it and read its row meanwhile; then its copy and its stable name are
-/// removed. its lock is held throughout, taken before the leases' as a landing takes them, so no
-/// landing or name of it runs meanwhile. says whether it went.
+/// lets `evicting` go, unless a live build leases it or it isn't what the plan chose any more.
+/// its record becomes the store's, or goes with the action rows naming it, and its row goes, all
+/// under the leases' whole lock. then its copy and its stable name are removed. its path's lock
+/// is held throughout, taken before the leases' as a landing takes them, so no landing or name of
+/// it runs meanwhile. says whether it went.
 pub(crate) fn evict_one(
     cache: &CacheDir,
     database: &Database,
@@ -878,10 +873,10 @@ pub(crate) fn evict_one(
     Ok(gone)
 }
 
-/// whether `evicting` is still what the plan chose, read under its lock: its row is the landed
-/// copy the plan read, nothing has used it since, and no registered worktree's kept generations,
-/// or set named for an owner, list it. the plan is made before the lane, so a build or another
-/// worktree's owner may have changed any of them by the time its step runs.
+/// whether `evicting` is still what the plan chose, read under its lock. it is when its row is
+/// the landed copy the plan read, nothing has used it since, and no registered worktree's kept
+/// generations, or set named for an owner, list it. the plan is made before the lane, so a build
+/// or another worktree's owner may have changed any of them by the time its step runs.
 fn as_planned(database: &Database, evicting: &Evicting) -> Result<bool, EngineError> {
     let path = &evicting.copy.path;
     let (row, used, worktrees) = database.read(|read| {
@@ -912,11 +907,11 @@ pub(crate) fn remove(at: &Path) -> io::Result<()> {
     }
 }
 
-/// removes what no row needs from the cache's own directories: what a writer that's gone left in
-/// the landing directory, and every stable name no row names, whether a crash left it before its
-/// record or eviction let its row go. a writer anywhere, another worktree's owner landing a copy
-/// included, may be at work while it runs: a live writer's directory is locked, and a
-/// name being put and recorded is under its path's lock, so the sweep passes over both.
+/// removes what no row needs from the cache's own directories. that's what a writer that's gone
+/// left in the landing directory, and every stable name no row names, whether a crash left it
+/// before its record or eviction let its row go. writers, another worktree's owner among them,
+/// may be at work while it runs. docs/architecture/cache.md#the-sweep says how it passes over
+/// them.
 pub(crate) fn sweep(cache: &CacheDir, database: &Database) -> Result<(), EngineError> {
     let io = |at: &Path| {
         let at = at.to_owned();
@@ -973,7 +968,7 @@ pub(crate) fn sweep(cache: &CacheDir, database: &Database) -> Result<(), EngineE
             continue;
         }
         // a writer puts a name and records it under the path's lock, so one held now may be
-        // mid-way; one that's free is read again under it.
+        // mid-way. one that's free is read again under it.
         let Some(_locked) = lock::try_take(&cache.lock(&path)).map_err(io(&cache.lock(&path)))?
         else {
             continue;
@@ -987,7 +982,7 @@ pub(crate) fn sweep(cache: &CacheDir, database: &Database) -> Result<(), EngineE
     Ok(())
 }
 
-/// whether the stable name at `at` is the copy its row, `front` as read, names: a landed row's
+/// whether the stable name at `at` is the copy its row, `front` as read, names. a landed row's
 /// copy is its stable name, and a row in the front tier names the link to its copy there.
 fn needed(at: &Path, front: Option<&Option<PathBuf>>) -> bool {
     match front {
@@ -1041,10 +1036,8 @@ pub(crate) fn record_over(
 }
 
 /// each build's directory in the front tiers at `handed` that holds no copy a row names and that
-/// no build is handing over, which the owner removes. a build leases its directory before it
-/// moves it in and lets the lease go once its rows are in, so the directories are listed first,
-/// then the leases read, then the rows: a directory listed was leased before, and either its
-/// lease is still there or its rows are.
+/// no build is handing over, which the owner removes. docs/architecture/cache.md#the-sweep says
+/// why it lists the directories, then reads the leases, then the rows.
 pub(crate) fn unnamed_builds(
     (cache, handed): (&CacheDir, &[PathBuf]),
     database: &Database,
@@ -1112,7 +1105,7 @@ mod tests {
     use shikumi_derivation::Sha256;
 
     // a copy a live reading leased stays where its row says, and the row with it, until the
-    // reading is gone; then it lands.
+    // reading is gone. then it lands.
     #[test]
     fn a_leased_copy_isnt_landed_from_under_its_reader() {
         let (fixture, cached) = fixture();
@@ -1139,7 +1132,7 @@ mod tests {
     }
 
     // a second build that makes an output whose copy the cache holds whole keeps the row its
-    // readers found, and its own copy is the one no row names; a row that changed since its copy
+    // readers found, and its own copy is the one no row names. a row that changed since its copy
     // was checked, or whose copy doesn't hold, is replaced.
     #[test]
     fn a_later_copy_of_a_held_output_leaves_the_earlier_row() {
@@ -1479,9 +1472,9 @@ mod tests {
         );
     }
 
-    // the sweep takes only what a writer that's gone left: a live writer's temporary, and a
-    // stable name its writer still holds the path's lock over between the rename and the record,
-    // as an owner landing a copy does, stay; once each writer lets go, the sweep takes what no
+    // the sweep takes only what a writer that's gone left. a live writer's temporary stays. so
+    // does a stable name its writer still holds the path's lock over between the rename and the
+    // record, as an owner landing a copy does. once each writer lets go, the sweep takes what no
     // row names.
     #[test]
     fn the_sweep_leaves_what_a_live_writer_holds() {
@@ -1517,7 +1510,7 @@ mod tests {
     // rename, and what's renamed before it is only ever the checked copy.
     #[test]
     fn a_crash_at_each_step_of_a_landing_leaves_no_record_without_its_bytes() {
-        for stop in [Stop::Copied, Stop::Renamed] {
+        for &stop in Stop::ALL {
             let (fixture, cached) = fixture();
             land_until(
                 &fixture.cache,
@@ -1547,7 +1540,7 @@ mod tests {
         }
     }
 
-    // two builds that make one output each hand over a copy of it; whichever row is last, the
+    // two builds that make one output each hand over a copy of it. whichever row is last, the
     // owner lands one copy at one stable name, and the name both builds made for it is that
     // name, so nothing is left with two copies or two names.
     #[test]
@@ -1587,7 +1580,7 @@ mod tests {
     }
 
     // a reader leases only what it found a row of, in one file however often it reads, which
-    // names every row it read while it lives; a lease whose holder is gone is removed rather than
+    // names every row it read while it lives. a lease whose holder is gone is removed rather than
     // kept.
     #[test]
     fn a_reader_s_one_lease_names_every_row_it_read_while_it_lives() {

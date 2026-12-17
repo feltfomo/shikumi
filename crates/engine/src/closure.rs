@@ -1,8 +1,7 @@
-//! the closures of the paths units read. each path's references are asked of the store once,
-//! whoever needs them first, and kept, and so is the closure of each path a unit reads once a
-//! unit has made it: a unit's closure is the union of its inputs' kept closures, so the paths
-//! under an input many units share, such as a toolchain, are walked once rather than once a unit.
-//! what that costs is in docs/architecture/scale.md, under Closures.
+//! the closures of the paths units read, as docs/architecture/execution.md, under "References and
+//! closures", describes them. a unit's closure is the union of its inputs' kept closures, so the
+//! paths under an input many units share, such as a toolchain, are walked once rather than once a
+//! unit. docs/architecture/scale.md, under Closures, says what that costs.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -22,7 +21,7 @@ use crate::EngineError;
 type Id = u32;
 
 /// the paths the table has named, by id, in chunks of [`CHUNK`]. a closure holds the chunks as
-/// they were when it was made, so it reads its paths' names without the table's lock; an id is
+/// they were when it was made, so it reads its paths' names without the table's lock. an id is
 /// named before it's handed out, so the chunks a closure holds name every id in it.
 #[derive(Clone, Default)]
 struct Names(Arc<[Arc<[OnceLock<StorePath>]>]>);
@@ -204,18 +203,18 @@ struct Path {
 enum Known {
     /// the path's references, without itself.
     References(Arc<[Id]>),
-    /// a unit is asking the store for it: the first unit to reach a path no unit has asked about
-    /// claims it, and a unit that reaches it claimed waits for that answer rather than asking
-    /// again. the sender sends once the answer is in, and is dropped unsent if the asking failed
-    /// or was cancelled, which hands the path to whoever comes next.
+    /// a unit is asking the store for it. the first unit to reach a path no unit has asked about
+    /// claims it. a unit that reaches it claimed waits for that answer rather than asking again.
+    /// the sender sends once the answer is in. it's dropped unsent if the asking failed or was
+    /// cancelled, which hands the path to whoever comes next.
     Asking(watch::Receiver<Answer>),
 }
 
-/// where an asking unit's answer about a path stands: still asked, or in, with the span that read
-/// it where the build's trace kept one.
+/// where an asking unit's answer about a path stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Answer {
     Asking,
+    /// the answer is in, with the span that read it where the build's trace kept one.
     In(Option<SpanId>),
 }
 
@@ -226,12 +225,14 @@ enum Found {
     Unclaimed,
 }
 
-/// one round of a unit's learning: the references to look at next, the paths another unit is
-/// asking about, and those no one has claimed.
+/// one round of a unit's learning.
 #[derive(Default)]
 struct Sorted {
+    /// the references to look at next.
     next: Vec<StorePath>,
+    /// the paths another unit is asking about.
     waiting: Vec<(StorePath, watch::Receiver<Answer>)>,
+    /// the paths no one has claimed.
     unclaimed: Vec<StorePath>,
 }
 
@@ -286,8 +287,8 @@ impl Table {
     }
 
     /// records `path`'s references. a store path's references are fixed while it's valid, so
-    /// recording them again changes nothing, but a path collected and added again may name
-    /// others; every kept closure then goes, since any may run through it, and is made again
+    /// recording them again changes nothing. but a path collected and added again may name
+    /// others. every kept closure then goes, since any may run through it, and is made again
     /// from the table as it is.
     fn record<'a>(&mut self, path: &StorePath, references: impl Iterator<Item = &'a StorePath>) {
         let id = self.id(path);
@@ -353,7 +354,7 @@ impl Table {
             }
         }
         let made = Arc::new(Closure::joined(base, extra, self.names.clone()));
-        // another unit may have kept it meanwhile; both made it from the same table.
+        // another unit may have kept it meanwhile. both made it from the same table.
         Some(Arc::clone(path.kept.get_or_init(|| made)))
     }
 }
@@ -394,7 +395,7 @@ impl Closures {
     }
 
     /// every path `inputs` refer to, themselves included, or `None` if the table doesn't know
-    /// one of them yet. the union is made after the lock is let go: it needs only the kept
+    /// one of them yet. the union is made after the lock is let go, since it needs only the kept
     /// closures, which nothing changes once they're made.
     fn known(&self, inputs: &BTreeSet<StorePath>) -> Option<Arc<Closure>> {
         let table = self.read();
@@ -439,7 +440,7 @@ impl Closures {
                     }
                 }
             }
-            // claiming takes the table to write, so each path is looked at again there: another
+            // claiming takes the table to write, so each path is looked at again there. another
             // unit may have claimed or answered it since the read.
             let mut mine = Vec::new();
             if !sorted.unclaimed.is_empty() {
@@ -481,7 +482,7 @@ impl Closures {
                 frontier.extend(mine);
             }
             for (path, mut answered) in waiting {
-                // an error means the asker gave up; the path is looked at again either way.
+                // an error means the asker gave up. the path is looked at again either way.
                 if let Ok(answer) = answered.wait_for(|answer| *answer != Answer::Asking).await
                     && let Answer::In(Some(span)) = *answer
                 {
@@ -542,7 +543,7 @@ mod tests {
         closure.iter().cloned().collect()
     }
 
-    // units reading disjoint paths never wait for each other's answers: one unit's question to
+    // units reading disjoint paths never wait for each other's answers. one unit's question to
     // the store held part way must not keep another, asking about a different path, from its own.
     #[test]
     fn a_unit_asking_about_other_paths_doesnt_wait_for_another_s_answer() {
@@ -611,7 +612,7 @@ mod tests {
     }
 
     // what the engine made names what it refers to, as a node names the libraries below its
-    // own: a closure that runs through a chain of such known paths to ones the store has to be
+    // own. a closure that runs through a chain of such known paths to ones the store has to be
     // asked about asks once, not once for each known path along the way.
     #[test]
     fn a_chain_of_known_paths_costs_one_question_for_what_it_reaches() {
@@ -671,7 +672,7 @@ mod tests {
         );
     }
 
-    // one unit making its closure mustn't keep another from making its own: a unit holding the
+    // one unit making its closure mustn't keep another from making its own. a unit holding the
     // table while it reads it, here held from another thread, leaves a second unit free to read.
     #[test]
     fn a_unit_making_its_closure_doesnt_wait_for_another_s() {
@@ -714,7 +715,7 @@ mod tests {
         );
     }
 
-    /// every path `inputs` refer to in `graph`, themselves included, in order: the walk the
+    /// every path `inputs` refer to in `graph`, themselves included, in order. it's the walk the
     /// table's closures have to agree with.
     fn reference(
         graph: &HashMap<StorePath, BTreeSet<StorePath>>,
@@ -731,9 +732,9 @@ mod tests {
     }
 
     // a diamond, a chain two hundred deep learned from the store, and a toolchain whose closure
-    // crates share, read by units whose inputs overlap in every way: each closure, and the order
-    // it lists its paths in, is the reference walk's, before and after a path is recorded again
-    // naming other paths.
+    // crates share, read by units whose inputs overlap in every way. each closure, and the order
+    // it lists its paths in, is the reference walk's. that holds before and after a path is
+    // recorded again naming other paths.
     #[test]
     fn a_closure_is_what_a_walk_of_its_inputs_finds() {
         const CHAIN: usize = 200;
@@ -806,7 +807,7 @@ mod tests {
             }
         };
         check(&graph);
-        // a path that left the store and came back may name other paths than it did; every
+        // a path that left the store and came back may name other paths than it did. every
         // closure through it follows.
         plant(&mut graph, "left", &["c5"], false);
         check(&graph);
@@ -814,7 +815,7 @@ mod tests {
 
     // many units read one large shared closure, a toolchain's, beside a path of their own that
     // refers to it. the shared closure is walked once, whoever reads it first, and each unit
-    // after walks only what's its own; units reading only the toolchain share its closure.
+    // after walks only what's its own. units reading only the toolchain share its closure.
     #[test]
     fn units_over_a_shared_closure_walk_it_once() {
         const SHARED: usize = 500;

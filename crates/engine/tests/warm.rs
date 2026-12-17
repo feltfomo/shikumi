@@ -1,5 +1,4 @@
-//! the owned sandbox's warm state, against a store held in memory that keeps its paths on disk;
-//! each test says what it holds.
+//! the owned sandbox's warm state, against a store held in memory that keeps its paths on disk.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
@@ -32,7 +31,7 @@ use world::{AT, BOUND_AT, Many, World, in_session, seeded_with, seeds_of};
 /// inside the warm directory, the session before the one a finished run leaves, which the next
 /// run removes, as rustc 1.99.0 deletes every finished session but its own and the most recent
 /// other, and 1.100.0 every one but its own (compiler/rustc_incremental/src/persist/fs.rs,
-/// `garbage_collect_session_directories`): either way, a session holding links to the kept one's
+/// `garbage_collect_session_directories`). either way, a session holding links to the kept one's
 /// work products goes inside the run.
 const PREVIOUS: &str = "previous";
 
@@ -45,7 +44,7 @@ struct Warmed {
     tag: String,
     key: Sha256,
     store: common::Store,
-    /// whether the output names the seed; a unit whose output mustn't change writes a constant.
+    /// whether the output names the seed. a unit whose output mustn't change writes a constant.
     seen: bool,
     /// whether what an earlier run read suits this one's environment, as a changed variable the
     /// crate read doesn't.
@@ -122,9 +121,9 @@ impl Plan for Warmed {
             )
         } else {
             // with `linked`, the run removes the older session it was lent, as rustc deletes all
-            // but the most recent other, and leaves one in its place: each holds a hard link to a
+            // but the most recent other, and leaves one in its place. each holds a hard link to a
             // work product every run keeps, as a replaced rustc session's work products are links
-            // to the ones the newer session reused, so the removal changes a kept file's ctime
+            // to the ones the newer session reused. so the removal changes a kept file's ctime
             // inside the run.
             let previous = if self.linked {
                 format!(
@@ -255,9 +254,9 @@ impl World {
     }
 
     /// an engine placed in the namespace's memory root as a build of the worktree whose sessions
-    /// are `sessions` is, reading the machine's memory from `meminfo`: its runs work in memory,
+    /// are `sessions` is, reading the machine's memory from `meminfo`. its runs work in memory,
     /// with the same directories on disk to go on in, and on its worktree's sessions in the
-    /// cache. the root, and the placement, whose build lock goes with it.
+    /// cache. it returns the root too, and the placement, whose build lock goes with it.
     async fn placed(
         &self,
         sessions: &shikumi_engine::Sessions,
@@ -335,7 +334,7 @@ impl World {
             .map(|kept| kept.record)
     }
 
-    /// the world's database in a boot of its own, named `boot`: what a test that reboots the
+    /// the world's database in a boot of its own, named `boot`. it's what a test that reboots the
     /// machine gives the builds after.
     fn in_boot(&self, boot: &str) -> Database {
         let id = self.directory.path().join(format!("boot-{boot}"));
@@ -353,7 +352,7 @@ fn inode_of(session: &Path, name: &str) -> u64 {
 }
 
 /// a run that keeps a work product, linked from the newest earlier session in its slot, as rustc
-/// keeps a codegen unit it reuses: what shows whether a seed shares its donor's files.
+/// keeps a codegen unit it reuses. it's what shows whether a seed shares its donor's files.
 fn producing(store: &common::Store, tag: &str) -> Warmed {
     Warmed {
         product: true,
@@ -401,8 +400,8 @@ fn a_new_worktree_seeds_by_link_and_the_donor_still_validates() {
 }
 
 // a worktree that's gone leaves its slots in the cache, and the newest of a key's is adopted by
-// the next worktree that has none: renamed into its slot whole, files and record, so nothing is
-// copied and the gone worktree holds nothing of it after.
+// the next worktree that has none. it's renamed into its slot whole, files and record, so nothing
+// is copied and the gone worktree holds nothing of it after.
 #[test]
 fn a_gone_worktree_s_slot_is_adopted() {
     let world = World::new();
@@ -437,7 +436,7 @@ fn a_gone_worktree_s_slot_is_adopted() {
 }
 
 // after a reboot no kept stat vouches for its file, since an unclean end can leave a file torn
-// with the stat it had: a slot whose every file still has its recorded bytes seeds the next
+// with the stat it had. a slot whose every file still has its recorded bytes seeds the next
 // build all the same, its record taken again once.
 #[test]
 fn a_sound_slot_after_a_reboot_seeds() {
@@ -462,7 +461,7 @@ fn a_sound_slot_after_a_reboot_seeds() {
 }
 
 // a file torn by an unclean end, its bytes no longer those its keep recorded, makes its slot a
-// miss after the reboot, with a reason, and nothing seeds the unit: no slot is left that holds.
+// miss after the reboot, with a reason, and nothing seeds the unit. no slot is left that holds.
 #[test]
 fn a_torn_file_after_a_reboot_is_a_miss_never_a_seed() {
     let world = World::new();
@@ -496,8 +495,8 @@ fn a_torn_file_after_a_reboot_is_a_miss_never_a_seed() {
     });
 }
 
-// a unit's warm work is traced as its seed, then its keep, each a span of its own, from an empty
-// start and from its own session alike, and a trace holds no line of anything published.
+// a unit's warm work is traced as two spans, its seed and its keep, from an empty start and from
+// its own session alike.
 #[test]
 fn a_unit_s_seed_and_keep_are_each_a_span_of_their_own() {
     let world = World::new();
@@ -535,7 +534,7 @@ fn a_unit_s_seed_and_keep_are_each_a_span_of_their_own() {
     });
 }
 
-// a finished run leaves nothing for a remover: the sessions directory's set-aside holds only what
+// a finished run leaves nothing for a remover. the sessions directory's set-aside holds only what
 // a keep replaced, and the next build seeds from the session kept. what a crash leaves there, such
 // as a tree a remover stopped part way through, a remover takes, and then the directory.
 #[test]
@@ -573,7 +572,7 @@ fn a_finished_run_leaves_nothing_to_remove_and_a_remover_takes_a_torn_tree() {
 
 // rustc removes the older of the sessions it was lent inside its own run, after the engine checked
 // what it lent and before the keep records what it left, so the change that removal makes to a
-// kept work product, linked from the removed session, never reads as a change since the keep: each
+// kept work product, linked from the removed session, never reads as a change since the keep. each
 // next build seeds from its worktree's own session.
 #[test]
 fn a_session_rustc_collects_inside_its_run_stays_seedable() {
@@ -600,8 +599,8 @@ fn a_session_rustc_collects_inside_its_run_stays_seedable() {
 }
 
 // a seeded run's session counts as reused exactly the work products it kept from its seed, as
-// rustc keeps a codegen unit it didn't need to build again: none from an empty start, and in a
-// seeded run neither the files it wrote again nor the ones it removed.
+// rustc keeps a codegen unit it didn't need to build again. it counts none from an empty start,
+// and in a seeded run neither the files it wrote again nor the ones it removed.
 #[test]
 fn a_seeded_build_counts_the_work_products_it_kept_from_its_seed() {
     let world = World::new();
@@ -626,7 +625,7 @@ fn a_seeded_build_counts_the_work_products_it_kept_from_its_seed() {
             unseeded.reused, 0,
             "a run with nothing to reuse reused nothing"
         );
-        // the same seeded run handed to the worktree's owner: the build counts nothing it didn't
+        // the same seeded run handed to the worktree's owner. the build counts nothing it didn't
         // keep, and the owner, keeping it, counts what the build would have.
         let generations = Generations::for_worktree(
             &world.directory.path().join("a"),
@@ -682,7 +681,7 @@ fn a_seeded_build_counts_the_work_products_it_kept_from_its_seed() {
 /// how long a build that has nothing to wait for has to finish, far past what one takes here.
 const NO_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-// a build whose key its own worktree's keep in flight holds seeds from that keep once it's made:
+// a build whose key its own worktree's keep in flight holds seeds from that keep once it's made.
 // it waits for that keep alone, as a step of its own its trace keeps by the trace's rules, and
 // never goes unseeded for it. the keep is held past the time a build with nothing to wait for
 // takes, and made only then.
@@ -742,7 +741,7 @@ fn a_build_seeds_from_its_worktree_s_keep_in_flight() {
     });
 }
 
-// a run looking at a keeping lock never stands in the way of a keep marking itself: with a look
+// a run looking at a keeping lock never stands in the way of a keep marking itself. with a look
 // holding the lock as the lead hands its keep, the keep is still marked once the look lets go, and
 // the next build waits for it and seeds from it.
 #[test]
@@ -792,7 +791,7 @@ fn a_look_at_the_keeping_lock_never_leaves_a_handed_keep_unmarked() {
     });
 }
 
-// a build's end waits on no keep's mark: each run marks its keep as it ends, while it still holds
+// a build's end waits on no keep's mark. each run marks its keep as it ends, while it still holds
 // its key, so the end hands over marks already taken. with a look holding a keeping lock as the
 // lead builds, the lead's run waits for it inside its own keep-mark step, which ends after the look
 // let go, whatever either takes.
@@ -841,7 +840,7 @@ fn a_build_s_end_waits_on_no_keep_s_mark() {
     });
 }
 
-// a key held by another run is never waited for, whatever lies beside it: with a keeping lock's
+// a key held by another run is never waited for, whatever lies beside it. with a keeping lock's
 // file left there by an earlier keep and no one holding it, the build goes on unseeded, saying
 // another run holds the key. the key stays held until the build has returned, so a build that
 // waited for it would never return, and the test would hang to its deadline.
@@ -908,7 +907,7 @@ fn a_session_is_never_seeded_across_a_change_to_what_it_read() {
     });
 }
 
-// a worktree's session changed after it was kept no longer matches its record, so it's a miss:
+// a worktree's session changed after it was kept no longer matches its record, so it's a miss.
 // the build starts empty, never from the changed bytes.
 #[test]
 fn a_session_changed_since_it_was_kept_is_never_seeded() {
@@ -932,7 +931,7 @@ fn a_session_changed_since_it_was_kept_is_never_seeded() {
     });
 }
 
-// two worktrees build one key side by side: each keeps its own session in its own slot, its
+// two worktrees build one key side by side. each keeps its own session in its own slot, its
 // record whole, and each worktree's next build seeds from its own.
 #[test]
 fn concurrent_builds_of_one_key_in_two_worktrees_each_keep_their_own() {
@@ -958,7 +957,7 @@ fn concurrent_builds_of_one_key_in_two_worktrees_each_keep_their_own() {
     });
 }
 
-// a compile that fails finishes no session, so the worktree's latest stays its own: the next
+// a compile that fails finishes no session, so the worktree's latest stays its own. the next
 // build seeds from it, not from nothing.
 #[test]
 fn a_failed_compile_leaves_the_worktrees_session_to_the_next_build() {
@@ -1011,8 +1010,9 @@ fn plant_meminfo(meminfo: &Path, available: u64) {
     .unwrap();
 }
 
-/// the memory filesystem the namespace tests that place a build in memory mount: the reserve's
-/// 2 GiB has to be free for a build to be placed there, and a size only caps what's written.
+/// the memory filesystem the namespace tests that place a build in memory mount. it's past
+/// `shikumi_state::memory::RESERVE`, which has to be free for a build to be placed there. a size
+/// only caps what's written.
 const ROOMY: u64 = 4 << 30;
 
 /// how many slots in the sessions directory `dir` hold a session.
@@ -1044,7 +1044,7 @@ fn slots_under(dir: &Path) -> usize {
 }
 
 // a build placed in memory, near the reserve or not, works on its sessions at rest in the cache,
-// never on the memory filesystem: its key's slot is there once the build is done, and the
+// never on the memory filesystem. its key's slot is there once the build is done, and the
 // session an edit's owner keeps after the build is the next worktree's to seed from.
 #[test]
 fn a_build_in_memory_keeps_its_sessions_at_rest_in_the_cache() {
@@ -1163,7 +1163,7 @@ fn trace_lines(trace: Arc<Trace>) -> Vec<shikumi_trace::Line> {
 }
 
 // a session whose reads file can't be read, for any reason but its absence, is a warning, not a
-// session that read nothing: the run's seed goes back, and a slot whose reads file's place holds
+// session that read nothing. the run's seed goes back, and a slot whose reads file's place holds
 // what no seed held there goes aside, so the next build starts empty rather than failing to read
 // it.
 #[test]
@@ -1200,10 +1200,10 @@ fn a_reads_file_that_cant_be_read_warns_and_gives_the_seed_back() {
     });
 }
 
-/// a library's two units as one paired plan: the codegen unit writes the metadata from its warm
-/// directory, says so, and leaves the directory; the metadata unit, run as its own process, writes
+/// a library's two units as one paired plan. the codegen unit writes the metadata from its warm
+/// directory, says so, and leaves the directory. the metadata unit, run as its own process, writes
 /// `alone` as its metadata, which no release of the codegen unit's ever holds. `tag` is in both
-/// units' scripts, so changing it runs the pair again; `fills` says what the codegen unit fills
+/// units' scripts, so changing it runs the pair again. `fills` says what the codegen unit fills
 /// memory with.
 struct Paired {
     units: Vec<Unit>,
@@ -1222,7 +1222,7 @@ enum Fills {
     /// 16 MiB written into its output before it says its metadata is written.
     BeforeRelease,
     /// its tool writes a token of its own run into its work in the warm directory and releases
-    /// the metadata from there, says it finished, and then places 16 MiB and the work; told to
+    /// the metadata from there, says it finished, and then places 16 MiB and the work. told to
     /// place, it places the work alone.
     Placing,
     /// its tool writes a token of its own run into the metadata and says it's written, waits for
@@ -1253,7 +1253,7 @@ fn test_work() -> shikumi_engine::WarmWork {
     }
 }
 
-/// a test unit's script that, told to place, places what `placed` copies of its work and stops;
+/// a test unit's script that, told to place, places what `placed` copies of its work and stops.
 /// otherwise its tool writes its work in the warm directory with `tool`, says it finished, and
 /// then fills memory with 16 MiB before `placed_after` puts the work in its output.
 fn tool_then_place(bb: &str, (placed, tool, placed_after): (&str, &str, &str)) -> String {
@@ -1410,7 +1410,7 @@ enum Doing {
     /// and fails.
     Stops,
     /// its tool writes its work, says it finished, and the program places 16 MiB and the work in
-    /// its output; told to place, it places the work alone.
+    /// its output. told to place, it places the work alone.
     Places,
 }
 
@@ -1492,7 +1492,7 @@ impl Plan for Leaves {
 
 // a seeded unit with no pair whose tool finished, and whose placing then failed in memory for want
 // of room, runs again on disk placing that tool's work from the warm directory it kept, and runs
-// no tool: its line says its run again placed, and its output is what the tool wrote.
+// no tool. its line says its run again placed, and its output is what the tool wrote.
 #[test]
 fn a_lone_unit_whose_placing_fills_memory_places_on_disk() {
     shikumi_testing::passes_with_memory(
@@ -1561,7 +1561,7 @@ fn a_lone_unit_whose_placing_fills_memory_places_on_disk_inside() {
 
 // a run stopped part way leaves what it was writing in its warm directory's work, a directory
 // among it, and a failed run gives its session back to the worktree. the next run seeded from
-// that session finds its work empty: nothing the stopped run left reaches its output.
+// that session finds its work empty. nothing the stopped run left reaches its output.
 #[test]
 fn what_a_stopped_run_left_in_its_work_is_gone_before_a_run_seeded_from_it() {
     let world = World::new();
@@ -1613,7 +1613,7 @@ async fn engine_in_memory(
 }
 
 // a pair whose one process failed in memory for want of room before its release runs again on disk
-// as one process: the metadata unit takes its output from the rerun's release, so what a dependent
+// as one process. the metadata unit takes its output from the rerun's release, so what a dependent
 // compiles against and what a link reads come from one compile. a metadata unit run as its own
 // process would write `alone`.
 #[test]
@@ -1665,7 +1665,7 @@ fn a_pair_that_fills_memory_runs_again_on_disk_as_one_process_inside() {
 }
 
 // a pair whose process released its metadata, which the metadata unit took, and then failed in
-// memory for want of room before its tool finished runs its tool again on disk: the metadata a
+// memory for want of room before its tool finished runs its tool again on disk. the metadata a
 // dependent compiled against and the rlib come from two runs, so the pair isn't recorded as one
 // compile and runs again at the next build. the run again releases nothing, and no run's release
 // line reaches what the codegen unit printed.
@@ -1686,13 +1686,13 @@ fn a_pair_whose_run_fills_memory_after_its_release_is_not_recorded_as_one_compil
     let (built, again) = std::thread::scope(|scope| {
         let letting = scope.spawn(|| {
             // the first run waits once the metadata unit has its release, its own output's copy
-            // and the released one both in memory, then fills it; its run again on disk goes on.
+            // and the released one both in memory, then fills it. its run again on disk goes on.
             let first = shikumi_testing::within(std::time::Duration::from_secs(60), || {
                 programs::program(RELEASED_THEN_FILLS).is_some()
                     && released(Path::new(shikumi_testing::MEMORY))
             });
             // each later run of the program, the run again and the next build's, is let go as
-            // it starts; a next build that reuses the pair runs none.
+            // it starts. a next build that reuses the pair runs none.
             let mut pid = programs::program(RELEASED_THEN_FILLS);
             programs::let_go(RELEASED_THEN_FILLS);
             let mut later = 0;
@@ -1786,7 +1786,7 @@ fn files_named(root: &Path, name: &str) -> usize {
 
 // a pair whose process released its metadata, which the metadata unit took, and whose tool then
 // finished, but whose placing failed in memory for want of room, runs again on disk placing what
-// that tool finished, from the warm directory the failed run kept: the rlib a link reads and the
+// that tool finished, from the warm directory the failed run kept. the rlib a link reads and the
 // metadata a dependent compiled against come from one run of the tool, as the token each holds
 // says. a run again that ran the tool again would write a new token into the rlib.
 #[test]
@@ -1836,7 +1836,7 @@ fn a_pair_whose_placing_fills_memory_after_its_release_places_on_disk_inside() {
 }
 
 // a unit that fails stops the units beside it mid-run, and each of those had taken its
-// worktree's session: they all go back, so the next build seeds every unit from its own.
+// worktree's session. they all go back, so the next build seeds every unit from its own.
 #[test]
 fn a_sibling_s_failure_leaves_every_seeded_unit_its_session() {
     let world = World::new();
@@ -1873,10 +1873,9 @@ fn a_sibling_s_failure_leaves_every_seeded_unit_its_session() {
     });
 }
 
-// while any of a build's compilers runs, Shikumi writes nothing of its own beside it: with one
-// unit held open, the others have run, and none of their outputs is in the store, no snapshot is
-// recorded, no session's stats are kept in its slot, no run directory has gone and every run
-// still has the record of where its session was lent, which goes with the run.
+// while any of a build's compilers runs, Shikumi writes nothing of its own beside it. with one
+// unit held open and the others run, none of their outputs is in the store, and no session is
+// kept in its slot.
 #[test]
 fn nothing_of_shikumi_s_own_is_written_while_a_unit_still_runs() {
     let world = World::new();
@@ -1895,7 +1894,7 @@ fn nothing_of_shikumi_s_own_is_written_while_a_unit_still_runs() {
             while running(&marker).is_empty() {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
-            // the other two units take a few milliseconds each; this is their whole run, many
+            // the other two units take a few milliseconds each. this is their whole run, many
             // times over.
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
         };
@@ -1919,7 +1918,7 @@ fn nothing_of_shikumi_s_own_is_written_while_a_unit_still_runs() {
     shikumi_testing::assert_all_gone(&marker);
 }
 
-// a run's warm work waits for the build's last unit to end, and its trace says so: each warm step
+// a run's warm work waits for the build's last unit to end, and its trace says so. each warm step
 // of the quick units that starts once the failing unit, the last to end, has ended names its wait
 // as a queue for the build's quiet, granted no earlier than that unit's end.
 #[test]
@@ -2046,8 +2045,8 @@ fn a_failed_build_s_wait_for_its_quiet_names_the_run_s_setup() {
 }
 
 /// whether every one of `keys` was given back in `sessions` within five seconds, waited for on the
-/// runtime, which drops a dropped build's cancelled units as it runs: each key's lock taken and let
-/// go at once, as a run giving back holds it until its slot is back.
+/// runtime, which drops a dropped build's cancelled units as it runs. each key's lock is taken and
+/// let go at once, as a run giving back holds it until its slot is back.
 async fn given_back(sessions: &shikumi_engine::Sessions, keys: &[Sha256]) -> bool {
     for _ in 0..500 {
         if keys.iter().all(|key| {
@@ -2107,7 +2106,7 @@ fn a_dropped_build_leaves_every_seeded_unit_its_session() {
 }
 
 // a build that hands its runs' keeps to its owner, an owner killed before it keeps them, or whose
-// sessions went with the machine's memory, leaves each slot as a killed run's keep does: the next
+// sessions went with the machine's memory, leaves each slot as a killed run's keep does. the next
 // build seeds no run from a session its keep never recorded, starting it from nothing instead, and
 // keeps what that run leaves, so the build after seeds from it.
 #[test]
@@ -2139,7 +2138,7 @@ fn a_handed_keep_its_owner_never_made_costs_a_seed_never_an_unchecked_session() 
                 2,
                 "the build handed its owner no keeps, so the test can't fail"
             );
-            // the owner dies holding them: their locks go, and no keep is made.
+            // the owner dies holding them. their locks go, and no keep is made.
             drop(keeps);
             drop(first);
             if lost {
@@ -2161,7 +2160,7 @@ fn a_handed_keep_its_owner_never_made_costs_a_seed_never_an_unchecked_session() 
     }
 }
 
-// a build that fails still finishes what its finished units left warm before it returns: a
+// a build that fails still finishes what its finished units left warm before it returns. a
 // publish under way when the failure comes is recorded by the time the error is.
 #[test]
 fn a_failed_build_returns_once_its_warm_work_is_done() {
@@ -2186,7 +2185,7 @@ fn a_failed_build_returns_once_its_warm_work_is_done() {
 }
 
 // a worktree that builds a large selection and a small one in turn keeps the large one's
-// sessions through the small builds: the bound doesn't come from any one build's size.
+// sessions through the small builds. the bound doesn't come from any one build's size.
 #[test]
 fn alternating_selections_of_different_sizes_keep_each_other_s_sessions() {
     let world = World::new();
@@ -2209,7 +2208,7 @@ fn alternating_selections_of_different_sizes_keep_each_other_s_sessions() {
     });
 }
 
-// the no-op straight after a build with warm state roots what that build rooted: its guards
+// the no-op straight after a build with warm state roots what that build rooted. its guards
 // hold, so it asks the store nothing, and one sent to the store by a guard writes no new
 // generation.
 #[test]
@@ -2278,7 +2277,7 @@ fn handed_keeps<H>(built: &mut shikumi_engine::Built<H>) -> Vec<shikumi_engine::
 }
 
 // every session a build's run leaves is recorded as it's kept, by the build or by the owner it
-// hands the keep to, whatever runs after: with a build of the user's running, or another owner's
+// hands the keep to, whatever runs after. with a build of the user's running, or another owner's
 // upkeep holding its lane, as the owner keeps, a build in another worktree seeds from the newest
 // session kept, never an older one, and its trace reads back.
 #[test]
@@ -2363,7 +2362,7 @@ fn every_kept_session_is_a_new_worktree_s_seed_whatever_runs_after_its_keep() {
 }
 
 // whether a session suits a run is a pass over everything its compile read, which grows with the
-// crate, so no poll of a unit's task makes it: here it takes 100 ms, and the build that seeds from
+// crate, so no poll of a unit's task makes it. here it takes 100 ms, and the build that seeds from
 // the session its build before kept spends it inside its seed, on a thread that isn't one of the
 // runtime's workers.
 #[test]
@@ -2389,7 +2388,7 @@ fn checking_a_session_against_its_run_holds_no_worker() {
         ..Warmed::new(&world.store, "second", 1, true)
     };
     let suited_on = Arc::clone(&checked.suited_on);
-    // the build runs as a task on the runtime's workers, where its trace's guard is made: the
+    // the build runs as a task on the runtime's workers, where its trace's guard is made. the
     // guard makes the trace the one every worker's poll hooks record into.
     let built = runtime.spawn(async move {
         let engine = world.engine(Some(world.sessions("a"))).await;

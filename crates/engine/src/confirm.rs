@@ -1,7 +1,7 @@
-//! confirmation: an asserted output becomes built when a sandboxed derivation of the action that
+//! confirmation. an asserted output becomes built when a sandboxed derivation of the action that
 //! produced it, in its own output family, gives the bytes its record holds. a build in another
 //! family is refused before anything is built, since it couldn't vouch for the output whatever it
-//! gave; a build that gives other bytes leaves the output asserted, and the action index then
+//! gave. a build that gives other bytes leaves the output asserted, and the action index then
 //! names the built output instead.
 
 use std::sync::Arc;
@@ -59,7 +59,7 @@ pub(crate) async fn confirm<T: StoreTransport + Send + Sync + 'static>(
             .await?
     };
     // the daemon builds from what the store has, so each input source the store lacks that
-    // Shikumi's cache holds is published first, from its copy; the daemon refuses a derivation
+    // Shikumi's cache holds is published first, from its copy. the daemon refuses a derivation
     // whose sources it lacks without naming them, so one nothing has is named here.
     let hold = T::Hold::default();
     let sources: Vec<StorePath> = drv.input_sources().iter().cloned().collect();
@@ -85,10 +85,10 @@ pub(crate) async fn confirm<T: StoreTransport + Send + Sync + 'static>(
     }
     let asserted = asserted.clone();
     // a confirmation's build runs beside whatever else runs on the engine, so it counts as a
-    // unit does: room for its work around the build, a build slot for the build itself, and on
-    // an engine whose owned sandbox shares a pool of the machine's cores, the tokens for the
-    // cores the derivation is told, while it's told any. it's one claim, ordered among the
-    // engine's builds by when it started.
+    // unit does. it takes room for its work around the build, and a build slot for the build
+    // itself. on an engine whose owned sandbox shares a pool of the machine's cores, it also takes
+    // the tokens for the cores the derivation is told, while it's told any. it's one claim,
+    // ordered among the engine's builds by when it started.
     let priority = crate::queue::Priority {
         build: started,
         stage: crate::queue::Stage::Starting,

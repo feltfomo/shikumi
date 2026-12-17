@@ -1,6 +1,7 @@
-//! the store the engine's sandbox tests build against: held in memory, with every path it holds
-//! on disk in a store directory of its own, as a daemon's store has them, so a unit binds an input
-//! from the store where production would; and busybox in it, the program every test's units run.
+//! the store the engine's sandbox tests build against. it's held in memory, with every path it
+//! holds on disk in a store directory of its own, as a daemon's store has them. so a unit binds an
+//! input from the store where production would. busybox is in it, the program every test's units
+//! run.
 
 use std::sync::Arc;
 
@@ -32,8 +33,8 @@ impl Store {
     }
 
     /// `script` as one whose output is a directory, which the owned sandbox makes before the
-    /// program starts: a script that writes a file writes it as `out` inside, and one that makes
-    /// its directory itself makes it only if it isn't there.
+    /// program starts. a script that writes a file writes it as `out` inside. one that makes its
+    /// directory itself makes it only if it isn't there.
     pub(crate) fn in_directory(&self, script: &str) -> String {
         if script.contains("$out/") {
             return script.replace("mkdir $out", "mkdir -p $out");

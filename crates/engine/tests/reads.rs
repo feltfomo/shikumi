@@ -1,8 +1,5 @@
-//! the source-reads index through the engine: a unit whose action exposes more than its program
-//! reads is found again, after what it doesn't read changes, by what it read; a pair is found that
-//! way only as one; and what a build runs on an output found that way is asserted, whichever
-//! executor runs it. beside it, a pair is reused only whole, from one compile, whichever index
-//! found it.
+//! the source-reads index through the engine, which finds a unit again by what it read after
+//! something it was given but doesn't read changes.
 
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
@@ -22,7 +19,7 @@ mod common;
 mod config;
 
 /// a unit that reads `read` and is given `exposed` beside it, which it never reads, as a compile
-/// is given its package's whole source; and a dependent of it. the unit records what it read in
+/// is given its package's whole source, and a dependent of it. the unit records what it read in
 /// its output, as the Rust builder does.
 struct Exposing {
     store: common::Store,
@@ -112,7 +109,7 @@ impl Plan for Exposing {
         Ok(action)
     }
 
-    // everything but what the unit is given and doesn't read: here, its script.
+    // everything but what the unit is given and doesn't read, which here is its script.
     fn source_reads_key(&self, unit: usize, _: &[StorePath], _: &Action) -> Option<Sha256> {
         (unit == 0).then(|| Sha256::digest(self.script(0, None).as_bytes()))
     }
@@ -192,8 +189,8 @@ fn ran(built: &Built<MemoryHold>) -> Vec<bool> {
 }
 
 // what the unit doesn't read changes its action, and with it its derivation, so the action index
-// misses; what it read still holds, so the run that read it gives the output, and the dependent,
-// whose input is that same output, is found by its own derivation.
+// misses. what it read still holds, so the run that read it gives the output. the dependent, whose
+// input is that same output, is found by its own derivation.
 #[test]
 fn a_change_to_what_a_unit_doesnt_read_reuses_it_by_what_it_read() {
     runtime().block_on(async {
@@ -223,7 +220,7 @@ fn a_change_to_what_a_unit_doesnt_read_reuses_it_by_what_it_read() {
 }
 
 // reusing a run's reads keeps them fresh, but a set recorded a moment ago is far from its bound,
-// so the build that reuses it writes nothing: only a set older than its share of the bound is
+// so the build that reuses it writes nothing. only a set older than its share of the bound is
 // refreshed, once, when the build ends.
 #[test]
 fn reusing_freshly_recorded_reads_writes_nothing() {
@@ -244,7 +241,7 @@ fn reusing_freshly_recorded_reads_writes_nothing() {
 }
 
 // a run that can't say what it read records nothing, so a unit like it runs again whenever its
-// action changes: the control for the reuse above.
+// action changes. it's the control for the reuse above.
 #[test]
 fn a_run_that_says_nothing_of_its_reads_is_found_only_by_its_action() {
     runtime().block_on(async {
@@ -257,7 +254,7 @@ fn a_run_that_says_nothing_of_its_reads_is_found_only_by_its_action() {
     });
 }
 
-/// a unit's action: busybox running `script`, given `env`, reading `inputs`.
+/// a unit's action, busybox running `script`, given `env`, reading `inputs`.
 fn shell(
     store: &common::Store,
     name: &str,
@@ -292,12 +289,14 @@ fn shell(
 
 const RELEASED: &str = "metadata written";
 
-/// a library's two units as a backend pairs them, each given `exposed`, which its program writes
-/// into the metadata both outputs hold, as rustc hashes what a crate makes of its source into its
-/// crate hash (its HIR at 1.99.0, its encoded metadata at 1.100.0), and `notes`, which neither
-/// reads; a dependent compiled against the metadata; and a binary linking the codegen unit's output
-/// with the dependent's. the metadata unit's runs say what they read, and the codegen unit's do
-/// only where `codegen_reads` says, as an rlib that names its source's store path doesn't.
+/// a library's two units as a backend pairs them, a dependent compiled against the metadata, and a
+/// binary linking the codegen unit's output with the dependent's.
+///
+/// each of the pair is given `exposed`, which its program writes into the metadata both outputs
+/// hold. rustc hashes what a crate makes of its source into its crate hash the same way (its HIR
+/// at 1.99.0, its encoded metadata at 1.100.0). each is also given `notes`, which neither reads.
+/// the metadata unit's runs say what they read. the codegen unit's do only where `codegen_reads`
+/// says, as an rlib that names its source's store path doesn't.
 struct Paired {
     store: common::Store,
     units: Vec<Unit>,
@@ -471,12 +470,12 @@ fn pair_derivations(world: &World, plan: &Paired) -> [StorePath; 2] {
     })
 }
 
-// two writers of one action's pair, as two worktrees building one crate at once can be: the
+// two writers of one action's pair, as two worktrees building one crate at once can be. the
 // action index ends up naming the second run's metadata output and the first run's codegen
 // output, whose compile released other metadata, as two seeded compiles of one crate can give
 // other crate hashes. the pair isn't reused on that, since a dependent built on the one and a
-// link of the other would disagree, as E0460 refuses for Rust: it runs as one. the interleaving is
-// written into the index, so nothing here races.
+// link of the other would disagree, as E0460 refuses for Rust. it runs as one. the interleaving
+// is written into the index, so nothing here races.
 #[test]
 fn a_pair_the_index_names_from_two_runs_runs_as_one() {
     runtime().block_on(async {
@@ -567,7 +566,7 @@ fn a_pair_with_no_recorded_partner_runs_as_one_once() {
 
 /// a unit whose action exposes more than it reads, as [`Exposing`] is, and a dependent that's
 /// given what the unit doesn't read as well, as an integration test is given its package's whole
-/// source: a change to it rebuilds the dependent on top of the unit's found output. a derivation a
+/// source. a change to it rebuilds the dependent on top of the unit's found output. a derivation a
 /// store held in memory builds holds only its own path, so the unit says what it read from its
 /// action.
 struct Resting {
@@ -612,9 +611,9 @@ impl Plan for Resting {
 }
 
 // under the executor whose outputs are built, an output found through the source-reads index
-// stands for an action no sandbox ran, so the dependent a derivation builds on it is asserted:
-// a cold build of the same inputs could give the unit, and the dependent, other bytes, and the
-// push path refuses an asserted output.
+// stands for an action no sandbox ran, so the dependent a derivation builds on it is asserted. a
+// cold build of the same inputs could give the unit, and the dependent, other bytes, and the push
+// path refuses an asserted output.
 #[test]
 fn what_a_derivation_builds_on_an_output_found_by_its_reads_is_asserted() {
     runtime().block_on(async {
@@ -724,7 +723,7 @@ impl Plan for Keyed {
 
 // a unit whose input the build makes is looked up as its task starts, and its key, which hashes
 // its whole action, is made then on the pool, as the walk makes the keys of the units it looks
-// up: the runtime's one thread, here the test's, runs every unit's task and makes no key.
+// up. the runtime's one thread, here the test's, runs every unit's task and makes no key.
 #[test]
 fn a_unit_s_reads_key_is_made_off_the_runtime_s_thread() {
     let runtime_thread = std::thread::current().id();
@@ -743,7 +742,7 @@ fn a_unit_s_reads_key_is_made_off_the_runtime_s_thread() {
 }
 
 // a unit the walk didn't look up makes its action and, once the index misses it, its key in one
-// job of the pool: each job ends in a wake the runtime's thread is scheduled for, and a unit's
+// job of the pool. each job ends in a wake the runtime's thread is scheduled for, and a unit's
 // decision hands back to it once. each site starts one job of a unit's decision, so the unit's
 // sites count its jobs.
 #[test]

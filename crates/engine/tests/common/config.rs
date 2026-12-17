@@ -1,5 +1,5 @@
-//! an engine's configuration as the engine's tests give it, in a test's own directory: one shape,
-//! which a test changes only where it means something different.
+//! an engine's configuration as the engine's tests give it, in a test's own directory. it's one
+//! shape, which a test changes only where it means something different.
 
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -11,8 +11,8 @@ use shikumi_engine::{Cache, Choice, Config, WorkPlace};
 pub(crate) const CORES: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
 /// an engine's configuration over the store directory `dir`, with `slots` build slots and
-/// `choice`, working in `base`'s `work` with its cache beside it there: no sessions, no machine
-/// memory to read, and [`CORES`].
+/// `choice`, working in `base`'s `work` with its cache beside it there. it has no sessions, no
+/// machine memory to read, and [`CORES`].
 pub(crate) fn config(dir: StoreDir, base: &Path, slots: NonZeroUsize, choice: Choice) -> Config {
     Config {
         dir,

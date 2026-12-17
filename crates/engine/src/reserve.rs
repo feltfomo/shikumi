@@ -1,9 +1,12 @@
-//! the machine's reserve while a build's runs write in memory: which of its runs are in memory,
-//! whether a run placed on a reading of the machine's available memory keeps the reserve, the
-//! readings at each run's end and on a timer while any run is in memory, and the stop of runs in
-//! memory once a reading nears the reserve. a memory filesystem's pages can only be swapped, and
-//! nothing bounds what a run writes once it's placed, so only a reading of what the machine has
-//! left can hold the reserve, as docs/architecture/memory-root.md says.
+//! the machine's reserve while a build's runs write in memory. it owns:
+//!
+//! - which of the build's runs are in memory;
+//! - whether a run placed on a reading of the machine's available memory keeps the reserve;
+//! - the readings at each run's end, and on a timer while any run is in memory;
+//! - the stop of runs in memory once a reading nears the reserve.
+//!
+//! docs/architecture/memory-root.md, under "The machine's reserve", says why only a reading of
+//! what the machine has left can hold it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,22 +20,24 @@ use tokio::sync::Notify;
 const EVERY: Duration = Duration::from_millis(100);
 
 /// how far above [`RESERVE`] a reading stops a run in memory, so the stop lands before the reserve
-/// is reached: what the runs in memory write between two readings, and what a stopped run's
-/// directory holds until its removal gives it back. docs/bench/readings.md, under "The reserve's
-/// margin", records the readings it's held against.
+/// is reached. it covers what the runs in memory write between two readings, and what a stopped
+/// run's directory holds until its removal gives it back. docs/bench/readings.md, under "The
+/// reserve's margin", records the readings it's held against.
 pub const MARGIN: u64 = 1 << 30;
 
 /// what each of a build's runs in memory is counted as still able to write there when another is
-/// placed: it decides how many runs a build places in memory before its readings have to hold the
-/// reserve. it doesn't bound what the runs write between two readings, which on a large crate's
-/// cold build has come to many runs' charge at once, as docs/bench/readings.md records under "The
-/// reserve's charge". [`MARGIN`] and the readings every [`EVERY`] hold such a burst, stopping the
-/// newest run whatever it was charged. it isn't a run's room, [`crate::owned::RUN_ROOM`], which
-/// bounds what one run may hold on a filesystem's free space.
+/// placed. it decides how many runs a build places in memory before its readings have to hold the
+/// reserve.
+///
+/// it doesn't bound what the runs write between two readings. docs/bench/readings.md, under "The
+/// reserve's charge", records how far past it they go. [`MARGIN`] and the readings every
+/// [`EVERY`] hold such a burst, stopping the newest run whatever it was charged. it isn't a run's
+/// room, [`crate::owned::RUN_ROOM`], which bounds what one run may hold on a filesystem's free
+/// space.
 pub const RUN_CHARGE: u64 = 32 << 20;
 
 /// the available memory that leaves a build of `slots` just room enough to place a run in memory
-/// for each slot above the line a reading drains at: a machine held there drains as soon as the
+/// for each slot above the line a reading drains at. a machine held there drains as soon as the
 /// build's runs grow past their first wave. a measurement that holds the machine near the reserve
 /// on purpose reads it here, so it can't drift from the engine's own line.
 pub fn near_reserve(slots: usize) -> u64 {
@@ -57,7 +62,8 @@ pub(crate) struct Reserve {
     machine: Machine,
     /// what a run placed in memory is counted as still able to write.
     room: u64,
-    /// whether a reading has neared the reserve: no run starts in memory again in this build.
+    /// whether a reading has neared the reserve. once set, no run starts in memory again in this
+    /// build.
     drained: AtomicBool,
     /// whether a reading found the machine unreadable, which drains the build as well.
     unread: AtomicBool,
@@ -73,7 +79,8 @@ struct Runs {
     live: Vec<(u64, Arc<Stop>)>,
 }
 
-/// a run's stop: set once a reading nears the reserve and this run is the newest still in memory.
+/// a run's stop. it's set once a reading nears the reserve and this run is the newest still in
+/// memory.
 #[derive(Debug, Default)]
 pub(crate) struct Stop {
     stopped: AtomicBool,
@@ -95,8 +102,8 @@ impl Stop {
     }
 }
 
-/// a run that writes in memory, from its placement until it's dropped as its run ends: its stop,
-/// and through [`Self::writing`] its count against the reserve.
+/// a run that writes in memory, from its placement until it's dropped as its run ends. it holds
+/// the run's stop, and through [`Self::writing`] its count against the reserve.
 #[derive(Debug)]
 pub(crate) struct InMemory<'a> {
     reserve: &'a Reserve,
@@ -110,7 +117,7 @@ impl<'a> InMemory<'a> {
 
     /// counts the run against the reserve, at its charge, until what's returned is dropped.
     /// only a run's process writes, so its count runs from the build slot the process takes to
-    /// its exit: a run admitted and waiting for a slot writes nothing, and counting it would
+    /// its exit. a run admitted and waiting for a slot writes nothing, and counting it would
     /// drain a build whose machine has room.
     pub(crate) fn writing(&self) -> Writing<'a> {
         let at = {
@@ -188,16 +195,16 @@ impl Reserve {
         }
     }
 
-    /// the machine a placement reads for [`Self::admits`], none once the build has drained, since
-    /// a drained build places no run in memory whatever a reading says.
+    /// the machine a placement reads for [`Self::admits`]. it's none once the build has drained,
+    /// since a drained build places no run in memory whatever a reading says.
     pub(crate) fn to_read(&self) -> Option<Machine> {
         (!self.drained()).then(|| self.machine.clone())
     }
 
     /// whether a run placed now keeps the reserve, with [`MARGIN`] above it, while it and every
-    /// run counted in memory write their charge, by `available`, the reading its placement took of
-    /// [`Self::to_read`]'s machine on the blocking pool. one that doesn't drains the build, and so
-    /// does a machine that can't be read, since nothing then holds the reserve.
+    /// run counted in memory write their charge. `available` is the reading its placement took of
+    /// [`Self::to_read`]'s machine on the blocking pool. a run that doesn't fit drains the build.
+    /// so does a machine that can't be read, since nothing then holds the reserve.
     pub(crate) fn admits(&self, available: Option<u64>) -> bool {
         if self.drained() {
             return false;
@@ -266,10 +273,9 @@ impl Reserve {
     }
 
     /// reads the machine as each run's count starts and ends, and every [`EVERY`] while any run is
-    /// in memory, and on each reading under [`RESERVE`] and [`MARGIN`], or that fails, drains the
-    /// build and stops its newest run in memory. it never returns: the build drops it once its
-    /// units are done. each reading is a file read on the blocking pool, never on the runtime's
-    /// thread.
+    /// in memory. a reading under [`RESERVE`] and [`MARGIN`], or one that fails, drains the build
+    /// and stops its newest run in memory. it never returns, and the build drops it once its units
+    /// are done. each reading is a file read on the blocking pool, never on the runtime's thread.
     pub(crate) async fn watch(&self) {
         loop {
             let changed = self.changed.notified();
@@ -333,7 +339,7 @@ mod tests {
     }
 
     // nothing bounds what a run in memory writes once it's placed, so a run placed now is counted
-    // with every run already in memory, each at its whole room: the run that would take the
+    // with every run already in memory, each at its whole room. the run that would take the
     // machine under the reserve and its margin goes to disk, and the build goes to disk from it.
     #[test]
     fn a_run_placed_counts_the_room_every_run_in_memory_may_still_take() {
@@ -363,7 +369,7 @@ mod tests {
         );
     }
 
-    // a build's runs in memory are each charged [`RUN_CHARGE`], not a run's whole room: with every
+    // a build's runs in memory are each charged [`RUN_CHARGE`], not a run's whole room. with every
     // one of 16 slots' runs writing there, a machine with 4 GiB available still keeps the reserve
     // and its margin.
     #[test]
@@ -414,8 +420,9 @@ mod tests {
         });
     }
 
-    // a machine that can't be read can't keep its reserve: a build reading none placed its runs
-    // in memory, writing there unbounded. it places none, and says the machine was unread.
+    // a machine that can't be read can't keep its reserve. a build that placed its runs in memory
+    // without a reading would write there unbounded. it places none, and says the machine was
+    // unread.
     #[test]
     fn a_machine_that_cant_be_read_places_no_run_in_memory() {
         let directory = tempfile::tempdir().unwrap();

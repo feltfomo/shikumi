@@ -1,4 +1,4 @@
-//! what the owned sandbox holds in memory for an output: however large the output, addressing it
+//! what the owned sandbox holds in memory for an output. however large the output, addressing it
 //! and adding it to the store keeps a buffer, never the whole output. it's a binary of its own
 //! because it counts every allocation the process makes.
 
@@ -31,7 +31,7 @@ fn grew(by: isize) {
     PEAK.fetch_max(live, Ordering::Relaxed);
 }
 
-// SAFETY: every call goes straight to the system allocator with the caller's own arguments; the
+// SAFETY: every call goes straight to the system allocator with the caller's own arguments. the
 // counts are atomics, which never allocate.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -92,9 +92,9 @@ impl Plan for Large {
 
 const OUTPUT: usize = 32 << 20;
 
-// an output read whole to be hashed and scanned puts the whole output in memory; addressed as it
+// an output read whole to be hashed and scanned puts the whole output in memory. addressed as it
 // streams, and handed to the cache where it was written, it never is. the store here keeps
-// nothing on disk, as the other engine tests' store does: no unit reads another's output.
+// nothing on disk, as the other engine tests' store does, since no unit reads another's output.
 #[test]
 fn an_output_is_addressed_and_handed_over_without_being_held_whole() {
     let directory = tempfile::tempdir().unwrap();

@@ -1,7 +1,7 @@
-//! a world for the owned sandbox's warm-state tests: a store, a state database and a cache in a
-//! directory of the test's own, engines over them, and units that each keep warm state of their
-//! own key. the warm integration tests and the engine's own tests both build in it, the latter to
-//! read the engine's crate-internal probes.
+//! a world for the owned sandbox's warm-state tests. it holds a store, a state database and a
+//! cache in a directory of the test's own, engines over them, and units that each keep warm state
+//! of their own key. the warm integration tests and the engine's own tests both build in it, the
+//! latter to read the engine's crate-internal probes.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
@@ -19,7 +19,7 @@ use crate::common;
 
 /// where the engine binds a run's warm directory in its sandbox.
 pub(crate) const BOUND_AT: &str = "/build/incremental";
-/// where a test's program finds its directory: `w`, set before anything moves `$out`.
+/// where a test's program finds its directory, `w`, set before anything moves `$out`.
 pub(crate) const AT: &str = "$w";
 
 /// `script` in its output's directory, with `w` naming the session its run was given.
@@ -63,7 +63,7 @@ impl World {
         self.directory.path().join(worktree).join("roots")
     }
 
-    /// an engine with a work directory of its own, as each command's is in practice: run
+    /// an engine with a work directory of its own, as each command's is in practice, since run
     /// directories and jobservers are numbered within a process.
     pub(crate) async fn engine(
         &self,
@@ -126,8 +126,8 @@ impl World {
         shikumi_state::CacheDir::new(self.directory.path().join("cache"))
     }
 
-    /// `path`'s NAR where its home keeps it: the cache's copy, read under a lease so the owner
-    /// can't release it meanwhile, or else the store.
+    /// `path`'s NAR where its home keeps it. that's the cache's copy, read under a lease so the
+    /// owner can't release it meanwhile, or else the store.
     pub(crate) async fn nar(&self, path: &StorePath) -> Vec<u8> {
         let reading = shikumi_engine::Leasing::new(self.cache());
         let at = reading
@@ -147,14 +147,15 @@ pub(crate) fn seeded_with(output: &str) -> &'static str {
     panic!("the output names no seed: {output:?}")
 }
 
-/// units that each keep warm state of their own key, side by side: unit `n` writes the seed it
-/// started from and leaves `tag`. `slow` holds the units back before they finish, and `failing`
-/// names a unit that fails at once, as a broken crate beside them does.
+/// units that each keep warm state of their own key, side by side. unit `n` writes the seed it
+/// started from and leaves `tag`.
 pub(crate) struct Many {
     pub(crate) units: Vec<Unit>,
     pub(crate) keys: Vec<u8>,
     pub(crate) tag: String,
+    /// how long the units are held back before they finish, in seconds.
     pub(crate) slow: Option<&'static str>,
+    /// a unit that fails at once, as a broken crate beside them does.
     pub(crate) failing: Option<usize>,
     /// a unit that runs until it's killed, carrying the marker it's found by.
     pub(crate) held: Option<(usize, String)>,

@@ -1,8 +1,8 @@
-//! what asking for units that are ready together costs the run that asks: a build that releases
+//! what asking for units that are ready together costs the run that asks. a build that releases
 //! many units at once asks for each in turn, so whatever an ask costs is paid once per unit before
 //! the last unit is asked for. the build here runs on a current-thread runtime, so every ask is
-//! made on its one thread, and it's a binary of its own because it counts every allocation that
-//! thread makes.
+//! made on its one thread. it's a binary of its own because it counts every allocation that thread
+//! makes.
 
 mod common;
 #[path = "common/config.rs"]
@@ -26,14 +26,14 @@ use shikumi_transport::MemoryStore;
 use common::Store;
 
 thread_local! {
-    /// whether this thread's allocations are recorded: a const-initialised cell with no
+    /// whether this thread's allocations are recorded. it's a const-initialised cell with no
     /// destructor, so reading it never allocates.
     static COUNTED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// each recorded allocation, as when it was made on the monotonic clock, its size and the task it
-/// was made in, so the stretch of the build the trace names can be read from them; preallocated,
-/// since the allocator can't allocate to record itself.
+/// was made in, so the stretch of the build the trace names can be read from them. it's
+/// preallocated, since the allocator can't allocate to record itself.
 const EVENTS: usize = 1 << 20;
 static AT: [AtomicU64; EVENTS] = [const { AtomicU64::new(0) }; EVENTS];
 static SIZE: [AtomicU64; EVENTS] = [const { AtomicU64::new(0) }; EVENTS];
@@ -68,7 +68,7 @@ fn task() -> u64 {
     })
 }
 
-// SAFETY: every call goes straight to the system allocator with the caller's own arguments; the
+// SAFETY: every call goes straight to the system allocator with the caller's own arguments. the
 // records are a thread-local cell, atomics and the task's id, none of which allocates.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -147,7 +147,7 @@ struct Issued {
     allocations: u64,
     bytes: u64,
     largest: u64,
-    /// each allocation over 64 KiB, in the order made: what a failure is broken down by.
+    /// each allocation over 64 KiB, in the order made, which a failure is broken down by.
     large: Vec<u64>,
 }
 
@@ -211,12 +211,11 @@ fn issued(units: usize) -> Issued {
             largest: 0,
             large: Vec::new(),
         };
-        // the run asks for each unit itself, outside every unit's task, so what it allocates for
-        // them is what's made outside the units' tasks up to the last ask. a unit admitted at once
-        // has its task made and polled before the last ask, and that task's allocations are left
-        // out. a run of allocations is one task's up to the next made elsewhere.
+        // a unit admitted at once has its task made and polled before the last ask. counting only
+        // what's made outside every task leaves that task's allocations out.
         let mut polling = None;
-        // each run of one task's allocations: when it began, and whether it was a unit's task.
+        // each run of one task's allocations, up to the next made elsewhere, with when it began
+        // and whether it was a unit's task.
         let mut runs: Vec<(u64, bool)> = Vec::new();
         for event in 0..recorded {
             let task = TASK[event].load(Ordering::Relaxed);
@@ -234,9 +233,7 @@ fn issued(units: usize) -> Issued {
                 }
             }
         }
-        // what's counted rests on each ask being made by the run, outside the units' tasks: an
-        // ask made in a unit's task would leave its cost out. an ask falls in the last run of
-        // allocations begun by then.
+        // an ask falls in the last run of allocations begun by then.
         issued.in_unit_tasks = asks
             .iter()
             .filter(|&&ask| {
@@ -250,8 +247,9 @@ fn issued(units: usize) -> Issued {
 
 /// the most the run may allocate for a ready unit between run-setup's end and the last ask. the
 /// run asks for every ready unit one after another, so it's what the step before the last ask
-/// waits behind: the unit's ask and what the run keeps of it until its grant, a few kilobytes,
-/// never the state of the steps past it, which is allocated as the unit reaches them.
+/// waits behind. it covers the unit's ask and what the run keeps of it until its grant, a few
+/// kilobytes. it never covers the state of the steps past it, which is allocated as the unit
+/// reaches them.
 const PER_UNIT: u64 = 6 << 10;
 
 // a ready set's units are asked for by the run one after another, outside their tasks, so each

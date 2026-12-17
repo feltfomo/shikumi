@@ -1,9 +1,8 @@
-//! the user's upkeep, an owner's last work: the memory root and Shikumi's cache kept, what serves
-//! nothing removed, the cache's front-tier copies landed in its disk tier, and the cache's least
-//! recently used outputs let go; or the removal alone for a caller that deletes worktrees no
-//! owner follows. what of it holds the user's build lock, why the rest runs only while none of
-//! the user's builds does, and what's left when it stops, is in docs/architecture/memory-root.md
-//! and cache.md.
+//! the user's upkeep, an owner's last work. it keeps the memory root and Shikumi's cache, in the
+//! parts `Part` names, or does the removal alone for a caller that deletes worktrees no owner
+//! follows. docs/architecture/memory-root.md, under "The upkeep", and cache.md say which of it
+//! holds the user's build lock, why the rest runs only while none of the user's builds does, and
+//! what's left when it stops.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -18,74 +17,69 @@ pub(crate) trait Watch {
     fn removing(&self, _tree: &Path) {}
 }
 
-/// what every upkeep outside a test watches with: nothing.
+/// what every upkeep outside a test watches with, which sees nothing.
 pub(crate) struct Unwatched;
 
 impl Watch for Unwatched {}
 
 /// how long the upkeep waits for a gap in the user's builds each time it needs the build lock
-/// whole, before it leaves its work to a later owner: each build holds the lock for its whole run,
-/// so builds that overlap leave a worker that blocks no gap at all, and an owner kept waiting
-/// keeps every wait for its worktree's owners waiting too.
+/// whole, before it leaves its work to a later owner. each build holds the lock for its whole run,
+/// so builds that overlap leave a worker that blocks no gap at all. an owner kept waiting keeps
+/// every wait for its worktree's owners waiting too.
 const GAP: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// a part of the upkeep, in the order it runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Part {
-    Sweep,
-    Land,
-    SweepCache,
-    Evict,
-}
-
-impl Part {
-    const ALL: [Self; 4] = [Self::Sweep, Self::Land, Self::SweepCache, Self::Evict];
-
-    fn what(self) -> &'static str {
-        match self {
-            Self::Sweep => "removing what nothing uses from the memory root",
-            Self::Land => "landing the cache's outputs in its disk tier",
-            Self::SweepCache => "removing what nothing uses from the cache",
-            Self::Evict => "letting the cache's least recently used outputs go",
-        }
-    }
-
-    /// the step its span in the owner's trace is.
-    fn step(self) -> Step {
-        match self {
-            Self::Sweep => Step::MemorySweep,
-            Self::Land => Step::Landing,
-            Self::SweepCache => Step::CacheSweep,
-            Self::Evict => Step::Eviction,
-        }
+shikumi_closed::closed_set! {
+    /// a part of the upkeep, in the order it runs. `step` is the step its span in the owner's
+    /// trace is.
+    enum Part (what: &'static str, step: Step) {
+        Sweep => {
+            what: "removing what nothing uses from the memory root",
+            step: Step::MemorySweep,
+        },
+        Land => {
+            what: "landing the cache's outputs in its disk tier",
+            step: Step::Landing,
+        },
+        SweepCache => {
+            what: "removing what nothing uses from the cache",
+            step: Step::CacheSweep,
+        },
+        Evict => {
+            what: "letting the cache's least recently used outputs go",
+            step: Step::Eviction,
+        },
     }
 }
 
-/// the cache an owner's upkeep lands, sweeps and evicts from: its directory, the database its
-/// index is in, the front tier's directories, each build's handed copies in one of its own, and
-/// what [`crate::cache::plan_eviction`] chose to let go.
+/// the cache an owner's upkeep lands, sweeps and evicts from.
 #[derive(Debug, Clone, Copy)]
 pub struct Caching<'a> {
     pub dir: &'a CacheDir,
+    /// the database the cache's index is in.
     pub database: &'a Database,
+    /// the front tier's directories, each holding each build's handed copies in one of its own.
     pub handed: &'a [PathBuf],
+    /// what [`crate::cache::plan_eviction`] chose to let go.
     pub evicting: &'a [crate::cache::Evicting],
 }
 
-/// what an owner's upkeep came to: what went wrong or was left for a later owner, which costs
-/// memory or speed and fails nothing, the NAR bytes of the outputs it landed, and what it evicted.
+/// what an owner's upkeep came to.
 #[derive(Debug, Default)]
 pub struct Upkept {
+    /// what went wrong or was left for a later owner, which costs memory or speed and fails
+    /// nothing.
     pub warnings: Vec<String>,
+    /// the NAR bytes of the outputs it landed.
     pub landed_bytes: u64,
     pub evicted: crate::cache::Evicted,
 }
 
-/// what an upkeep came to: the parts that failed, each with why, and the part it stopped at for
-/// a later owner, if it did.
+/// what an upkeep came to.
 #[derive(Debug, Default)]
 struct Kept {
+    /// the parts that failed, each with why.
     failed: Vec<String>,
+    /// the part it stopped at for a later owner, if it did.
     stopped: Option<(Part, Stop)>,
     landed_bytes: u64,
     evicted: crate::cache::Evicted,
@@ -129,13 +123,13 @@ pub fn upkeep_memory(root: Option<Root>, trace: Option<&Trace>) -> Vec<String> {
 }
 
 /// removes from the user's memory root what serves nothing, as an owner's upkeep starts by
-/// doing, and returns what went wrong or was left: for whoever deleted worktrees or state
+/// doing, and returns what went wrong or was left. it's for whoever deleted worktrees or state
 /// directories and won't leave their memory to the next owner, such as a measured job's end.
 pub fn sweep_memory(root: Option<Root>) -> Vec<String> {
     keep_in(root, Whose::Sweep, (&Unwatched, None)).lines()
 }
 
-/// whose upkeep it is: an owner's, which keeps the whole root, or a sweep alone.
+/// whose upkeep it is, an owner's, which keeps the whole root, or a sweep alone.
 #[derive(Debug, Clone, Copy)]
 enum Whose<'a> {
     /// an owner's, with the cache it keeps, if it keeps one.
@@ -143,8 +137,8 @@ enum Whose<'a> {
     Sweep,
 }
 
-/// [`upkeep`] or [`sweep_memory`] in the user's memory root, if there is one, given, its removals
-/// seen by `watch` and each part it ran a span of `trace`'s where there is one. with no root, it
+/// [`upkeep`] or [`sweep_memory`] in the user's memory root, if one is given. `watch` sees its
+/// removals, and each part it ran is a span of `trace`'s where there is one. with no root, it
 /// lands, evicts and sweeps the cache alone, under the user's build lock and upkeep lock in the
 /// cache, as [`shikumi_state::memory::Locks`] places them.
 fn keep_in(
@@ -188,7 +182,7 @@ fn keep_in(
         watch,
     };
     let mut chain = Chain::start();
-    for part in Part::ALL {
+    for &part in Part::ALL {
         let start = trace.map(Trace::now);
         let ran = upkeep.run(part, whose, (&mut kept.landed_bytes, &mut kept.evicted));
         if let (Some(trace), Some(start)) = (trace, start) {
@@ -218,7 +212,7 @@ struct Upkeep<'a> {
 }
 
 impl Upkeep<'_> {
-    /// runs `part` for `whose` upkeep: a sweep alone keeps no cache. what a landing landed is
+    /// runs `part` for `whose` upkeep. a sweep alone keeps no cache. what a landing landed is
     /// added to `landed`, and what eviction let go to `evicted`.
     fn run(
         &self,
@@ -238,7 +232,7 @@ impl Upkeep<'_> {
     }
 
     /// lands each output the cache holds in its front tier in its disk tier, a batch a step, as
-    /// [`crate::cache::land`] does, and removes each front-tier copy it landed; one a live build's
+    /// [`crate::cache::land`] does, and removes each front-tier copy it landed. one a live build's
     /// lease names stays in the front tier for a later upkeep. a disk tier that's full leaves the
     /// rest in the front tier, said by name. what it landed is added to `landed`.
     fn land(&self, caching: Caching<'_>, landed: &mut u64) -> Result<(), Halt> {
@@ -276,7 +270,7 @@ impl Upkeep<'_> {
     }
 
     /// lets each path `caching` chose go, one a step, as [`crate::cache::evict_one`] does, only
-    /// while none of the user's builds runs; a path a live build leases stays for a later owner.
+    /// while none of the user's builds runs. a path a live build leases stays for a later owner.
     /// what went is added to `evicted`.
     fn evict(&self, caching: Caching<'_>, evicted: &mut crate::cache::Evicted) -> Result<(), Halt> {
         for evicting in caching.evicting {
@@ -324,9 +318,9 @@ impl Upkeep<'_> {
         self.quiet.remove(tree, || self.watch.removing(tree))
     }
 
-    /// takes what serves nothing out of use with the build lock held and removes it; then removes
-    /// each ended engine's directory from the engine directories the root still serves, which a
-    /// build that died left.
+    /// takes what serves nothing out of use with the build lock held, and removes it. then it
+    /// removes each ended engine's directory, which a build that died left, from the engine
+    /// directories the root still serves.
     fn sweep(&self) -> Result<(), Halt> {
         let Some(root) = self.root else {
             return Ok(());
@@ -337,7 +331,7 @@ impl Upkeep<'_> {
         }
         let engines = self.quiet.step(|| root.engines(self.held))?;
         for engine in engines {
-            // an ended engine's lock is held while its directory goes, so nothing claims its name;
+            // an ended engine's lock is held while its directory goes, so nothing claims its name.
             // a stop part way leaves the lock file, and a later sweep finds it ended again.
             let ended = crate::workdir::ended(&engine.join(crate::workdir::layout::ENGINES), None);
             for one in ended {
@@ -360,13 +354,13 @@ mod tests {
     /// how long a step of the upkeep the test waits for may take before the test fails naming it.
     const WAIT: Duration = Duration::from_secs(60);
 
-    /// the size of the memory filesystem the namespace tests mount: the reserve's 2 GiB has to be
-    /// free for a build to work in memory, and a size only caps what's written, so it costs no
-    /// memory.
+    /// the size of the memory filesystem the namespace tests mount. it's past
+    /// `shikumi_state::memory::RESERVE`, which has to be free for a build to work in memory. a size
+    /// only caps what's written, so it costs no memory.
     const MEMORY: u64 = 4 << 30;
 
     /// a root in the namespace's memory filesystem holding the run directories of a state
-    /// directory that's gone since, its engine directory a tree of `files` files: what the
+    /// directory that's gone since, its engine directory a tree of `files` files. it's what the
     /// sweep takes out and removes.
     fn gone_state(files: usize) -> (tempfile::TempDir, Root) {
         let directory = tempfile::tempdir().unwrap();
@@ -402,7 +396,7 @@ mod tests {
     }
 
     // a removal step that stalls, as a removal can for as long as the filesystem takes, doesn't
-    // hold a build that starts meanwhile: the step holds until the test lets it go, which it does
+    // hold a build that starts meanwhile. the step holds until the test lets it go, which it does
     // only once the build has the build lock. the removal then stops for the build, which holds
     // on until the upkeep returns.
     #[test]
@@ -463,7 +457,7 @@ mod tests {
     }
 
     // an upkeep doesn't block behind builds that hold the build lock back to back, which leave a
-    // blocking upkeep no gap: with a build holding it throughout, the upkeep returns, saying it
+    // blocking upkeep no gap. with a build holding it throughout, the upkeep returns, saying it
     // found no gap, and takes nothing out of use.
     #[test]
     fn an_upkeep_returns_while_a_build_holds_on_throughout() {
@@ -532,7 +526,7 @@ mod tests {
     }
 
     // a removal stops at the step after a build of the user's starts, so one removal step at most
-    // runs beside its compilers; what's left of the trees goes with a later owner's upkeep, which
+    // runs beside its compilers. what's left of the trees goes with a later owner's upkeep, which
     // spans each part it ran in its trace.
     #[test]
     fn a_removal_stops_once_a_build_starts() {
@@ -579,8 +573,9 @@ mod tests {
         assert_eq!(steps, parts, "the upkeep's parts weren't each a span");
     }
 
-    /// a cache in `at` with one output a build handed over: a copy in a build's directory under
-    /// the front tier's `handed`, recorded there with its stats and hash, as a hand-over leaves it.
+    /// a cache in `at` with one output a build handed over. it's a copy in a build's directory
+    /// under the front tier's `handed`, recorded there with its stats and hash, as a hand-over
+    /// leaves it.
     struct Handed {
         cache: shikumi_state::CacheDir,
         database: shikumi_state::Database,
@@ -642,8 +637,8 @@ mod tests {
             )
         }
 
-        /// what eviction with a bound of nothing chooses: every row, none of which the store
-        /// holds.
+        /// what eviction with a bound of nothing chooses, which is every row, since the store holds
+        /// none of them.
         fn plan(&self) -> Vec<crate::cache::Evicting> {
             let store = shikumi_transport::MemoryStore::default();
             let (evicting, _) = tokio::runtime::Builder::new_current_thread()
@@ -698,7 +693,7 @@ mod tests {
     }
 
     // the cache is per user, so an output nothing roots, which no registered worktree's kept
-    // generations list, is evicted like any other: past a bound of nothing its row and its copy
+    // generations list, is evicted like any other. past a bound of nothing its row and its copy
     // go, as the owner's last work.
     #[test]
     fn an_output_nothing_roots_is_evicted_like_any_other() {
@@ -718,7 +713,7 @@ mod tests {
     }
 
     // the disk tier's bound counts only what has landed there, and eviction chooses only from
-    // that: a copy still in the front tier is memory's, so past a bound of nothing it stays until
+    // that. a copy still in the front tier is memory's, so past a bound of nothing it stays until
     // it lands, and goes after.
     #[test]
     fn eviction_counts_and_chooses_only_what_has_landed() {
@@ -734,7 +729,7 @@ mod tests {
         assert_eq!(handed.plan().len(), 1);
     }
 
-    // eviction lets go only of what its plan saw: a path used again after the plan, as one
+    // eviction lets go only of what its plan saw. a path used again after the plan, as one
     // rebuilt or reused is, stays for a later owner to weigh again.
     #[test]
     fn an_output_used_since_the_plan_isnt_evicted() {
@@ -762,7 +757,7 @@ mod tests {
         assert_eq!(handed.rows(), 1);
     }
 
-    // eviction runs in the upkeep's lane: while a build of the user's holds the build lock, it
+    // eviction runs in the upkeep's lane. while a build of the user's holds the build lock, it
     // lets nothing go, and leaves the rest to a later owner.
     #[test]
     fn with_a_build_running_eviction_lets_nothing_go() {
@@ -786,7 +781,7 @@ mod tests {
         drop(building);
     }
 
-    // one user's owners share one lane: an owner that finds another's upkeep lock held leaves the
+    // one user's owners share one lane. an owner that finds another's upkeep lock held leaves the
     // landing to it, so two never copy at once, and the next one lands once the lock is free.
     #[test]
     fn an_owner_whose_upkeep_another_holds_copies_nothing() {
@@ -806,7 +801,7 @@ mod tests {
     }
 
     // a build that dies leaves its run directories in its engine's directory in the root, beside
-    // a state directory that's still there: any sweep of the root takes an ended engine's
+    // a state directory that's still there. any sweep of the root takes an ended engine's
     // directory, and leaves a running one's.
     #[test]
     fn a_dead_build_s_run_directories_go_at_the_next_sweep() {
@@ -843,7 +838,7 @@ mod tests {
         let running = crate::workdir::WorkDir::claim_in(&engine).unwrap();
         let running_dir = running.build_dir(0);
         std::fs::create_dir_all(&running_dir).unwrap();
-        // an engine whose process died: its lock file is there, and nothing holds it.
+        // an engine whose process died. its lock file is there, and nothing holds it.
         let engines = engine.join(crate::workdir::layout::ENGINES);
         let dead = engines.join("1-dead");
         std::fs::create_dir_all(dead.join("staging/0/out")).unwrap();

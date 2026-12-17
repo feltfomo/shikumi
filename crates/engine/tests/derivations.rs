@@ -1,6 +1,6 @@
 //! the engine driving one derivation per unit against a store held in memory, which builds a
 //! derivation by registering its outputs. what the daemon's sandbox does with a unit is checked in
-//! the conformance VMs; this checks what the engine pays around each build.
+//! the conformance VMs. this checks what the engine pays around each build.
 
 use std::collections::BTreeSet;
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -103,7 +103,7 @@ impl Plan for Graph {
     }
 }
 
-// the cores a build may use reach the engine through its config, read once by whoever starts it:
+// the cores a build may use reach the engine through its config, read once by whoever starts it.
 // an engine given a count no machine has tells its units their share of that count, not of the
 // machine's, so nothing in the engine reads the machine for it.
 #[test]
@@ -135,7 +135,7 @@ fn the_cores_a_build_is_given_are_what_its_units_share() {
     });
 }
 
-/// what a build of a chain this long cost: state writes asked for, and path-info queries sent.
+/// what a build of a chain this long cost, in state writes asked for and path-info queries sent.
 fn cost(length: usize) -> (u64, usize) {
     let directory = tempfile::tempdir().unwrap();
     let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
@@ -169,9 +169,9 @@ fn cost(length: usize) -> (u64, usize) {
     (database.writes(), store.calls(Operation::QueryPathInfo))
 }
 
-// each unit's build is followed by what records it: its output's provenance, its address's and its
-// action's entry. every commit waits for the disk behind one lock, so a unit takes one write and
-// one path-info query, whatever the build around it costs.
+// a unit's build is recorded by its output's provenance, its address's entry and its action's
+// entry. every commit waits for the disk behind one lock, so a unit takes one write and one
+// path-info query, whatever the build around it costs.
 #[test]
 fn a_derivation_unit_writes_its_state_once_and_asks_for_its_path_info_once() {
     let (short_writes, short_queries) = cost(1);
@@ -257,13 +257,13 @@ struct Holding {
 
 #[derive(Default)]
 struct Held {
-    /// the workers parked now: their park hook ran and their unpark hook hasn't since.
+    /// the workers parked now, whose park hook ran and whose unpark hook hasn't since.
     parked: std::collections::HashSet<std::thread::ThreadId>,
     /// the workers waiting in their unpark hook for the hold to begin.
     waiting: std::collections::HashSet<std::thread::ThreadId>,
-    /// set once the hold is asked for: every unpark from then waits for it to begin.
+    /// set once the hold is asked for. every unpark from then waits for it to begin.
     armed: bool,
-    /// when the hold ends, set as it begins: every unpark before then lasts until then.
+    /// when the hold ends, set as it begins. every unpark before then lasts until then.
     until: Option<std::time::Instant>,
 }
 
@@ -327,8 +327,8 @@ enum Hold {
 /// the late steps of a fan's build in the derivation executor, on a runtime built as a build's
 /// with `workers` workers, with `hold`'s workers held for `held` once the fan's units' syntheses
 /// have begun. the syntheses go on once the hold has begun, so each of their next steps is ready
-/// while it lasts. beside them, for a failure to name: which worker [`Hold::One`] held and from
-/// when, and each late step's worker's wake and held lines over its stretch.
+/// while it lasts. beside them, for a failure to name, it returns which worker [`Hold::One`] held
+/// and from when, and each late step's worker's wake and held lines over its stretch.
 fn late_steps(
     workers: NonZeroUsize,
     hold: Hold,
@@ -416,7 +416,7 @@ fn late_steps(
 
 /// `trace`, once nothing but this holds it, which is so once its build has returned and its waking
 /// guard is settled. a holder left past that is work outliving its owner, the build's or the
-/// guard's hooks: the failure says how many hold it, what was still running on the runtime and its
+/// guard's hooks. the failure says how many hold it, what was still running on the runtime and its
 /// pools, and when the last of them let go.
 fn alone(trace: Arc<Trace>, runtime: &tokio::runtime::Runtime) -> Trace {
     let trace = match Arc::try_unwrap(trace) {
@@ -452,7 +452,7 @@ fn alone(trace: Arc<Trace>, runtime: &tokio::runtime::Runtime) -> Trace {
 }
 
 /// the worker [`Hold::One`] held, as the trace's counters name a thread, and when its hold began
-/// on the monotonic clock; none until it begins.
+/// on the monotonic clock. it's none until it begins.
 type HeldOn = Option<(Option<u32>, u64)>;
 
 /// what names a failure of a run whose hold, if one worker's, began at `held_on` on its worker.
@@ -527,7 +527,7 @@ fn record(
                 other => format!("{other:?}"),
             })
             .collect();
-        // what the step's own task recorded over the stretch: none means it awaited something
+        // what the step's own task recorded over the stretch. none means it awaited something
         // the trace doesn't name.
         let task_spans: Vec<String> = finished
             .spans
@@ -552,9 +552,7 @@ fn record(
 }
 
 // a build's steps run on several workers, so while one worker is held, every ready step not
-// queued behind it starts on the others: with every unit of a fan ready while one worker is held
-// until each unit has asked the store to build it, the build finishes. on one worker, or with a
-// step stranded behind the held one, the hold would never end.
+// queued behind it starts on the others, and a fan's build finishes.
 #[test]
 fn work_holding_one_worker_keeps_no_ready_step_waiting() {
     let (_, record) = late_steps(WORKERS, Hold::One, std::time::Duration::ZERO);
@@ -564,7 +562,7 @@ fn work_holding_one_worker_keeps_no_ready_step_waiting() {
     );
 }
 
-// the wait rule is held where the gate runs: every worker held while a step's data is ready shows
+// the wait rule is held where the gate runs. every worker held while a step's data is ready shows
 // as that step starting late, named, in a real build's trace. the bound the test asks for is far
 // above any scheduling noise, so it doesn't flake on a loaded machine.
 #[test]
@@ -578,11 +576,9 @@ fn work_holding_every_worker_while_a_step_could_start_is_named_late() {
     );
 }
 
-// a build's blocking threads for its units' jobs are started inside its set-up, and set-up's end
-// is what lets its first unit start, so a slow start of those threads is set-up's time, never a
-// unit's lateness that nothing names. here every thread the pool starts once the build is under
-// way takes a while to come up: the threads set-up starts come up inside set-up, and every unit's
-// build starts after set-up ends, whatever either takes.
+// a build starts its units' blocking threads inside its set-up, and set-up's end lets its first
+// unit start. a slow start of those threads is set-up's time, never a unit's lateness that
+// nothing names.
 #[test]
 fn a_slow_start_of_the_blocking_pool_makes_no_unit_start_late() {
     let slow = std::time::Duration::from_millis(100);
@@ -660,11 +656,10 @@ fn a_slow_start_of_the_blocking_pool_makes_no_unit_start_late() {
     );
 }
 
-// a wave of thousands of units whose first act is admission, all ready as the build starts, is
-// asked for by the run itself: each unit's ask is made in the run's poll that found it ready,
-// after its gathering and before its task is spawned, so no ask waits for a task to be made. each
-// unit is of that kind: the walk made its action and found nothing for it, and it has no partner
-// to wait on.
+// a ready unit whose first act is admission is asked for by the run itself, in the poll that
+// found it ready. the ask comes after its gathering and before its task is spawned, so no ask
+// waits for a task to be made. every unit of this wave is of that kind, since the walk finds
+// nothing for its action and it has no partner to wait on.
 #[test]
 fn a_wave_s_units_are_asked_for_by_the_run_before_their_tasks() {
     const WIDTH: usize = 3000;
@@ -740,7 +735,7 @@ fn a_wave_s_units_are_asked_for_by_the_run_before_their_tasks() {
 
 // a unit's `.drv` between its add and its build, and its output between its build and the read that
 // re-addresses it, may be on a connection or in a process that has ended, so only the build's hold
-// keeps them from a collection; without it the build fails with a missing derivation or output, as
+// keeps them from a collection. without it the build fails with a missing derivation or output, as
 // the conformance `windows` probe shows on a daemon. a store held in memory roots nothing on its
 // own, so a collection at either point takes whatever the build's hold doesn't keep.
 #[test]
@@ -825,7 +820,7 @@ fn built_with(slots: usize, store: MemoryStore) -> (BTreeSet<StorePath>, BTreeSe
 
 // a derivation's path is its identity in the action index and in every binary cache, so it has to
 // be the same on every machine. the cores a build may use differ with what it's given and its
-// slots, and reach the builder only through what the store is told beside the build: two engines
+// slots, and reach the builder only through what the store is told beside the build. two engines
 // that split their cores differently tell their builds different cores and add the same
 // derivations.
 #[test]
@@ -857,7 +852,7 @@ fn the_cores_a_build_is_told_never_reach_a_derivation_s_hash() {
 
 // an engine reads the client's options once, under the trace of the first build that needs them,
 // and serves later builds on it too. a later build under a trace of its own builds a derivation
-// with those options, and its trace still finishes: nothing in it waits on a span another trace
+// with those options, and its trace still finishes. nothing in it waits on a span another trace
 // holds.
 #[test]
 fn a_second_build_on_one_engine_reads_no_span_of_the_first_s_trace() {
@@ -891,7 +886,7 @@ fn a_second_build_on_one_engine_reads_no_span_of_the_first_s_trace() {
                 now,
             );
         }
-        // the second chain's first unit is the first's, reused; its second is built.
+        // the second chain's first unit is the first's, reused. its second is built.
         for (length, trace) in [(1, &first), (2, &second)] {
             engine
                 .build(
@@ -948,10 +943,8 @@ impl Plan for Gated {
 }
 
 // a unit made ready while the slots are taken and shorter units wait for one gets the next slot
-// freed: nothing a unit holds while it waits for a slot keeps a taller one from asking. one slot;
-// once a first unit is built, four short units and a chain of four are ready, and the chain's
-// first is synthesized only after a short unit is building, paused, and the others wait for the
-// slot. the build is let go once the chain's first has had time to ask, and it's built next.
+// freed. nothing a unit holds while it waits for a slot keeps a taller one from asking. the
+// taller unit is a chain's first, made ready only once a short unit holds the one slot.
 #[test]
 fn a_taller_unit_made_ready_while_shorter_ones_wait_gets_the_next_freed_slot() {
     let directory = tempfile::tempdir().unwrap();
@@ -996,11 +989,12 @@ fn a_taller_unit_made_ready_while_shorter_ones_wait_gets_the_next_freed_slot() {
             let building = store.pause(Operation::Build);
             first.release.notify_one();
             building.entered.notified().await;
-            // long enough for the other short units to ask for the slot and wait for it.
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            // the other three short units wait, each for admission or for the slot.
+            engine.asks_waiting(3).await;
             plan.open.say();
-            // long enough for the chain's first to be synthesized and ask for the slot.
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            // the chain's first, made ready, waits beside them: for the slot when nothing a short
+            // unit holds keeps it from asking, and for admission when something does.
+            engine.asks_waiting(4).await;
             building.release.notify_one();
         };
         let (built, ()) = tokio::join!(
@@ -1028,7 +1022,7 @@ fn a_taller_unit_made_ready_while_shorter_ones_wait_gets_the_next_freed_slot() {
 }
 
 // a confirmation is a derivation build like a unit's, told the same share of the machine's cores,
-// so it takes a build slot as a unit does: on one slot, a second confirmation waits while the
+// so it takes a build slot as a unit does. on one slot, a second confirmation waits while the
 // first builds, rather than building beside it on cores nothing counted.
 #[test]
 fn confirmations_side_by_side_take_a_build_slot_each() {
@@ -1062,10 +1056,18 @@ fn confirmations_side_by_side_take_a_build_slot_each() {
         let building = store.pause(Operation::Build);
         let watching = async {
             building.entered.notified().await;
-            // long enough for a second confirmation that took no slot to reach its build.
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let second = store.pause(Operation::Build);
+            // the second confirmation either waits for the slot or builds beside the first, which
+            // it may have started before the pause was set.
+            if store.calls(Operation::Build) - before < 2 {
+                tokio::select! {
+                    () = engine.asks_waiting(1) => {}
+                    () = second.entered.notified() => {}
+                }
+            }
             let beside = store.calls(Operation::Build) - before;
             building.release.notify_one();
+            second.release.notify_one();
             beside
         };
         let (first, second, beside) = tokio::join!(
@@ -1121,7 +1123,7 @@ fn added_by(store: &Arc<MemoryStore>) -> Vec<String> {
     })
 }
 
-// a build names only what the store lacked before it: whoever deletes what a job added mustn't
+// a build names only what the store lacked before it. whoever deletes what a job added mustn't
 // take a path the store already held. a second build with a state database of its own makes
 // every unit again, but its derivations, outputs and their content-addressed copies are there.
 #[test]

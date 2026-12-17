@@ -1,16 +1,17 @@
-//! the owned sandbox's part of an engine's work directory: each engine's own directory, holding its
-//! run directories and its jobservers, and the lock beside it that says the
-//! engine is running. [`layout`] is the one place that layout is named, so the engine that makes an
-//! entry, the sweep that removes an ended engine's, and the tests that look at them agree on it.
+//! the owned sandbox's part of an engine's work directory. that's each engine's own directory,
+//! holding its run directories and its jobservers, and the lock beside it that says the engine is
+//! running. docs/architecture/execution.md, under "An engine's directory", says how they last.
 
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// the names of the work directory's entries for the owned sandbox.
+/// the names of the work directory's entries for the owned sandbox. this is the one place they're
+/// named, so the engine that makes an entry, the sweep that removes an ended engine's, and the
+/// tests that look at them agree on it.
 pub mod layout {
-    /// where every engine's directory and lock are, in the work directory; anything outside it
+    /// where every engine's directory and lock are, in the work directory. anything outside it
     /// is no engine's.
     pub const ENGINES: &str = "engines";
     /// a lock's name is its engine's, then this.
@@ -33,9 +34,9 @@ pub(crate) struct WorkDir {
     claim: Arc<Claim>,
 }
 
-/// an engine's directory and its lock, a shared lock on the file beside the directory, held for
-/// as long as anything of the engine's may write in the directory: the kernel drops it when the
-/// process ends, however it ends, so a later engine knows the directory is left over. when the
+/// an engine's directory and its lock, a shared lock on the file beside the directory. it's held
+/// for as long as anything of the engine's may write in the directory. the kernel drops it when
+/// the process ends, however it ends, so a later engine knows the directory is left over. when the
 /// last holder lets go, the engine ended cleanly, and both go.
 #[derive(Debug)]
 pub(crate) struct Claim {
@@ -58,7 +59,7 @@ fn lock_of(engines: &Path, name: &str) -> PathBuf {
     engines.join(format!("{name}{LOCK}"))
 }
 
-/// removes an engine's directory and, once that's gone, its lock: a lock is made first and
+/// removes an engine's directory and, once that's gone, its lock. a lock is made first and
 /// removed last, so a directory is never left without one.
 fn remove_engine(dir: &Path, lock: &Path) {
     if shikumi_tree::remove_tree(dir).is_ok() {
@@ -115,11 +116,11 @@ impl WorkDir {
     }
 }
 
-/// a new name in `dir` with its lock made and held shared, as an engine's is: a sweep can find the
-/// lock in the moment before it's taken, take it, and remove it; the name then goes, and another
+/// a new name in `dir` with its lock made and held shared, as an engine's is. a sweep can find the
+/// lock in the moment before it's taken, take it, and remove it. the name then goes, and another
 /// is made. a name is the pid and a random part, since a pid alone is reused by the kernel and
-/// repeated across PID namespaces, so two engines, or an engine and an ended one's leftovers,
-/// would share names.
+/// repeated across PID namespaces. two engines, or an engine and an ended one's leftovers, would
+/// share names.
 fn new_lock(dir: &Path) -> io::Result<(String, PathBuf, File)> {
     loop {
         let name = format!("{}-{}", std::process::id(), random_part()?);
@@ -149,8 +150,8 @@ fn random_part() -> io::Result<String> {
 
 /// removes the directory and lock of every engine in `engines` but `mine` that has ended, as
 /// [`ended`] finds them. a directory whose removal fails keeps its lock file for the next sweep.
-/// `between` is called with each ended
-/// engine's name once it's found ended and before its directory goes.
+/// `between` is called with each ended engine's name once it's found ended and before its
+/// directory goes.
 fn sweep(engines: &Path, mine: &str, mut between: impl FnMut(&str)) {
     for ended in ended(engines, Some(mine)) {
         between(&ended.name);
@@ -168,19 +169,20 @@ pub(crate) struct Ended {
 }
 
 impl Ended {
-    /// its directory has gone: its lock goes too, last, as an engine's does.
+    /// its directory has gone, so its lock goes too, last, as an engine's does.
     pub(crate) fn gone(self) {
         let _ = std::fs::remove_file(&self.lock_path);
     }
 }
 
-/// every engine in `engines` but `mine` that has ended: one whose lock can be taken alone has no
-/// engine holding it. a lock is the test, never a pid, which is reused and means nothing across PID
-/// namespaces. a directory with no lock file beside it stays: an engine makes its lock first and
-/// removes it last, so only something outside Shikumi, such as a cleaner of old files, removed
-/// it, and its engine may well be running. for [`sweep`], and for whoever removes their
-/// directories a step at a time, such as the memory root's upkeep, which reaches a
-/// dead build's run directories without waiting for an engine to claim that work directory again.
+/// every engine in `engines` but `mine` that has ended, for [`sweep`] and for whoever removes their
+/// directories a step at a time. the memory root's upkeep is one, which reaches a dead build's run
+/// directories without waiting for an engine to claim that work directory again.
+///
+/// an engine whose lock can be taken alone has ended. a lock is the test, never a pid, which is
+/// reused and means nothing across PID namespaces. a directory with no lock file beside it stays.
+/// an engine makes its lock first and removes it last, so only something outside Shikumi, such as
+/// a cleaner of old files, removed it, and its engine may well be running.
 pub(crate) fn ended(engines: &Path, mine: Option<&str>) -> Vec<Ended> {
     let Ok(entries) = std::fs::read_dir(engines) else {
         return Vec::new();
@@ -230,7 +232,7 @@ mod tests {
     use super::*;
 
     // a sweep can take a new engine's lock in the moment between the engine making it and taking
-    // it, and remove it: the engine has to notice and claim another name, so no later sweep can
+    // it, and remove it. the engine has to notice and claim another name, so no later sweep can
     // remove its directory while it runs.
     #[test]
     fn a_lock_a_sweep_took_first_is_made_again() {

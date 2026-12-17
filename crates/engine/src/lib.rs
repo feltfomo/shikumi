@@ -1,11 +1,7 @@
-//! the build engine: it schedules a plan's units as dataflow and runs each one's action through
+//! the build engine. it schedules a plan's units as dataflow and runs each one's action through
 //! one of two executors, the owned sandbox or one derivation per unit, behind the same action
-//! record. a unit starts as soon as its own inputs have outputs, never by graph level.
-//!
-//! the engine owns a build's concurrency and cancellation: every task belongs to the build that
-//! started it, so dropping a build's future stops everything it was doing; [`interruptible`] ties
-//! that to Ctrl-C. what a drop ends, in the sandbox and in the daemon, is in
-//! docs/architecture/execution.md and store-transport.md.
+//! record. docs/architecture/scheduling.md says when a unit starts, and execution.md and
+//! store-transport.md what dropping a build's future ends in the sandbox and in the daemon.
 
 mod aside;
 mod cache;
@@ -86,8 +82,9 @@ pub enum Choice {
 }
 
 impl Choice {
-    /// whether a build that asks for this may run its units in the owned sandbox, the one
-    /// executor that shows an input's [`Tree`]: what a plan's inputs need kept beside them.
+    /// whether a build that asks for this may run its units in the owned sandbox. it's the one
+    /// executor that shows an input's [`Tree`], so it decides what a plan's inputs need kept
+    /// beside them.
     pub fn may_run_owned(self) -> bool {
         match self {
             Self::Edit => shikumi_sandbox::SUPPORTED,
@@ -104,29 +101,29 @@ pub struct Config {
     pub work_dir: WorkPlace,
     /// how many units' processes run at once.
     pub slots: NonZeroUsize,
-    /// the cores the build may use: the jobserver's tokens, which each unit's share is told from.
-    /// the command's entry reads it once, from the machine or the person, and hands it here, so
-    /// nothing in the engine reads the machine for it.
+    /// the cores the build may use. they're the jobserver's tokens, and each unit is told its share
+    /// of them. the command's entry reads it once, from the machine or the person, so nothing in
+    /// the engine reads the machine for it.
     pub cores: NonZeroUsize,
     pub choice: Choice,
     /// where the owned sandbox's outputs go once a build is done with them.
     pub cache: Cache,
-    /// the worktree's own warm sessions, one per key, which the owned sandbox seeds from first and
-    /// keeps each finished run's in. without them, a run seeds from nothing and keeps nothing.
+    /// the worktree's own warm sessions, one per key. the owned sandbox seeds from them first and
+    /// keeps each finished run's in them. without them, a run seeds from nothing and keeps nothing.
     pub sessions: Option<Sessions>,
     /// where the machine's available memory is read while the build's runs write in a work
-    /// directory in memory: the memory root's, for a build placed in one. none reads nothing, as
-    /// for a build on disk.
+    /// directory in memory. it's the memory root's, for a build placed in one. none reads nothing,
+    /// as for a build on disk.
     pub machine: Option<shikumi_state::memory::Machine>,
 }
 
 /// a worktree's warm sessions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sessions {
-    /// the worktree's sessions directory, where its sessions work and rest, one slot per key,
-    /// each under its key's lock there.
+    /// the worktree's sessions directory, where its sessions work and rest. it holds one slot per
+    /// key, each under its key's lock there.
     pub dir: PathBuf,
-    /// the worktree's roots directory, which is gone once the worktree is: then its slots are
+    /// the worktree's roots directory, which is gone once the worktree is. then its slots are
     /// another worktree's to adopt.
     pub worktree: PathBuf,
 }
@@ -163,20 +160,21 @@ impl Sessions {
     }
 }
 
-/// Shikumi's own cache, as an engine fills it: the user's cache directory, its disk tier and stable
-/// names, and the front tier a build hands its outputs to, beside the engine's work directory on
-/// each filesystem its runs are on, since an output moves there by a rename.
+/// Shikumi's own cache, as an engine fills it.
 #[derive(Debug, Clone)]
 pub struct Cache {
+    /// the user's cache directory, with its disk tier and stable names.
     pub dir: shikumi_state::CacheDir,
+    /// the front tier a build hands its outputs to. it sits beside the engine's work directory on
+    /// each filesystem its runs are on, since an output moves there by a rename.
     pub handed: WorkPlace,
 }
 
 impl Cache {
-    /// the directory of the tier `row`'s copy is in: the side of the front tier the build handed
-    /// it to, or the disk tier's stable names. one filesystem holds a tier, so what's read of its
-    /// filesystem holds for every copy in it. a front copy outside both sides, which no build of
-    /// this engine hands, is its own tier.
+    /// the directory of the tier `row`'s copy is in. that's the side of the front tier the build
+    /// handed it to, or the disk tier's stable names. one filesystem holds a tier, so what's read
+    /// of its filesystem holds for every copy in it. a front copy outside both sides, which no
+    /// build of this engine hands, is its own tier.
     pub fn tier_of(&self, row: &shikumi_state::Cached) -> PathBuf {
         let Some(front) = &row.front else {
             return self.dir.names();
@@ -335,12 +333,12 @@ impl From<ReaddressError> for EngineError {
     }
 }
 
-/// why a codegen unit's process released nothing for its metadata unit: what went wrong, and the
-/// errno of the build's own system call that failed, where one did. a program's failure carries
-/// none, whatever its log says.
+/// why a codegen unit's process released nothing for its metadata unit.
 #[derive(Debug)]
 pub struct Unreleased {
     pub what: String,
+    /// the errno of the build's own system call that failed, where one did. a program's failure
+    /// carries none, whatever its log says.
     pub errno: Option<i32>,
 }
 
@@ -395,24 +393,27 @@ pub struct Produced {
     /// the unit's content-addressed output.
     pub output: StorePath,
     pub outcome: Outcome,
-    /// the output's NAR bytes sent to the store for it; zero when its address was already valid.
+    /// the output's NAR bytes sent to the store for it. it's zero when its address was already
+    /// valid.
     pub sent: u64,
 }
 
-/// where a build roots its outputs: a worktree's generations, which the build's next one goes
-/// into unless the newest already roots the same set, and whether the plan came from a cache, so
-/// nothing it was made from changed since it was kept, which the no-op guards rest on.
+/// where a build roots its outputs.
 #[derive(Debug, Clone)]
 pub struct Rooting {
+    /// the worktree's generations. the build's next one goes into them unless the newest already
+    /// roots the same set.
     pub generations: Generations,
+    /// whether the plan came from a cache, so nothing it was made from changed since it was kept.
+    /// the no-op guards rest on it.
     pub cached: bool,
-    /// set once the build is asked to stop, as a first Ctrl-C does: its compilers are stopped at
-    /// once, and with nothing compiling it saves what it had finished, its outputs and their
-    /// records and the sessions they left, before it returns. none where nothing can ask.
+    /// set once the build is asked to stop, as a first Ctrl-C does. none where nothing can ask.
+    /// docs/architecture/execution.md, under "A build asked to stop", says what the build does
+    /// then.
     pub interrupt: Option<tokio::sync::watch::Receiver<bool>>,
-    /// whether the build may leave the worktree's owner what it can't finish without the store:
-    /// its runs' keeps, and a generation whose store part changed. without it, it does that work
-    /// itself before it returns.
+    /// whether the build may leave the worktree's owner what it can't finish without the store.
+    /// that's its runs' keeps, and a generation whose store part changed. without it, the build
+    /// does that work itself before it returns.
     pub owner: bool,
     /// the worktree's registration, which the engine waits for before it writes the build's
     /// roots.
@@ -421,7 +422,7 @@ pub struct Rooting {
 
 /// a worktree's registration in the state database, which eviction reads to leave the
 /// worktree's generations alone. it only has to have landed once the build has roots for
-/// eviction to leave alone, so a build starts it beside its own setup, and the engine waits for
+/// eviction to leave alone. so a build starts it beside its own setup, and the engine waits for
 /// it just before it writes them.
 #[derive(Debug, Clone)]
 pub struct Registered {
@@ -468,9 +469,9 @@ impl Registering {
     }
 }
 
-/// a directory a build works in and, for one in memory, the same on disk, where the build's work
-/// goes on once the memory filesystem is full. what fills it, and how a run that failed for want
-/// of room runs again on disk, is in docs/architecture/memory-root.md.
+/// a directory a build works in. for one in memory, it's also the same on disk, where the build's
+/// work goes on once the memory filesystem is full. docs/architecture/memory-root.md says what
+/// fills it, and how a run that failed for want of room runs again on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkPlace<T = PathBuf> {
     pub dir: T,
@@ -524,35 +525,35 @@ impl WorkPlace {
 /// how a build learned what it could reuse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Asked {
-    /// from the guards alone: every unit was found, and its outputs are rooted as they'd be, so
+    /// from the guards alone. every unit was found, and its outputs are rooted as they'd be, so
     /// the store wasn't asked anything.
     Guards,
-    /// from the store, in one query: a build that roots nothing, or one whose rooting this guard
-    /// failed for.
+    /// from the store, in one query. that's a build that roots nothing, or one whose rooting this
+    /// guard failed for.
     Store(Option<Guard>),
 }
 
-/// a finished build: each unit's output, in plan order, and the hold, the transport's own, that
-/// keeps all of them valid until the caller drops it, once it has rooted them.
+/// a finished build.
 #[derive(Debug)]
 pub struct Built<H> {
+    /// each unit's output, in plan order.
     pub units: Vec<Produced>,
     /// how the build learned what it could reuse.
     pub asked: Asked,
     /// the NAR bytes of the plan's inputs it sent to the store.
     pub source_bytes: u64,
     pub rooted_by: RootedBy,
-    /// the cache's rows of every unit output whose home is the cache, found or made: where each
-    /// one's copy is, which its stable name is made from.
+    /// the cache's rows of every unit output whose home is the cache, found or made. a row says
+    /// where its copy is, and its stable name is made from that.
     pub cached: std::collections::BTreeMap<StorePath, shikumi_state::Cached>,
     /// what the build's runs were seeded from.
     pub seeds: Seeds,
     /// whether the memory filesystem the build's work directory is on filled, which sent the
     /// runs that started after to disk.
     pub filled: bool,
-    /// why the build stopped placing runs in memory, if it did: the machine's available memory
-    /// neared its reserve, or couldn't be read. either filled the build as a full memory
-    /// filesystem would and stopped runs in memory to run again on disk.
+    /// why the build stopped placing runs in memory, if it did. either the machine's available
+    /// memory neared its reserve, or it couldn't be read. either filled the build as a full memory
+    /// filesystem would, and stopped runs in memory to run again on disk.
     pub drained: Option<Drained>,
     /// how many work products the runs' finished sessions kept from their seeds rather than made
     /// again, which is what shows a seed was used, not only given.
@@ -563,7 +564,7 @@ pub struct Built<H> {
     /// build.
     pub unwatched: Option<WatchLimit>,
     /// what each unit's program printed when it ran and succeeded, such as its compiler's
-    /// warnings, by its place in the plan, in plan order; a unit whose program printed nothing,
+    /// warnings, by its place in the plan, in plan order. a unit whose program printed nothing,
     /// or that didn't run, has none.
     pub printed: Vec<(usize, String)>,
     /// each unit that ran whose derivation gives different bytes from one build to the next, by
@@ -572,6 +573,8 @@ pub struct Built<H> {
     /// what released the build's end, its last steps, which releases whatever the caller does
     /// with what it built.
     pub chain: Chain,
+    /// the transport's own hold, which keeps every unit's output valid until the caller drops it,
+    /// once it has rooted them.
     pub hold: H,
     pub spent: Spent,
 }
@@ -584,12 +587,12 @@ pub enum RootedBy {
     /// the generation the build wrote.
     Generation(Generation),
     /// the build handed its runs' keeps to its worktree's owner, or named a generation whose
-    /// store part changed for the owner to write. its caller has to start the owner: until then
+    /// store part changed for the owner to write. its caller has to start the owner. until then
     /// only the build's hold keeps the store part.
     Owner {
         /// the runs' keeps, each with its key's lock, for the owner to make.
         keeps: Vec<warm::HandedKeep>,
-        /// the generation the build wrote itself, by files alone; none where it named one for
+        /// the generation the build wrote itself, by files alone. none where it named one for
         /// the owner to write.
         written: Option<Generation>,
     },
@@ -609,12 +612,13 @@ impl RootedBy {
     }
 }
 
-/// what a build made and reads no more, such as what its walk made of each unit, given to its
-/// caller rather than freed before the build returns: freeing it costs about what making it did,
-/// and nothing waits for it. however it's let go of, it's freed on the data-parallel pool, never
-/// on the thread that lets go: dropped, the pool frees it on its own, and [`Spent::free`] waits
-/// for that. a command about to exit leaves it to the process's end, where the system takes the
-/// memory back whole.
+/// what a build made and reads no more, such as what its walk made of each unit. it's given to the
+/// caller rather than freed before the build returns, since freeing it costs about what making it
+/// did and nothing waits for it.
+///
+/// it's freed on the data-parallel pool, never on the thread that lets it go. dropped, the pool
+/// frees it on its own. [`Spent::free`] waits for that. a command about to exit leaves it to the
+/// process's end, where the system takes the memory back whole.
 #[derive(Default)]
 pub struct Spent(Vec<Box<dyn Send>>);
 
@@ -624,7 +628,7 @@ impl Spent {
         self.0.push(Box::new(value));
     }
 
-    /// frees what's kept on the data-parallel pool; the future ends once it's freed. the job
+    /// frees what's kept on the data-parallel pool. the future ends once it's freed. the job
     /// carries its caller's site, not this line's.
     #[track_caller]
     pub fn free(mut self) -> impl Future<Output = ()> + Send + 'static {
@@ -687,27 +691,25 @@ pub(crate) struct Core<T> {
     /// each free one granted in [`queue::Priority`]'s order.
     pub(crate) slots: Arc<queue::Queue>,
     /// the room for units' work around their processes' runs, outside any build slot, granted in
-    /// the slots' order: twice the slots, so a unit can be ready for each slot as another finishes
-    /// with its own, while that work, which waits on disks and the daemon, can't queue without
-    /// bound.
+    /// the slots' order. docs/architecture/scheduling.md, under "The room for unit work", says why
+    /// it's twice the slots.
     pub(crate) units: Arc<queue::Queue>,
-    /// one permit per unit set up, or setting up, and not yet given its slot, granted in the
-    /// slots' order before a unit-work place: twice the slots, as many as the places, so a slot
-    /// that comes free finds a unit set up while the next sets up.
-    /// what it bounds is in docs/architecture/scheduling.md, under Admission.
+    /// one permit per unit set up, or setting up, and not yet given its slot. it's granted in the
+    /// slots' order before a unit-work place. docs/architecture/scheduling.md, under Admission,
+    /// says what it bounds and why it's twice the slots.
     pub(crate) admission: Arc<queue::Queue>,
     /// how many builds and confirmations have started on the engine, which orders their claims on
     /// its slots.
     pub(crate) started: std::sync::atomic::AtomicU64,
-    /// what a unit's `NIX_BUILD_CORES` says, whichever executor runs it: the cores the process
-    /// may use split over the slots, and at least one, so the units running at once use the
-    /// machine's cores together, never each. a derivation is told it through the transport, never
-    /// through anything its hash covers, and only when its daemon builds on this machine: one
-    /// elsewhere has cores of its own, which its own setting gives.
+    /// what a unit's `NIX_BUILD_CORES` says, whichever executor runs it. it's the cores the
+    /// process may use split over the slots, and at least one, so the units running at once use
+    /// the machine's cores together, never each. a derivation is told it through the transport,
+    /// never through anything its hash covers. it's told only when its daemon builds on this
+    /// machine, since one elsewhere has cores of its own, which its own setting gives.
     pub(crate) cores: NonZeroU32,
     /// what the client's Nix configuration says, which every derivation build on this machine
-    /// tells the daemon beside its cores: read the first time one needs it, so a build that runs
-    /// no derivation never reads it.
+    /// tells the daemon beside its cores. it's read the first time one needs it, so a build that
+    /// runs no derivation never reads it.
     pub(crate) options: tokio::sync::OnceCell<derive::OptionsRead>,
     pub(crate) closures: Closures,
     pub(crate) cache: Cache,
@@ -723,13 +725,13 @@ pub(crate) struct Probe {
     /// a slow set-up.
     pub(crate) set_up_delay_ns: std::sync::atomic::AtomicU64,
     /// set, the build's end work and its run's set-up each wait until its set-aside's job has
-    /// started, so a test orders the set-aside before them rather than timing it: a set-aside that
+    /// started, so a test orders the set-aside before them rather than timing it. a set-aside that
     /// waited on either would never start, and its test would hang to its deadline.
     pub(crate) hold_for_set_aside: std::sync::atomic::AtomicBool,
     /// set as a build's set-aside job starts, with the wake for whatever waits on it.
     pub(crate) set_aside_started: (std::sync::atomic::AtomicBool, tokio::sync::Notify),
-    /// at the end of the run's poll that found its first units ready: how many it found, and how
-    /// many asks then waited in admission's queue, which a test reads the run's asking by.
+    /// how many units the run's first poll found ready, and how many asks then waited in
+    /// admission's queue, set at the end of that poll. a test reads the run's asking by it.
     pub(crate) first_poll: std::sync::Mutex<Option<(usize, usize)>>,
     /// told once `first_poll` is set.
     first_polled: tokio::sync::Notify,
@@ -920,6 +922,16 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
         self.core.cores
     }
 
+    /// returns once at least `count` asks wait for admission or a build slot, the two queues a unit
+    /// waits in on its way to its run. it's for a test that orders its steps by the engine's own
+    /// queues rather than by how long they take.
+    pub async fn asks_waiting(&self, count: usize) {
+        self.core
+            .slots
+            .waited_by_with(&self.core.admission, count)
+            .await;
+    }
+
     /// builds `plan`, recording where its time went in `trace`, where `released` is what made
     /// the plan, which releases the build's first steps. dropping the future stops the build:
     /// every unit's task is aborted, killing what it ran and closing its connections.
@@ -934,7 +946,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
 
     /// [`Engine::build`], rooting what it built in `rooting`'s generations before the hold is
     /// handed back. when every guard holds, nothing is asked of the store and no connection is
-    /// opened; otherwise the store is opened and asked once about the inputs, what the walk
+    /// opened. otherwise the store is opened and asked once about the inputs, what the walk
     /// found and what the generations name.
     pub async fn build_rooted<P: Plan>(
         &self,
@@ -971,16 +983,17 @@ impl fmt::Display for Interrupted {
 
 impl std::error::Error for Interrupted {}
 
-/// runs the work `work` makes until it finishes or the process gets Ctrl-C twice. the first Ctrl-C
-/// sets the signal `work` was handed, which asks a build to stop its compilers and save what it
-/// finished, and the work goes on until it has; work that let the signal go has nothing to save,
-/// and ends then. the second drops the work's future before this returns, which stops it
-/// without saving: its sandboxed programs are killed and its daemon connections close, so the
+/// runs the work `work` makes until it finishes or the process gets Ctrl-C twice.
+///
+/// the first Ctrl-C sets the signal `work` was handed, which asks a build to stop its compilers and
+/// save what it finished. the work goes on until it has. work that let the signal go has nothing to
+/// save, and ends then. the second Ctrl-C drops the work's future before this returns, which stops
+/// it without saving. its sandboxed programs are killed and its daemon connections close, so the
 /// daemon stops their builds and drops their temporary roots.
 pub async fn interruptible<F: Future>(
     work: impl FnOnce(tokio::sync::watch::Receiver<bool>) -> F,
 ) -> Result<F::Output, Interrupted> {
-    // a process that can't listen for the signal still runs its work; Ctrl-C then ends it the
+    // a process that can't listen for the signal still runs its work. Ctrl-C then ends it the
     // default way, which kills the sandboxes with it and closes its connections.
     let ctrl_c = || async {
         if tokio::signal::ctrl_c().await.is_err() {
@@ -1004,7 +1017,7 @@ pub async fn interruptible<F: Future>(
     }
 }
 
-/// the store paths the links in `roots` name, such as a worktree's root generations: a directory
+/// the store paths the links in `roots` name, such as a worktree's root generations. a directory
 /// that isn't there names none.
 pub fn linked(roots: &std::path::Path, dir: &StoreDir) -> std::io::Result<BTreeSet<String>> {
     let prefix = format!("{}/", dir.as_str());
@@ -1025,9 +1038,9 @@ pub fn linked(roots: &std::path::Path, dir: &StoreDir) -> std::io::Result<BTreeS
     Ok(linked)
 }
 
-/// `prefix` and a name no other call in this process or any other mints: the process's id and a
-/// count every caller shares, for each temporary or per-build name the engine makes beside
-/// another process's.
+/// `prefix` and a name no other call in this process or any other mints, for each temporary or
+/// per-build name the engine makes beside another process's. it's the process's id and a count
+/// every caller shares.
 pub(crate) fn unique_name(prefix: &str) -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     format!(
@@ -1059,9 +1072,9 @@ mod tests {
         }
     }
 
-    // what a build spent is freed off whichever thread lets go of it, however it's let go of:
-    // a caller that drops it on a runtime worker mustn't hold every other task there for as long
-    // as the freeing takes.
+    // what a build spent is freed off whichever thread lets go of it, however it's let go of. a
+    // caller that drops it on a runtime worker mustn't hold every other task there for as long as
+    // the freeing takes.
     #[test]
     fn spent_work_dropped_on_a_runtime_is_freed_off_its_thread() {
         let (told, telling) = std::sync::mpsc::channel();

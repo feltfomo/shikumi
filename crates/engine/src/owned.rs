@@ -1,10 +1,12 @@
-//! the owned sandbox as an executor: a unit's program runs in one of the build's slots, in
+//! the owned sandbox as an executor. a unit's program runs in one of the build's slots, in
 //! Shikumi's own sandbox, seeing exactly what a daemon's Linux sandbox would show the action's
-//! derivation's builder, and its output is addressed by content and kept in Shikumi's cache,
-//! asserted as docs/architecture/provenance.md says. what a run sees, its slot's view and what
-//! bounds the view are in sandbox.md beside it. it also owns the run directories, [`Staging`], and
-//! each run's placement, runs a fused pair's codegen unit with a [`Release`], and keeps the
-//! engine's jobserver.
+//! derivation's builder. its output is addressed by content and kept in Shikumi's cache, asserted
+//! as docs/architecture/provenance.md says. sandbox.md beside it says what a run sees, its slot's
+//! view and what bounds the view. this file also owns:
+//!
+//! - the run directories, [`Staging`], and each run's placement
+//! - running a fused pair's codegen unit with a [`Release`]
+//! - the engine's jobserver
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
@@ -33,7 +35,7 @@ use crate::workdir::{Claim, WorkDir};
 use crate::{Core, EngineError};
 
 /// the trace's part for each of [`shikumi_sandbox::SETUP_STEPS`] after the first, the unmounts,
-/// which [`Trace::unmounts`] records with what it took down, in its order; the array's type holds
+/// which [`Trace::unmounts`] records with what it took down, in its order. the array's type holds
 /// the two to one length.
 const SANDBOX_PARTS: [SetupPart; shikumi_sandbox::SETUP_STEPS.len() - 1] = [
     SetupPart::StaleFiles,
@@ -69,7 +71,7 @@ fn program_parts(trace: &Trace, unit: &UnitName, run: &crate::ToolRun, exec: u64
 }
 
 /// a run's step, recorded as stopped at the moment it's dropped unless the run's own span was
-/// recorded first: a failed build drops the units still running, and a run whose sandbox fails
+/// recorded first. a failed build drops the units still running, and a run whose sandbox fails
 /// never reads its program's exit. an output released part way through a run names a span of that
 /// run's step, which the trace refuses to be without.
 struct Stopping<'a> {
@@ -118,8 +120,8 @@ pub(crate) struct Owned {
 pub(crate) struct Running<'a> {
     pub(crate) unit: &'a UnitName,
     pub(crate) action: &'a Action,
-    /// what the program sees at named paths, by entry name: the action's named inputs and those
-    /// of every node it reads.
+    /// what the program sees at named paths, by entry name. they're the action's named inputs and
+    /// those of every node it reads.
     pub(crate) named: BTreeMap<OsString, StorePath>,
     pub(crate) drv: &'a StoreDerivation,
     /// the warm directory the program keeps, bound at its fixed path, if it keeps one.
@@ -128,8 +130,8 @@ pub(crate) struct Running<'a> {
     pub(crate) out: String,
     /// the program's whole environment.
     pub(crate) env: std::collections::BTreeMap<String, String>,
-    /// the plan, for what it says of its program's tool: the line that says when it ran, and
-    /// whether the program takes the tool's token itself.
+    /// the plan, for what it says of its program's tool. that's the line that says when it ran,
+    /// and whether the program takes the tool's token itself.
     pub(crate) tool: &'a dyn Tool,
 }
 
@@ -164,8 +166,8 @@ pub(crate) enum Handoff {
     /// a file couldn't be copied out, or the program ended without saying its metadata was
     /// written.
     Failed(crate::Unreleased),
-    /// the codegen unit runs without the metadata unit, which then builds its own: under
-    /// derivations, each unit a derivation of its own.
+    /// the codegen unit runs without the metadata unit, which then builds its own. that's so
+    /// under derivations, where each unit is a derivation of its own.
     Alone,
     /// the pair is reused whole on what the metadata unit offered, as decided once `said` had
     /// released the codegen unit.
@@ -176,10 +178,10 @@ pub(crate) enum Handoff {
 /// own output.
 const RELEASED: &str = "released";
 
-/// a running codegen unit's promise to its metadata unit: when its program writes `line`, `files`
-/// inside its output are complete and stay as they are. a pair releases once: a run that fails in
+/// a running codegen unit's promise to its metadata unit. when its program writes `line`, `files`
+/// inside its output are complete and stay as they are. a pair releases once. a run that fails in
 /// memory for want of room before it released tells the metadata unit so, and its run again on
-/// disk releases on a clone of `to`; one that released first leaves the metadata unit with that
+/// disk releases on a clone of `to`. one that released first leaves the metadata unit with that
 /// release, and its run again has no `to`.
 #[derive(Debug, Clone)]
 pub(crate) struct Release {
@@ -207,8 +209,8 @@ impl From<EngineError> for Failed {
     }
 }
 
-/// what a pair's channel holds at once: a run's word that it failed in memory, and its run again's
-/// release.
+/// what a pair's channel holds at once. that's a run's word that it failed in memory, and its run
+/// again's release.
 pub(crate) const HANDOFFS: usize = 2;
 
 /// an owned unit's output, addressed, and where its bytes are on disk, which its run directory
@@ -280,8 +282,8 @@ fn view(store: &str) -> View {
     }
 }
 
-/// why a program failed that reached `full`, one of its slot's `view`'s bounds: what the view
-/// holds, and that its output isn't counted in it.
+/// why a program failed that reached `full`, one of its slot's `view`'s bounds. it says what the
+/// view holds, and that its output isn't counted in it.
 fn view_filled(view: &View, full: Full) -> String {
     let bound = match full {
         Full::Bytes => format!("more than {} MiB", view.size.get() >> 20),
@@ -308,18 +310,18 @@ pub(crate) struct Lending<'a, 'p> {
     /// when it exits.
     pub(crate) build_slot: crate::queue::Claim<'a>,
     /// the unit's place for unit work, given back as it queues for its build slot and taken again
-    /// as its process exits; a fused pair's metadata unit has none.
+    /// as its process exits. a fused pair's metadata unit has none.
     pub(crate) place: Option<&'a mut crate::queue::Place<'p>>,
     /// the unit's admission, given back as its build slot is granted.
     pub(crate) admitted: &'a mut crate::queue::Admission<'p>,
-    /// the run's place against the machine's reserve, for a run that writes in memory: counted
+    /// the run's place against the machine's reserve, for a run that writes in memory, counted
     /// while its process holds the build slot.
     pub(crate) counted: Option<&'a crate::reserve::InMemory<'a>>,
 }
 
-/// `closures` ordered by how many paths each differs from `closure` by, fewest first: the bind and
-/// unmount count a run on a slot that last had it would cost. each comparison walks both in order
-/// and stops once it's past the best so far.
+/// `closures` ordered by how many paths each differs from `closure` by, fewest first. that's the
+/// bind and unmount count a run on a slot that last had it would cost. each comparison walks both
+/// in order and stops once it's past the best so far.
 fn nearest_first(closures: Vec<Arc<Closure>>, closure: &Closure) -> Vec<Arc<Closure>> {
     let mut best = usize::MAX;
     let mut scored: Vec<(usize, Arc<Closure>)> = closures
@@ -369,10 +371,10 @@ fn differing(a: &Closure, b: &Closure, bound: usize) -> usize {
     differs
 }
 
-/// a build's slots that no unit holds now. a slot is made when a unit finds none free; a unit takes
-/// one as it sets up and gives it back once its process has ended, so a build has at most one for
-/// each unit admitted and each unit in a build slot: three times its engine's build slots. every
-/// one goes with the build.
+/// a build's slots that no unit holds now. a slot is made when a unit finds none free. a unit
+/// takes one as it sets up and gives it back once its process has ended. so a build has at most
+/// one for each unit admitted and each unit in a build slot, three times its engine's build
+/// slots. every one goes with the build.
 #[derive(Debug, Default)]
 pub(crate) struct Slots {
     free: Mutex<Vec<Lent>>,
@@ -390,9 +392,9 @@ pub(crate) struct Lent {
     handed: Handed,
 }
 
-/// what a slot's next entries are the difference from: the closure its runs were last handed,
-/// where each staged path of it was bound from, and how many runs took entries. a slot whose run
-/// failed goes with its lent slot, so this is only ever what the slot has.
+/// what a slot's next entries are the difference from. that's the closure its runs were last
+/// handed, where each staged path of it was bound from, and how many runs took entries. a slot
+/// whose run failed goes with its lent slot, so this is only ever what the slot has.
 #[derive(Debug, Default)]
 struct Handed {
     closure: Arc<Closure>,
@@ -476,7 +478,7 @@ impl Lent {
 
 impl Drop for Lent {
     fn drop(&mut self) {
-        // only a slot a unit held as it failed or was dropped gets here with its sandbox: the
+        // only a slot a unit held as it failed or was dropped gets here with its sandbox. the
         // build's end takes every other one's out first. the claim goes only once the slot's
         // processes have, since a program still running may write what it was bound.
         let Some(slot) = self.slot.take() else {
@@ -500,10 +502,10 @@ impl Drop for Slots {
         if lent.is_empty() {
             return;
         }
-        // the build's slots end together in one job, which frees what each held as well: a job
-        // for each, queued at once from a worker, starts a blocking thread for each
-        // the pool has none idle for, under the pool's lock the next job's start then waits on
-        // (tokio 1.54.1, runtime/blocking/pool.rs, `Spawner::spawn_task`).
+        // the build's slots end together in one job, which frees what each held as well. a job
+        // for each, queued at once from a worker, starts a blocking thread for each the pool has
+        // none idle for, under the pool's lock the next job's start then waits on (tokio 1.54.1,
+        // runtime/blocking/pool.rs, `Spawner::spawn_task`).
         shikumi_sandbox::after_drop(move || {
             let mut claims = Vec::with_capacity(lent.len());
             let slots: Vec<Slot> = lent
@@ -523,7 +525,7 @@ impl Slots {
     /// the free slot whose last closure differs least from `closure`, since a run binds and
     /// unmounts the difference, or a new one whose view is at the store's directory `store`. the
     /// comparison grows with the closures, so it runs off the runtime's workers, on the closures
-    /// the free slots had when it began; one another unit took meanwhile is passed over.
+    /// the free slots had when it began. one another unit took meanwhile is passed over.
     async fn take(&self, owned: &Owned, store: &str, closure: &Arc<Closure>) -> Lent {
         let had: Vec<Arc<Closure>> = self
             .free
@@ -570,31 +572,29 @@ impl Slots {
     }
 }
 
-/// the run directories of one build's owned units, all in one directory of the build's own, and
-/// the outputs in them that dependents bind, and the move of those that staged an output into the
-/// cache's front tier. when each directory goes is in docs/architecture/execution.md, and
-/// placing a run is in memory-root.md. no directory goes while the build runs, so no removal
-/// is beside a unit's compile: a build that returns sets its directory aside whole, for the
-/// worktree's ingest owner to remove, and one that fails or is dropped removes what's left as it
-/// goes. the plan's inputs kept on disk are shown from their trees, which the plan keeps, never
-/// removed here.
+/// the run directories of one build's owned units, all in one directory of the build's own. it
+/// holds the outputs in them that dependents bind, and moves those that staged an output into the
+/// cache's front tier. docs/architecture/execution.md says when each directory goes, and
+/// memory-root.md how a run is placed. no directory goes while the build runs, so no removal is
+/// beside a unit's compile. the plan's inputs kept on disk are shown from their trees, which the
+/// plan keeps, and are never removed here.
 #[derive(Debug)]
 pub(crate) struct Staging {
     state: Mutex<StagingState>,
     on_disk: Arc<HashMap<StorePath, PathBuf>>,
     /// the outputs a program may list, set once the batch before the first compile has put them
-    /// in the store: every unit reads each at its store path from then on, whatever copy the
+    /// in the store. every unit reads each at its store path from then on, whatever copy the
     /// build or the cache has of it.
     from_store: std::sync::OnceLock<HashSet<StorePath>>,
     /// the build's one lease on the cache's copies, which keeps every copy a row in `cached` names
     /// until the build's units are done.
     leasing: Arc<crate::cache::Leasing>,
     /// the cache's rows of the outputs the build found whose home is the cache and whose copies
-    /// hold, at its walk or since: where units bind them from, and what the build's result names.
+    /// hold, at its walk or since. units bind them from there, and the build's result names them.
     cached: Mutex<HashMap<StorePath, shikumi_state::Cached>>,
     /// the build's directories, for a build on the owned sandbox.
     dirs: Option<crate::WorkPlace<BuildDir>>,
-    /// whether the memory filesystem filled during the build: every run that starts after goes
+    /// whether the memory filesystem filled during the build. every run that starts after goes
     /// to disk. it's the build's alone, so the next build decides afresh.
     filled: std::sync::atomic::AtomicBool,
     /// the machine's reserve, for a build whose work directory is in memory and whose engine
@@ -633,7 +633,7 @@ struct Run {
     /// from.
     added: bool,
     placement: Placement,
-    /// whether a run's work may still write in the directory: from its start until the run that
+    /// whether a run's work may still write in the directory, from its start until the run that
     /// began it returns or is dropped.
     running: bool,
 }
@@ -658,13 +658,13 @@ impl Drop for Begun<'_> {
 enum Stage {
     /// it's the build's copy of those bytes.
     New,
-    /// another run staged the same bytes first: `kept` is that run's output, which dependents
+    /// another run staged the same bytes first. `kept` is that run's output, which dependents
     /// bind, and this run's directory goes with the build's.
     Same { kept: PathBuf },
 }
 
-/// where outputs' bytes are on disk: a staged output's in its run directory, a cached one's where
-/// the cache holds it, every other's in the store.
+/// where outputs' bytes are on disk. a staged output's are in its run directory, a cached one's
+/// where the cache holds it, and every other's in the store.
 #[derive(Debug)]
 pub(crate) struct OnDisk {
     staged: HashMap<StorePath, PathBuf>,
@@ -690,7 +690,7 @@ pub(crate) enum Placement {
 }
 
 /// the most free space a memory filesystem keeps for a run's directory, and the share of the
-/// filesystem's size it keeps where that's less: with less free, a run that starts goes to disk,
+/// filesystem's size it keeps where that's less. with less free, a run that starts goes to disk,
 /// and a run that fails is taken to have failed for want of room. a run's output and its
 /// program's scratch are what it holds, so this is a generous run's worth, not a bound on what
 /// the build keeps there.
@@ -705,9 +705,9 @@ fn short_of_room(work: &Path) -> Option<bool> {
 }
 
 /// what says `error`, a run's that wrote at `dir`, failed for want of room on the memory
-/// filesystem `dir` is on: its own words, or less free than a run's room as it failed. a compile
-/// error a run would have hit anyway, caught by the second, costs a run again that fails the same
-/// way.
+/// filesystem `dir` is on. that's its own words, or less free than a run's room as it failed. a
+/// compile error a run would have hit anyway, caught by the second, costs a run again that fails
+/// the same way.
 fn ran_out_at(error: &EngineError, dir: &Path) -> Option<shikumi_trace::RanOut> {
     if names_no_space(error) {
         return Some(shikumi_trace::RanOut::NoSpace);
@@ -718,8 +718,8 @@ fn ran_out_at(error: &EngineError, dir: &Path) -> Option<shikumi_trace::RanOut> 
 }
 
 /// what the C library calls `ENOSPC` in the C locale, which every program in the owned sandbox
-/// runs in: the sandbox's environment names no locale and its view holds no locale data, and
-/// rustc never sets one. it's how a compiler's error says it ran out of room, the `ENOSPC`
+/// runs in. the sandbox's environment names no locale, its view holds no locale data, and rustc
+/// never sets one. it's how a compiler's error says it ran out of room, the `ENOSPC`
 /// entry of glibc 2.44's sysdeps/gnu/errlist.h, which Rust's `io::Error` and LLVM both print.
 pub const NO_SPACE: &str = "No space left on device";
 
@@ -769,9 +769,9 @@ impl Staging {
         }
     }
 
-    /// where the next run goes: on disk once the build has filled, or once the memory filesystem
+    /// where the next run goes. it's on disk once the build has filled, once the memory filesystem
     /// has less free than a run's room, or once the machine's reserve wouldn't hold with the run
-    /// in memory, each of which fills it for the rest of the build; in the work directory
+    /// in memory, each of which fills it for the rest of the build. it's the work directory
     /// otherwise, and always for a build whose work directory isn't in memory. both readings are
     /// file reads, taken in one job on the blocking pool, so a slow `/proc` or filesystem holds
     /// this placement and never a worker.
@@ -858,7 +858,8 @@ impl Staging {
     }
 
     /// sets the build's directory aside whole, every run directory in it, for a remover off every
-    /// unit's path: one rename, on the build's return, once nothing it ran reads the directory.
+    /// unit's path. it's one rename, on the build's return, once nothing it ran reads the
+    /// directory.
     pub(crate) fn set_aside(&self) -> std::io::Result<()> {
         let Some(dirs) = &self.dirs else {
             return Ok(());
@@ -909,7 +910,7 @@ impl Staging {
 
     /// the staging's lock, with room in the map `of` picks for one more entry. a full map is
     /// grown into a table allocated with the lock let go, which goes in under the lock in place of
-    /// the old, freed after: only a unit run more than once, such as one retried on disk, fills
+    /// the old, freed after. only a unit run more than once, such as one retried on disk, fills
     /// the room [`Staging::new`] makes.
     fn lock_with_room<K: std::hash::Hash + Eq, V>(
         &self,
@@ -992,14 +993,14 @@ impl Staging {
         rows
     }
 
-    /// the outputs a program may list, now that the store has every one: from here on each is
+    /// the outputs a program may list, now that the store has every one. from here on each is
     /// read at its store path.
     pub(crate) fn read_from_store(&self, paths: HashSet<StorePath>) {
         let _ = self.from_store.set(paths);
     }
 
     /// where each of `paths` is on disk, in the store `dir` unless it's staged or cached and not
-    /// one a program may list: a staged output is read from its run directory, which stays as long
+    /// one a program may list. a staged output is read from its run directory, which stays as long
     /// as the build does, and a cached one from the copy its lease keeps.
     pub(crate) fn located<'a>(
         &self,
@@ -1090,7 +1091,7 @@ impl Staging {
 
     /// where each of `paths` that's staged is once [`Staging::hand_over`] has moved the build's
     /// directory on its run's filesystem to the one `to` names for that filesystem. one a publish
-    /// put in the store is handed over too: its home is the cache, and the store's copy is an
+    /// put in the store is handed over too. its home is the cache, and the store's copy is an
     /// export. the build leases the directories `to` names before it calls
     /// [`Staging::hand_over`] and records the rows after, so a crash between leaves bytes no row
     /// names, which the cache's sweep removes once the lease is gone.
@@ -1118,8 +1119,8 @@ impl Staging {
 
     /// moves each run directory that staged an output to the one `to` names for its filesystem,
     /// with one rename each, so the front tier holds what the cache's rows name and nothing a run
-    /// that failed or gave bytes another run staged first left; then sets the build's directory
-    /// aside with what's left in it, for its engine's remover.
+    /// that failed or gave bytes another run staged first left. then it sets the build's
+    /// directory aside with what's left in it, for its engine's remover.
     pub(crate) fn hand_over(&self, to: &crate::WorkPlace) -> Result<(), (PathBuf, std::io::Error)> {
         let Some(dirs) = &self.dirs else {
             return Ok(());
@@ -1156,7 +1157,7 @@ impl Staging {
     }
 }
 
-/// inserts into one of the staging's maps under its lock, which the map already has room for: a
+/// inserts into one of the staging's maps under its lock, which the map already has room for. a
 /// table grown there would allocate with every unit's task waiting on the lock, and where
 /// transparent huge pages are on, a fresh page can fault in a huge page as it does (Linux v7.3.1,
 /// mm/huge_memory.c, `do_huge_pmd_anonymous_page`).
@@ -1182,7 +1183,7 @@ impl Drop for Staging {
     fn drop(&mut self) {
         let state = self.state.get_mut().expect("no panic holds the staging");
         let dirs: Vec<PathBuf> = state.runs.drain().map(|(_, run)| run.dir).collect();
-        // only a build that failed or was dropped leaves directories here: one that returned set
+        // only a build that failed or was dropped leaves directories here. one that returned set
         // its directory aside.
         if !dirs.is_empty() {
             let claim = std::mem::take(&mut self.claim);
@@ -1195,7 +1196,7 @@ impl Drop for Staging {
 }
 
 /// removes run directories and slot views, which hold only what their programs wrote, however
-/// they left it: one left behind by a failure here is scratch, never anything a later build reads.
+/// they left it. one left behind by a failure here is scratch, never anything a later build reads.
 fn remove_dirs(dirs: &[PathBuf]) {
     for dir in dirs {
         let _ = shikumi_tree::remove_tree(dir);
@@ -1204,7 +1205,7 @@ fn remove_dirs(dirs: &[PathBuf]) {
 
 impl Owned {
     /// the engine's pool of a token per core. builds and confirmations running at once share one,
-    /// so together they stay within the machine's cores; the first to need it makes it, and it
+    /// so together they stay within the machine's cores. the first to need it makes it, and it
     /// goes once the last lets it go.
     pub(crate) fn pool(&self) -> Result<Arc<Jobserver>, EngineError> {
         let mut shared = self.pool.lock().expect("no panic holds the engine's pool");
@@ -1224,11 +1225,11 @@ impl Owned {
     }
 
     /// copies `files` out of a running unit's output, `from`, into a new run directory, for its
-    /// metadata unit. the process goes on while the copy runs; what keeps the copy whole is the
+    /// metadata unit. the process goes on while the copy runs. what keeps the copy whole is the
     /// program's promise, a pair's, never to write the files again once it has said its line,
     /// which the Rust builder keeps (its `move_outputs`). the program can still change the output
     /// under the copy, so it's copied without following a link on the way, and a file that isn't
-    /// a regular file is refused: the metadata unit gets nothing its inputs don't give it.
+    /// a regular file is refused, so the metadata unit gets nothing its inputs don't give it.
     async fn hand(
         &self,
         staging: &Staging,
@@ -1267,8 +1268,8 @@ impl Owned {
     }
 }
 
-/// a running unit's output as [`Owned::hand`] copies out of it: the directory on disk its program
-/// writes, and the output's name, for a failure to give.
+/// a running unit's output as [`Owned::hand`] copies out of it. it's the directory on disk its
+/// program writes, and the output's name, for a failure to give.
 #[derive(Debug)]
 struct Writing<'a> {
     dir: PathBuf,
@@ -1316,7 +1317,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             .expect("an action's derivation has its one output")
             .clone();
         // working out the run, its closure, run directory, slot and binds, is the first of its
-        // sandbox's setup; a query the closure makes is a step inside it.
+        // sandbox's setup. a query the closure makes is a step inside it.
         let setting_up = trace.now();
         let mut at = setting_up.ns();
         let mut step = |part: SetupPart| {
@@ -1421,7 +1422,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             setting_up,
             trace.now(),
         );
-        // the build slot is the process's alone: everything before this and after its exit works
+        // the build slot is the process's alone. everything before this and after its exit works
         // outside it, so nothing that waits on a disk or the daemon holds a slot meant for a
         // compiler.
         let holder = Holder { trace, unit };
@@ -1430,7 +1431,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         if let Some(place) = place.as_deref_mut() {
             place.give_back();
         }
-        // a unit set up and waiting keeps its admission until its slot: nothing takes one back, so
+        // a unit set up and waiting keeps its admission until its slot. nothing takes one back, so
         // nothing it set up is done again.
         let build_slot = build_slot.take(Resource::BuildSlot, chain, holder).await;
         // admission bounds the units set up and waiting for a slot, so it goes back as the slot is
@@ -1438,7 +1439,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         admitted.give_back();
         let writing = counted.map(crate::reserve::InMemory::writing);
         // a program whose plan says it takes its tool's token itself holds one only while its tool
-        // runs, so the slot's setup and its own work around the tool hold no core; any other holds
+        // runs, so the slot's setup and its own work around the tool hold no core. any other holds
         // one for as long as it runs. either way it's taken after the slot, in the one order
         // everything that takes both keeps.
         let token = if tool.takes_tokens() {
@@ -1463,7 +1464,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             recorded: false,
         };
         // the line a pair's program says to release its metadata unit, and the one it says its
-        // tool ran in, are the engine's, not something it printed for the user: they leave the
+        // tool ran in, are the engine's, not something it printed for the user. they leave the
         // log as soon as the run ends, before anything shows it, and the tool's run goes to the
         // trace.
         let said_line = release.as_ref().map(|release| release.line.clone());
@@ -1513,7 +1514,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 // run. the run's end is joined with it, so the output's permissions are given
                 // back only once it's done.
                 let handing = async move {
-                    // a program that ends without its line drops the watch; the release is kept
+                    // a program that ends without its line drops the watch. the release is kept
                     // to say why, once the run's end says it.
                     if let Ok(at) = said.await {
                         let handed = owned.hand(staging, from, &files).await;
@@ -1588,7 +1589,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         let output = written.clone();
         let reclaimed = blocking(move || shikumi_tree::reclaim(&output)).await;
         // a slot whose run couldn't set up, or ended any other way than its program's, has ended,
-        // and goes; one whose program failed is lent again.
+        // and goes. one whose program failed is lent again.
         let ran = match ran {
             Ok(ran) => {
                 if let Some(limit) = ran.unwatched {
@@ -1627,8 +1628,8 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                     trace.part(unit, SetupPart::Plan, t.live_ns, t.planned_ns);
                     trace.part(unit, SetupPart::Send, t.planned_ns, t.spawn_ns);
                     trace.part(unit, SetupPart::ProcessStart, t.spawn_ns, t.setup_start_ns);
-                    // the sandbox's count is copied rather than shared: the sandbox doesn't know
-                    // the trace's contract.
+                    // the sandbox's count is copied rather than shared, since the sandbox doesn't
+                    // know the trace's contract.
                     let unmounted = shikumi_trace::Unmounted {
                         entries: t.unmounts.entries,
                         cpu_ns: t.unmounts.cpu_ns,
@@ -1683,7 +1684,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
     }
 
     /// the environment a program runs with in the owned sandbox. the jobserver is what a program
-    /// here is told that a daemon's builder isn't: which tokens its threads count against. it
+    /// here is told that a daemon's builder isn't, which tokens its threads count against. it
     /// changes how fast a program runs, never what it writes.
     pub(crate) fn owned_env(
         &self,
@@ -1715,7 +1716,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             .clone();
         let written = dir.join(path.base_name());
         // naming the released files as the output and working out what its references can be
-        // are the first of addressing it; a query the closure makes is a step inside it.
+        // are the first of addressing it. a query the closure makes is a step inside it.
         let start = trace.now();
         let adopted = async {
             let (released, naming) = (dir.join(RELEASED), written.clone());
@@ -1745,7 +1746,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
     }
 
     /// writes a node into a run directory of its own and stages it, as a run's output is, for
-    /// the units that read it to bind until the store has it: it names what it refers to, so
+    /// the units that read it to bind until the store has it. it names what it refers to, so
     /// nothing asks the store about its closure.
     pub(crate) async fn write_node(
         &self,
@@ -1789,7 +1790,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         chain: &mut Chain,
     ) -> Result<Staged, EngineError> {
         let addressed = {
-            // the closure is shared, not copied: a unit's reaches thousands of paths.
+            // the closure is shared, not copied, since a unit's reaches thousands of paths.
             let (dir, named, closure) = (self.dir.clone(), unit.clone(), Arc::clone(closure));
             blocking(move || {
                 let read =
@@ -1822,7 +1823,7 @@ struct Read {
 }
 
 /// hashes and scans a NAR as it streams by, in chunks of [`shikumi_parallel::POOL_FROM`], the size
-/// that repays waking the pool: each full chunk is hashed and scanned side by side, and only the
+/// that repays waking the pool. each full chunk is hashed and scanned side by side, and only the
 /// last, shorter one has its two passes run one after the other. the reading gathers the chunks
 /// itself because the NAR's writer hands it pieces of whatever size its copy loop reads, and a
 /// `BufWriter` in between would flush short of its capacity whenever the next piece doesn't fit
@@ -1830,7 +1831,7 @@ struct Read {
 /// and `write_all_cold`), sending those short chunks down the serial path.
 ///
 /// one stream's SHA-256 is one core's work, and it's the longest step of a large output, so
-/// nothing else waits behind it: from the first full chunk on, the passes run on a thread of
+/// nothing else waits behind it. from the first full chunk on, the passes run on a thread of
 /// their own while this one reads the next chunk. an output shorter than a chunk, as most are,
 /// starts no thread.
 struct Reading<'scope, 'env, H, S> {
@@ -1848,9 +1849,9 @@ enum Passes<'scope, H, S> {
     Ahead(Ahead<'scope, H, S>),
 }
 
-/// a reading's passes on their own thread, and the chunks going round between the two: one being
-/// filled, one waiting and one being passed, so the reading holds [`CHUNKS`] of them whatever the
-/// output's size.
+/// a reading's passes on their own thread, and the chunks going round between the two. one is
+/// being filled, one waiting and one being passed, so the reading holds [`CHUNKS`] of them
+/// whatever the output's size.
 struct Ahead<'scope, H, S> {
     filled: std::sync::mpsc::SyncSender<Vec<u8>>,
     passed: std::sync::mpsc::Receiver<Vec<u8>>,
@@ -1868,7 +1869,7 @@ where
     S: std::io::Write + Send + 'scope,
 {
     /// starts the passes' thread, which takes the two sides from the sender this returns before
-    /// its first chunk: a thread that can't start leaves them with the reading.
+    /// its first chunk. a thread that can't start leaves them with the reading.
     fn start<'env>(
         scope: shikumi_parallel::thread::Scope<'scope, 'env>,
         thread: shikumi_parallel::thread::Spec,
@@ -1896,8 +1897,8 @@ where
         Ok((ahead, sides))
     }
 
-    /// an empty chunk to fill: a new one while fewer than [`CHUNKS`] are made, or else the next
-    /// the thread gives back, waiting for it.
+    /// an empty chunk to fill. it's a new one while fewer than [`CHUNKS`] are made, or else the
+    /// next the thread gives back, waiting for it.
     fn empty(&mut self) -> std::io::Result<Vec<u8>> {
         if self.made < CHUNKS {
             self.made += 1;
@@ -2240,7 +2241,7 @@ mod tests {
     }
 
     // a named input's entry stays while its input does, and an edit that rebuilt the input is one
-    // entry gone and come again under the same name, whatever else the closure holds; one no
+    // entry gone and come again under the same name, whatever else the closure holds. one no
     // longer named goes.
     #[test]
     fn a_named_entry_follows_its_input_by_its_name() {
@@ -2276,7 +2277,7 @@ mod tests {
     }
 
     // a build's runs and outputs never grow the staging's maps under its lock, however many there
-    // are: every unit's task waits on that lock, and a table grown there allocates, which can fault
+    // are. every unit's task waits on that lock, and a table grown there allocates, which can fault
     // in a huge page with the lock held, as `in_room` says.
     #[test]
     fn staging_many_runs_grows_no_map_under_the_lock() {
@@ -2302,7 +2303,7 @@ mod tests {
         assert_eq!((state.runs.len(), state.outputs.len()), (3000, 3000));
     }
 
-    // an output a publish put in the store is handed over as any other: its home stays the cache,
+    // an output a publish put in the store is handed over as any other. its home stays the cache,
     // whose row the hand-over makes from where it hands the run, and the store's copy is an
     // export. a run that staged nothing new isn't handed.
     #[test]
@@ -2339,7 +2340,7 @@ mod tests {
     }
 
     // a staged output is read from its run directory by every reader, whether the store has it
-    // yet or not, since no run directory goes while the build runs; one staged twice is read from
+    // yet or not, since no run directory goes while the build runs. one staged twice is read from
     // the first.
     #[test]
     fn a_staged_output_is_read_from_its_run_directory_until_the_build_returns() {
@@ -2496,7 +2497,7 @@ mod tests {
     const PROBE: &str = "SHIKUMI_ENGINE_SURVIVOR";
 
     // a lent slot's claim on the engine's directory goes when the slot does, and a program still
-    // running could write what it was bound: the claim goes only once nothing of the slot's runs
+    // running could write what it was bound. so the claim goes only once nothing of the slot's runs
     // is left. the program here clears the death signal it was started with and writes its view
     // until it's killed, so nothing ends it but its slot's end.
     #[test]
@@ -2581,14 +2582,14 @@ mod tests {
                 assert!(started.is_ok(), "the probe never started writing its view");
             }
         });
-        // the run and its slot are dropped; the slot ends on the blocking pool, which the
+        // the run and its slot are dropped. the slot ends on the blocking pool, which the
         // runtime's end waited for, and the claim goes after it.
         let ended = shikumi_testing::within(std::time::Duration::from_secs(10), || {
             !claimed() && shikumi_testing::running(&marker).is_empty()
         });
         let left = shikumi_testing::running(&marker);
         for pid in &left {
-            // SAFETY: kill sends a signal; the pid is a process this test's slot started.
+            // SAFETY: kill only sends a signal. the pid is a process this test's slot started.
             unsafe { libc::kill(*pid as libc::pid_t, libc::SIGKILL) };
         }
         assert!(
@@ -2598,7 +2599,7 @@ mod tests {
         );
     }
 
-    /// a program that outlives its slot if it can: it execs itself so the thread it runs on, which
+    /// a program that outlives its slot if it can. it execs itself so the thread it runs on, which
     /// has no death signal, is its process's own, then writes its view until it's killed.
     #[test]
     #[ignore = "run by a_lent_slot_s_claim_goes_only_once_its_programs_have inside a slot"]
@@ -2618,7 +2619,7 @@ mod tests {
         }
     }
 
-    // a build's end lets go of all its slots at once, from a worker: they end in the
+    // a build's end lets go of all its slots at once, from a worker. they end in the
     // job one blocking thread runs, with every view they free, so however many slots the build
     // had, the end starts no blocking thread while the pool has one idle. the slots here are more
     // than the pool's threads, and each has a running process and a view, as a slot that ran does.
@@ -2719,7 +2720,7 @@ mod tests {
     }
 
     /// one side of a reading. each piece large enough for the pool waits for the other side to
-    /// reach its own, so run one after the other, the first waits in vain; a smaller piece runs
+    /// reach its own, so run one after the other, the first waits in vain. a smaller piece runs
     /// alone, and its bytes are counted.
     struct Meeting {
         here: std::sync::mpsc::SyncSender<()>,
@@ -2829,7 +2830,7 @@ mod tests {
     }
 
     // a pass that fails on its own thread leaves the thread reading the output with nowhere to
-    // send its chunks: the reading has to stop there, not wait for a chunk to come back, and
+    // send its chunks. the reading has to stop there, not wait for a chunk to come back, and
     // what comes back is the pass's own error, whether it failed early or at the last chunk.
     #[test]
     fn a_pass_that_fails_stops_the_reading_with_its_error() {

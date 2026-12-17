@@ -1,7 +1,7 @@
 //! the engine driving the owned sandbox, against a store held in memory that keeps its paths on
-//! disk, where a unit binds them as it would a daemon's: the schedule, reuse, early cutoff,
-//! cancellation, what the build keeps on disk, and the fallback's report. what a daemon's sandbox
-//! gives a derivation, and confirmation, are checked in the conformance VMs.
+//! disk, where a unit binds them as it would a daemon's. the tests here cover the schedule, reuse,
+//! early cutoff, cancellation, what the build keeps on disk, and the fallback's report. what a
+//! daemon's sandbox gives a derivation, and confirmation, are checked in the conformance VMs.
 
 use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroUsize;
@@ -28,7 +28,7 @@ mod programs;
 
 use config::{CORES, cache_beside, config};
 
-/// a plan of shell units over a world's store: each runs `script` with busybox, where `$out` is
+/// a plan of shell units over a world's store. each runs `script` with busybox, where `$out` is
 /// its output, `{bb}` busybox, `{input}` the output of its first input and `{store}` the store's
 /// directory. each action is named after its unit unless [`Shells::named`] says otherwise.
 struct Shells {
@@ -163,7 +163,7 @@ impl Shells {
         self
     }
 
-    /// the same units, with `metadata` and `codegen` paired: the codegen script writes
+    /// the same units, with `metadata` and `codegen` paired. the codegen script writes
     /// [`RELEASED`] once `$out/lib.rmeta` is written.
     fn paired(mut self, metadata: usize, codegen: usize) -> Self {
         self.pairs.push(Pair {
@@ -178,7 +178,7 @@ impl Shells {
 
 const RELEASED: &str = "metadata written";
 
-/// the line a test's program prints to say its tool ran and finished; the plan reads it as having
+/// the line a test's program prints to say its tool ran and finished. the plan reads it as having
 /// run for the last millisecond, which is after the build's trace began.
 const TOOL_RAN: &str = "tool ran";
 
@@ -323,8 +323,8 @@ impl World {
         self.directory.path().join("work")
     }
 
-    /// where `output` of `built` is: its stable name in the cache for one the cache is home to,
-    /// which stays whatever the owner lands meanwhile, else the store's path.
+    /// where `output` of `built` is. for one the cache is home to, that's its stable name in the
+    /// cache, which stays whatever the owner lands meanwhile. otherwise it's the store's path.
     fn copy_of(
         &self,
         built: &shikumi_engine::Built<shikumi_transport::MemoryHold>,
@@ -409,7 +409,7 @@ fn engine_entries(work: &Path, below: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// every run directory of every engine in the work directory `work`: each build's directory under
+/// every run directory of every engine in the work directory `work`. each build's directory under
 /// [`STAGING`] holds its runs'.
 fn run_dirs(work: &Path) -> Vec<PathBuf> {
     engine_entries(work, STAGING)
@@ -444,7 +444,7 @@ fn spans<'a>(lines: &'a [Line], step: Step, unit: &str) -> Vec<&'a shikumi_trace
 
 // an owned build homes a fresh output in the cache, never at its store path, so a unit that runs
 // another's output at that path, as a test runs its binary, finds nothing there until it's made
-// ready: that publishes the binary from its copy, once, and leaves one the store already holds as
+// ready. that publishes the binary from its copy, once, and leaves one the store already holds as
 // it is.
 #[test]
 fn readying_a_run_publishes_its_binary_once() {
@@ -510,7 +510,7 @@ fn readying_a_run_publishes_its_binary_once() {
     });
 }
 
-// the line a program prints to say when its tool ran is the engine's: it goes into the unit's line
+// the line a program prints to say when its tool ran is the engine's. it goes into the unit's line
 // in the trace, and never into what the program printed for the user, which keeps the rest.
 #[test]
 fn a_program_s_tool_line_goes_to_the_trace_not_to_what_it_printed() {
@@ -549,7 +549,7 @@ fn a_program_s_tool_line_goes_to_the_trace_not_to_what_it_printed() {
     });
 }
 
-// the gatherer records each input it takes as a wake line: a unit's output arriving shows as a
+// the gatherer records each input it takes as a wake line. a unit's output arriving shows as a
 // gatherer-arrival after the unit started and before the hand-over's record of it. the trace is
 // read back through its contract's reader, as any reader of the file would read it.
 #[test]
@@ -629,7 +629,7 @@ impl Plan for TakesTokens {
 }
 
 // a program whose plan says it takes its tool's token itself starts holding none, so every token
-// of the engine's pool is in the pool while it runs; any other program starts on one the engine
+// of the engine's pool is in the pool while it runs. any other program starts on one the engine
 // took for it. the script drains the pool for a second, counts what it got and puts it back.
 #[test]
 fn a_program_that_takes_its_own_token_starts_without_one() {
@@ -730,7 +730,7 @@ fn a_ran_unit_s_line_carries_every_part_of_its_setup() {
 }
 
 // a build's run directories go to the cache once its units are done, and the step that hands them
-// over names that: what released it ends no earlier than the last unit's compile, so the step
+// over names that. what released it ends no earlier than the last unit's compile, so the step
 // doesn't read as starting as late as the whole run was long.
 #[test]
 fn handing_the_run_directories_over_names_the_units_it_waits_for() {
@@ -827,13 +827,17 @@ fn what_follows_a_build_waits_on_its_tidy() {
     });
 }
 
-// a ran unit's line says each bounded resource it held and when: its build slot over its
-// process's run, the token the engine took for its program inside that, the pool's threads its
-// action was made on before, by the build's walk or its own task, its place for the work around
-// the process twice, once before the slot and once after it, its admission from before the first
-// place until its slot was granted, so not over its run, and the build's quiet for as long as its
-// task ran. a step queued for any of them waited behind these, so a critical path can say what
-// that wait was.
+// a ran unit's line says each bounded resource it held and when:
+//
+// - its build slot over its process's run;
+// - the token the engine took for its program inside that;
+// - the pool's threads its action was made on before, by the build's walk or its own task;
+// - its place for the work around the process twice, once before the slot and once after it;
+// - its admission from before the first place until its slot was granted, so not over its run;
+// - the build's quiet for as long as its task ran.
+//
+// a step queued for any of them waited behind these, so a critical path can say what that wait
+// was.
 #[test]
 fn a_ran_unit_s_line_carries_what_it_held_and_when() {
     use shikumi_trace::{Hold, Resource};
@@ -989,7 +993,7 @@ fn a_chain_builds_with_asserted_outputs_and_a_valid_trace() {
     });
 }
 
-// a build with nothing changed runs nothing: the index names every output and one hold finds
+// a build with nothing changed runs nothing. the index names every output and one hold finds
 // them all still valid.
 #[test]
 fn a_no_op_build_runs_nothing() {
@@ -1029,7 +1033,7 @@ fn a_no_op_build_runs_nothing() {
     });
 }
 
-// early cutoff through the cache: an input whose action changed runs again and gives the bytes it
+// early cutoff through the cache. an input whose action changed runs again and gives the bytes it
 // gave before, so its dependent's action is the one the last build ran, and the dependent, looking
 // itself up once the input is done, finds its output in the cache and runs nothing.
 #[test]
@@ -1081,13 +1085,13 @@ fn a_dependent_of_an_input_that_gave_the_same_bytes_reuses_its_cached_output() {
     });
 }
 
-// an output found in the cache once its input is done is one a unit that runs can read: its
+// an output found in the cache once its input is done is one a unit that runs can read. its
 // references come from its row, so the reader's closure holds what it refers to and never asks
 // the store about a path the store doesn't have.
 #[test]
 fn a_unit_that_runs_can_read_an_output_found_in_the_cache_as_it_ran() {
     let world = World::new();
-    // `b` names `a`'s file, so it refers to `a`, and `c` reads `a` through that name: `c`'s
+    // `b` names `a`'s file, so it refers to `a`, and `c` reads `a` through that name. `c`'s
     // closure has `a` only through `b`'s references.
     let first = Arc::new(world.shells(&[
         ("a", &[], "echo a > $out"),
@@ -1135,7 +1139,7 @@ fn a_unit_that_runs_can_read_an_output_found_in_the_cache_as_it_ran() {
 }
 
 // a copy in the cache's front tier written after the build that made it handed it over is never
-// bound by the next build: its recorded stats no longer hold, so its unit runs again and its
+// bound by the next build. its recorded stats no longer hold, so its unit runs again and its
 // dependent reads the new bytes, never the changed ones.
 #[test]
 fn a_cached_copy_changed_between_two_builds_is_never_bound() {
@@ -1181,7 +1185,7 @@ fn a_cached_copy_changed_between_two_builds_is_never_bound() {
 }
 
 // a collection that lands right after the store answers that an output is valid, with nothing
-// rooting it, must not take an output the build then reuses: the answer comes from a hold, so
+// rooting it, must not take an output the build then reuses. the answer comes from a hold, so
 // the paths it finds stay until the build is dropped.
 #[test]
 fn an_output_found_valid_survives_a_collection_right_after() {
@@ -1230,8 +1234,8 @@ fn an_output_found_valid_survives_a_collection_right_after() {
     });
 }
 
-// the dataflow rule: c needs only b, so it runs once b is done while a, unrelated, still runs. a
-// never ends here, so a schedule by graph level would never start c: c's run directory appearing
+// the dataflow rule. c needs only b, so it runs once b is done while a, unrelated, still runs. a
+// never ends here, so a schedule by graph level would never start c. c's run directory appearing
 // while a's process lives is the proof, with no timing in it.
 #[test]
 fn a_unit_starts_when_its_own_inputs_are_done_not_its_level() {
@@ -1298,7 +1302,7 @@ async fn stopped_part_way(
         while run_dirs(&work).len() < 3 || running(marker).is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        // a and b end in milliseconds; this is their whole run many times over.
+        // a and b end in milliseconds. this is their whole run many times over.
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
     tokio::select! {
@@ -1312,7 +1316,7 @@ async fn stopped_part_way(
 }
 
 // a build asked to stop, as a first Ctrl-C asks, stops its compilers at once and then, with
-// nothing compiling, saves what it had finished: the next build reuses both units that finished,
+// nothing compiling, saves what it had finished. the next build reuses both units that finished,
 // and runs the one that was stopped.
 #[test]
 fn a_build_asked_to_stop_saves_what_it_finished() {
@@ -1338,7 +1342,7 @@ fn a_build_asked_to_stop_saves_what_it_finished() {
             "the build didn't stop and say so: {stopped:?}"
         );
         assert_all_gone(&marker);
-        // what it saved waited for its compilers to stop, which its trace says: the saving, the
+        // what it saved waited for its compilers to stop, which its trace says. the saving, the
         // build's last state step, names a wait for the build's quiet, granted once the stopped
         // unit's compile had started and no later than the saving began.
         let finished = trace.finish().unwrap();
@@ -1391,7 +1395,7 @@ fn a_build_asked_to_stop_saves_what_it_finished() {
     });
 }
 
-// a build dropped without being asked to stop, as a second Ctrl-C drops one, saves nothing: no
+// a build dropped without being asked to stop, as a second Ctrl-C drops one, saves nothing. no
 // record of an output the store doesn't have is left, and the next build runs every unit again.
 #[test]
 fn a_build_dropped_without_asking_saves_nothing_and_leaves_no_record_without_its_output() {
@@ -1519,9 +1523,9 @@ impl Plan for SeedsWhile {
     }
 }
 
-// a build slot is the process's alone: a unit working out its warm state, before its process,
+// a build slot is the process's alone. a unit working out its warm state, before its process,
 // holds none. with one slot, x waits in its warm hook until y's process runs, which it can only
-// while x holds no slot. q, the tallest, runs first; y, taller than x, is ready once q ends, while
+// while x holds no slot. q, the tallest, runs first. y, taller than x, is ready once q ends, while
 // x holds the open admission, and sets up on a lead place.
 #[test]
 fn a_unit_preparing_its_run_holds_no_build_slot() {
@@ -1545,7 +1549,7 @@ fn a_unit_preparing_its_run_holds_no_build_slot() {
         let engine = world.engine_with(NonZeroUsize::MIN).await;
         let trace = Arc::new(Trace::start());
         let build = engine.build(plan.clone(), &trace, shikumi_trace::Chain::start());
-        // y never ends, so the build doesn't either; it's dropped once x has had its answer.
+        // y never ends, so the build doesn't either. it's dropped once x has had its answer.
         let _ = tokio::time::timeout(Duration::from_secs(15), build).await;
     });
     assert_all_gone(&marker);
@@ -1600,7 +1604,7 @@ impl Plan for Warmed {
 
 /// a plan whose units after the first each wait in their synthesis until `open` when `gated`
 /// says so, and that records every time a unit reached its warm state, which the engine asks for
-/// once the unit holds its place, before its sandbox's setup: a unit set up twice shows twice.
+/// once the unit holds its place, before its sandbox's setup. a unit set up twice shows twice.
 struct Arriving {
     shells: Shells,
     costs: Costs,
@@ -1666,10 +1670,10 @@ impl Plan for Arriving {
 }
 
 // a unit set up and waiting for its slot keeps its admission, however tall the units that arrive,
-// and a taller one sets up beside it on a lead place. one slot, so one open place and one lead;
-// after a first unit, three short units that never end are ready: one takes the slot, one sets up
-// on the open place, and the third waits, no taller than the line. a tall unit made ready then
-// takes the lead place and sets up while they wait, and no unit sets up twice.
+// and a taller one sets up beside it on a lead place. there's one slot, so one open place and one
+// lead. after a first unit, three short units that never end are ready. one takes the slot, one
+// sets up on the open place, and the third waits, no taller than the line. a tall unit made ready
+// then takes the lead place and sets up while they wait, and no unit sets up twice.
 #[test]
 fn a_unit_set_up_and_waiting_keeps_its_admission_when_a_taller_one_arrives() {
     let world = World::new();
@@ -1691,12 +1695,12 @@ fn a_unit_set_up_and_waiting_keeps_its_admission_when_a_taller_one_arrives() {
         let trace = Arc::new(Trace::start());
         let build = engine.build(plan.clone(), &trace, shikumi_trace::Chain::start());
         tokio::pin!(build);
-        // how many of `units` have set up: whichever short unit takes the slot first.
+        // how many of `units` have set up, whichever short unit takes the slot first.
         let set_up = |plan: &Arriving, units: &[usize]| {
             let warmed = plan.warmed.lock().unwrap();
             units.iter().filter(|unit| warmed.contains(unit)).count()
         };
-        // the build never ends by itself; it's dropped once the check is done.
+        // the build never ends by itself. it's dropped once the check is done.
         let checked = tokio::time::timeout(Duration::from_secs(10), async {
             while !(set_up(&plan, &[1, 2, 3]) >= 2 && !running(&marker).is_empty()) {
                 tokio::select! {
@@ -1724,7 +1728,7 @@ fn a_unit_set_up_and_waiting_keeps_its_admission_when_a_taller_one_arrives() {
 }
 
 // each unit's line names the height its claims were ordered by, the plan's costs summed along the
-// costliest chain from it to the build's end: what a reading of the build's admission waits sets
+// costliest chain from it to the build's end. what a reading of the build's admission waits sets
 // each holder's urgency against the waiter's by.
 #[test]
 fn a_unit_s_line_names_the_height_its_claims_were_ordered_by() {
@@ -1755,9 +1759,9 @@ fn a_unit_s_line_names_the_height_its_claims_were_ordered_by() {
     });
 }
 
-// a unit's line says how the build's run started its task, the build watched as a command's is:
-// g, with no inputs, alone in the run's first poll; m and s, g's dependents, together in the poll
-// that took g's end, m before s; each start's parts following one another.
+// a unit's line says how the build's run started its task, the build watched as a command's is.
+// g, with no inputs, starts alone in the run's first poll. m and s, g's dependents, start together
+// in the poll that took g's end, m before s. each start's parts follow one another.
 #[test]
 fn a_unit_s_line_says_how_its_task_was_started() {
     let world = World::new();
@@ -1800,9 +1804,9 @@ fn a_unit_s_line_says_how_its_task_was_started() {
     });
 }
 
-// a cold build's unit lines say each lookup it made of them: by the derivation each was made
-// into, missed, read before the build's own records could exist; and its build line says when
-// the records of what it handed over committed, after every lookup.
+// a cold build's unit lines say each lookup it made of them. each was by the derivation the unit
+// was made into, missed, and read before the build's own records could exist. its build line says
+// when the records of what it handed over committed, after every lookup.
 #[test]
 fn a_build_s_lines_say_each_unit_s_lookup_and_when_its_records_committed() {
     let world = World::new();
@@ -1853,7 +1857,7 @@ fn a_build_s_lines_say_each_unit_s_lookup_and_when_its_records_committed() {
     });
 }
 
-// a build never checkpoints the state database before it returns: a checkpoint is bookkeeping, and
+// a build never checkpoints the state database before it returns. a checkpoint is bookkeeping, and
 // one joined with the steps `results` waits on held `results` for its whole length. the WAL is left
 // to the worktree's owner, whose checkpoint is the only one.
 #[test]
@@ -1884,9 +1888,10 @@ fn a_build_runs_no_checkpoint_before_it_returns() {
 }
 
 // a taller unit made ready while the open place is a set-up unit's takes the lead place, sets up
-// beside it, and gets the next slot that comes free. one slot, one open place and one lead;
-// three short units of a second each, one running and one set up and waiting, then a tall unit
-// made ready. the processes start short, tall, short, short, and every unit sets up once.
+// beside it, and gets the next slot that comes free. there's one slot, one open place and one
+// lead. three short units of a second each are ready, one running and one set up and waiting, then
+// a tall unit is made ready. the processes start short, tall, short, short, and every unit sets up
+// once.
 #[test]
 fn a_taller_unit_made_ready_while_every_admission_is_set_up_gets_the_slot_after_the_next() {
     let world = World::new();
@@ -1956,7 +1961,7 @@ fn a_taller_unit_made_ready_while_every_admission_is_set_up_gets_the_slot_after_
     assert_set_up_once(&plan.warmed.lock().unwrap());
 }
 
-// a unit's place for unit work covers its setup and its output, not its process: with two slots,
+// a unit's place for unit work covers its setup and its output, not its process. with two slots,
 // and so places for four units' work, a takes a slot and never ends, q runs and ends, and b1 and
 // b2, on the open places, hold theirs in their warm state. c1 and c2, taller and ready once q
 // ends, take the lead places and both set up while a runs, which they could only if a, in its
@@ -1990,7 +1995,7 @@ fn a_unit_waiting_for_a_slot_or_running_holds_no_place_for_unit_work() {
         let trace = Arc::new(Trace::start());
         let build = engine.build(plan.clone(), &trace, shikumi_trace::Chain::start());
         tokio::pin!(build);
-        // a never ends, so the build doesn't either; it's dropped once the four have set up.
+        // a never ends, so the build doesn't either. it's dropped once the four have set up.
         let all_set_up = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 tokio::select! {
@@ -2039,7 +2044,7 @@ impl Plan for AsksLate {
 }
 
 // a free build slot goes to the unit with the most work still depending on it, not to the one that
-// asked first: with one slot, three ready leaves ask at once and the head of a chain three units
+// asked first. with one slot, three ready leaves ask at once and the head of a chain three units
 // long asks last, while the first leaf runs, and the head runs before the third leaf, which asked
 // first.
 #[test]
@@ -2087,7 +2092,7 @@ fn a_free_slot_goes_to_the_head_of_the_longest_chain_however_late_it_asks() {
     );
 }
 
-// no run directory goes while its build runs, so no removal is beside a unit's compile: with a
+// no run directory goes while its build runs, so no removal is beside a unit's compile. with a
 // and b done and c running, all three run directories are still there. here c never ends, so the
 // build can't have reached the end that sets them aside.
 #[test]
@@ -2132,7 +2137,7 @@ fn no_run_directory_goes_while_its_build_runs() {
 
 // two units of one build whose actions differ but whose outputs have the same name and bytes
 // share one address. a run that stages it while the first's directory is kept binds the first
-// run's, so the cache holds one copy of it, and c reads it from there; nothing goes to the store.
+// run's, so the cache holds one copy of it, and c reads it from there. nothing goes to the store.
 #[test]
 fn two_units_with_the_same_output_hand_the_cache_one_copy() {
     let world = World::new();
@@ -2246,7 +2251,7 @@ fn a_fused_pair_s_handed_copies_hold_and_the_next_build_reuses_them() {
     });
 }
 
-// a pair both of whose units have to run is one process: the metadata unit's output is the file
+// a pair both of whose units have to run is one process. the metadata unit's output is the file
 // the codegen unit's program wrote, released when it said so, and a unit reading the metadata
 // runs beside the rest of that process. the released output has the bytes the metadata unit's
 // own program would have given.
@@ -2314,11 +2319,10 @@ fn a_fused_pair_runs_one_process_and_releases_its_metadata_early() {
     );
 }
 
-// a pair's line is the run's: the release it carries is when the slot read it, which is before
-// the slot saw the program end. here the runtime's one thread is held while the program says its
-// line and exits: the program waits for a signal the test sends only once it holds the thread, and
-// the hold lasts until the program is gone, so the line, the end of its output and its exit are
-// all there when the engine looks, and the release still falls inside the compile it names.
+// a pair's line is the run's. the release it carries is when the slot read it, which is before
+// the slot saw the program end, so it falls inside the compile it names. the hard case is the
+// line, the end of the output and the exit all there by the time the engine looks. holding the
+// runtime's one thread from before the program says its line until it's gone makes that case.
 #[test]
 fn a_line_read_with_its_programs_exit_falls_inside_its_compile() {
     let world = World::new();
@@ -2443,7 +2447,7 @@ fn a_failed_build_s_trace_keeps_a_pair_stopped_after_its_line() {
 }
 
 // the pair's process takes one slot, its codegen unit's, from the moment the pair starts until
-// the process exits: with one slot, the pair still runs, and the reader of its metadata waits for
+// the process exits. with one slot, the pair still runs, and the reader of its metadata waits for
 // the slot until the process has ended.
 #[test]
 fn a_fused_pair_holds_one_slot_from_its_start_to_its_process_s_exit() {
@@ -2479,7 +2483,7 @@ fn a_fused_pair_holds_one_slot_from_its_start_to_its_process_s_exit() {
 
 // the process belongs to the codegen unit's task, not the metadata unit's, which is done once the
 // metadata is released. a build dropped after that still stops the process, and its slot comes
-// back: the same one-slot engine builds again.
+// back. the same one-slot engine builds again.
 #[test]
 fn dropping_a_build_after_its_metadata_is_released_stops_the_fused_process() {
     let world = World::new();
@@ -2514,7 +2518,7 @@ fn dropping_a_build_after_its_metadata_is_released_stops_the_fused_process() {
             assert!(released.is_ok(), "the metadata was never released");
         }
         // the dropped build's tasks end when the runtime next runs them, which this build lets
-        // it do; it needs the one slot, which the fused process held.
+        // it do. it needs the one slot, which the fused process held.
         let again = Arc::new(world.shells(&[("after", &[], "echo after > $out")]));
         tokio::time::timeout(
             Duration::from_secs(60),
@@ -2528,7 +2532,7 @@ fn dropping_a_build_after_its_metadata_is_released_stops_the_fused_process() {
 }
 
 // an index entry naming a built output the store has since collected says nothing about what the
-// unit gives now: the unit runs, and its new output, asserted, takes the entry's place, where
+// unit gives now. the unit runs, and its new output, asserted, takes the entry's place, where
 // otherwise the entry would stay on the lost output and the unit would run on every build.
 #[test]
 fn an_entry_whose_built_output_was_collected_gives_way_to_the_next_run() {
@@ -2547,7 +2551,7 @@ fn an_entry_whose_built_output_was_collected_gives_way_to_the_next_run() {
             .unwrap();
         let lost = first.units[0].output.clone();
         drop(first);
-        // a derivation built the same bytes, so the record moved to built and to the store; then
+        // a derivation built the same bytes, so the record moved to built and to the store. then
         // they're collected.
         let found = lost.clone();
         let mut record = world
@@ -2597,7 +2601,7 @@ fn an_entry_whose_built_output_was_collected_gives_way_to_the_next_run() {
     });
 }
 
-/// the descriptors this process holds of a filesystem no mount in its own namespace shows: a
+/// the descriptors this process holds of a filesystem no mount in its own namespace shows. a
 /// slot's view is a tmpfs mounted only in the slot's namespace, which Shikumi holds through a
 /// descriptor of a detached copy of it, and only such a descriptor is one.
 fn views_held() -> Vec<PathBuf> {
@@ -2621,7 +2625,7 @@ fn views_held() -> Vec<PathBuf> {
 }
 
 // a slot's view goes with its build whatever the last program to run in it left there, a directory
-// it made unwritable included: it's memory, and an engine that runs for weeks would otherwise keep
+// it made unwritable included. it's memory, and an engine that runs for weeks would otherwise keep
 // a view per slot for every build.
 #[test]
 fn a_slot_s_view_goes_with_its_build_whatever_its_program_left() {
@@ -2653,7 +2657,7 @@ fn a_slot_s_view_goes_with_its_build_whatever_its_program_left() {
 
 // the owned sandbox makes a program's output as a directory, so an action that writes a file is
 // built as its own derivation, once what it reads is in the store, and the build says which unit
-// went that way and why; the units around it still run in the sandbox.
+// went that way and why. the units around it still run in the sandbox.
 #[test]
 fn an_action_that_writes_a_file_is_built_as_a_derivation_and_says_so() {
     let world = World::new();
@@ -2702,7 +2706,7 @@ fn an_action_that_writes_a_file_is_built_as_a_derivation_and_says_so() {
 /// what [`unmountable_view`] does when the test below runs it in a process of its own.
 const UNMOUNTABLE: &str = "SHIKUMI_ENGINE_UNMOUNTABLE_VIEW";
 
-// a view that can't mount makes the owned sandbox unavailable, as any step of its setup does: the
+// a view that can't mount makes the owned sandbox unavailable, as any step of its setup does. the
 // engine says, once, that every unit is built as its own derivation and is slower for it, naming
 // the view's mount and its error, and the build goes on that way. a seccomp filter refuses the
 // view's mount, which its flags alone pick out, in a process of its own.
@@ -2720,7 +2724,7 @@ fn a_view_that_can_t_mount_turns_the_owned_sandbox_off_and_says_why() {
     );
 }
 
-/// an engine made once the view's mount is refused, and a build on it: prints the fallback's
+/// an engine made once the view's mount is refused, and a build on it. it prints the fallback's
 /// notice and how the build went. it filters this process's system calls for good, so it runs
 /// only in a process of its own.
 #[test]
@@ -2817,11 +2821,11 @@ fn refuse_view_mounts() {
     assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
 }
 
-// a build killed outright leaves its engine's directory behind: its run directories and its
-// jobserver. the next engine on the work directory removes those of every engine
-// that has ended, the read-only directories a program made among them included, one whose pid
-// the kernel has since given this engine among them, and leaves a running engine's alone, whose
-// lock it can't take, and one whose lock something else removed.
+// a build killed outright leaves its engine's directory behind, with its run directories and its
+// jobserver. the next engine on the work directory removes those of every engine that has ended,
+// read-only directories a program made among them included. that covers an engine whose pid the
+// kernel has since given this one. it leaves alone a running engine's, whose lock it can't take,
+// and one whose lock something else removed.
 #[test]
 fn an_ended_engine_s_leftovers_go_with_the_next_engine() {
     use std::os::unix::fs::PermissionsExt;
@@ -2882,7 +2886,7 @@ fn an_ended_engine_s_leftovers_go_with_the_next_engine() {
 }
 
 // a program may leave its output, and its store directory, without the owner's permissions, as
-// `chmod -R a-w $out` does, which a daemon's builder may: the output is moved out of the slot's
+// `chmod -R a-w $out` does, which a daemon's builder may. the output is moved out of the slot's
 // view and read whatever the program left, and a unit that reads it sees it as a daemon's would.
 #[test]
 fn an_output_its_program_locked_is_taken_and_read() {
@@ -2909,7 +2913,7 @@ fn an_output_its_program_locked_is_taken_and_read() {
     });
 }
 
-// a fused pair's codegen program can make the file it releases a link to a host file; what the
+// a fused pair's codegen program can make the file it releases a link to a host file. what the
 // metadata unit gets is never the host file's bytes, which no declared input holds.
 #[test]
 fn a_released_link_doesnt_copy_a_host_file() {
@@ -3000,7 +3004,7 @@ fn an_output_that_s_a_link_shows_its_readers_no_host_file() {
 }
 
 // an engine that ends cleanly leaves nothing of its own in the work directory, its lock included,
-// beside what its build set aside for a remover: an engine runs once per command, and the work
+// beside what its build set aside for a remover. an engine runs once per command, and the work
 // directory outlives thousands of them.
 #[test]
 fn an_engine_that_ends_cleanly_leaves_nothing_behind() {
@@ -3040,7 +3044,7 @@ fn an_engine_that_ends_cleanly_leaves_nothing_behind() {
         }
         left
     };
-    // the build set its run directories aside for a remover; the rest goes with the engine, off
+    // the build set its run directories aside for a remover. the rest goes with the engine, off
     // the runtime's workers.
     assert!(shikumi_engine::has_set_aside(&work));
     shikumi_engine::remove_set_aside(&work).unwrap();
@@ -3050,7 +3054,7 @@ fn an_engine_that_ends_cleanly_leaves_nothing_behind() {
 }
 
 // two engines can share a work directory with the same pid, from two PID namespaces or as two
-// engines in one process: each builds with entries of its own.
+// engines in one process. each builds with entries of its own.
 #[test]
 fn two_engines_with_one_pid_build_side_by_side() {
     let world = World::new();
@@ -3073,8 +3077,8 @@ fn two_engines_with_one_pid_build_side_by_side() {
 }
 
 // a unit that reads a node is shown, at its named path, each input the node names, though its
-// action names only the node: the node stands for them. the node is written, not run, and it
-// reaches the store after what it names: a daemon refuses a path whose references it doesn't
+// action names only the node. the node stands for them. the node is written, not run, and it
+// reaches the store after what it names. a daemon refuses a path whose references it doesn't
 // hold, as this store does, so every output landing shows the order held.
 #[test]
 fn a_node_shows_what_it_names_and_reaches_the_store_after_it() {
@@ -3181,7 +3185,7 @@ fn a_node_naming_what_isn_t_a_node_is_refused() {
     });
 }
 
-// a node whose file names a path the node doesn't refer to is refused before it's addressed:
+// a node whose file names a path the node doesn't refer to is refused before it's addressed.
 // that path would be outside the node's closure, so a reader could find it collected.
 #[test]
 fn a_node_whose_file_names_what_it_doesn_t_refer_to_is_refused() {
@@ -3250,7 +3254,7 @@ fn a_node_naming_an_input_by_what_isn_t_a_store_name_is_refused() {
 }
 
 // a build that reuses an output of Shikumi's cache records the use, so eviction, least recently
-// used first, weighs it by when it was last read and not when it was made: an output reused
+// used first, weighs it by when it was last read and not when it was made. an output reused
 // later is used later than one made beside it and never read since. the uses the first build
 // recorded are forgotten, as a grain's age would leave them due.
 #[test]
@@ -3331,7 +3335,7 @@ fn a_source_kept_on_disk_is_read_from_its_tree() {
     });
 }
 
-// a tree is shown read-only: a unit writing under its source's path fails, and the tree keeps
+// a tree is shown read-only. a unit writing under its source's path fails, and the tree keeps
 // the bytes its address says, so the next unit shown it reads what the source holds.
 #[test]
 fn a_unit_writing_into_its_source_fails_and_leaves_the_tree_as_it_was() {
@@ -3468,7 +3472,7 @@ fn unit_line<'a>(lines: &'a [Line], name: &str) -> &'a shikumi_trace::UnitLine {
 }
 
 // a unit whose output doesn't fit in the memory filesystem fails there with its own words for it,
-// runs again on disk, and the build goes on, its dependent reading the output from disk; the next
+// runs again on disk, and the build goes on, its dependent reading the output from disk. the next
 // build decides afresh, and starts in memory again.
 #[test]
 fn a_run_that_fills_memory_runs_again_on_disk_and_the_next_build_starts_in_memory() {
@@ -3586,7 +3590,7 @@ fn plant_meminfo(meminfo: &Path, available: u64) {
 
 // a machine held at the line a load near the reserve leaves, `near_reserve` for the build's
 // slots, still places a run in memory, and once the run's growth takes the reading under the
-// drain line the build drains it to disk: the path the bench's row near the reserve is for.
+// drain line the build drains it to disk. the path the bench's row near the reserve is for.
 #[test]
 fn a_build_started_at_the_near_reserve_line_places_in_memory_then_drains() {
     in_memory(
@@ -3629,7 +3633,7 @@ fn a_build_started_at_the_near_reserve_line_places_in_memory_then_drains_inside(
                 tokio::time::sleep(Duration::from_millis(5)).await;
             };
             let placed = used() > 4 << 20;
-            // what the run's growth leaves: under the drain line, still over the reserve.
+            // what the run's growth leaves is under the drain line, still over the reserve.
             plant_meminfo(&planting, shikumi_state::memory::RESERVE + (256 << 20));
             let stopped = yielding_until(|| programs::program(token) != Some(first)).await;
             if !stopped {
@@ -3667,7 +3671,7 @@ fn a_build_started_at_the_near_reserve_line_places_in_memory_then_drains_inside(
 // a run counts against the reserve while its process runs, not while it waits for a build slot.
 // admission lets twice the slots' runs wait, four here, and the machine has room for both slots'
 // runs and one more being placed, so a build that counted the waiting ones would drain at its
-// fourth placement; one that counts what can write keeps every run in memory.
+// fourth placement. one that counts what can write keeps every run in memory.
 #[test]
 fn runs_waiting_for_a_slot_take_nothing_of_the_reserve() {
     in_memory(
@@ -3683,7 +3687,7 @@ fn runs_waiting_for_a_slot_take_nothing_of_the_reserve_inside() {
     let world = World::new();
     let work = Path::new(MEMORY).join("work");
     let meminfo = world.directory.path().join("meminfo");
-    // the engine here runs 2 slots, as `engine_reading` makes it: a placement sees at most both
+    // the engine here runs 2 slots, as `engine_reading` makes it. a placement sees at most both
     // slots' runs counted, and asks room for one more.
     plant_meminfo(&meminfo, shikumi_engine::near_reserve(3));
     let names = ["a", "b", "c", "d", "e", "f"];
@@ -3719,7 +3723,7 @@ fn runs_waiting_for_a_slot_take_nothing_of_the_reserve_inside() {
 
 // nothing bounds what a run writes in memory once it's placed. a run that has written past a
 // run's room is stopped once the machine's available memory nears its reserve, while it's still
-// over it, its memory given back, and it runs again on disk; the build goes on there.
+// over it, its memory given back, and it runs again on disk. the build goes on there.
 #[test]
 fn a_run_writing_in_memory_is_stopped_before_the_reserve_and_runs_again_on_disk() {
     in_memory(
@@ -3764,7 +3768,7 @@ fn a_run_writing_in_memory_is_stopped_before_the_reserve_inside() {
                 used() > 256 << 20,
                 "the run in memory didn't write past its room"
             );
-            // still over the reserve: the stop has to come before it's reached.
+            // still over the reserve, since the stop has to come before it's reached.
             let near = shikumi_state::memory::RESERVE + (256 << 20);
             plant_meminfo(&planting, near);
             let stopped = yielding_until(|| programs::program(token) != Some(first)).await;
@@ -3805,7 +3809,7 @@ fn a_run_writing_in_memory_is_stopped_before_the_reserve_inside() {
 }
 
 // a compile error while the memory filesystem is low costs one run on disk that fails the same
-// way: the build fails once, with what that run said, and leaves no run directory of either.
+// way. the build fails once, with what that run said, and leaves no run directory of either.
 #[test]
 fn a_genuine_error_while_memory_is_low_fails_once_with_its_own_words() {
     in_memory(
@@ -3820,7 +3824,7 @@ fn a_genuine_error_while_memory_is_low_fails_once_with_its_own_words_inside() {
     shikumi_testing::in_memory_of_its_own();
     let world = World::new();
     let work = Path::new(MEMORY).join("work");
-    // 3 MiB taken leaves 5 MiB, above the room of 4 MiB as the unit starts; the 2 MiB it
+    // 3 MiB taken leaves 5 MiB, above the room of 4 MiB as the unit starts. the 2 MiB it
     // writes before its error leave 3 MiB, below it as it fails.
     std::fs::write(Path::new(MEMORY).join("taken"), vec![1u8; 3 << 20]).unwrap();
     let plan = Arc::new(world.shells(&[(

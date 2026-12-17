@@ -1,5 +1,5 @@
-//! a bounded resource, such as the engine's build slots, granted by priority. what a grant
-//! promises and why is in docs/architecture/scheduling.md; this file holds how it's kept.
+//! a bounded resource, such as the engine's build slots, granted by priority. this file holds how
+//! a grant's promise is kept. docs/architecture/scheduling.md says what it promises and why.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap};
@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 use shikumi_trace::{Chain, Moment, Resource, Trace, UnitName, monotonic_ns};
 use tokio::sync::{mpsc, oneshot};
 
-/// what decides who gets a free unit of the resource, in [`Priority::key`]'s order, ending on the
-/// unit's place in its plan so equal claims are settled the same way every time. what that order
-/// promises across builds is in docs/architecture/scheduling.md.
+/// what decides who gets a free unit of the resource, in [`Priority::key`]'s order. the order ends
+/// on the unit's place in its plan, so equal claims are settled the same way every time.
+/// docs/architecture/scheduling.md says what the order promises across builds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Priority {
     /// the order the asking build started in, among the engine's builds and confirmations.
@@ -25,7 +25,7 @@ pub(crate) struct Priority {
 }
 
 impl Priority {
-    /// the key the heap orders by: the most urgent is the greatest.
+    /// the key the heap orders by. the most urgent is the greatest.
     fn key(&self) -> (Reverse<u64>, Stage, u32, Reverse<u32>) {
         (
             Reverse(self.build),
@@ -36,19 +36,19 @@ impl Priority {
     }
 }
 
-/// where a unit is in its run, by which its claims are ordered within its build before its height:
-/// one whose process has exited holds the output its dependents wait for, so its claim on the place
-/// to queue that output goes ahead of one for a unit that hasn't started its setup.
+/// where a unit is in its run, by which its claims are ordered within its build before its height.
+/// one whose process has exited holds the output its dependents wait for. so its claim on the
+/// place to queue that output goes ahead of one for a unit that hasn't started its setup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Stage {
-    /// before its process: its setup, and every claim a unit makes until its process exits.
+    /// before its process. that's its setup, and every claim a unit makes until its process exits.
     Starting,
-    /// after its process exited: addressing and queueing its output.
+    /// after its process exited, addressing and queueing its output.
     Finishing,
 }
 
 /// a unit's hold on one of the engine's bounds, which it gives back and takes again around the work
-/// that doesn't need it, as docs/architecture/scheduling.md says of each.
+/// that doesn't need it. docs/architecture/scheduling.md says where, for each bound.
 #[derive(Debug)]
 pub(crate) struct Taken<'t> {
     claim: Claim<'t>,
@@ -57,14 +57,14 @@ pub(crate) struct Taken<'t> {
     held: Option<Held<'t, Permit>>,
 }
 
-/// a unit's place for unit work: held across the work before its process and after it, given back
-/// while it waits for a build slot and while its process runs, and taken again as the process
-/// exits, at [`Stage::Finishing`].
+/// a unit's place for unit work. it's held across the work before its process and after it. it's
+/// given back while the unit waits for a build slot and while its process runs, and taken again as
+/// the process exits, at [`Stage::Finishing`].
 pub(crate) type Place<'t> = Taken<'t>;
 
-/// a unit's admission: taken before its place for unit work and given back as its build slot is
-/// granted, so the units set up, or setting up, and not yet in a slot are bounded. it's an open
-/// place or a lead place, and either is kept until the slot: nothing takes it back.
+/// a unit's admission, taken before its place for unit work and given back as its build slot is
+/// granted. so the units set up, or setting up, and not yet in a slot are bounded. it's an open
+/// place or a lead place, and either is kept until the slot, since nothing takes it back.
 pub(crate) type Admission<'t> = Taken<'t>;
 
 impl<'t> Taken<'t> {
@@ -85,7 +85,7 @@ impl<'t> Taken<'t> {
     }
 
     /// `permit`, which the run asked for through `claim`'s queue at `asked` and was granted at
-    /// `granted`, held for `holder` as [`Taken::take`] would have it: `chain` says it queued.
+    /// `granted`, held for `holder` as [`Taken::take`] would have it. `chain` says it queued.
     pub(crate) fn granted(
         claim: Claim<'t>,
         resource: Resource,
@@ -169,7 +169,8 @@ impl Claim<'_> {
 }
 
 impl Permit {
-    /// what a hold of this permit is recorded as: `resource`, or a lead place where it's one.
+    /// what a hold of this permit is recorded as. that's `resource`, or a lead place where it's
+    /// one.
     fn held_as(&self, resource: Resource) -> Resource {
         match self.place {
             Kind::Open(_) => resource,
@@ -197,12 +198,12 @@ impl<'t> Holder<'t> {
     }
 }
 
-/// a bounded resource held for a unit, whose hold goes in the build's trace as it's given back:
-/// what a step that queued for the resource meanwhile waited behind. the hold ends before the
-/// resource is given back, since a field is dropped only after its owner's `drop`.
+/// a bounded resource held for a unit, whose hold goes in the build's trace as it's given back.
+/// the hold is what a step that queued for the resource meanwhile waited behind. the hold ends
+/// before the resource is given back, since a field is dropped only after its owner's `drop`.
 #[derive(Debug)]
 pub(crate) struct Held<'t, T> {
-    /// never read: dropping it gives the resource back.
+    /// never read. dropping it gives the resource back.
     _held: T,
     holder: Holder<'t>,
     resource: Resource,
@@ -220,12 +221,13 @@ impl<T> Drop for Held<'_, T> {
     }
 }
 
-/// units of a resource, granted by priority: open places, and lead places that go only to a waiter
-/// more urgent than the line, the least urgent holder of an open place.
+/// units of a resource, granted by priority. there are open places, and lead places that go only
+/// to a waiter more urgent than the line, the least urgent holder of an open place.
 #[derive(Debug)]
 pub(crate) struct Queue {
     state: Mutex<State>,
     count: usize,
+    asked: tokio::sync::Notify,
 }
 
 /// one heap of waiters, the free places of each kind and the open places' holders, under the
@@ -240,26 +242,26 @@ struct State {
     /// how many waiters have asked, which orders waiters of equal priority by when they asked.
     asked: u64,
     /// each held open place's holder's line key, by the place's number, so a permit carries only
-    /// the number: every ready unit's future holds its permits, and a key in each would grow them
+    /// the number. every ready unit's future holds its permits, and a key in each would grow them
     /// all. a free place has none.
     keys: Vec<Option<Line>>,
-    /// the open places' holders by their line key, each with how many hold it; the first is the
+    /// the open places' holders by their line key, each with how many hold it. the first is the
     /// line.
     open: BTreeMap<Line, usize>,
     visits: Visits,
-    /// the waiters that gave up, taken off the heap under the lock and dropped only once it's
-    /// let go by [`Queue::unlock`]: a run's channel can hold a permit after its run has gone,
-    /// which the waiter's sender drops with the channel, and a permit's drop takes this lock.
+    /// the waiters that gave up, taken off the heap under the lock and dropped only once
+    /// [`Queue::unlock`] lets it go. a run's channel can hold a permit after its run has gone, the
+    /// waiter's sender drops it with the channel, and a permit's drop takes this lock.
     gone: Vec<Waiter>,
 }
 
-/// how a holder of an open place stands against a waiter for a lead place: its build, the earlier
-/// first, then its height. its stage and its place in its plan are left out, so a waiter of equal
-/// build and height is never above the line, and the key grows with what orders the waiters, so
-/// only the top waiter ever needs comparing with it.
+/// how a holder of an open place stands against a waiter for a lead place. it's the holder's
+/// build, the earlier first, then its height. its stage and its place in its plan are left out,
+/// so a waiter of equal build and height is never above the line.
+/// docs/architecture/scheduling.md, under Admission, says why only the top waiter is compared.
 type Line = (Reverse<u64>, u32);
 
-/// which kind of place a permit holds: an open place by its number, or a lead place.
+/// which kind of place a permit holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Open(u32),
@@ -300,7 +302,7 @@ impl State {
 }
 
 /// how many waiters the queue's passes have popped, which the tests read to hold a pass to the
-/// waiters it has to look at; nothing outside them reads it.
+/// waiters it has to look at. nothing outside them reads it.
 #[derive(Debug, Default)]
 struct Visits(#[cfg(test)] usize);
 
@@ -313,7 +315,7 @@ impl Visits {
     }
 }
 
-/// a waiter's place in priority order: its priority, then the order it asked in.
+/// a waiter's place in priority order, by its priority, then the order it asked in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Rank {
     priority: Priority,
@@ -340,11 +342,12 @@ struct Waiter {
     grant: Grant,
 }
 
-/// where a waiter's permit goes: to the future that waits for it, or, for a unit whose run asked
-/// for it before making its task, to the run, named by the unit.
+/// where a waiter's permit goes.
 #[derive(Debug)]
 enum Grant {
+    /// to the future that waits for it.
     Waiting(oneshot::Sender<Permit>),
+    /// to the run, named by the unit, for a unit whose run asked for it before making its task.
     Run {
         unit: usize,
         to: mpsc::Sender<(usize, Permit)>,
@@ -456,6 +459,7 @@ impl Queue {
                 gone: Vec::new(),
             }),
             count: open + lead,
+            asked: tokio::sync::Notify::new(),
         })
     }
 
@@ -465,14 +469,14 @@ impl Queue {
     }
 
     /// the lock. a panic under it means one of the queue's invariants broke, so a later acquire
-    /// panics too rather than grant from that state; only the drops recover it, below.
+    /// panics too rather than grant from that state. only the drops recover it, below.
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().expect("no panic holds a queue")
     }
 
     /// the lock, for a `drop` that gives units back or grants them. those run while a panic
-    /// unwinds, where a second panic aborts the process with no cause named, so they take the
-    /// state even when a panic under the lock poisoned it: giving units back and granting them
+    /// unwinds, where a second panic aborts the process with no cause named. so they take the
+    /// state even when a panic under the lock poisoned it. giving units back and granting them
     /// leaves the state no less whole than the panic did.
     fn lock_in_drop(&self) -> std::sync::MutexGuard<'_, State> {
         self.state
@@ -480,7 +484,7 @@ impl Queue {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// a unit of the resource for `priority`: at once if one is free, otherwise once every more
+    /// a unit of the resource for `priority`, at once if one is free, otherwise once every more
     /// urgent waiter has had one. dropping the future gives up its place.
     async fn acquire(self: &Arc<Self>, priority: Priority) -> Permit {
         // made before the lock, which every grant and release on the queue shares.
@@ -491,7 +495,7 @@ impl Queue {
             .expect("a queue lives as long as anything waits on it")
     }
 
-    /// asks for a unit for `unit` of a run, at `priority`, without waiting: its permit goes to
+    /// asks for a unit for `unit` of a run, at `priority`, without waiting. its permit goes to
     /// `to` with the unit's number once granted, at once if one is free. a run that drops `to`
     /// gives up every ask it made, and a permit already sent goes back as the channel drops it.
     pub(crate) fn ask_for(
@@ -519,6 +523,7 @@ impl Queue {
         state.waiting.push(Waiter { rank, grant });
         Self::grant(self, &mut state);
         Self::unlock(state);
+        self.asked.notify_waiters();
     }
 
     /// lets the lock go, then drops the waiters that gave up while it was held, with whatever
@@ -529,8 +534,8 @@ impl Queue {
         drop(gone);
     }
 
-    /// drops every waiter that gave up, so none is left in the heap after its run halted; a
-    /// grant pass would pass them over only once each reached the top.
+    /// drops every waiter that gave up, so none is left in the heap after its run halted. a grant
+    /// pass would pass them over only once each reached the top.
     pub(crate) fn sweep(&self) {
         let mut state = self.lock();
         let (gone, waiting): (Vec<Waiter>, Vec<Waiter>) = std::mem::take(&mut state.waiting)
@@ -543,9 +548,26 @@ impl Queue {
     }
 
     /// how many asks wait, those that gave up and aren't yet swept included.
-    #[cfg(test)]
     pub(crate) fn waiting(&self) -> usize {
         self.lock().waiting.len()
+    }
+
+    /// returns once at least `count` asks wait in this queue and `other` together.
+    pub(crate) async fn waited_by_with(&self, other: &Self, count: usize) {
+        loop {
+            let mut mine = std::pin::pin!(self.asked.notified());
+            let mut theirs = std::pin::pin!(other.asked.notified());
+            // registered before the counts are read, so an ask between the two still wakes it.
+            mine.as_mut().enable();
+            theirs.as_mut().enable();
+            if self.waiting() + other.waiting() >= count {
+                return;
+            }
+            tokio::select! {
+                () = mine => {}
+                () = theirs => {}
+            }
+        }
     }
 
     /// how many places are free, open and lead together.
@@ -555,8 +577,9 @@ impl Queue {
         state.free.len() + state.free_lead
     }
 
-    /// grants free places to the waiters, most urgent first: an open place to the top waiter, and,
-    /// with none open free, a lead place to the top waiter only if it's strictly above the line.
+    /// grants free places to the waiters, most urgent first. an open place goes to the top waiter.
+    /// with none open free, a lead place goes to the top waiter only if it's strictly above the
+    /// line.
     fn grant(queue: &Arc<Self>, state: &mut State) {
         while let Some(rank) = top(&mut state.waiting, &mut state.visits, &mut state.gone) {
             let line = rank.priority.line();
@@ -580,7 +603,7 @@ impl Queue {
                 queue: Some(Arc::clone(queue)),
                 place,
             };
-            // the waiter gave up its place since it was checked; its permit mustn't give the
+            // the waiter gave up its place since it was checked. its permit mustn't give the
             // unit back through a lock this pass holds.
             if let Err(mut lost) = waiter.grant.send(permit) {
                 lost.queue = None;
@@ -619,10 +642,10 @@ mod tests {
         queue.acquire(priority).await
     }
 
-    // a run's channel can still hold a permit once its run has gone: a slot reserved before the
+    // a run's channel can still hold a permit once its run has gone. a slot reserved before the
     // receiver drops is sent into after (tokio 1.54.1, sync/mpsc/bounded.rs, `Permit::send`, which
-    // pushes whatever the receiver did), and the value stays until the channel's last handle
-    // goes (sync/mpsc/chan.rs, `Chan`'s drop). the queue's waiter holds that handle, so the queue
+    // pushes whatever the receiver did). the value stays until the channel's last handle goes
+    // (sync/mpsc/chan.rs, `Chan`'s drop). the queue's waiter holds that handle, so the queue
     // dropping the waiter drops the permit, which takes the queue's lock to give its place back.
     // the sweep that drops it returns, rather than waiting on the lock it holds. the deadline only
     // catches a sweep that never returns.
@@ -631,7 +654,7 @@ mod tests {
         dropped_with_a_permit_in_its_channel(|queue| queue.sweep());
     }
 
-    // the same waiter popped off the heap's top by the grant pass a new ask runs: the new ask is
+    // the same waiter popped off the heap's top by the grant pass a new ask runs. the new ask is
     // a later build's, so the waiter that gave up is the top the pass pops.
     #[test]
     fn a_waiter_popped_with_a_permit_in_its_channel_gives_it_back_outside_the_lock() {
@@ -680,8 +703,8 @@ mod tests {
         );
     }
 
-    // a free unit goes to the most urgent waiter, whenever it asked: the taller unit of the same
-    // build, then the shorter, and an earlier build's before a later one's however tall.
+    // a free unit goes to the most urgent waiter, whenever it asked. that's the taller unit of the
+    // same build, then the shorter, and an earlier build's before a later one's however tall.
     #[test]
     fn a_free_unit_goes_to_the_most_urgent_waiter_not_the_first() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -712,7 +735,7 @@ mod tests {
     }
 
     // a waiter that gave up before its grant is passed over, and one dropped once granted gives
-    // its unit back: no unit is lost either way.
+    // its unit back. no unit is lost either way.
     #[test]
     fn a_waiter_that_gives_up_loses_no_unit() {
         let queue = Queue::new(1);
@@ -730,8 +753,8 @@ mod tests {
     }
 
     // a panic while the queue's lock is held poisons it, and the drops that take the lock then run
-    // as a panic unwinds, where a second panic aborts with no cause named. they recover the guard:
-    // a permit given back after such a panic still returns its unit.
+    // as a panic unwinds, where a second panic aborts with no cause named. they recover the guard,
+    // so a permit given back after such a panic still returns its unit.
     #[test]
     fn a_panic_under_the_queue_s_lock_leaves_its_drops_working() {
         let queue = Queue::new(1);
@@ -757,8 +780,8 @@ mod tests {
     /// an ask still waiting for its unit.
     type Waiting<'q> = std::pin::Pin<Box<dyn std::future::Future<Output = Permit> + 'q>>;
 
-    /// asks `queue` for one unit of each of `asks`, in order, polling each once: the permits
-    /// granted at once, by position, and the waits still pending.
+    /// asks `queue` for one unit of each of `asks`, in order, polling each once. it returns the
+    /// permits granted at once, by position, and the waits still pending.
     fn asked<'q>(queue: &'q Arc<Queue>, asks: &[Priority]) -> Vec<Result<Permit, Waiting<'q>>> {
         asks.iter()
             .map(|&priority| {
@@ -768,9 +791,9 @@ mod tests {
             .collect()
     }
 
-    // with two build slots, four leaves of height 1 then a unit of height 9: two leaves take the
-    // open places, the other two wait, since a leaf is no more urgent than the line, and the tall
-    // unit takes a lead place at once.
+    // with two build slots, four leaves of height 1 then a unit of height 9. two leaves take the
+    // open places. the other two wait, since a leaf is no more urgent than the line. the tall unit
+    // takes a lead place at once.
     #[test]
     fn a_tall_unit_takes_a_lead_place_past_leaves_waiting() {
         let queue = Queue::admission(2);
@@ -785,7 +808,7 @@ mod tests {
     }
 
     // with the open places held by leaves and the lead places free, another leaf of the same
-    // height waits: a lead place goes only to a unit strictly above the line.
+    // height waits. a lead place goes only to a unit strictly above the line.
     #[test]
     fn a_leaf_no_taller_than_the_line_waits_with_lead_places_free() {
         let queue = Queue::admission(2);
@@ -794,7 +817,7 @@ mod tests {
         assert_eq!(granted, [true, true, false]);
     }
 
-    // with three build slots, six leaves then three units of height 9: the three tall units are
+    // with three build slots, six leaves then three units of height 9. the three tall units are
     // all granted at once, and leaves 4 to 6 wait.
     #[test]
     fn every_lead_place_goes_to_a_tall_unit_past_the_leaves() {

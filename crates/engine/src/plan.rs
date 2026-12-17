@@ -1,6 +1,6 @@
 //! what a backend gives the engine, each part at its method of [`Plan`]. a unit's inputs are
 //! content addressed, so its action, and with it its derivation and identity, exist only once every
-//! input has finished; that's what makes the schedule dataflow.
+//! input has finished. that's what makes the schedule dataflow.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -17,19 +17,20 @@ use crate::EngineError;
 /// one unit of a build.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unit {
-    /// the unit's name, for traces and messages; its action names its output.
+    /// the unit's name, for traces and messages. its action names its output.
     pub name: String,
     /// the units whose outputs this one reads, by their position in the plan.
     pub inputs: Vec<usize>,
 }
 
-/// two units the owned sandbox may run as one process: the codegen unit's program writes, part
-/// way through, exactly the output the metadata unit's program would have, so the metadata unit is
-/// done when that's written and the process goes on to finish the codegen unit. it's a promise
-/// about the two actions the backend makes: each executor gives the metadata unit the same bytes.
-/// the derivation executor always runs the two apart. a pair is found through its source reads
-/// only as one, with the metadata unit's files the same in both outputs, so the two outputs always
-/// come from one run of the program.
+/// two units the owned sandbox may run as one process. the codegen unit's program writes, part
+/// way through, exactly the output the metadata unit's program would have. so the metadata unit is
+/// done when that's written, and the process goes on to finish the codegen unit.
+///
+/// it's a promise about the two actions the backend makes, that each executor gives the metadata
+/// unit the same bytes. the derivation executor always runs the two apart. a pair is found through
+/// its source reads only as one, with the metadata unit's files the same in both outputs, so the
+/// two outputs always come from one run of the program.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pair {
     pub metadata: usize,
@@ -44,27 +45,27 @@ pub struct Pair {
 
 /// a directory a unit's program keeps between runs, such as rustc's incremental session, which
 /// changes how fast it runs. the owned sandbox seeds it at a fixed path in the sandbox from the
-/// last run with the same key and keeps what the run leaves; a derivation always starts it empty.
+/// last run with the same key, and keeps what the run leaves. a derivation always starts it empty.
 /// it's never one of the unit's declared inputs, so it never changes the unit's identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Warm {
-    /// everything that makes one run's directory unusable for another, digested by the backend:
+    /// everything that makes one run's directory unusable for another, digested by the backend.
     /// two units with one key may seed each other.
     pub key: Sha256,
-    /// where in the sandbox the program finds the directory: the owned sandbox binds it there,
+    /// where in the sandbox the program finds the directory. the owned sandbox binds it there,
     /// writable, for the run, inside a scratch directory of the run's own. under a derivation the
     /// program finds an empty directory there, which goes with its build.
     pub bound_at: PathBuf,
     /// the file, inside the directory, where a run that finished records what it read, in the
-    /// backend's words; a run that left none, as one stopped part way through, left nothing worth
+    /// backend's words. a run that left none, as one stopped part way through, left nothing worth
     /// keeping.
     pub reads: PathBuf,
-    /// where its program leaves its work until the work is placed, if it works so: what a run left
+    /// where its program leaves its work until the work is placed, if it works so. what a run left
     /// there is removed before any run is seeded from the directory, and kept for a run again that
     /// places it.
     pub work: Option<WarmWork>,
     /// the environment the program's own work sees, which a seed's recorded reads are checked
-    /// against: what the sandbox gives the program, and what the program adds for the work it
+    /// against. it's what the sandbox gives the program, and what the program adds for the work it
     /// runs, such as a build script's variables for rustc.
     pub env: BTreeMap<String, String>,
 }
@@ -75,22 +76,24 @@ pub struct WarmWork {
     /// the path, inside the directory, it works in.
     pub path: PathBuf,
     /// the variable, set empty, that runs the program to place what its tool finished there,
-    /// rather than run the tool; when the engine sets it is docs/architecture/memory-root.md, "A
-    /// filesystem that fills".
+    /// rather than run the tool. docs/architecture/memory-root.md, under "A filesystem that
+    /// fills", says when the engine sets it.
     pub place: String,
 }
 
-/// a unit the engine writes rather than runs: a file naming what a program reading one of the
+/// a unit the engine writes rather than runs. it's a file naming what a program reading one of the
 /// node's dependents needs beside it, so an action names only its direct inputs and the nodes of
-/// those, never everything they reach. the node's store path refers to every path it names, so a
-/// node's dependents' actions stand for everything below them, and a derivation's build is given
-/// that whole closure. the owned sandbox shows a program each input every node it reads names,
-/// through the nodes they name in turn, at its named path, as it does an action's named inputs.
+/// those, never everything they reach.
+///
+/// the node's store path refers to every path it names. so a node's dependents' actions stand for
+/// everything below them, and a derivation's build is given that whole closure. the owned sandbox
+/// shows a program each input every node it reads names, through the nodes they name in turn, at
+/// its named path, as it does an action's named inputs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Node {
     /// the file, in the backend's words, which the program reads. it names, by store path, each
-    /// path the fields below name and no other, which the engine checks before it addresses the
-    /// node: a path the file names that the node doesn't refer to is outside its closure.
+    /// path the fields below name and no other. the engine checks that before it addresses the
+    /// node, since a path the file names that the node doesn't refer to is outside its closure.
     pub text: String,
     /// the inputs a program reading the node sees at their named paths, by name.
     pub named: Vec<(String, StorePath)>,
@@ -137,7 +140,7 @@ pub enum Input {
 /// the sources [`Plan::listed`] names.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Listed {
-    /// the plan's inputs among them, by their places in [`Plan::inputs`]: each is an added one.
+    /// the plan's inputs among them, by their places in [`Plan::inputs`]. each is an added one.
     pub inputs: Vec<usize>,
     /// the units whose outputs are among them, by their places in the plan.
     pub units: Vec<usize>,
@@ -148,8 +151,9 @@ pub struct Listed {
 pub(crate) struct Listing {
     pub(crate) inputs: Vec<usize>,
     pub(crate) units: Vec<usize>,
-    /// by unit, whether it starts only once the batch has landed: one that compiles, and that no
-    /// listed unit reads, however indirectly, since a listed unit waiting on it would never start.
+    /// by unit, whether it starts only once the batch has landed. that's one that compiles, and
+    /// that no listed unit reads, however indirectly, since a listed unit waiting on it would never
+    /// start.
     pub(crate) waits: Vec<bool>,
 }
 
@@ -282,12 +286,12 @@ impl fmt::Debug for Input {
     }
 }
 
-/// a unit's tool's run as its program said it: the tool's start and exit, and when each of the
-/// program's own steps around it ended, in the order it took them, on the same clock.
+/// a unit's tool's run as its program said it, all on the same clock.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToolRun {
     pub start_ns: u64,
     pub end_ns: u64,
+    /// when each of the program's own steps around the tool ended, in the order it took them.
     pub steps: Vec<(shikumi_trace::SetupPart, u64)>,
     /// for a fused pair's run, from the program reading the tool's notice that the metadata is
     /// written to its saying the metadata is released, inside the tool's run.
@@ -310,8 +314,8 @@ pub trait Plan: Send + Sync + 'static {
     /// lists them.
     fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String>;
 
-    /// the node `unit` is, given the output of each of its inputs as [`Plan::action`] is: none
-    /// for a unit that runs an action, which is every unit of a plan that has no nodes.
+    /// the node `unit` is, given the output of each of its inputs as [`Plan::action`] is. it's
+    /// none for a unit that runs an action, which is every unit of a plan that has no nodes.
     fn node(&self, _unit: usize, _inputs: &[StorePath]) -> Result<Option<Node>, String> {
         Ok(None)
     }
@@ -330,7 +334,7 @@ pub trait Plan: Send + Sync + 'static {
 
     /// the warm state `unit` keeps, given its inputs' outputs, the action they made and the
     /// environment the sandbox gives its program, if it keeps any. it may read the inputs'
-    /// outputs, from where `on_disk` says each is: an output the build made is in its run's
+    /// outputs, from where `on_disk` says each is. an output the build made is in its run's
     /// directory until the store has it. the engine calls it off the runtime's threads.
     fn warm(
         &self,
@@ -360,16 +364,16 @@ pub trait Plan: Send + Sync + 'static {
         false
     }
 
-    /// the inputs of `unit` whose outputs it runs at their store paths when it's run itself, such
-    /// as the binaries an integration test starts: [`crate::ready_to_run`] makes them valid in the
-    /// store first. by their places in the plan.
+    /// the inputs of `unit`, by their places in the plan, whose outputs it runs at their store
+    /// paths when it's run itself, such as the binaries an integration test starts.
+    /// [`crate::ready_to_run`] makes them valid in the store first.
     fn runs(&self, _unit: usize) -> Vec<usize> {
         Vec::new()
     }
 
     /// the sources a program of the plan's may list, such as a build script reading its package's
     /// directory. the owned sandbox shows each at its store path, since only a store path lists as
-    /// a derivation's does on every filesystem, so the build adds those the store lacks in one
+    /// a derivation's does on every filesystem. so the build adds those the store lacks in one
     /// batch before any unit [`Plan::compiles`] starts. none for a plan whose programs list no
     /// source.
     fn listed(&self) -> Listed {
@@ -377,22 +381,23 @@ pub trait Plan: Send + Sync + 'static {
     }
 
     /// whether `unit`'s program runs a compiler. such a unit starts only once every source
-    /// [`Plan::listed`] names is in the store; one that only copies or unpacks starts beside them.
+    /// [`Plan::listed`] names is in the store. one that only copies or unpacks starts beside them.
     fn compiles(&self, _unit: usize) -> bool {
         true
     }
 
-    /// whether a warm directory whose run read `reads` suits work given `env`, and if not, why:
-    /// the variable whose value changed, for the warning that says it.
+    /// whether a warm directory whose run read `reads` suits work given `env`. if not, the error
+    /// is the variable whose value changed, for the warning that says it.
     fn suits(&self, _env: &BTreeMap<String, String>, _reads: &str) -> Result<(), String> {
         Ok(())
     }
 
-    /// for a unit whose action exposes more source than its program reads, such as a package's
-    /// whole source to one compile of it: the key its runs record what they read under, which
-    /// names everything in `action` but the source. a build that finds a run under this key whose
-    /// reads [`Plan::source_reads_hold`] says still hold takes that run's output, as it would an
-    /// index entry for the action itself. none for a unit whose action is all it reads.
+    /// the key a unit's runs record what they read under, for a unit whose action exposes more
+    /// source than its program reads, such as a package's whole source to one compile of it. it
+    /// names everything in `action` but the source. none for a unit whose action is all it reads.
+    ///
+    /// a build that finds a run under this key whose reads [`Plan::source_reads_hold`] says still
+    /// hold takes that run's output, as it would an index entry for the action itself.
     fn source_reads_key(
         &self,
         _unit: usize,
@@ -408,9 +413,9 @@ pub trait Plan: Send + Sync + 'static {
     }
 
     /// what a run of `unit` read of its source, in the backend's words, from its output at
-    /// `output` on disk and the store paths the output refers to; none when that can't be said,
-    /// or when the output depends on more than it read, so it can't stand for another action with
-    /// the same reads. the engine calls it off the runtime's threads.
+    /// `output` on disk and the store paths the output refers to. it's none when that can't be
+    /// said, or when the output depends on more than it read, so it can't stand for another action
+    /// with the same reads. the engine calls it off the runtime's threads.
     fn source_reads_of(
         &self,
         _unit: usize,
@@ -422,17 +427,18 @@ pub trait Plan: Send + Sync + 'static {
     }
 }
 
-/// a plan's units checked once: every input names a unit, nothing waits on itself, and every pair
+/// a plan's units checked once. every input names a unit, nothing waits on itself, and every pair
 /// can run as one process.
 #[derive(Debug)]
 pub(crate) struct Graph {
     pub(crate) dependents: Vec<Vec<usize>>,
     /// the units in an order where each comes after its inputs.
     pub(crate) order: Vec<usize>,
-    /// each unit's height: the summed [`Plan::cost`] of the units on the costliest chain of
-    /// dependents from it to a unit nothing reads, itself included, a pair's units each the taller
-    /// of the two, since the pair asks for one build slot for both. why a free slot goes by it is
-    /// docs/architecture/scheduling.md, "Build slots go to the critical chain".
+    /// each unit's height, the summed [`Plan::cost`] of the units on the costliest chain of
+    /// dependents from it to a unit nothing reads, itself included. a pair's units each take the
+    /// taller of the two, since the pair asks for one build slot for both.
+    /// docs/architecture/scheduling.md, under "Build slots go to the critical chain", says why a
+    /// free slot goes by it.
     pub(crate) heights: Vec<u32>,
 }
 
@@ -501,10 +507,10 @@ impl Graph {
 }
 
 /// checks that every pair can run as one process. a pair runs as one process started once the
-/// metadata unit can start, so everything the codegen unit reads has to be there by then: its
-/// inputs are among the metadata unit's. reading the metadata unit's own output would make the
-/// codegen unit's action, and so the process's command, wait for the metadata the process is still
-/// to write.
+/// metadata unit can start, so everything the codegen unit reads has to be there by then. its
+/// inputs have to be among the metadata unit's. reading the metadata unit's own output would make
+/// the codegen unit's action, and so the process's command, wait for the metadata the process is
+/// still to write.
 fn check_pairs(units: &[Unit], pairs: &[Pair]) -> Result<(), EngineError> {
     let mut paired = vec![false; units.len()];
     // the metadata unit's inputs, marked while its pair is checked and cleared after, so each
@@ -582,11 +588,11 @@ mod tests {
     }
 
     // with every unit costing one, a unit's height counts the units on the longest chain of
-    // dependents from it, itself included; a pair's units both take the taller one's, since they
+    // dependents from it, itself included. a pair's units both take the taller one's, since they
     // ask for one slot.
     #[test]
     fn a_unit_s_height_is_its_longest_chain_of_dependents() {
-        // b and d read a, c reads b; nothing reads c or d.
+        // b and d read a, c reads b. nothing reads c or d.
         let units = [
             unit("a", &[]),
             unit("b", &[0]),
@@ -599,7 +605,7 @@ mod tests {
                 .heights,
             [3, 2, 1, 1]
         );
-        // m and g read a, r reads m: g, m's pair, is as tall as m.
+        // m and g read a, r reads m. g, m's pair, is as tall as m.
         let paired = [
             unit("a", &[]),
             unit("m", &[0]),
@@ -617,7 +623,7 @@ mod tests {
     // a costly unit nothing reads outranks a longer chain of cheap ones, and lifts what it reads.
     #[test]
     fn a_unit_s_height_sums_the_costs_on_its_costliest_chain() {
-        // b and d read a, c reads b; d costs 5, the rest 1.
+        // b and d read a, c reads b. d costs 5, the rest 1.
         let units = [
             unit("a", &[]),
             unit("b", &[0]),

@@ -1,4 +1,4 @@
-//! a plan's inputs into the store: the ones a build's hold found missing are added or built
+//! a plan's inputs into the store. the ones a build's hold found missing are added or built
 //! before any unit reads them, so every unit finds what it reads valid and held.
 
 use std::collections::{BTreeSet, HashMap};
@@ -13,8 +13,8 @@ use tokio::sync::watch;
 
 use crate::{EngineError, Input};
 
-/// what a hold has to cover for `inputs`: each added path, and each fetched derivation with its
-/// output, so whichever connection or process adds or builds one, it stays held.
+/// what a hold has to cover for `inputs`. that's each added path, and each fetched derivation with
+/// its output, so whichever connection or process adds or builds one, it stays held.
 pub(crate) fn held(inputs: &[Input]) -> impl Iterator<Item = &StorePath> {
     inputs
         .iter()
@@ -26,7 +26,7 @@ pub(crate) fn held(inputs: &[Input]) -> impl Iterator<Item = &StorePath> {
 }
 
 /// the added inputs a build in the owned sandbox, `owned`, shows its units from their trees on
-/// disk rather than the store, by path: none for a build of derivations.
+/// disk rather than the store, by path. a build of derivations has none.
 pub(crate) fn on_disk(inputs: &[Input], owned: bool) -> HashMap<StorePath, PathBuf> {
     inputs
         .iter()
@@ -41,12 +41,12 @@ pub(crate) fn on_disk(inputs: &[Input], owned: bool) -> HashMap<StorePath, PathB
         .collect()
 }
 
-/// the added inputs another step of the build adds rather than [`place`]: those the owned sandbox
-/// shows from their trees on disk, added before any unit runs, and those a program may list, added
-/// in the batch before the first compile.
+/// the added inputs another step of the build adds rather than [`place`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Apart<'a> {
+    /// those the owned sandbox shows from their trees on disk, added before any unit runs.
     pub(crate) on_disk: &'a HashMap<StorePath, PathBuf>,
+    /// those a program may list, added in the batch before the first compile.
     pub(crate) listed: &'a BTreeSet<StorePath>,
 }
 
@@ -56,9 +56,9 @@ impl Apart<'_> {
     }
 }
 
-/// the paths [`place`] adds or builds for `inputs`, by `valid`, what the build's hold found: each
-/// added path the store lacks, and each fetched derivation's output it lacks, apart from those
-/// `apart` holds.
+/// the paths [`place`] adds or builds for `inputs`, by `valid`, what the build's hold found. that's
+/// each added path the store lacks, and each fetched derivation's output it lacks, apart from
+/// those `apart` holds.
 pub(crate) fn placing(
     inputs: &[Input],
     valid: &BTreeSet<StorePath>,
@@ -75,9 +75,9 @@ pub(crate) fn placing(
         .collect()
 }
 
-/// every path [`place`] makes for `inputs`, by `valid`, what the build's hold found: what
-/// [`placing`] names, and each fetched derivation's `.drv` it writes that the store lacked, which no
-/// unit reads but the build added all the same.
+/// every path [`place`] makes for `inputs`, by `valid`, what the build's hold found. that's what
+/// [`placing`] names, and each fetched derivation's `.drv` it writes that the store lacked. no unit
+/// reads a `.drv`, but the build added it all the same.
 pub(crate) fn adding(
     inputs: &[Input],
     valid: &BTreeSet<StorePath>,
@@ -93,8 +93,8 @@ pub(crate) fn adding(
     adding
 }
 
-/// each path [`place`] adds or builds, as the store comes to have it, with what released it: what
-/// a unit that reads one waits on. a unit waits for its own inputs alone, so one slow download
+/// each path [`place`] adds or builds, as the store comes to have it, with what released it. a
+/// unit that reads one waits on it. a unit waits for its own inputs alone, so one slow download
 /// holds back the units that read it and no others.
 pub(crate) struct Placed(HashMap<StorePath, watch::Receiver<Option<Chain>>>);
 
@@ -149,9 +149,9 @@ impl Placed {
     }
 }
 
-/// how many fetches build at once: half the store's operations, rounded up, since each holds one
-/// for its whole download and the units' own operations need the rest, and never more than there
-/// are fetches.
+/// how many fetches build at once. it's half the store's operations, rounded up, and never more
+/// than there are fetches. each fetch holds an operation for its whole download, and the units'
+/// own operations need the rest.
 fn fetches_at_once(operations: Option<NonZeroUsize>, fetches: NonZeroUsize) -> NonZeroUsize {
     operations.map_or(fetches, |operations| {
         NonZeroUsize::new(operations.get().div_ceil(2))
@@ -161,11 +161,13 @@ fn fetches_at_once(operations: Option<NonZeroUsize>, fetches: NonZeroUsize) -> N
 }
 
 /// adds every input the store lacks, by `valid`, what the build's hold found, apart from those
-/// `apart` holds, and builds every fetch whose output it lacks, the two side by side, since
-/// neither reads the other. each fetch is a build of its own, started as soon as there's room for
-/// it, so a unit that reads one fetch waits for that one alone. `chain` is what released the
-/// hold's answer; each path is sent to `placing` with what released it once the store has it,
-/// and once all are, `chain` is what released them all. returns the NAR bytes the adds sent.
+/// `apart` holds. beside that, since neither reads the other, it builds every fetch whose output
+/// the store lacks. returns the NAR bytes the adds sent.
+///
+/// each fetch is a build of its own, started as soon as there's room for it, so a unit that reads
+/// one fetch waits for that one alone. `chain` is what released the hold's answer. each path is
+/// sent to `placing` with what released it once the store has it. once all are, `chain` is what
+/// released them all.
 pub(crate) async fn place<T>(
     store: &Arc<T>,
     inputs: &[Input],
@@ -245,7 +247,7 @@ where
                     derivation: drv.path().clone(),
                     outputs: BTreeSet::from([shikumi_action::output().clone()]),
                 };
-                // a download, which uses no cores; the daemon's `max-jobs` paces its builds.
+                // a download, which uses no cores. the daemon's `max-jobs` paces its builds.
                 trace
                     .time_step(&mut chain, Step::Build, None, store.build(&[target], None))
                     .await?;
@@ -266,12 +268,14 @@ where
     Ok(sent)
 }
 
-/// adds the inputs at `shown`, by their place in `inputs`: the added inputs the owned sandbox
-/// shows its units from disk that the build's hold found missing. an output can name one, as a
-/// test executable names its package through `CARGO_MANIFEST_DIR`, and a program run right after
-/// the build reads it in the store. so the build adds them in one request before any unit runs,
-/// as a step of its own: what it sends follows the edit, not what the build makes. returns the
-/// NAR bytes it sent.
+/// adds the inputs at `shown`, by their place in `inputs`, and returns the NAR bytes it sent.
+/// they're the added inputs the owned sandbox shows its units from disk that the build's hold
+/// found missing.
+///
+/// an output can name one, as a test executable names its package through `CARGO_MANIFEST_DIR`,
+/// and a program run right after the build reads it in the store. so the build adds them in one
+/// request before any unit runs, as a step of its own. what it sends follows the edit, not what
+/// the build makes.
 pub(crate) async fn add_shown<T: StoreTransport>(
     store: &T,
     dir: &StoreDir,
@@ -297,8 +301,8 @@ pub(crate) async fn add_shown<T: StoreTransport>(
 }
 
 /// what adds each input at `listed`, by its place in `inputs`, that `valid`, what the build's hold
-/// found, says the store lacks: the sources a program may list, which the batch before the first
-/// compile adds beside the listed units' outputs.
+/// found, says the store lacks. they're the sources a program may list, which the batch before the
+/// first compile adds beside the listed units' outputs.
 pub(crate) fn listed_sources(
     inputs: &[Input],
     listed: &[usize],
@@ -360,7 +364,7 @@ mod tests {
     }
 
     // a fetch the store lacks is written as a `.drv` and built, and a run that frees what its
-    // builds added has to be told of both: the build names its `.drv` among what it added. a
+    // builds added has to be told of both, so the build names its `.drv` among what it added. a
     // `.drv` the store had already, or one whose output it had, the build didn't make.
     #[test]
     fn a_fetch_the_store_lacks_adds_its_derivation_beside_its_output() {
@@ -383,7 +387,7 @@ mod tests {
             ]),
             "the build's added paths for its fetches"
         );
-        // the units wait only on what they read: a fetch's output, never its `.drv`.
+        // the units wait only on what they read, a fetch's output, never its `.drv`.
         assert!(!placing(&inputs, &valid, apart).contains(missing.path()));
     }
 
@@ -415,7 +419,7 @@ mod tests {
     }
 
     // a source a program may list goes in the batch before the first compile, with the listed
-    // units' outputs, never in the hold's placing beside the units: the store has it before any
+    // units' outputs, never in the hold's placing beside the units. the store has it before any
     // compile starts, and nothing adds it twice. one the store has goes in neither.
     #[test]
     fn a_listed_input_is_added_by_the_batch_and_not_beside_the_units() {
@@ -473,9 +477,9 @@ mod tests {
         });
     }
 
-    // a cold build downloads every crate its plan names. one slow download held every unit that
-    // read any download until the last landed; each unit waits for its own fetch alone, and what
-    // released it names that fetch's build, so a trace's reader sees which download it waited on.
+    // a cold build downloads every crate its plan names. each unit waits for its own fetch alone,
+    // never for the last download to land. what released it names that fetch's build, so a
+    // trace's reader sees which download it waited on.
     #[test]
     fn a_unit_waits_for_the_fetch_it_reads_and_no_other() {
         let store = Arc::new(MemoryStore::default());
@@ -494,7 +498,7 @@ mod tests {
                 held.entered.notified().await;
                 for landed in &outputs[1..] {
                     let mut chain = Chain::start();
-                    // a wait on the held fetch would never end: the guard is far past any load.
+                    // a wait on the held fetch would never end. the guard is far past any load.
                     tokio::time::timeout(
                         Duration::from_secs(30),
                         placed.wait([landed], &mut chain),

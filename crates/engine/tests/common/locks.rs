@@ -15,8 +15,8 @@ pub(crate) struct LockState {
     pub(crate) waited_on: bool,
 }
 
-/// the lock at `path` as the kernel's lock table lists it, by the file's inode; nothing for a file
-/// that isn't there.
+/// the lock at `path` as the kernel's lock table lists it, by the file's inode. a file that isn't
+/// there has nothing.
 pub(crate) fn state(path: &Path) -> LockState {
     let lines = listed(path);
     LockState {
@@ -26,7 +26,7 @@ pub(crate) fn state(path: &Path) -> LockState {
 }
 
 /// the kernel's lock table's lines for the file at `path`, by its inode, each naming a holder or a
-/// blocked taker and its process; none for a file that isn't there.
+/// blocked taker and its process. a file that isn't there has none.
 pub(crate) fn listed(path: &Path) -> Vec<String> {
     let Ok(metadata) = std::fs::metadata(path) else {
         return Vec::new();

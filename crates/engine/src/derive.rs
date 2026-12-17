@@ -1,4 +1,4 @@
-//! one derivation per unit as an executor: the action's derivation is added and built by the
+//! one derivation per unit as an executor. the action's derivation is added and built by the
 //! daemon in its sandbox, and its output re-addressed by content.
 
 use std::collections::BTreeSet;
@@ -14,35 +14,37 @@ use shikumi_transport::{BuildTarget, ClientOptions, StoreTransport, Told};
 use crate::queue::Holder;
 use crate::{Core, EngineError};
 
-/// what one derivation build gave: the output the daemon registered, its record, and its
-/// content-addressed form.
+/// what one derivation build gave.
 #[derive(Debug)]
 pub(crate) struct Derived {
+    /// the record of the output the daemon registered.
     pub(crate) built: OutputRecord,
+    /// the output's content-addressed form.
     pub(crate) readdressed: Readdressed,
 }
 
-/// what one derivation build is of: a unit's action and its derivation, and whether an input
-/// rests on an output a source-reads hit gave the build, which stands for an action no sandbox
-/// ran and so makes the output asserted whatever the inputs' records say.
+/// what one derivation build is of.
 #[derive(Debug)]
 pub(crate) struct Deriving<'a, 'p> {
     pub(crate) unit: &'a UnitName,
     pub(crate) action: &'a Action,
     pub(crate) drv: &'a StoreDerivation,
+    /// whether an input rests on an output a source-reads hit gave the build. such an output
+    /// stands for an action no sandbox ran, so it makes this output asserted whatever the inputs'
+    /// records say.
     pub(crate) rests: bool,
-    /// the build slot the daemon's build takes, and only it: adding the derivation, holding its
-    /// paths and recording what it gave work outside the slot.
+    /// the build slot the daemon's build takes. only the build itself holds it. adding the
+    /// derivation, holding its paths and recording what it gave work outside the slot.
     pub(crate) build_slot: crate::queue::Claim<'a>,
     /// the unit's place for unit work, given back as it queues for its build slot and taken again
-    /// once the daemon's build returns; a confirmation's build has none.
+    /// once the daemon's build returns. a confirmation's build has none.
     pub(crate) place: Option<&'a mut crate::queue::Place<'p>>,
     /// the engine's pool of tokens and how many the build takes after its slot, for a build
     /// whose cores this machine's other work shares.
     pub(crate) tokens: Option<(&'a crate::jobserver::Jobserver, usize)>,
 }
 
-/// the client's Nix configuration as the engine read it, once, for every derivation build after:
+/// the client's Nix configuration as the engine read it, once, for every derivation build after.
 /// the span is in the trace of the build that read it, and only that trace may name it. the weak
 /// handle keeps that trace's allocation, so no later trace can have its address while this lives.
 #[derive(Debug)]
@@ -54,10 +56,10 @@ pub(crate) struct OptionsRead {
 
 impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
     /// the client's Nix configuration, read through the host's `nix` the first time a derivation
-    /// build needs it, released by that build's `chain`, and kept for every later one. the span
-    /// that read it comes back only to a caller under the trace it's in: a build or confirmation
-    /// on the same engine under another trace never waited for that read, and its own trace has
-    /// no such span. a build that runs nothing as a derivation never reads it.
+    /// build needs it, released by that build's `chain`, and kept for every later one. a build
+    /// that runs nothing as a derivation never reads it. the span that read it comes back only to
+    /// a caller under the trace it's in. a build or confirmation on the same engine under another
+    /// trace never waited for that read, and its own trace has no such span.
     async fn options(
         &self,
         trace: &Arc<Trace>,
@@ -86,11 +88,12 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
     }
 
     /// builds `deriving`'s derivation, records its output and the action's entry, and
-    /// re-addresses it into `hold`, all in one write after one path-info query. `within` runs in
-    /// the same write, after the output's record
-    /// and before the address carries one, as confirmation needs to compare what was asserted
-    /// with what was built; what it returns comes back beside the build. `chain` is what released
-    /// the build, and what releases a step that reads its output once it returns.
+    /// re-addresses it into `hold`, all in one write after one path-info query.
+    ///
+    /// `within` runs in the same write, after the output's record and before the address carries
+    /// one, as confirmation needs to compare what was asserted with what was built. what it
+    /// returns comes back beside the build. `chain` is what released the build, and what releases
+    /// a step that reads its output once it returns.
     pub(crate) async fn run_derivation<R: Send + 'static>(
         &self,
         deriving: Deriving<'_, '_>,
@@ -109,9 +112,9 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             tokens,
         } = deriving;
         let name = Some(unit);
-        // held before they exist: the `.drv` between its add and its build, and the output between
+        // held before they exist. the `.drv` between its add and its build, and the output between
         // its build and the read below, may each be on a connection or in a process that has
-        // ended by the time the next step runs, and only this hold keeps them from a collection.
+        // ended by the time the next step runs. only this hold keeps them from a collection.
         let produced = [
             drv.path().clone(),
             drv.output(OUTPUT)
@@ -119,7 +122,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 .clone(),
         ];
         // the derivation is added while the options it's built with are read, since neither
-        // needs the other; a daemon on another machine builds on that machine's cores, which
+        // needs the other. a daemon on another machine builds on that machine's cores, which
         // these aren't, so it's told nothing and its own settings decide.
         let mut written = chain.clone();
         let adding = async {
@@ -259,10 +262,10 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
     }
 }
 
-/// records a derivation's output as its producer does: built in the action's family, unless an
-/// input is asserted or `rests` on a source-reads hit, since a build from unconfirmed bytes is only
-/// as good as they are. an input with no record, such as a
-/// toolchain, was never Shikumi's to vouch for and doesn't make it asserted.
+/// records a derivation's output as its producer does. it's built in the action's family, unless
+/// an input is asserted or `rests` on a source-reads hit, since a build from unconfirmed bytes is
+/// only as good as they are. an input with no record, such as a toolchain, was never Shikumi's to
+/// vouch for and doesn't make it asserted.
 fn record_built(
     write: &Write<'_>,
     derivation: &StorePath,
@@ -292,7 +295,7 @@ fn record_built(
         },
     };
     // the daemon built this derivation's output again, its earlier bytes collected, and got other
-    // bytes: the derivation gives different bytes from one build to the next, and the record of
+    // bytes. so the derivation gives different bytes from one build to the next, and the record of
     // the collected bytes names nothing any more.
     let earlier = write.outputs(std::slice::from_ref(&record.path))?;
     match earlier.get(&record.path) {

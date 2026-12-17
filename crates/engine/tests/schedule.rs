@@ -1,6 +1,6 @@
 //! the build's schedule in the owned sandbox, against a store held in memory that keeps its paths
-//! on disk: the order of a unit's steps and of the build's end, and how the trace names the waits
-//! between them.
+//! on disk. that's the order of a unit's steps and of the build's end, and how the trace names the
+//! waits between them.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
@@ -28,7 +28,7 @@ use config::config;
 
 use common::Store;
 
-/// shell units, each reading the one before it: each runs its script with busybox, where `$out`
+/// shell units, each reading the one before it. each runs its script with busybox, where `$out`
 /// is its output directory, `{bb}` busybox and `{input}` the output of the unit before it.
 struct Chained {
     units: Vec<Unit>,
@@ -141,8 +141,8 @@ impl Plan for Chained {
     }
 }
 
-/// a plan's answer for one unit's warm state, held: asked for it, the plan lets the program
-/// carrying `token` go and answers only once the test lets the answer go, so that program runs to
+/// a plan's answer for one unit's warm state, held. asked for it, the plan lets the program
+/// carrying `token` go, and answers only once the test lets the answer go. so that program runs to
 /// its end while the engine works out the unit's warm state.
 #[derive(Clone)]
 struct Stall {
@@ -255,7 +255,7 @@ impl World {
 
 // a build whose generation write waits for the worktree's ingest lock, which another build's
 // owner holds, names that wait on the write's own step as a queue for ingest, granted once the
-// holder let go: the step starts when the lock is granted, not when the units were done.
+// holder let go. the step starts when the lock is granted, not when the units were done.
 #[test]
 fn a_hand_over_held_up_by_another_s_ingest_lock_names_the_wait() {
     let world = World::new();
@@ -338,7 +338,7 @@ fn a_hand_over_held_up_by_another_s_ingest_lock_names_the_wait() {
 }
 
 // a build whose generation is files alone asks the store nothing for it, so its trace names no
-// `rooting` step, which a reader counts as the daemon's: working out what the generation roots is
+// `rooting` step, which a reader counts as the daemon's. working out what the generation roots is
 // the build's own work, and the write is `rooting-files`.
 #[test]
 fn a_generation_written_by_files_alone_names_no_store_rooting() {
@@ -381,9 +381,13 @@ fn a_generation_written_by_files_alone_names_no_store_rooting() {
     );
 }
 
-// the build's passes over every unit and output at its end run off the runtime's thread: what every
-// made output's run released, the hand-over's made outputs, where each lands in the cache and their
-// records, and then what the units released, their results and the outputs the cache is home to.
+// the build's passes over every unit and output at its end run off the runtime's thread. they
+// work out, in order:
+//
+// - what every made output's run released;
+// - the hand-over's made outputs, where each lands in the cache, and their records;
+// - what the units released, their results and the outputs the cache is home to.
+//
 // each is a job from its own call, and a build's trace has at most one job from each.
 #[test]
 fn a_build_s_passes_over_every_unit_at_its_end_are_a_job_off_the_runtime_s_thread() {
@@ -402,23 +406,27 @@ fn a_build_s_passes_over_every_unit_at_its_end_are_a_job_off_the_runtime_s_threa
             .unwrap()
     }));
     let waits = Arc::into_inner(trace).unwrap().finish().unwrap().waits;
-    let found: Vec<(&str, usize)> = ["let joining =", "let gathering =", "let collecting ="]
-        .into_iter()
-        .map(|call| {
-            let line = shikumi_testing::job_line_of(include_str!("../src/schedule.rs"), call);
-            let jobs = waits
-                .iter()
-                .filter(|wait| {
-                    wait.kind() == shikumi_trace::WaitKind::Job
-                        && wait.site().is_some_and(|site| {
-                            site.file.ends_with("crates/engine/src/schedule.rs")
-                                && site.line.get() == line
-                        })
-                })
-                .count();
-            (call, jobs)
-        })
-        .collect();
+    let found: Vec<(&str, usize)> = [
+        "let joining =",
+        "let gathering = shikumi_parallel::run(",
+        "let collecting =",
+    ]
+    .into_iter()
+    .map(|call| {
+        let line = shikumi_testing::job_line_of(include_str!("../src/schedule.rs"), call);
+        let jobs = waits
+            .iter()
+            .filter(|wait| {
+                wait.kind() == shikumi_trace::WaitKind::Job
+                    && wait.site().is_some_and(|site| {
+                        site.file.ends_with("crates/engine/src/schedule.rs")
+                            && site.line.get() == line
+                    })
+            })
+            .count();
+        (call, jobs)
+    })
+    .collect();
     assert!(
         found.iter().all(|(_, jobs)| *jobs <= 1),
         "a pass at the build's end made more than one job from its own call: {found:?}"
@@ -426,10 +434,10 @@ fn a_build_s_passes_over_every_unit_at_its_end_are_a_job_off_the_runtime_s_threa
 }
 
 // a unit failing while another's warm state is still being worked out off the runtime's thread
-// fails the build with its error: the build stops its units and returns, and the job working out
-// the warm state, which goes on past its unit's stop, holds nothing the build's end takes apart.
-// the plan answers for the first unit's warm state only after letting the second unit's program
-// go and once the build has returned, so the job runs across the whole failure.
+// fails the build with its error. the job working out the warm state goes on past its unit's
+// stop, and holds nothing the build's end takes apart. the plan answers for the first unit's
+// warm state only after letting the second unit's program go and once the build has returned,
+// so the job runs across the whole failure.
 #[test]
 fn a_unit_failing_while_another_s_warm_state_is_worked_out_fails_the_build() {
     let world = World::new();
@@ -461,7 +469,7 @@ fn a_unit_failing_while_another_s_warm_state_is_worked_out_fails_the_build() {
 }
 
 // a unit's incremental-state step starts as its work does, before the backend is asked what its
-// warm state is: the answer is that step's work, so the time it takes, here a planted delay, is
+// warm state is. the answer is that step's work, so the time it takes, here a planted delay, is
 // named inside the step rather than left between the unit's spans.
 #[test]
 fn a_unit_s_seeding_starts_before_its_backend_says_what_its_warm_state_is() {
@@ -503,8 +511,8 @@ fn a_unit_s_seeding_starts_before_its_backend_says_what_its_warm_state_is() {
 }
 
 // every step the build's runtime thread times itself carries that thread's scheduler counters at
-// both its ends, which the late rule reads to take a wait for a CPU off a late start: a step
-// timed by a bare clock reading on that thread would be judged as if it never waited for one.
+// both its ends, which the late rule reads to take a wait for a CPU off a late start. a step timed
+// by a bare clock reading on that thread would be judged as if it never waited for one.
 #[test]
 fn a_build_s_runtime_thread_steps_carry_its_counters() {
     let world = World::new();
@@ -520,8 +528,8 @@ fn a_build_s_runtime_thread_steps_carry_its_counters() {
     });
     let spans = Arc::into_inner(trace).unwrap().finish().unwrap().spans;
     // made on the data-parallel pool or the blocking pool, or read by the sandbox's own processes,
-    // so no step of these is the runtime thread's: a unit's derivation, key and lookup, its
-    // process's start, run and the setup its sandbox times itself, and the build's checkpoint,
+    // so no step of these is the runtime thread's. they're a unit's derivation, key and lookup,
+    // its process's start, run and the setup its sandbox times itself, and the build's checkpoint,
     // timed by its job on the blocking pool.
     let elsewhere = [
         (Step::DrvSynthesis, true),
@@ -555,7 +563,7 @@ fn a_build_s_runtime_thread_steps_carry_its_counters() {
 
 // a build's queues asked for and granted on its runtime thread carry that thread's counters
 // there, which the late rule reads to take a wait for a CPU off a late ask or a late start after
-// a grant: only a grant the data-parallel pool's thread makes, taking up a unit's job, has none.
+// a grant. only a grant the data-parallel pool's thread makes, taking up a unit's job, has none.
 #[test]
 fn a_build_s_queues_on_its_runtime_thread_carry_its_counters() {
     let world = World::new();
@@ -611,13 +619,11 @@ fn a_build_s_queues_on_its_runtime_thread_carry_its_counters() {
     );
 }
 
-// a build starts its runtime's blocking pool ahead for as many jobs as its units can have in
-// flight at once before its units run, so none of its units' jobs finds no thread idle and makes
-// one, which Tokio does holding the lock every job's start takes (tokio 1.54.1,
-// runtime/blocking/pool.rs, `Spawner::spawn_task`): the trace says the pool had as many threads
-// as the units' runs ended as they began, at least the engine's bound on its units' jobs in
-// flight, six for each of the world's two slots. a runtime that starts no threads of its own, as
-// the test's, would otherwise make them as the units' jobs come.
+// a build starts its runtime's blocking pool ahead, before its units run, for as many jobs as its
+// units can have in flight at once. so none of its units' jobs finds no thread idle and makes one,
+// which Tokio does holding the lock every job's start takes (tokio 1.54.1,
+// runtime/blocking/pool.rs, `Spawner::spawn_task`). the test's runtime starts no threads of its
+// own, so without that it would make them as the units' jobs come.
 #[test]
 fn a_build_s_blocking_pool_is_started_ahead_for_its_units_and_makes_no_thread_during_them() {
     let world = World::new();
@@ -639,8 +645,8 @@ fn a_build_s_blocking_pool_is_started_ahead_for_its_units_and_makes_no_thread_du
         Some(shikumi_trace::End::Built(line)) => line.blocking_pool,
         other => panic!("the build ended {other:?}"),
     };
-    // the world's engine has two slots: four places for unit work, four admissions, and two
-    // jobs in flight for each slot.
+    // the world's engine has two slots. that gives four places for unit work, four admissions,
+    // and two jobs in flight for each slot.
     let in_flight = 4 + 4 + 2 * 2;
     assert!(
         pool.is_some_and(|pool| pool.threads_at_start == pool.threads_at_end
@@ -650,9 +656,12 @@ fn a_build_s_blocking_pool_is_started_ahead_for_its_units_and_makes_no_thread_du
 }
 
 /// units around two sources a program may list, as a registry crate's unpacked source and a path
-/// package's are: [`MAKER`] makes one, [`READER`] reads it and the plan's one input, the other,
-/// `other` compiles beside them reading neither, and [`COPIER`], which compiles nothing, reads
-/// nothing either.
+/// package's are:
+///
+/// - [`MAKER`] makes one;
+/// - [`READER`] reads it and the plan's one input, the other;
+/// - `other` compiles beside them reading neither;
+/// - [`COPIER`], which compiles nothing, reads nothing either.
 struct Lists {
     units: Vec<Unit>,
     scripts: Vec<String>,

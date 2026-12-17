@@ -1,9 +1,12 @@
-//! what a build leaves to remove off every unit's path: whole trees renamed into a set-aside
-//! directory inside a parent, for a remover that runs after the build, in the worktree's ingest
-//! owner, to take. a worktree's sessions directory is one parent, holding the slots keeping a
-//! session replaced; an engine's work directory is another, holding the run directories of each
-//! build that returned. a rename is one entry changed where a removal is one per file, so setting
-//! a tree aside costs a build what renaming it does, and the files go where no compile waits.
+//! what a build leaves to remove off every unit's path. whole trees are renamed into a set-aside
+//! directory inside a parent, for a remover to take after the build, in the worktree's ingest
+//! owner. there are two parents:
+//!
+//! - a worktree's sessions directory, holding the slots keeping a session replaced;
+//! - an engine's work directory, holding the run directories of each build that returned.
+//!
+//! a rename changes one entry where a removal changes one per file. so setting a tree aside costs
+//! a build what renaming it does, and the files go where no compile waits.
 
 use std::fs;
 use std::io;
@@ -11,12 +14,12 @@ use std::path::Path;
 
 /// in a parent, the directory trees are set aside into.
 pub const SET_ASIDE: &str = ".set-aside";
-/// in a parent, the lock one remover holds at a time, which stays, one file per parent.
+/// in a parent, the lock one remover holds at a time. the file stays, one per parent.
 pub const SET_ASIDE_LOCK: &str = ".set-aside.lock";
 
-/// renames `path` into `parent`'s set-aside, under a name nothing else takes, making the directory
-/// where it isn't, as after a remover emptied and removed it; whether there was anything at
-/// `path`. `path` has to be on `parent`'s filesystem.
+/// renames `path` into `parent`'s set-aside, under a name nothing else takes, and returns whether
+/// there was anything at `path`. it makes the directory where it isn't, as after a remover emptied
+/// and removed it. `path` has to be on `parent`'s filesystem.
 pub(crate) fn set_aside(parent: &Path, path: &Path) -> io::Result<bool> {
     let aside = parent.join(SET_ASIDE);
     let to = aside.join(crate::unique_name(""));
@@ -34,17 +37,16 @@ pub(crate) fn set_aside(parent: &Path, path: &Path) -> io::Result<bool> {
     }
 }
 
-/// whether anything is set aside in `parent`, for a remover to take: the directory is there only
+/// whether anything is set aside in `parent`, for a remover to take. the directory is there only
 /// while it holds something, since the remover takes it once empty.
 pub fn has_set_aside(parent: &Path) -> bool {
     parent.join(SET_ASIDE).exists()
 }
 
-/// removes everything set aside in `parent`, and then the directory, under the set-aside lock,
-/// which one remover holds at a time and a remover started later waits for, so a tree set aside
-/// while one lists the directory is found by the next; a directory a tree was set aside into
-/// meanwhile isn't empty, and stays. a remover killed part way leaves the rest to the next.
-/// returns how many trees it removed.
+/// removes everything set aside in `parent`, and then the directory, under the set-aside lock.
+/// returns how many trees it removed. a directory a tree was set aside into meanwhile isn't
+/// empty, and stays. docs/architecture/rust-incremental.md, under "What a keep leaves to remove",
+/// says how the lock hands what came meanwhile, or what a killed remover left, to the next.
 pub fn remove_set_aside(parent: &Path) -> io::Result<usize> {
     let aside = parent.join(SET_ASIDE);
     if !aside.exists() {

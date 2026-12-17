@@ -1,10 +1,10 @@
-//! the engine the memory-root tests build with: its runs in a memory filesystem, going on in a
+//! the engine the memory-root tests build with. its runs are in a memory filesystem, going on in a
 //! directory on disk once it's full.
 
-/// an engine whose runs work in `work`, a memory filesystem, going on in `disk` once it's full,
-/// with its cache in `directory`, on the worktree's `sessions` where it has them, and reading the
-/// machine's memory from `machine`, a file of the test's own written as `/proc/meminfo`, where
-/// there's one.
+/// an engine whose runs work in `work`, a memory filesystem, going on in `disk` once it's full.
+/// its cache is in `directory`, and it's on the worktree's `sessions` where it has them. where
+/// there's `machine`, a file of the test's own written as `/proc/meminfo`, it reads the machine's
+/// memory from it.
 pub(crate) async fn engine_in_memory(
     (store, database): (&crate::common::Store, &shikumi_state::Database),
     (work, disk, directory): (&std::path::Path, &std::path::Path, &std::path::Path),

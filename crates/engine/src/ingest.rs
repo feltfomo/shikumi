@@ -1,9 +1,12 @@
-//! what a build leaves its worktree's ingest owner when it returns, and the owner: its runs'
-//! keeps, which make each run's session the slot's own, and a generation whose store part
-//! changed, which asks the store. a build hands it nothing to add: what the units made is in
-//! Shikumi's cache already. the owner's lifetime, the locks that keep one generation writer at a
-//! time, and what survives a crash are in docs/architecture/execution.md, under The
-//! ingest owner, and in cache.md beside it.
+//! what a build leaves its worktree's ingest owner when it returns, and the owner. a build leaves
+//! it two things:
+//!
+//! - its runs' keeps, which make each run's session the slot's own;
+//! - a generation whose store part changed, which asks the store.
+//!
+//! a build hands it nothing to add, since what the units made is in Shikumi's cache already.
+//! docs/architecture/execution.md, under "The ingest owner", and cache.md beside it say how long
+//! the owner lives, which locks keep one generation writer at a time, and what survives a crash.
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -48,9 +51,9 @@ pub unsafe fn adopt(fd: std::os::fd::RawFd) -> io::Result<std::os::fd::OwnedFd> 
     Ok(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) })
 }
 
-/// what a build hands its worktree's owner: its runs' keeps, under the worktree's ingest lock,
-/// held from the first keep handed to the build's return, and the set it names for the owner to
-/// write where its store part changed.
+/// what a build hands its worktree's owner. that's its runs' keeps, and the set it names for the
+/// owner to write where its store part changed. both are handed under the worktree's ingest lock,
+/// held from the first keep handed to the build's return.
 #[derive(Debug)]
 pub(crate) struct Handing {
     generations: Generations,
@@ -78,9 +81,9 @@ impl Handing {
     }
 
     /// takes the worktree's ingest lock, once. a wait on another build's owner holding it is
-    /// recorded in `trace`, and every caller that came before the grant names its wait on `chain`
-    /// as a queue for ingest, held or not: taking the lock is a job on the blocking pool, and what
-    /// waits behind it waited for that too.
+    /// recorded in `trace`. every caller that came before the grant names its wait on `chain` as a
+    /// queue for ingest, held or not. taking the lock is a job on the blocking pool, and what waits
+    /// behind it waited for that too.
     pub(crate) async fn begin(
         &self,
         (trace, chain): (&Trace, &mut Chain),
@@ -107,7 +110,7 @@ impl Handing {
             })
             .await?;
         // a caller that came while the first was still taking the lock waited for the same grant,
-        // from its own call; one that came after the grant waited for nothing.
+        // from its own call. one that came after the grant waited for nothing.
         if called < begun.granted {
             chain.queued(Resource::Ingest, called, begun.granted);
         }
@@ -160,8 +163,9 @@ pub(crate) async fn write_generation<T: StoreTransport>(
     Ok(written.generation)
 }
 
-/// after a build wrote its generation, under the worktree's ingest lock: a set an earlier build
-/// named for its owner is older than it, so the owner mustn't write it.
+/// clears what an earlier build named for its owner, once a build wrote its generation, under the
+/// worktree's ingest lock. the set named is older than the generation, so the owner mustn't write
+/// it.
 pub(crate) async fn supersede(generations: &Generations) -> Result<(), EngineError> {
     if !generations.has_pending() {
         return Ok(());
@@ -225,11 +229,12 @@ pub struct Owner<T: StoreTransport> {
     running: File,
 }
 
-/// what an owner's keeps of a build's runs came to: the work products their sessions kept from
-/// their seeds, and what went wrong, which costs speed and fails nothing.
+/// what an owner's keeps of a build's runs came to.
 #[derive(Debug, Default)]
 pub struct KeptRuns {
+    /// the work products their sessions kept from their seeds.
     pub reused: u64,
+    /// what went wrong, which costs speed and fails nothing.
     pub warnings: Vec<String>,
 }
 
@@ -244,16 +249,16 @@ pub struct Ingested {
 }
 
 /// an owner's share of the worktree's running lock, which a wait for the worktree's owners waits
-/// out: held while the owner keeps the cache, once it has let the worktree's ingest lock go, so a
-/// build waits for none of it and a wait for the owner waits for all of it.
+/// out. it's held while the owner keeps the cache, once it has let the worktree's ingest lock go.
+/// so a build waits for none of it, and a wait for the owner waits for all of it.
 #[derive(Debug)]
 pub struct Running {
     _held: File,
 }
 
 impl Running {
-    /// the open lock file, whose holder keeps the share for as long as it's open: a child
-    /// process given it keeps the share after its parent has gone.
+    /// the open lock file, whose holder keeps the share for as long as it's open. a child process
+    /// given it keeps the share after its parent has gone.
     pub fn into_file(self) -> File {
         self._held
     }
@@ -321,11 +326,11 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
     }
 
     /// keeps the session of each run a build handed over at once, whatever the worktree's
-    /// compilers are doing, each recorded as it's kept, so every kept session is a later
-    /// worktree's to seed from with no step after it. why the keeps don't wait is in
-    /// docs/architecture/execution.md, under One rule, against file work beside a compiler. a
-    /// key's lock goes as its slot is kept. each keep is a span of the run's in `trace`, ending as
-    /// the key's lock goes.
+    /// compilers are doing. each is recorded as it's kept, so every kept session is a later
+    /// worktree's to seed from with no step after it. docs/architecture/execution.md, under One
+    /// rule, says why the keeps don't wait against file work beside a compiler. a key's lock goes
+    /// as its slot is kept. each keep is a span of the run's in `trace`, ending as the key's lock
+    /// goes.
     pub async fn keep_runs(&mut self, keeps: Vec<crate::HandedKeep>, trace: &Trace) -> KeptRuns {
         if keeps.is_empty() {
             return KeptRuns::default();
@@ -376,7 +381,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
 
     /// writes the generation the worktree's last build named, if it named one, through the store,
     /// under the worktree's ingest lock, and clears what was named. what it did goes in `trace`,
-    /// the lock's wait on `chain`.
+    /// and the lock's wait on `chain`.
     pub async fn run(self, trace: &Trace, chain: &mut Chain) -> Result<Ingested, EngineError> {
         let roots = self.generations.dir().to_owned();
         let locked = ingest_lock(&self.generations, (trace, chain)).await?;
@@ -442,8 +447,8 @@ async fn generations_at(roots: &Path) -> Result<Generations, EngineError> {
 }
 
 /// a span of a handed run's keep in an owner's trace, from `start` until its key's lock went at
-/// `end`, under the run's output's name, released by `chain`. a name that isn't a
-/// unit's name, which no backend gives a run, records none.
+/// `end`, under the run's output's name, released by `chain`. a name that isn't a unit's name,
+/// which no backend gives a run, records none.
 fn run_span(
     trace: &Trace,
     chain: &mut Chain,
@@ -467,16 +472,63 @@ struct Kept {
     timed: Vec<(StoreName, u64, u64, Option<crate::warm::KeepParts>)>,
 }
 
-/// keeps each of `keeps` in its key's slot, in the worktree whose roots are `worktree`, its record
-/// in `database`, each timed by the clock of the sessions directory its slot is in, its hashes'
-/// counters read as `counters` says. a keep it can't make lets its key's lock go as it is, for the
-/// next holder to give back.
+/// keeps each of `keeps` in its key's slot, in the worktree whose roots are `worktree`, with its
+/// record in `database`. each is timed by the clock of the sessions directory its slot is in, and
+/// its hashes' counters are read as `counters` says. a keep it can't make lets its key's lock go
+/// as it is, for the next holder to give back.
 fn keep_all(
     keeps: Vec<crate::HandedKeep>,
     (database, worktree): (&Database, &Path),
     counters: crate::warm::Counters,
 ) -> Kept {
-    use shikumi_parallel::rayon::prelude::*;
+    let bound = in_flight(shikumi_parallel::threads());
+    keep_all_within(
+        keeps,
+        (database, worktree),
+        counters,
+        bound,
+        (&crate::HandedKeep::prepare, &|_, _| {}),
+    )
+}
+
+/// how one keep is walked and hashed: [`crate::HandedKeep::prepare`], or a test's stand-in.
+type Prepare = dyn Fn(
+        crate::HandedKeep,
+        (&Database, &Path),
+        (Option<&shikumi_stat::Clock>, crate::warm::Counters),
+    ) -> io::Result<Option<crate::warm::Prepared>>
+    + Sync;
+
+/// what runs before the writer takes each batch, with the backlog and how many keeps are out.
+type Hold<'a> = dyn Fn(&Backlog, usize) + 'a;
+
+/// the most keeps a pass has hashing or hashed and waiting for the writer, for a pool of `threads`.
+/// each thread can hash one while one it hashed waits, so the pool stays busy while the writer
+/// keeps up, and what waits never grows with the pass, which at thousands of crates would hold
+/// every prepared keep while the one writer lags.
+fn in_flight(threads: usize) -> usize {
+    threads.max(1).saturating_mul(2)
+}
+
+/// how many prepared keeps wait for the writer, and the most that ever have.
+#[derive(Debug, Default)]
+struct Backlog {
+    waiting: std::sync::atomic::AtomicUsize,
+    most: std::sync::atomic::AtomicUsize,
+}
+
+/// [`keep_all`], with at most `bound` keeps hashing or waiting at once, each made by `prepare`.
+/// `hold` is called before the writer takes each batch, with the backlog and how many keeps it has
+/// started and not taken. a panic in any keep's `prepare` is this call's panic, raised once every
+/// keep it started has ended.
+fn keep_all_within(
+    keeps: Vec<crate::HandedKeep>,
+    (database, worktree): (&Database, &Path),
+    counters: crate::warm::Counters,
+    bound: usize,
+    (prepare, hold): (&Prepare, &Hold<'_>),
+) -> Kept {
+    use std::sync::atomic::Ordering;
     let mut kept = Kept::default();
     let mut clocks: std::collections::HashMap<std::path::PathBuf, shikumi_stat::Clock> =
         std::collections::HashMap::new();
@@ -498,28 +550,57 @@ fn keep_all(
     // it's readied. this thread writes them in the order they came and lets each one's keys go, so
     // a key goes soon after its own hash, whatever the rest of the pass still has to hash or write.
     let (sender, readied) = std::sync::mpsc::channel();
-    // the hashing goes to the pool as a job of its own, while this thread, which isn't one of the
-    // pool's, writes; the scope waits for the job before it returns.
+    let backlog = Backlog::default();
+    // this thread, which isn't one of the pool's, starts each keep's hashing on the pool and
+    // writes. it starts a keep only while fewer than `bound` are hashing or waiting, and one more
+    // for each it takes, so no pool thread ever waits on it. the scope waits for every hashing
+    // before it returns.
     shikumi_parallel::rayon::in_place_scope(|scope| {
-        let clocks = &clocks;
-        scope.spawn(move |_| {
-            keeps
-                .into_par_iter()
-                .with_min_len(1)
-                .for_each_with(sender, |sender, keep| {
-                    let (name, start_ns) = (keep.name().clone(), monotonic_ns());
-                    let clock = clocks.get(keep.slots());
-                    let prepared = keep.prepare((database, worktree), (clock, counters));
-                    // the receiver lives until every sender has gone.
-                    let _ = sender.send((name, start_ns, prepared));
-                });
-        });
+        let (clocks, backlog) = (&clocks, &backlog);
+        let start = |keep: crate::HandedKeep| {
+            let sender = sender.clone();
+            scope.spawn(move |_| {
+                let (name, start_ns) = (keep.name().clone(), monotonic_ns());
+                let clock = clocks.get(keep.slots());
+                // a panic is sent like a result, since the writer waits for one from every keep
+                // it started, and holds a sender of its own while it may start more.
+                let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    prepare(keep, (database, worktree), (clock, counters))
+                }));
+                // counted before it's sent, so the writer never takes one it hasn't counted.
+                let waiting = backlog.waiting.fetch_add(1, Ordering::AcqRel) + 1;
+                backlog.most.fetch_max(waiting, Ordering::AcqRel);
+                // the receiver lives until the last keep it started is taken.
+                let _ = sender.send((name, start_ns, prepared));
+            });
+        };
+        let mut keeps = keeps.into_iter();
+        let mut out = 0;
+        for keep in keeps.by_ref().take(bound.max(1)) {
+            start(keep);
+            out += 1;
+        }
         // everything readied while the last keeps were written goes next, in transactions each
         // bounded by the late bound, since a build may be waiting on any one key.
-        while let Ok(first) = readied.recv() {
+        while out > 0 {
+            hold(backlog, out);
+            let Ok(first) = readied.recv() else {
+                break;
+            };
+            let batch: Vec<_> = std::iter::once(first).chain(readied.try_iter()).collect();
+            backlog.waiting.fetch_sub(batch.len(), Ordering::AcqRel);
+            out -= batch.len();
+            // the next keeps hash while this batch is written.
+            for keep in keeps.by_ref().take(batch.len()) {
+                start(keep);
+                out += 1;
+            }
             let mut prepared = Vec::new();
             let mut waiting = Vec::new();
-            for (name, start_ns, made) in std::iter::once(first).chain(readied.try_iter()) {
+            for (name, start_ns, made) in batch {
+                // raised here, the scope still waits for every keep started before it returns
+                // the panic. each held key's lock goes as its keep is dropped.
+                let made = made.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
                 match made {
                     Ok(Some(keep)) => {
                         prepared.push(keep);
@@ -554,8 +635,122 @@ fn keep_all(
 mod tests {
     use super::*;
 
+    // however far the writer falls behind, the pass holds no more prepared keeps than its bound.
+    // the writer waits each time until every keep it started is prepared, which with no bound would
+    // be every keep of the pass.
+    #[test]
+    fn prepared_keeps_waiting_for_the_writer_stay_within_the_bound() {
+        use std::sync::atomic::Ordering;
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+        let (sessions, worktree) = (
+            directory.path().join("sessions"),
+            directory.path().join("roots"),
+        );
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        let keeps: Vec<crate::HandedKeep> = (1..=16u8)
+            .map(|byte| {
+                let key = shikumi_derivation::Sha256::from_bytes([byte; 32]);
+                crate::HandedKeep::planted(&sessions, key, &[1])
+            })
+            .collect();
+        let (total, bound) = (keeps.len(), 3);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let backlog_seen = std::sync::atomic::AtomicUsize::new(0);
+        let kept = keep_all_within(
+            keeps,
+            (&database, &worktree),
+            crate::warm::Counters::Unread,
+            bound,
+            (&crate::HandedKeep::prepare, &|backlog, out| {
+                while backlog.waiting.load(Ordering::Acquire) < out {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the pool never prepared the keeps it was given"
+                    );
+                    std::thread::yield_now();
+                }
+                backlog_seen.fetch_max(backlog.most.load(Ordering::Acquire), Ordering::AcqRel);
+            }),
+        );
+        assert_eq!(kept.timed.len(), total, "{:?}", kept.warnings);
+        let most = backlog_seen.load(Ordering::Acquire);
+        assert!(
+            most <= bound,
+            "{most} prepared keeps waited for the writer at once, past the bound of {bound}"
+        );
+        assert_eq!(
+            most, bound,
+            "the pool hashed fewer keeps than the bound lets it"
+        );
+    }
+
+    // a keep whose hashing panics makes the pass panic once its other keeps are done, and no key's
+    // lock outlives it. the pass runs on a thread of its own, so a pass that waits forever for the
+    // panicked keep fails the test rather than hanging it.
+    #[test]
+    fn a_keep_whose_hashing_panics_ends_the_pass_with_its_panic() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+        let (sessions, worktree) = (
+            directory.path().join("sessions"),
+            directory.path().join("roots"),
+        );
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        let keys: Vec<_> = (1..=4u8)
+            .map(|byte| shikumi_derivation::Sha256::from_bytes([byte; 32]))
+            .collect();
+        let keeps: Vec<crate::HandedKeep> = keys
+            .iter()
+            .map(|&key| crate::HandedKeep::planted(&sessions, key, &[1]))
+            .collect();
+        let planted = keeps[1].name().clone();
+        let (ended, end) = std::sync::mpsc::channel();
+        let passing = worktree.clone();
+        let _pass = std::thread::spawn(move || {
+            let prepare = move |keep: crate::HandedKeep,
+                                at: (&Database, &Path),
+                                clock: (Option<&shikumi_stat::Clock>, crate::warm::Counters)| {
+                if *keep.name() == planted {
+                    panic!("a planted panic in a keep's hashing");
+                }
+                keep.prepare(at, clock)
+            };
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                keep_all_within(
+                    keeps,
+                    (&database, &passing),
+                    crate::warm::Counters::Unread,
+                    2,
+                    (&prepare, &|_, _| {}),
+                )
+            }));
+            let _ = ended.send(
+                ran.err()
+                    .and_then(|panic| panic.downcast_ref::<&str>().map(|text| (*text).to_owned())),
+            );
+        });
+        let panicked = end
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the pass never ended after a keep's hashing panicked");
+        assert_eq!(
+            panicked.as_deref(),
+            Some("a planted panic in a keep's hashing")
+        );
+        for key in keys {
+            assert!(
+                crate::warm::try_key_lock(&sessions, &key.to_hex())
+                    .unwrap()
+                    .is_some(),
+                "{key:?}'s lock outlived the pass"
+            );
+        }
+    }
+
     // each key's lock goes once its own keep is written, whatever the rest of the pass still has to
-    // hash: beside a slow keep, a quick one's key is free while the slow one's is still held.
+    // hash. beside a slow keep, a quick one's key is free while the slow one's is still held.
     #[test]
     fn a_quick_keep_lets_its_key_go_before_a_slow_one_beside_it_is_done() {
         let directory = tempfile::tempdir().unwrap();
@@ -602,9 +797,9 @@ mod tests {
         });
     }
 
-    /// whether a taker is blocked on the lock at `path`, as the kernel's lock table lists one:
-    /// a planted holder lets go only once the taker it plants for is waiting, so the wait is
-    /// certain whatever the machine's load.
+    /// whether a taker is blocked on the lock at `path`, as the kernel's lock table lists one. a
+    /// planted holder lets go only once the taker it plants for is waiting, so the wait is certain
+    /// whatever the machine's load.
     fn waited_on(path: &Path) -> bool {
         use std::os::unix::fs::MetadataExt;
         let inode = format!(":{} ", std::fs::metadata(path).unwrap().ino());
@@ -630,9 +825,9 @@ mod tests {
             .collect()
     }
 
-    // a begin that no owner holds the lock against still waits for the blocking pool to take it,
-    // and what waits behind the begin names that wait as a queue for ingest ending at the grant,
-    // or it starts later than its reasons say; a begin after the grant still names nothing.
+    // a begin that no owner holds the lock against still waits for the blocking pool to take it.
+    // what waits behind the begin names that wait as a queue for ingest ending at the grant, or it
+    // starts later than its reasons say. a begin after the grant still names nothing.
     #[test]
     fn an_uncontended_begin_names_its_wait_for_the_lock() {
         let directory = tempfile::tempdir().unwrap();
@@ -666,7 +861,7 @@ mod tests {
 
     // a hand-over that waits for the worktree's ingest lock, which another build's owner holds,
     // names the wait on its chain as a queue for ingest, as does a second begin that came while
-    // the first waited; a begin after the grant waited for nothing and names nothing.
+    // the first waited. a begin after the grant waited for nothing and names nothing.
     #[test]
     fn a_begin_held_up_by_another_s_ingest_lock_is_queued_for_ingest() {
         let directory = tempfile::tempdir().unwrap();
@@ -729,10 +924,10 @@ mod tests {
         );
     }
 
-    // a generation written where the store may be asked is named by what the write did: the first
-    // adds its store tree and registers the root, a `rooting` step, and a second whose store part
-    // is the first's, with other local outputs, is a link and its lists, `rooting-files`, as an
-    // owner's write is when every output the build made is the cache's.
+    // a generation written where the store may be asked is named by what the write did. the first
+    // adds its store tree and registers the root, a `rooting` step. a second whose store part is
+    // the first's, with other local outputs, is a link and its lists, `rooting-files`. an owner's
+    // write is that too when every output the build made is the cache's.
     #[test]
     fn a_write_that_may_ask_the_store_is_named_by_whether_it_did() {
         use shikumi_derivation::{NarNode, References};

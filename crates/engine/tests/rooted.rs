@@ -1,7 +1,5 @@
-//! a build that roots its outputs in a worktree, against a store held in memory and on disk that
-//! registers roots as a daemon does: what it asks the store, and when it opens it. a no-op whose
-//! guards hold opens nothing and asks nothing; any other build opens the store once and asks it
-//! one query about the plan's inputs, what the walk found and what the generations name.
+//! what a build that roots its outputs in a worktree asks the store, and when it opens it. the
+//! store is held in memory and on disk, and registers roots as a daemon does.
 
 use std::collections::BTreeSet;
 use std::io::Cursor;
@@ -101,18 +99,10 @@ impl Plan for Sourced {
 
 /// what the store was asked, by operation, with how often it was opened.
 fn asked(store: &MemoryStore) -> Vec<(Operation, usize)> {
-    [
-        Operation::AddDerivations,
-        Operation::AddSources,
-        Operation::Build,
-        Operation::Hold,
-        Operation::QueryValid,
-        Operation::QueryPathInfo,
-        Operation::AddRoots,
-    ]
-    .into_iter()
-    .map(|operation| (operation, store.calls(operation)))
-    .collect()
+    Operation::ALL
+        .iter()
+        .map(|&operation| (operation, store.calls(operation)))
+        .collect()
 }
 
 struct World {
@@ -269,8 +259,8 @@ fn a_guarded_no_op_opens_nothing_and_a_build_opens_the_store_once() {
     );
 }
 
-// a build that reaches the store asks it one query: the plan's source, the outputs the walk
-// found and the generations' manifests go out together, and a no-op through the store roots
+// a build that reaches the store asks it one query. the plan's source, the outputs the walk
+// found and the generations' manifests go out together. a no-op through the store roots
 // from that answer without asking again or adding anything.
 #[test]
 fn a_no_op_through_the_store_asks_it_once() {
@@ -365,7 +355,7 @@ fn an_edited_source_is_added_by_the_engine_before_its_unit_runs() {
     );
 }
 
-// the worktree's registration lands while the build runs, and the build's roots wait for it: a
+// the worktree's registration lands while the build runs, and the build's roots wait for it. a
 // unit runs before it lands, and the generation's write starts only once it has.
 #[test]
 fn a_build_s_roots_wait_for_its_worktree_s_registration_and_its_units_don_t() {
