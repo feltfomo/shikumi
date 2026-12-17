@@ -1,9 +1,12 @@
-//! the engine against a live daemon: both executors run the same actions and have to give the
-//! same bytes, an input named in an action is read at its named path under both, a derivation's
-//! builder sees the cores the engine told it, confirmation turns an
-//! asserted output built only in its own family and only for the same bytes, a process the kernel
-//! won't let sandbox falls back to derivations that give the same bytes, and Ctrl-C leaves no
-//! process and no temporary root behind.
+//! the engine against a live daemon:
+//!
+//! - both executors run the same actions and have to give the same bytes;
+//! - an input named in an action is read at its named path under both;
+//! - a derivation's builder sees the cores the engine told it;
+//! - confirmation turns an asserted output built only in its own family and only for the same
+//!   bytes;
+//! - a process the kernel won't let sandbox falls back to derivations that give the same bytes;
+//! - Ctrl-C leaves no process and no temporary root behind.
 //!
 //! the owned sandbox binds its inputs from this machine's store, so its cases run on the socket and
 //! the CLI, whose daemon is this machine's, and not over `ssh-ng`.
@@ -91,8 +94,8 @@ impl Cases {
                     let within = if shell_input { "/out" } else { "" };
                     if script.contains("{named}") {
                         let at = shikumi_action::named_path(&dir, NAMED);
-                        // the link a derivation makes names the input's directory; what's read is
-                        // the file in it.
+                        // the link a derivation makes names the input's directory, and what's read
+                        // is the file in it.
                         script = script
                             .replace("{bb} cat {named}", &format!("{{bb}} cat {at}{within}"))
                             .replace("{named}", &at);
@@ -183,17 +186,19 @@ pub(crate) fn engine_error(error: impl std::fmt::Display) -> HarnessError {
     HarnessError::Usage(format!("the engine: {error}"))
 }
 
-/// what a builder sees, written to its output: everything but `NIX_BUILD_CORES`, `CARGO_MAKEFLAGS`,
-/// `out` and the supplementary groups. both executors are told the same cores, but a derivation
-/// over `ssh-ng` isn't told any, and its daemon's own setting is checked on its own, by
-/// [`build_cores`]. the owned sandbox alone names its jobserver in `CARGO_MAKEFLAGS`. `out`'s path
-/// in an output would make it refer to itself, and an unprivileged sandbox can't drop its caller's
-/// groups (see `shikumi_action::builder`).
+/// what a builder sees, written to its output. that's everything but `NIX_BUILD_CORES`,
+/// `CARGO_MAKEFLAGS`, `out` and the supplementary groups, each left out for its own reason.
+///
+/// - both executors are told the same cores, but a derivation over `ssh-ng` isn't told any. its
+///   daemon's own setting is checked on its own, by [`build_cores`].
+/// - the owned sandbox alone names its jobserver in `CARGO_MAKEFLAGS`.
+/// - `out`'s path in an output would make it refer to itself.
+/// - an unprivileged sandbox can't drop its caller's groups (see `shikumi_action::builder`).
 const ENVIRONMENT: &str = "{ {bb} env | {bb} grep -v -e '^NIX_BUILD_CORES=' -e '^CARGO_MAKEFLAGS=' -e '^out=' | {bb} sort; {bb} id -u; {bb} id -g; {bb} id -un; {bb} id -gn; {bb} pwd; {bb} hostname; \
      {bb} cat /etc/passwd /etc/group /etc/hosts; {bb} ls -a /build; } > $out";
 
-/// the crate the opt-level 0 case compiles, from a small Rust workspace fixture: the first crate,
-/// which depends on no other, added to the store as a content-addressed source.
+/// the crate the opt-level 0 case compiles, from a small Rust workspace fixture. it's the first
+/// crate, which depends on no other, added to the store as a content-addressed source.
 pub(crate) async fn fixture_crate<T: StoreTransport>(
     store: &T,
     dir: &StoreDir,
@@ -268,8 +273,8 @@ fn identity(salt: &Salt, system: &str, tools: &Tools, krate: (String, StorePath)
         ],
         kinds: vec![
             Kind::Shell("{bb} touch $out".to_owned()),
-            // the input at its named path: bound there by the owned sandbox, and linked there by
-            // the program under a derivation, in the store directory a daemon's sandbox makes
+            // the input at its named path. the owned sandbox binds it there. under a derivation
+            // the program links it there, in the store directory a daemon's sandbox makes
             // writable to its builder's group, as the Rust builder links a library.
             Kind::Shell(
                 "[ -e {named} ] || {bb} ln -s {input} {named}; {bb} cat {named} > $out; \
@@ -286,7 +291,7 @@ fn identity(salt: &Salt, system: &str, tools: &Tools, krate: (String, StorePath)
 }
 
 /// a unit and one reading it, named for `salt` and `tag`, so no earlier build in the store made
-/// either: everything a build of them adds, the store lacked.
+/// either. everything a build of them adds, the store lacked.
 pub(crate) fn fresh(salt: &Salt, system: &str, tools: &Tools, tag: &str) -> impl Plan + use<> {
     let named = |name: &str| format!("{name}-{tag}-{}", salt.as_str());
     Cases {
@@ -442,8 +447,8 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
         plan.units.iter().zip(&sandboxed.units).zip(&built.units)
     {
         if from_owned.output != from_derivation.output {
-            // what differs is what a reader needs.
-            // the owned sandbox's is in its cache, the derivation's in the store.
+            // what differs is what a reader needs. the owned sandbox's is in its cache, the
+            // derivation's in the store.
             let cache = shikumi_state::CacheDir::new(work.join("owned").join("cache"));
             let at = |output: &StorePath| match sandboxed.cached.get(output) {
                 Some(row) => shikumi_engine::name_in_cache(&cache, row).map_or_else(
@@ -483,7 +488,7 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
 /// the `NIX_BUILD_CORES` a derivation's builder sees. built by the engine, it's the cores the
 /// engine told it, where the daemon builds on this machine, and the daemon's own `cores` over
 /// `ssh-ng`, where it's told nothing. a build told nothing right after, on the same store, sees the
-/// daemon's own again: a daemon that kept what the last build on it was told would show it here.
+/// daemon's own again. a daemon that kept what the last build on it was told would show it here.
 async fn build_cores<T: StoreTransport + Send + Sync + 'static>(
     store: &Arc<T>,
     context: &Context<'_>,
@@ -569,7 +574,7 @@ async fn cores_seen<T: StoreTransport>(
     Ok(read.trim().to_owned())
 }
 
-/// confirmation of what the owned sandbox asserted: the same bytes in the same family confirm,
+/// confirmation of what the owned sandbox asserted. the same bytes in the same family confirm,
 /// other bytes don't, and another family is refused.
 async fn confirmation<T: StoreTransport + Send + Sync + 'static>(
     store: &T,
@@ -588,7 +593,7 @@ async fn confirmation<T: StoreTransport + Send + Sync + 'static>(
         ..
     } = *context;
     let trace = Arc::new(Trace::start());
-    // another family first, while the output is still asserted: once it's confirmed it's built,
+    // another family first, while the output is still asserted. once it's confirmed it's built,
     // and there's nothing left to refuse.
     let (answer, _hold) = owned
         .confirm(
@@ -779,7 +784,7 @@ impl Said {
 }
 
 /// runs a child of this harness in a process that entered a user namespace and mapped nobody, so
-/// the kernel refuses it the owned sandbox; it reports the fallback and the outputs it built.
+/// the kernel refuses it the owned sandbox. it reports the fallback and the outputs it built.
 async fn fallback_child<H>(
     built: &Built<H>,
     plan: &Cases,
@@ -911,7 +916,7 @@ pub(crate) async fn as_fallback_child<T: StoreTransport + Send + Sync + 'static>
     Ok(())
 }
 
-/// an interrupt child's run, its units run as `choice` says: a build that waits forever in a
+/// an interrupt child's run, its units run as `choice` says. it's a build that waits forever in a
 /// unit, until Ctrl-C.
 pub(crate) async fn as_interrupt_child<T: StoreTransport + Send + Sync + 'static>(
     choice: Choice,
@@ -969,7 +974,7 @@ pub(crate) async fn as_interrupt_child<T: StoreTransport + Send + Sync + 'static
             Kind::Shell(format!("{{bb}} sleep 1000; : {marker}")),
         ],
     ));
-    // the build roots nothing, so it has nothing to save: one Ctrl-C ends it.
+    // the build roots nothing, so it has nothing to save, and one Ctrl-C ends it.
     let trace = Arc::new(Trace::start());
     match shikumi_engine::interruptible(|_| {
         engine.build(plan, &trace, shikumi_trace::Chain::start())
@@ -994,7 +999,7 @@ const START: Duration = Duration::from_secs(120);
 /// how long a process or a temporary root gets to go once the build is stopped.
 const STOP: Duration = Duration::from_secs(60);
 
-/// Ctrl-C to a child running a build: its unit's processes have to stop, and the temporary root
+/// Ctrl-C to a child running a build. its unit's processes have to stop, and the temporary root
 /// its build held on a reused output has to go, both seen here from outside. an owned build's
 /// reused output is Shikumi's cache's, which the store is never asked to hold.
 async fn interrupt_child(
@@ -1112,7 +1117,7 @@ impl fmt::Display for Rooted {
     }
 }
 
-/// whether the daemon lists `path` as a root, as an untrusted user sees the list: a temporary
+/// whether the daemon lists `path` as a root, as an untrusted user sees the list. a temporary
 /// root's name is censored, but the path it keeps is there.
 async fn rooted(path: &str) -> Result<Rooted, HarnessError> {
     let mut roots = std::process::Command::new("nix-store");

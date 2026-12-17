@@ -1,7 +1,7 @@
 //! one store type over both transports, so the engine's whole build is compiled once for the
-//! harness's raw stores and once under each wrapper, not once per transport: each operation still
+//! harness's raw stores and once under each wrapper, not once per transport. each operation still
 //! runs on the transport the run chose. a build instantiated per transport was the conformance
-//! binary's longest codegen unit, the gate's one-core stretch.
+//! binary's longest codegen unit.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
@@ -19,7 +19,7 @@ pub(crate) enum Store {
     Cli(CliStore),
 }
 
-/// a hold on whichever transport the store is: each operation uses its own transport's, and the
+/// a hold on whichever transport the store is. each operation uses its own transport's, and the
 /// other stays empty.
 #[derive(Debug, Default)]
 pub(crate) struct Held {
@@ -36,7 +36,7 @@ impl Store {
         }
     }
 
-    /// closes the worker store's connections; the CLI holds none between invocations.
+    /// closes the worker store's connections. the CLI holds none between invocations.
     pub(crate) async fn close(self) -> Result<(), TransportError> {
         match self {
             Self::Worker(store) => store.close().await,

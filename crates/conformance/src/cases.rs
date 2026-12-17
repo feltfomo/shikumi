@@ -1,10 +1,14 @@
 //! the conformance set. each case computes paths with `shikumi-derivation`, drives the daemon
 //! through the store transport, and records Shikumi's value beside the daemon's.
 //!
-//! the daemon's values come from what it registers and reports: the path `nix derivation add`
-//! returns after checking the output paths against its own computation, the output paths a build
-//! reports, the NAR hash and references it records, and whether it accepts a content address from
-//! an untrusted client, which it does only when it derives the same path.
+//! the daemon's values come from what it registers and reports:
+//!
+//! - the path `nix derivation add` returns after checking the output paths against its own
+//!   computation;
+//! - the output paths a build reports;
+//! - the NAR hash and references it records;
+//! - whether it accepts a content address from an untrusted client, which it does only when it
+//!   derives the same path.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
@@ -51,7 +55,7 @@ pub(crate) async fn run<T: StoreTransport>(
 
     let mut sources = sources(dir, salt)?;
     // dependents come first, so the transport has to order the batch itself. the NAR bytes move
-    // into their readers; only the addresses are needed after the add.
+    // into their readers, since only the addresses are needed after the add.
     let batch: Vec<SourceNar> = sources
         .iter_mut()
         .rev()
@@ -241,7 +245,7 @@ fn sources(dir: &StoreDir, salt: &Salt) -> Result<Vec<Source>, HarnessError> {
                     target: "missing/../nowhere".to_owned(),
                 },
             ),
-            // byte order puts these as "B", "_", "a"; a case-insensitive sort wouldn't.
+            // byte order puts these as "B", "_", "a", and a case-insensitive sort wouldn't.
             ("B".to_owned(), NarNode::regular(false, b"B\n".to_vec())),
             ("_".to_owned(), NarNode::regular(false, b"_\n".to_vec())),
             ("a".to_owned(), NarNode::regular(false, b"a\n".to_vec())),
@@ -279,11 +283,11 @@ fn sources(dir: &StoreDir, salt: &Salt) -> Result<Vec<Source>, HarnessError> {
 ///
 /// without references, the `nix copy` client of every implementation refuses it itself, asserting
 /// that the path matches its content address (`copyPaths` in CppNix 2.35.3
-/// `src/libstore/store-api.cc`, and the same function in Lix 2.95.4 and 2.96.0), so the daemon never
-/// sees it. with a reference the client skips that recomputation, and only the daemon's check of an
-/// untrusted client's path can refuse it ("lacks a signature by a trusted key", from
-/// `LocalStore::addToStore` in CppNix's `src/libstore/local-store.cc`). that second check is the one
-/// the source cases rely on.
+/// `src/libstore/store-api.cc`, and the same function in Lix 2.95.4 and 2.96.0). so the daemon
+/// never sees it. with a reference the client skips that recomputation, and only the daemon's
+/// check of an untrusted client's path can refuse it ("lacks a signature by a trusted key", from
+/// `LocalStore::addToStore` in CppNix's `src/libstore/local-store.cc`). that second check is the
+/// one the source cases rely on.
 async fn wrong_address<T: StoreTransport>(
     store: &T,
     dir: &StoreDir,
@@ -425,7 +429,8 @@ fn derivations(
         .arg("read a < \"$a\"; read b < \"$b\"; echo \"$a$b\" > $out");
     let input_derivations = dir.synthesize(drv)?;
 
-    // two fetchers of one content under one name, built differently: one input to a dependent.
+    // two fetchers of one content under one name, built differently, are one input to a
+    // dependent.
     let merged_hash = FixedHash {
         ingestion: Ingestion::Recursive,
         sha256: NarNode::regular(false, b"merged\n".to_vec()).to_nar()?.hash,
@@ -518,7 +523,7 @@ fn derivations(
         .arg("echo strings-dependent > $out");
     let strings_dependent = dir.synthesize(drv)?;
 
-    // two levels of input-addressed inputs, beside a source: every input here has inputs of its
+    // two levels of input-addressed inputs, beside a source. every input here has inputs of its
     // own, so writing them as paths instead of hashes modulo would change this path.
     let mut drv = ia("chain", &["out"])?;
     drv.input_source(referring.address.path().clone())

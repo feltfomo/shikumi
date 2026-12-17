@@ -1,10 +1,10 @@
 //! early cutoff through re-addressing, checked against the daemon end to end: a unit A, a unit B
 //! that names A's re-addressed output, and rebuilds of A that keep or change its bytes.
 //!
-//! every value the cases compare comes from the daemon or from a measurement: whether a path is
-//! valid before anything builds it, the paths a build reports, and the NAR bytes a re-add read
-//! and sent. nothing is inferred from what re-addressing is meant to do, so a broken step fails a
-//! check rather than passing one it never reached.
+//! every value the cases compare comes from the daemon or from a measurement. that's whether a
+//! path is valid before anything builds it, the paths a build reports, and the NAR bytes a re-add
+//! read and sent. nothing is inferred from what re-addressing is meant to do, so a broken step
+//! fails a check rather than passing one it never reached.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,8 +21,8 @@ use crate::report::Report;
 use crate::{HarnessError, Salt};
 
 const SH: &str = "/bin/sh";
-/// the script every unit B runs: one line from its input, and the input's path, which makes the
-/// input a reference of B's output.
+/// the script every unit B runs. it writes one line from its input and the input's path, which
+/// makes the input a reference of B's output.
 const B: &str = "read line < \"$input\"; echo \"b $line $input\" > $out";
 
 /// an input-addressed unit with one output. `rev` changes the derivation, and so its output
@@ -87,8 +87,8 @@ fn validity(valid: bool) -> &'static str {
     if valid { "valid" } else { "not valid" }
 }
 
-/// what B is written against: A's output re-addressed, or with re-addressing removed, the output
-/// itself, which is what the cases have to catch.
+/// what B is written against. that's A's output re-addressed, or with re-addressing removed the
+/// output itself, which is what the cases have to catch.
 struct Feed<'a, T: StoreTransport> {
     store: &'a T,
     dir: &'a StoreDir,
@@ -99,9 +99,9 @@ struct Feed<'a, T: StoreTransport> {
 }
 
 impl<T: StoreTransport> Feed<'_, T> {
-    /// re-addresses one output and records the NAR bytes it sent: the output's whole NAR when its
-    /// address is new, nothing when it's already valid. the address is read back from the
-    /// daemon, which has to hold the output's NAR hash and references there.
+    /// re-addresses one output and records the NAR bytes it sent. that's the output's whole NAR
+    /// when its address is new, and nothing when it's already valid. the address is read back
+    /// from the daemon, which has to hold the output's NAR hash and references there.
     async fn feed(
         &self,
         output: &StorePath,
@@ -250,7 +250,7 @@ pub(crate) async fn run<T: StoreTransport>(
         .await?;
 
     // a changed derivation whose script writes the same bytes. its output path is new, so the
-    // daemon has to build it: there's nothing cached to stand in for the rebuild.
+    // daemon has to build it. there's nothing cached to stand in for the rebuild.
     let a2 = a("2", "echo cutoff > $out")?;
     report.push(
         SAME,
@@ -295,7 +295,7 @@ pub(crate) async fn run<T: StoreTransport>(
         dir.display(out(&b2)),
     );
 
-    // changed bytes: a new address, a new B, and a B output that has to be built.
+    // changed bytes give a new address, a new B, and a B output that has to be built.
     let a3 = a("3", "echo cutoff changed > $out")?;
     let a3_out = realise(store, &a3).await?;
     let changed = feed
@@ -456,9 +456,9 @@ pub(crate) async fn self_reference<T: StoreTransport>(
 }
 
 /// one derivation every transport's run builds under the same name, so the reports of all three
-/// hold the same output path and NAR hash for it, each from a build the daemon did for that run:
-/// each run has a store of its own, and in a store an earlier run used, that run's closing
-/// collection took the output, unrooted.
+/// hold the same output path and NAR hash for it, each from a build the daemon did for that run.
+/// each run has a store of its own. in a store an earlier run used, that run's closing collection
+/// took the output, unrooted.
 pub(crate) async fn shared<T: StoreTransport>(
     store: &T,
     dir: &StoreDir,
@@ -476,7 +476,7 @@ pub(crate) async fn shared<T: StoreTransport>(
         None,
     )?;
     store.add_derivations(&[&drv]).await?;
-    // nothing roots it, so this run's daemon has to build it: a store no run used never held it,
+    // nothing roots it, so this run's daemon has to build it. a store no run used never held it,
     // and an earlier run's closing collection took it.
     report.push(
         CASE,

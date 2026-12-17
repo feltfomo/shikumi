@@ -1,8 +1,8 @@
-//! the one build time: a build script that has the C compiler stamp `__DATE__` and `__TIME__`
-//! into what it sets for rustc, as libmimalloc-sys 0.1.49's does through its C sources
-//! (c_src/mimalloc/v3/src/options.c, `mi_options_print_out`). under each
-//! executor, from an empty start, the stamp is the date and time `SOURCE_DATE_EPOCH` gives at
-//! `shikumi_action::builder::BUILD_TIME`, not the wall clock, so the script's output is the same
+//! the one build time. a build script has the C compiler stamp `__DATE__` and `__TIME__` into
+//! what it sets for rustc, as libmimalloc-sys 0.1.49's does through its C sources
+//! (c_src/mimalloc/v3/src/options.c, `mi_options_print_out`). under each executor, from an empty
+//! start, the stamp is the date and time `SOURCE_DATE_EPOCH` gives at
+//! `shikumi_action::builder::BUILD_TIME`, not the wall clock. so the script's output is the same
 //! on every build. the workspace is its own, so the cases that compare the two executors' bytes
 //! never see its outputs.
 
@@ -30,7 +30,7 @@ const VARIABLE: &str = "SHIKUMI_CONFORMANCE_STAMP";
 /// 00:00:00 UTC.
 const STAMPED: &str = "\"Jan  1 1980\" \"00:00:00\"";
 
-/// the workspace: one crate whose build script has the C compiler stamp the date.
+/// the workspace, one crate whose build script has the C compiler stamp the date.
 const WORKSPACE: &[(&str, &str)] = &[
     (
         "Cargo.toml",

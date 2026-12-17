@@ -1,8 +1,8 @@
-//! the worktree's ingest owner against a real daemon, for the outputs whose home is the store: a
+//! the worktree's ingest owner against a real daemon, for the outputs whose home is the store. a
 //! collection held into the window between a build's return and its owner's hold takes nothing
-//! the build held, and a build whose owner can't start does the owner's work before it returns.
-//! each case runs again with a planted fault, an owner that exits before its hold, whose reading
-//! has to differ, so a check that can't fail doesn't pass.
+//! the build held. a build whose owner can't start does the owner's work before it returns. each
+//! case runs again with a planted fault, an owner that exits before its hold, whose reading has
+//! to differ, so a check that can't fail doesn't pass.
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -33,9 +33,10 @@ pub(crate) fn killed(worktree: &Path) -> bool {
 }
 
 /// waits, as the owner this harness runs for the workspace at `worktree`, until the case that
-/// built it lets it go on: a case holds it back to collect in the window between a build's return
-/// and its owner's hold, by holding the marker's lock, which wakes this as soon as it's let go, or
-/// as soon as the case's process ends. an owner of a workspace no case holds back goes on at once.
+/// built it lets it go on. a case holds it back by holding the marker's lock, to collect in the
+/// window between a build's return and its owner's hold. this wakes as soon as the lock is let
+/// go, or as soon as the case's process ends. an owner of a workspace no case holds back goes on
+/// at once.
 pub(crate) fn held_back(worktree: &Path) -> Result<(), HarnessError> {
     let Some(work) = worktree.parent() else {
         return Ok(());
@@ -115,12 +116,12 @@ async fn workspace(
     Ok((work, root))
 }
 
-/// the window case: the workspace is built as derivations, so every output's home is the store,
+/// the window case. the workspace is built as derivations, so every output's home is the store,
 /// and then nothing roots them. an edit's build in the owned sandbox reuses them, held only by its
-/// own hold, and hands its owner that hold with the generation to write; the owner is held back
-/// before its own hold while a collection runs. the next build has to reuse everything. the planted
-/// fault is an owner that exits before its hold, which lets the collection take what the build
-/// reused, so the next build runs it again.
+/// own hold, and hands its owner that hold with the generation to write. the owner is held back
+/// before its own hold while a collection runs. the next build has to reuse everything. the
+/// planted fault is an owner that exits before its hold, which lets the collection take what the
+/// build reused, so the next build runs it again.
 pub(crate) async fn window(
     context: &Context<'_>,
     toolchain: &shikumi_rust::Toolchain,
@@ -239,7 +240,7 @@ pub(crate) async fn window(
     Ok(())
 }
 
-/// the ownerless case: a build whose owner program can't start does the owner's work itself
+/// the ownerless case. a build whose owner program can't start does the owner's work itself
 /// before it returns, so it reports the generation it wrote, leaves no set named for an owner,
 /// and the next build reuses everything. the planted fault is an owner that starts and exits
 /// before doing anything, which leaves the generation unwritten and the set named.

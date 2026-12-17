@@ -107,7 +107,7 @@ async fn stable_paths<T: StoreTransport + Send + Sync + 'static>(
         format!("{} and {}, {kept} kept", before.len(), after.len()),
     );
     // only `main` calls the library, so a stable path leaves the units of the sixteen modules as
-    // they were, most of the executable's; at the library's store path every unit is made again
+    // they were, most of the executable's. at the library's store path every unit is made again
     // and none is kept.
     report.push(
         PATHS,
@@ -126,11 +126,11 @@ async fn stable_paths<T: StoreTransport + Send + Sync + 'static>(
 
 /// a library `a`, a library `b` compiled against `a`'s metadata, and an executable linking both.
 /// a comment-only edit to `a` builds seeded, and rustc keeps `a`'s earlier metadata, whose crate
-/// hash at 1.100.0 covers the source as it was. then `a`'s codegen output is lost, as a store
-/// collection or a cache bound can take one output of a pair, with the worktree's sessions: on its
-/// own, the codegen unit would run from an empty start beside the metadata unit's found output,
-/// and the executable would link that rlib with `b`, built against the other metadata, which
-/// rustc refuses (E0460). the pair runs as one instead, and the executable links.
+/// hash at 1.100.0 covers the source as it was. then `a`'s codegen output is lost, with the
+/// worktree's sessions, as a store collection or a cache bound can take one output of a pair. on
+/// its own, the codegen unit would run from an empty start beside the metadata unit's found
+/// output. the executable would then link that rlib with `b`, built against the other metadata,
+/// which rustc refuses (E0460). the pair runs as one instead, and the executable links.
 async fn whole_pairs<T: StoreTransport + Send + Sync + 'static>(
     store: &Arc<T>,
     context: &Context<'_>,
@@ -215,10 +215,10 @@ async fn build<T: StoreTransport + Send + Sync + 'static>(
 }
 
 /// the inodes of the object files in the newest finished session of crate `name` among the
-/// worktree's `slots`: a codegen unit rustc kept from its session is the session's file, linked,
+/// worktree's `slots`. a codegen unit rustc kept from its session is the session's file, linked,
 /// so its inode stays. rustc 1.99.0 keeps the session before the newest beside it, whose own files
-/// would read as kept, so only the newest is read, as rustc picks it: by the time in its name,
-/// `s-<time>-<random>-<hash>`, base 36, a session still `-working` passed over
+/// would read as kept. so only the newest is read, as rustc picks it. that's by the time in its
+/// name, `s-<time>-<random>-<hash>`, base 36, with a session still `-working` passed over
 /// (`rustc_incremental/src/persist/fs.rs`, `extract_timestamp_from_session_dir`, at 1.99.0 and
 /// 1.100.0).
 async fn objects(slots: &Path, name: &str) -> Result<HashSet<u64>, HarnessError> {

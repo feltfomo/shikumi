@@ -1,7 +1,6 @@
-//! the checks a run produces and how they're printed: one tab-separated line per check, with the
-//! value Shikumi computed beside the value the daemon reported. a note records what a daemon did
-//! where Shikumi depends on no particular answer, such as whether it refuses an operation Shikumi
-//! never sends, and can't fail. the report is for people reading evidence; no program reads it.
+//! the checks a run produces and how they're printed, one tab-separated line per check, with the
+//! value Shikumi computed beside the value the daemon reported. the report is for people reading
+//! evidence, and no program reads it.
 
 use std::fmt::Write;
 
@@ -18,7 +17,9 @@ pub(crate) struct Check {
 pub(crate) enum Outcome {
     /// Shikumi's value beside the daemon's, which have to agree.
     Compared { computed: String, daemon: String },
-    /// what the daemon did, with nothing to compare it to.
+    /// what the daemon did, with nothing to compare it to. it records an answer Shikumi depends
+    /// on no particular value of, such as whether the daemon refuses an operation Shikumi never
+    /// sends, and can't fail.
     Note(String),
 }
 
@@ -67,7 +68,7 @@ impl Report {
         });
     }
 
-    /// a check that a build warned nothing beyond what its case plants: each of `warnings` that
+    /// a check that a build warned nothing beyond what its case plants. each of `warnings` that
     /// `planted` doesn't claim fails it, word for word. a build's warnings are where a failure it
     /// doesn't fail on lands, such as a session it couldn't keep for want of room, so a case that
     /// reads none of them passes whatever went wrong there.
@@ -148,7 +149,7 @@ impl Report {
     }
 }
 
-/// a store path gets one digit of its hash part changed; anything else gets a suffix.
+/// a store path gets one digit of its hash part changed, and anything else gets a suffix.
 fn perturbed(value: &str, dir: &StoreDir) -> String {
     match dir.parse(value) {
         Ok(path) => {
@@ -202,8 +203,8 @@ mod tests {
     }
 
     // a case's build that couldn't keep a session for want of room warns and still succeeds,
-    // so only its warnings show it. one planted beside the case's own fails the check, naming it;
-    // the case's own pass.
+    // so only its warnings show it. one planted beside the case's own fails the check, naming it,
+    // and the case's own pass.
     #[test]
     fn a_build_warning_the_case_didnt_plant_fails_it() {
         let planted = |warning: &str| warning.contains("isn't at");

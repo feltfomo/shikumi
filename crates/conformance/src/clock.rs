@@ -1,14 +1,18 @@
-//! a unit whose output differs on every run: a build script that prints the wall clock into a
-//! variable rustc compiles into its crate, as tree-sitter v0.27.2's cli does in
-//! `crates/cli/build.rs`, and declares nothing it reads. under each executor, from an empty start,
-//! the binary that reads the crate prints the value its own build's script run gave; a build of the
-//! same workspace runs nothing again, as Cargo wouldn't; an edit to a file of the script's package
-//! reruns the script, as Cargo reruns one that declares nothing, and the binary then prints the new
-//! run's value; and an edit to the reader alone leaves the script's run as it was. a push of the
-//! reader a derivation built leaves it out, naming the script's run as not reproducible, once the
-//! push's check builds that run twice through this machine's daemon, and still does after a later
-//! build. the workspace is its own, so the cases that compare the two executors' bytes never see
-//! its outputs.
+//! a unit whose output differs on every run. it's a build script that prints the wall clock into
+//! a variable rustc compiles into its crate, as tree-sitter v0.27.2's cli does in
+//! `crates/cli/build.rs`, and declares nothing it reads. under each executor:
+//!
+//! - from an empty start, the binary that reads the crate prints the value its own build's script
+//!   run gave;
+//! - a build of the same workspace runs nothing again, as Cargo wouldn't;
+//! - an edit to a file of the script's package reruns the script, as Cargo reruns one that
+//!   declares nothing, and the binary then prints the new run's value;
+//! - an edit to the reader alone leaves the script's run as it was.
+//!
+//! a push of the reader a derivation built leaves it out, naming the script's run as not
+//! reproducible, once the push's check builds that run twice through this machine's daemon. it
+//! still does after a later build. the workspace is its own, so the cases that compare the two
+//! executors' bytes never see its outputs.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -135,7 +139,7 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
             cold.set.clone(),
             again.printed.clone(),
         );
-        // a derivation's outputs are built, so only they could be pushed: the push builds the
+        // a derivation's outputs are built, so only they could be pushed. the push builds the
         // script's run twice and finds other bytes.
         if matches!(choice, Choice::Derivations) {
             let database = Database::open(&work.join("engine").join("state.sqlite"))?;

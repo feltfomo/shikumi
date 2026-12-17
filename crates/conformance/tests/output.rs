@@ -38,7 +38,7 @@ fn run(work_dir: &Path, stdout: Stdio) -> Output {
 
 // a conformance VM's disk once filled during a run, and the report's print panicked before the
 // run's own error reached stderr, which hid why the run had stopped. a refused write is the
-// harness's own failure: it says which stream and why, after the run's error, and doesn't panic.
+// harness's own failure. it says which stream and why, after the run's error, and doesn't panic.
 #[test]
 fn a_report_the_disk_refuses_fails_the_run_naming_the_stream_after_its_error() {
     let work_dir = tempfile::tempdir().unwrap();

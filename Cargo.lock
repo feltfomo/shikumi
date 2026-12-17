@@ -791,6 +791,7 @@ dependencies = [
  "serde_json",
  "shikumi-action",
  "shikumi-cleanup",
+ "shikumi-closed",
  "shikumi-derivation",
  "shikumi-engine",
  "shikumi-fixtures",

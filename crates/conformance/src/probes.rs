@@ -18,7 +18,7 @@ const START: Duration = Duration::from_secs(120);
 const STOP: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(100);
 
-/// what a hold promises, against this implementation's daemon: a delete of a path that's held
+/// what a hold promises, against this implementation's daemon. a delete of a path that's held
 /// leaves it valid, and once the hold is dropped the same delete takes it. the path is added by a
 /// separate `nix-store --add`, so no connection of this run has a temporary root on it but the
 /// hold's. the hold's connection closes when it's dropped and its daemon worker exits a moment
@@ -51,7 +51,7 @@ pub(crate) async fn hold<T: StoreTransport>(
         "valid",
         validity(valid.contains(&path)),
     );
-    // the delete is refused for a live path, in each implementation's own words; what's checked
+    // the delete is refused for a live path, in each implementation's own words. what's checked
     // is what it left.
     let _ = nix_store(&["--delete".to_owned(), dir.display(&path)]).await;
     report.push(
@@ -155,7 +155,7 @@ pub(crate) async fn trust(
 }
 
 fn first_line(text: &str) -> &str {
-    // the error's first line ends with the daemon's own message; the rest is its log.
+    // the error's first line ends with the daemon's own message, and the rest is its log.
     text.lines().next().unwrap_or(text)
 }
 
@@ -170,7 +170,7 @@ pub(crate) async fn cancel<T: StoreTransport>(
     report: &mut Report,
 ) -> Result<(), HarnessError> {
     const CASE: &str = "cancelled-build";
-    // the sandbox has a shell and little else, so the builder spins in it; the marker is in its
+    // the sandbox has a shell and little else, so the builder spins in it. the marker is in its
     // command line, which is how its processes are found in `/proc`.
     let marker = format!("shikumi-cancel-{}", salt.as_str());
     let script = format!("while :; do :; done # {marker}");
@@ -276,7 +276,7 @@ async fn live(marker: &str, builders: &[u32]) -> Result<Vec<u32>, HarnessError> 
 
 /// the processes whose command line holds `marker`. a builder runs as a build user in its own
 /// namespaces, but its process is still listed in this machine's `/proc`. an unreadable `/proc`
-/// is an error: it would otherwise read as every builder having stopped.
+/// is an error, since it would otherwise read as every builder having stopped.
 pub(crate) async fn scan(marker: &str) -> Result<Vec<u32>, HarnessError> {
     let marker = marker.to_owned();
     shikumi_parallel::blocking(move || {

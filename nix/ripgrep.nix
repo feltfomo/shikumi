@@ -1,5 +1,5 @@
 # ripgrep at e7b0f89, the parent of 61a9fd8229, whose comment edit to grep-searcher leaves
-# grep_printer's warm `.rmeta` different from a fresh build's: the conformance case that asks
+# grep_printer's warm `.rmeta` different from a fresh build's. the conformance case that asks
 # whether that costs Shikumi a cutoff builds it. the VMs have no network, so each registry crate the
 # lock names is fetched here, named and hashed as Shikumi's own download of it is
 # (crates/rust/src/source.rs, `download`), which makes it the same store path, already valid when

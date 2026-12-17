@@ -1,7 +1,8 @@
-//! the push path against a real store: a built output and an asserted one, each from a real
-//! build, recorded in a throwaway state database and pushed to a local binary cache. the asserted
-//! one has to be refused and stay out of the cache. the built one has to arrive in a form the
-//! implementation's own `nix store verify` reads back with the NAR hash the daemon recorded.
+//! the push path against a real store. a built output and an asserted one, each from a real
+//! build, are recorded in a throwaway state database and pushed to a local binary cache. the
+//! asserted one has to be refused and stay out of the cache. the built one has to arrive in a
+//! form the implementation's own `nix store verify` reads back with the NAR hash the daemon
+//! recorded.
 
 use std::path::Path;
 

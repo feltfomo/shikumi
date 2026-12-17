@@ -1,7 +1,7 @@
 //! the case of a workspace built in two worktrees at different paths, whose build script prints
-//! paths of the place it runs in, as crates that generate bindings print include and link paths:
+//! paths of the place it runs in, as crates that generate bindings print include and link paths.
 //! the second's units get the same outputs as the first's, unit by unit, the script's run and
-//! everything downstream of what it printed included, so nothing of either worktree's path
+//! everything downstream of what it printed included. so nothing of either worktree's path
 //! reaches a derivation.
 
 use std::path::Path;
@@ -20,11 +20,11 @@ use crate::rust::{lock, plan, rust_engine, write_files};
 /// the case every check here reports under.
 const CASE: &str = "rust-worktree-paths";
 
-/// the workspace: the crate whose build script prints where it runs, its package's manifest
-/// directory into a variable its crate compiles in and its output directory as a link-search
-/// path, which the crate reads too, and one that reads it. the script writes no file naming its
-/// output's own path, since the engine refuses an output that refers to itself unless nothing
-/// reads it.
+/// the workspace. one crate's build script prints where it runs: its package's manifest
+/// directory into a variable its crate compiles in, and its output directory as a link-search
+/// path, which the crate reads too. another crate reads the first. the script writes no file
+/// naming its output's own path, since the engine refuses an output that refers to itself unless
+/// nothing reads it.
 const WORKSPACE: &[(&str, &str)] = &[
     (
         "Cargo.toml",

@@ -22,26 +22,15 @@ use crate::HarnessError;
 use crate::engine::{Context, engine, opt0};
 use crate::report::Report;
 
-/// failed queries sent at once to retire idle connections: more than any pool here keeps.
+/// failed queries sent at once to retire idle connections, more than any pool here keeps.
 const RETIRING: usize = 16;
 
-/// a step's gap a path has to survive a collection in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Window {
-    /// the `.drv` between its add and its build.
-    Derivation,
-    /// the output between its build and the read that re-addresses it.
-    Output,
-}
-
-impl Window {
-    const ALL: [Self; 2] = [Self::Derivation, Self::Output];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Derivation => "the .drv between its add and its build",
-            Self::Output => "the output between its build and its read",
-        }
+shikumi_closed::closed_set! {
+    /// a step's gap a path has to survive a collection in.
+    enum Window (label: &'static str) {
+        Derivation => { label: "the .drv between its add and its build" },
+        /// the read is the one that re-addresses it.
+        Output => { label: "the output between its build and its read" },
     }
 }
 
@@ -68,7 +57,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Collecting<T> {
         }
         while retiring.join_next().await.is_some() {}
         for path in paths {
-            // a live path's delete is refused, in each implementation's own words; what counts is
+            // a live path's delete is refused, in each implementation's own words. what counts is
             // what it left.
             let mut delete = std::process::Command::new("nix-store");
             delete.arg("--delete").arg(self.dir.display(path));
@@ -288,7 +277,7 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
         .lock()
         .expect("no panic holds the record")
         .clone();
-    for window in Window::ALL {
+    for &window in Window::ALL {
         let seen = survived.iter().find(|(seen, _)| *seen == window);
         report.push(
             CASE,

@@ -1,5 +1,5 @@
 //! whether a warm build's output that differs from a fresh build's of the same source costs
-//! Shikumi a cutoff, at ripgrep e7b0f89: its parent of 61a9fd8229, whose comment edit to
+//! Shikumi a cutoff, at ripgrep e7b0f89. that's the parent of 61a9fd8229, whose comment edit to
 //! grep-searcher leaves grep_printer's warm `.rmeta` different from a fresh one under Cargo. the
 //! workspace is built cold and seeded, the edit built warm, and the edited source built fresh by
 //! the derivation executor, the one whose outputs are built. a unit's output is content-addressed,
@@ -8,7 +8,7 @@
 //! the case holds that both builds plan the same units. a warm output that differs from the fresh
 //! one makes each dependent's action differ from the one a byte-equal output would give, so a
 //! build that takes the fresh output in its place, as confirmation does, runs those dependents
-//! again: the case notes each such output and its dependents, since what to do about that cost is
+//! again. the case notes each such output and its dependents, since what to do about that cost is
 //! the design of a seeded output's replacement, which isn't built yet.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -110,7 +110,8 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
             .collect::<Vec<_>>()
             .join(", "),
     );
-    // each differing unit's dependents in the plan: what a byte-equal output would have left alone.
+    // each differing unit's dependents in the plan, which a byte-equal output would have left
+    // alone.
     let dependents = dependents(&warm_plan);
     let costly: Vec<String> = differing
         .iter()

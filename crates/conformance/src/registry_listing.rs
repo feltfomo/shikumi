@@ -1,12 +1,14 @@
 //! a registry crate's source as the owned sandbox shows its build script and the compile that
-//! loads its proc macro: the source is a unit's unpack, made in the memory root, whose memory
-//! filesystem lists a directory newest first, while a derivation's build lists the store path,
-//! which the daemon made in its NAR's order. two crates of the case's own stand in for a
-//! registry: `listed`, whose build script and whose macro call each name the entries of its
-//! directory in the order the directory gives, and `lister`, the macro. each is packed with its
-//! entries in an order that is neither its names' nor their reverse, added to the store where
-//! Shikumi's download of it would put it, and given to Cargo as a directory source. it runs in the
-//! memory child, which mounts the memory filesystem.
+//! loads its proc macro. there the source is a unit's unpack, made in the memory root, whose
+//! memory filesystem lists a directory newest first. a derivation's build lists the store path
+//! instead, which the daemon made in its NAR's order.
+//!
+//! two crates of the case's own stand in for a registry. `listed`'s build script and its macro
+//! call each name the entries of its directory in the order the directory gives, and `lister` is
+//! the macro. each is packed with its entries in an order that is neither its names' nor their
+//! reverse. it's added to the store where Shikumi's download of it would put it, and given to
+//! Cargo as a directory source. the case runs in the memory child, which mounts the memory
+//! filesystem.
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -49,8 +51,8 @@ const LISTER: Packed = Packed {
 };
 
 /// the crate that lists itself. its top-level entries are made `src`, `Cargo.toml`, `build.rs`,
-/// `zeta.txt`, `alpha.txt`: a memory filesystem lists them in the reverse of that, and no store
-/// path lists them that way, whether its filesystem gives names in order, as btrfs does, or
+/// `zeta.txt`, `alpha.txt`. a memory filesystem lists them in the reverse of that. no store path
+/// lists them that way, whether its filesystem gives names in order, as btrfs does, or
 /// newest first, as a store on a memory filesystem does after the daemon made them by name.
 const LISTED: Packed = Packed {
     name: "listed",
@@ -69,8 +71,8 @@ const LISTED: Packed = Packed {
     ],
 };
 
-/// `listed`'s build script: a constant naming its package's entries, in the order the directory
-/// gives.
+/// `listed`'s build script. it writes a constant naming its package's entries, in the order the
+/// directory gives.
 const BUILD_SCRIPT: &str = r#"fn main() {
     let names: Vec<String> = std::fs::read_dir(std::env::var("CARGO_MANIFEST_DIR").unwrap())
         .unwrap()
@@ -86,7 +88,7 @@ const BUILD_SCRIPT: &str = r#"fn main() {
 }
 "#;
 
-/// the case, under `toolchain`, in `work`: the workspace built in the owned sandbox, its work in
+/// the case, under `toolchain`, in `work`. the workspace built in the owned sandbox, its work in
 /// the memory root, and as derivations, each from an empty start, has to give the same bytes for
 /// every unit.
 pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(

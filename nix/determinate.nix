@@ -2,7 +2,7 @@
 # nixpkgs' own modular Nix packaging. the tag is CppNix 2.35.3 underneath (`.version` in the tree),
 # the same base as `nixVersions.nix_2_35`, so nixpkgs' component definitions fit it once the
 # dependencies Determinate pins differently are overridden. Determinate publishes no standalone
-# binary for 3.24.2: its only artifact is a closure linked against its own store paths, embedded in
+# binary for 3.24.2. its only artifact is a closure linked against its own store paths, embedded in
 # the installer, which can't become a derivation output.
 #
 # the overrides follow `packaging/dependencies.nix` in the tag. what's left out, the wasm builtins,
@@ -22,8 +22,8 @@ let
   };
 
   components =
-    # a path joined to nixpkgs' own path, which is already in the store: interpolating it into a
-    # string would copy the whole 338M tree into the store again on every evaluation.
+    # a path joined to nixpkgs' own path, which is already in the store. interpolating it into a
+    # string would copy the whole nixpkgs tree into the store again on every evaluation.
     pkgs.nixDependencies.callPackage
       (pkgs.path + "/pkgs/tools/package-management/nix/modular/packages.nix")
       {
@@ -50,7 +50,7 @@ let
 
   determinate = components.overrideScope (
     _: prev: {
-      # Determinate's garbage collector fork; eval-gc.cc calls `GC_get_approx_sp`, which upstream
+      # Determinate's garbage collector fork. eval-gc.cc calls `GC_get_approx_sp`, which upstream
       # bdwgc lacks.
       boehmgc = pkgs.nixDependencies.boehmgc.overrideAttrs (attrs: {
         src = pkgs.fetchFromGitHub {
@@ -69,7 +69,7 @@ let
           ];
         };
       });
-      # libgit2 2.0.0-rc.1 with the tag's patches; libfetchers calls
+      # libgit2 2.0.0-rc.1 with the tag's patches. libfetchers calls
       # `git_config_backend_from_values`, which the nixpkgs release lacks. the patches are read from
       # the fetched source at build time, which is a build input, not import-from-derivation.
       libgit2 = pkgs.libgit2.overrideAttrs (attrs: {

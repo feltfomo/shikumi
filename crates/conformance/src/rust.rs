@@ -1,9 +1,9 @@
-//! the Rust backend's units under both executors: a small generated workspace, planned as `shikumi
-//! build --tests` plans one, built as one derivation per unit and in the owned sandbox, has to give
-//! the same bytes for every unit from an empty start, canonical rlibs, lld's links and incremental
-//! sessions included, and each test harness, linked against those rlibs, has to run. each case
-//! says what else it holds where it's made. like the engine's other cases, the owned sandbox needs
-//! this machine's store, so this runs on the socket and the CLI.
+//! the Rust backend's units under both executors. a small generated workspace is planned as
+//! `shikumi build --tests` plans one, and built as one derivation per unit and in the owned
+//! sandbox. it has to give the same bytes for every unit from an empty start, canonical rlibs,
+//! lld's links and incremental sessions included. each test harness, linked against those rlibs,
+//! has to run. each case says what else it holds where it's made. like the engine's other cases,
+//! the owned sandbox needs this machine's store, so this runs on the socket and the CLI.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroU32;
@@ -118,9 +118,10 @@ pub(crate) async fn workspace(
     // beside `listed/` is a pair a NAR orders the other way from the files' paths as bytes, so
     // every unit has to give the same bytes under both executors only if both show the program a
     // directory that lists as the store path does.
+    //
     // its package also links to a directory at the workspace's root, as jj v0.47.1's cli/docs
-    // does: its build script picks the path to include by whether the link reaches the file, and
-    // the include goes through the link only when the source holds what the link points at.
+    // does. its build script picks the path to include by whether the link reaches the file. the
+    // include goes through the link only when the source holds what the link points at.
     let (listed, lister, notes) = (
         scripted.clone(),
         root.join("macros/lister"),
@@ -318,8 +319,8 @@ pub(crate) async fn rust_engine<T: StoreTransport + Send + Sync + 'static>(
     Ok(engine)
 }
 
-/// where each of `built`'s outputs is, in plan order: its stable name in the cache for an output
-/// an owned build made, whose engine worked under `work`, and the store otherwise.
+/// where each of `built`'s outputs is, in plan order. that's its stable name in the cache for an
+/// output an owned build made, whose engine worked under `work`, and the store otherwise.
 pub(crate) fn located<H>(
     built: &shikumi_engine::Built<H>,
     work: &Path,
@@ -337,9 +338,9 @@ pub(crate) fn located<H>(
 }
 
 /// what each unit that reads nodes is given beside its direct libraries, both ways it's worked
-/// out: the named inputs the owned sandbox shows its program, from the nodes the plan made, and
-/// the libraries the builder gives rustc, from the nodes' files in the store. the two agree, and
-/// some compile reaches a library only through a node, two levels down.
+/// out. one is the named inputs the owned sandbox shows its program, from the nodes the plan
+/// made. the other is the libraries the builder gives rustc, from the nodes' files in the store.
+/// the two agree, and some compile reaches a library only through a node, two levels down.
 fn given(
     plan: &RustPlan,
     outputs: &[StorePath],
@@ -411,7 +412,7 @@ fn given(
     Ok(())
 }
 
-/// the plan with every node naming none of its libraries: a compile that needs a library below
+/// the plan with every node naming none of its libraries. a compile that needs a library below
 /// its direct ones then can't find it, so a derivation build of it fails, naming the crate.
 struct Withheld(Arc<RustPlan>);
 
@@ -444,7 +445,7 @@ impl Plan for Withheld {
     }
 }
 
-/// the withheld control: a derivation build of the plan with its nodes naming no library fails,
+/// the withheld control. a derivation build of the plan with its nodes naming no library fails,
 /// and says which crate it couldn't find.
 async fn withheld<T: StoreTransport + Send + Sync + 'static>(
     store: &Arc<T>,
@@ -638,7 +639,7 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
         },
     );
     // an edit to every crate, so each one's compile is seeded from the session the last build
-    // kept: the generated crates' functions are plain arithmetic, and a constant changed in each
+    // kept. the generated crates' functions are plain arithmetic, and a constant changed in each
     // changes their code.
     for path in plan_sources(&root)? {
         let text = std::fs::read_to_string(&path).map_err(io(&path))?;
@@ -671,7 +672,7 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
         .map_err(engine_error)?;
     // every unit the edit made run its own process and that keeps a session, a codegen unit, a
     // build script's compile or a test harness, starts from the session the first build kept in
-    // the worktree, the build script's crate included: a pair's metadata unit is released by its
+    // the worktree, the build script's crate included. a pair's metadata unit is released by its
     // codegen unit's process and runs nothing itself, and a build script's run keeps no session.
     let metadata: std::collections::BTreeSet<usize> =
         edited.pairs().iter().map(|pair| pair.metadata).collect();
@@ -744,7 +745,7 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
     )
     .await?;
     drop(edited);
-    // a file no compile and no build script reads, beside the scripted crate's sources: it's in
+    // a file no compile and no build script reads, beside the scripted crate's sources. it's in
     // the package's source, so every action of the package changes, and each unit is found
     // again by what it read. the one exception is the harness whose binary names its source,
     // which runs again for any change to it, and has to find the new file at run time.
@@ -774,7 +775,7 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
     )
     .await?;
     drop(unread);
-    // the scripted crate's source edited again: its compiles run, and its build script, which
+    // the scripted crate's source edited again. its compiles run, and its build script, which
     // declares it reads only `build.rs`, doesn't.
     let text = std::fs::read_to_string(&lib).map_err(io(&lib))?;
     std::fs::write(
@@ -810,8 +811,8 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
     lints(context, toolchain, &store, &work, report).await
 }
 
-/// a workspace whose `[workspace.lints]` denies a lint its member breaks, which Cargo refuses: the
-/// owned build refuses it too, naming the lint, and once the lint only warns, the build succeeds
+/// a workspace whose `[workspace.lints]` denies a lint its member breaks, which Cargo refuses. the
+/// owned build refuses it too, naming the lint. once the lint only warns, the build succeeds
 /// and what the compiler warned is in what the build hands back to show.
 async fn lints<T: StoreTransport + Send + Sync + 'static>(
     context: &Context<'_>,
@@ -964,8 +965,8 @@ pub const NOTES: &str = include_str!(concat!("../", env!("SHIKUMI_CONFORMANCE_NO
 const LISTER_MANIFEST: &str = "[package]\nname = \"lister\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
 publish = false\n\n[lib]\nproc-macro = true\n";
 
-/// the macro: a constant naming the entries of the directory of the crate it's expanded in, in
-/// the order the directory gives.
+/// the macro. it gives a constant naming the entries of the directory of the crate it's expanded
+/// in, in the order the directory gives.
 pub(crate) const LISTER: &str = r#"#[proc_macro]
 pub fn listing(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let names: Vec<String> = std::fs::read_dir(std::env::var("CARGO_MANIFEST_DIR").unwrap())
@@ -980,7 +981,7 @@ pub fn listing(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
 const LISTED: &str = "lister::listing!();\n";
 
 /// an integration test that reads a file of its package at run time through the directory
-/// `env!` builds in, as a test reading its fixtures does: its compile reads `CARGO_MANIFEST_DIR`,
+/// `env!` builds in, as a test reading its fixtures does. its compile reads `CARGO_MANIFEST_DIR`,
 /// which its session has to survive, and its run has to find the file.
 const AT_RUN_TIME: &str = r#"#[test]
 fn reads_its_package_at_run_time() {
@@ -993,7 +994,7 @@ fn reads_its_package_at_run_time() {
 const SHOUT: &str = "fn main() {\n    print!(\"{}\", include_str!(\"../../shout.txt\"));\n}\n";
 
 /// an integration test that runs its package's binary at the path `CARGO_BIN_EXE_shout` gives,
-/// the binary's store path, and expects what `shout.txt` held when the test was compiled: a test
+/// the binary's store path, and expects what `shout.txt` held when the test was compiled. a test
 /// whose seeded compile kept an older binary's path runs that binary and fails.
 const SHOUTS: &str = r#"#[test]
 fn runs_the_binary_built_beside_it() {
@@ -1002,7 +1003,7 @@ fn runs_the_binary_built_beside_it() {
 }
 "#;
 
-/// the name of the workspace's first crate, in name order: the hub every other crate reaches.
+/// the name of the workspace's first crate, in name order, the hub every other crate reaches.
 pub(crate) fn first_crate(root: &Path) -> Result<String, HarnessError> {
     crate_names(root)?
         .into_iter()
@@ -1048,8 +1049,9 @@ pub(crate) fn plan_sources(root: &Path) -> Result<Vec<std::path::PathBuf>, Harne
 mod tests {
     use super::*;
 
-    // a harness that fails says why in the report, beside its failed line: what it printed to its
-    // stdout and its stderr, so a run that fails a harness can be read without running it again.
+    // a harness that fails says why in the report, beside its failed line. that's what it printed
+    // to its stdout and its stderr, so a run that fails a harness can be read without running it
+    // again.
     #[test]
     fn a_failing_harness_s_output_is_in_the_report() {
         use std::os::unix::fs::PermissionsExt;

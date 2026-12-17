@@ -1,6 +1,6 @@
 //! roots against a real collection. every case adds the paths it expects kept or collected, roots
 //! some of them the way the core does, and after every connection is closed one whole-store
-//! collection decides them all; each case says what it holds where it's made.
+//! collection decides them all. each case says what it holds where it's made.
 
 use std::collections::BTreeSet;
 use std::io::Cursor;
@@ -121,8 +121,8 @@ pub(crate) async fn prepare<T: StoreTransport>(
     let expired = sources.add("warm-expired")?;
     store.add_sources(sources.batch).await?;
 
-    // indirect-root: tried first, so a transport that refuses roots refuses here. live paths
-    // rooted through one manifest, with an unrooted control added the same way in the same batch:
+    // indirect-root: tried first, so a transport that refuses roots refuses here. live paths are
+    // rooted through one manifest, with an unrooted control added the same way in the same batch.
     // the control going proves the collection ran and that nothing else, such as a connection's
     // temporary roots, held what was added.
     let live = BTreeSet::from([built.clone(), source.clone()]);
@@ -143,7 +143,7 @@ pub(crate) async fn prepare<T: StoreTransport>(
 
     // root-generations and worktree-removal: two worktrees, the second deleted. the first writes
     // three generations and keeps two, so the oldest's own paths are collected and the newer
-    // two's kept; the second shares a path with the first, and its dangling root has to go and
+    // two's kept. the second shares a path with the first, and its dangling root has to go and
     // take only what nothing else roots.
     let worktrees = work_dir.join(format!("worktrees-{}", salt.as_str()));
     let two = NonZeroUsize::new(2).expect("two isn't zero");
@@ -205,9 +205,9 @@ pub(crate) async fn prepare<T: StoreTransport>(
         true,
     );
 
-    // warm-manifest: both hit at 0 and rooted at 1 min, one hit again at 15 min, refreshed at
-    // 20 min with a 10 min expiry: the refresh expires exactly one, the one hit again stays, the
-    // other goes.
+    // warm-manifest: both are hit at 0 and rooted at 1 min, one is hit again at 15 min, and the
+    // set is refreshed at 20 min with a 10 min expiry. the refresh expires exactly one. the one
+    // hit again stays, and the other goes.
     const WARM: &str = "warm-manifest";
     let state = StateDir::new(work_dir.join(format!("state-{}", salt.as_str())));
     let database = Database::open(&state.database())?;

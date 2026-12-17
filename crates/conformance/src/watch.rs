@@ -1,10 +1,6 @@
-//! what a run says on stderr as it goes, so a run that stops says where it stopped: a line as each
-//! step starts, and a line as each store operation starts and as it ends or is dropped, numbered so
-//! operations running side by side pair up. a store operation still unanswered past [`DEADLINE`]
-//! fails the run, naming its step and operation. the deadline only makes a hang visible: it sits
-//! far above any operation's time, and a run that reaches it still fails its check. one still
-//! unanswered past [`STALL`] first prints the machine's file locks and processes, once, so a hang
-//! names what it waits on while whatever holds it is still there.
+//! what a run says on stderr as it goes, so a run that stops says where it stopped. it writes a
+//! line as each step starts, and a line as each store operation starts and as it ends or is
+//! dropped, numbered so operations running side by side pair up.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -19,12 +15,15 @@ use shikumi_transport::{
     Told, TransportError, Trust,
 };
 
-/// how long one store operation may go unanswered. a whole run of every transport takes a small
-/// part of it, so only an operation that will never answer reaches it.
+/// how long one store operation may go unanswered before it fails the run, naming its step and
+/// operation. it's far above any one operation's time, so only an operation that will never
+/// answer reaches it. the deadline only makes a hang visible, and a run that reaches it still
+/// fails its check. it's the run's one deadline, since the check that starts the run sets none.
 const DEADLINE: Duration = Duration::from_secs(600);
 
-/// how long an operation goes unanswered before the run prints what the machine holds: far above
-/// any operation's time, far below the deadline.
+/// how long an operation goes unanswered before the run prints the machine's file locks and
+/// processes, once, so a hang names what it waits on while whatever holds it is still there. it's
+/// far above any operation's time, and far below the deadline.
 const STALL: Duration = Duration::from_secs(60);
 
 /// the stores whose adds a stall report says the state of, by what the run calls each.
@@ -129,9 +128,9 @@ async fn within<R>(
 }
 
 /// prints what every process on the machine holds and waits in, for an operation still unanswered
-/// past [`STALL`]: each file lock from `/proc/locks`, with the inode and pid that hold or wait for
-/// it, and each process's pid, parent, state, name and kernel wait channel. the run's user reads
-/// all of it, the daemon's workers' included.
+/// past [`STALL`]. that's each file lock from `/proc/locks`, with the inode and pid that hold or
+/// wait for it, and each process's pid, parent, state, name and kernel wait channel. the run's
+/// user reads all of it, the daemon's workers' included.
 fn stalled(step: &str, operation: &str, number: u64) {
     eprintln!(
         "conformance: {:.3}s op {number} {step} {operation} unanswered for {} s; what the machine holds:",
@@ -156,7 +155,7 @@ fn stalled(step: &str, operation: &str, number: u64) {
         Err(error) => eprintln!("conformance: /proc/locks: {error}"),
     }
     // which file each lock is on, among the store's path locks and Nix's state, the places a
-    // daemon worker locks: the VMs' daemons keep the default store.
+    // daemon worker locks. the VMs' daemons keep the default store.
     let lock_files = std::fs::read_dir("/nix/store")
         .into_iter()
         .flatten()
@@ -199,8 +198,8 @@ fn stalled(step: &str, operation: &str, number: u64) {
         let wchan = std::fs::read_to_string(format!("/proc/{pid}/wchan")).unwrap_or_default();
         eprintln!("conformance: process {pid} parent {parent} {state} {name} waits in {wchan}");
     }
-    // each watched store's adds by the await they're at, and its operations slots: an add the
-    // daemon never answers is reading, one that never got a connection is acquiring.
+    // each watched store's adds by the await they're at, and its operations slots. an add the
+    // daemon never answers is reading, and one that never got a connection is acquiring.
     for (name, store) in WATCHED_ADDS
         .lock()
         .expect("no panic holds the watched adds")
@@ -219,7 +218,7 @@ fn stalled(step: &str, operation: &str, number: u64) {
             now.idle
         );
     }
-    // the process's NAR producers: a reader waiting for one while every one waits for a reader
+    // the process's NAR producers. a reader waiting for one while every one waits for a reader
     // nobody reads is an add that streams no more bytes and never ends.
     let producers = shikumi_transport::producers_now();
     eprintln!(
@@ -227,7 +226,7 @@ fn stalled(step: &str, operation: &str, number: u64) {
         producers.bound, producers.free, producers.waiting, producers.blocked
     );
     // this process's own threads, whose wait channels it may read where the daemon's are hidden
-    // from it: whether the client is sending, or waiting on the daemon or on itself.
+    // from it. they say whether the client is sending, or waiting on the daemon or on itself.
     let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
         return;
     };
@@ -355,7 +354,7 @@ impl<T: StoreTransport + Sync> StoreTransport for Watched<T> {
 mod tests {
     use super::*;
 
-    // an operation that answers gives its answer back untouched; one that never answers fails
+    // an operation that answers gives its answer back untouched. one that never answers fails
     // once its deadline passes, and the failure names the step it was in and the operation, so a
     // run that hangs says where.
     #[test]

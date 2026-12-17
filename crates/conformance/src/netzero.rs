@@ -1,9 +1,9 @@
 //! a build's trace names exactly the store paths it added, and deleting them leaves the store as it
-//! was, under each executor: what every bench job's cleanup rests on, so a campaign ends with the
+//! was, under each executor. every bench job's cleanup rests on this, so a campaign ends with the
 //! store where it started. a path the store already held isn't the build's to delete, and one it
 //! added and didn't name would be left behind.
 //!
-//! the builds go through a store of their own, closed before anything is compared: a daemon keeps
+//! the builds go through a store of their own, closed before anything is compared. a daemon keeps
 //! what a connection added under that connection's temporary roots until it closes, and a delete
 //! skips what's live.
 

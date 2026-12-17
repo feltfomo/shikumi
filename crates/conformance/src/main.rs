@@ -110,9 +110,9 @@ struct Args {
     /// the unwrapped rustc the engine's opt-level 0 case compiles with, as its package's path.
     #[arg(long)]
     rustc: PathBuf,
-    /// each Rust toolchain directory Shikumi builds with, as the flake makes them, the one
-    /// `shikumi build` builds with unless told otherwise first. the Rust backend's cases that hold
-    /// what a toolchain's rustc does run with each; the rest with the first.
+    /// each Rust toolchain directory Shikumi builds with, as the flake makes them. the first is the
+    /// one `shikumi build` builds with unless told otherwise. the Rust backend's cases that hold
+    /// what a toolchain's rustc does run with each, and the rest with the first.
     #[arg(long, required = true)]
     rust_toolchain: Vec<PathBuf>,
     /// ripgrep's source at the commit the warm-against-fresh case builds, nix/ripgrep.nix's.
@@ -121,7 +121,7 @@ struct Args {
     /// that source's registry crates as Cargo's directory source, nix/ripgrep.nix's.
     #[arg(long)]
     ripgrep_vendor: PathBuf,
-    /// a part of a run this harness starts as a process of its own; never given by hand.
+    /// a part of a run this harness starts as a process of its own. it's never given by hand.
     #[arg(long = engine::CHILD, value_enum, hide = true)]
     child: Option<engine::Child>,
 }
@@ -253,8 +253,8 @@ fn emit(text: &str) -> Result<(), HarnessError> {
         })
 }
 
-/// `error` on stderr. a write refused there is left unsaid: stderr is where a failure is said, so
-/// there's nowhere left to say it, and the exit code still carries the run's failure.
+/// `error` on stderr. a write refused there is left unsaid, since stderr is where a failure is
+/// said. the exit code still carries the run's failure.
 fn complain(error: &HarnessError) {
     let _ = writeln!(std::io::stderr(), "shikumi-conformance: {error}");
 }
@@ -332,7 +332,7 @@ fn rustc_of(toolchain: &shikumi_rust::Toolchain, dir: &StoreDir) -> String {
     dir.display(&toolchain.rustc).to_string()
 }
 
-/// every toolchain given, parsed once; the first is the one `shikumi build` builds with unless
+/// every toolchain given, parsed once. the first is the one `shikumi build` builds with unless
 /// told otherwise.
 struct Toolchains {
     default: shikumi_rust::Toolchain,
@@ -439,7 +439,7 @@ async fn run_child(args: Args, mode: engine::Child) -> Result<(), HarnessError> 
 }
 
 /// runs as the child `mode`, through `store`, which is the daemon's socket if `on_socket` says
-/// so: the memory child builds through the Rust backend, which talks to the socket itself.
+/// so. the memory child builds through the Rust backend, which talks to the socket itself.
 async fn as_child(
     mode: engine::Child,
     store: Arc<Store>,
@@ -570,7 +570,7 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
             );
             report.note("transport", "protocol", store.inner().protocol());
             common(&store, &dir, &salt, &args, report).await?;
-            // the engine's own store, closed before the collection like this one: a daemon
+            // the engine's own store, closed before the collection like this one. a daemon
             // worker it left open would keep what it held.
             let engines = Arc::new(Watched::new(Store::Worker(
                 WorkerStore::connect(endpoint.clone(), dir.clone(), connections).await?,
@@ -618,7 +618,7 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
                 .into_inner()
                 .close()
                 .await?;
-            // its builds need a store of their own, closed before what they added is compared;
+            // its builds need a store of their own, closed before what they added is compared.
             // the owned sandbox and the delete both need the store on this machine.
             if local {
                 watch::step("net-zero");
@@ -653,7 +653,8 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
             if args.transport == Transport::Ssh {
                 // a root is a link on the daemon's machine, which a client reached through ssh
                 // doesn't make, so the transport has to refuse rather than leave it dangling. the
-                // root is always tried here, `--remove root` or not: what's checked is the refusal.
+                // root is always tried here, `--remove root` or not, since what's checked is the
+                // refusal.
                 let answer = match roots::prepare(
                     &store,
                     &dir,
@@ -765,7 +766,7 @@ fn main() -> ExitCode {
     }
     let mut report = Report::default();
     let result = runtime.block_on(run(args, &mut report));
-    // the run's error goes first: a full disk that stopped the run can refuse the report too, and
+    // the run's error goes first. a full disk that stopped the run can refuse the report too, and
     // that refusal mustn't hide why the run stopped.
     if let Err(error) = &result {
         complain(error);

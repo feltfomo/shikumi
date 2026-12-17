@@ -18,10 +18,10 @@ use crate::HarnessError;
 use crate::engine::{Child, Context, Said, engine_error};
 use crate::report::Report;
 
-/// the memory filesystem's size while it has room: the reserve's 2 GiB free, and more. a size
+/// the memory filesystem's size while it has room, the reserve's 2 GiB free and more. a size
 /// only caps what's written, so it costs nothing until it's used.
 const ROOMY: u64 = 4 << 30;
-/// what's left free once the filesystem is made small: well under the reserve.
+/// what's left free once the filesystem is made small, well under the reserve.
 const SHORT: u64 = 64 << 20;
 /// the slots the fall-back case's builds run with, so the most runs one of them places in memory
 /// at once.
@@ -30,7 +30,7 @@ const SLOTS: NonZeroUsize = NonZeroUsize::new(4).expect("four isn't zero");
 const ENOUGH: &str = "enough";
 
 /// whether `machine` has the room a build of [`SLOTS`] needs to place a run in memory for each
-/// slot, by the engine's own line: under it every build drains, and the case's builds would read
+/// slot, by the engine's own line. under it every build drains, and the case's builds would read
 /// `drained` without saying why. the error says the line against what the machine has.
 fn room_for_the_case(machine: &Machine) -> Result<(), String> {
     let needed = shikumi_engine::near_reserve(SLOTS.get());
@@ -105,10 +105,12 @@ pub(crate) async fn run(context: &Context<'_>, report: &mut Report) -> Result<()
 /// the name the pair case's checks and readings go under.
 const CASE: &str = "memory-pair";
 
-/// the memory child's cases, through `store`: a workspace built through the Rust backend as its
-/// memory filesystem runs short and recovers, a rustc whose output doesn't fit there, which fails
-/// in its own words and runs again on disk, under each toolchain, a library's pair whose one
-/// process runs out of room, and a registry crate's source unpacked in memory and listed.
+/// the memory child's cases, through `store`:
+///
+/// - a workspace built through the Rust backend as its memory filesystem runs short and recovers;
+/// - a rustc whose output doesn't fit there, which fails in its own words and runs again on disk;
+/// - under each toolchain, a library's pair whose one process runs out of room;
+/// - a registry crate's source unpacked in memory and listed.
 pub(crate) async fn child<T: StoreTransport + Send + Sync + 'static>(
     store: Arc<T>,
     context: &Context<'_>,
@@ -131,10 +133,10 @@ pub(crate) async fn child<T: StoreTransport + Send + Sync + 'static>(
 }
 
 /// a library whose pair's one process runs out of room in memory after a comment-only edit built
-/// warm: the pair runs again on disk, placing what its rustc finished or compiling again as one
-/// process, so a library compiled against its metadata and an executable linking it build, the
-/// pair records its partner, and the next build reuses it whole. the same edited workspace built by
-/// derivations, each unit from an empty session, links too.
+/// warm. the pair runs again on disk, placing what its rustc finished or compiling again as one
+/// process. so a library compiled against its metadata and an executable linking it build, the
+/// pair records its partner, and the next build reuses it whole. the same edited workspace built
+/// by derivations, each unit from an empty session, links too.
 async fn pair_fills<T: StoreTransport + Send + Sync + 'static>(
     store: Arc<T>,
     context: &Context<'_>,
@@ -156,7 +158,7 @@ async fn pair_fills<T: StoreTransport + Send + Sync + 'static>(
     let engine_dir = case.join("engine");
     let sessions = crate::rust::sessions_of(&engine_dir, &root);
     // the first build works on disk, so the memory filesystem holds nothing of it when the edit's
-    // build starts there; it keeps its sessions in the worktree's slots, which the edit seeds from.
+    // build starts there. it keeps its sessions in the worktree's slots, which the edit seeds from.
     let first =
         crate::rust::rust_engine(&store, &engine_dir, Choice::Edit, Some(sessions.clone())).await?;
     first
@@ -333,11 +335,15 @@ async fn pair_fills<T: StoreTransport + Send + Sync + 'static>(
 }
 
 /// what the memory-pair case reads of its library's pair once the edit's build is done, whether or
-/// not the build linked: each unit's outcome, why it ran again and what its run again did, from
-/// the build's trace, on the case's stderr; and whether the pair's two outputs, as the action
-/// index names them, hold the same metadata, which they do only when one compile made both. the
-/// trace doesn't say which release the metadata unit adopted; the bytes say whether the two came
-/// from one compile.
+/// not the build linked.
+///
+/// - on the case's stderr, each unit's outcome, why it ran again and what its run again did, from
+///   the build's trace;
+/// - whether the pair's two outputs, as the action index names them, hold the same metadata,
+///   which they do only when one compile made both.
+///
+/// the trace doesn't say which release the metadata unit adopted, so the bytes say whether the
+/// two came from one compile.
 async fn pair_read(
     tag: &str,
     trace: &Trace,
@@ -435,8 +441,8 @@ fn memory_of(trace: &Path) -> Result<String, HarnessError> {
     ))
 }
 
-/// what a build's trace says of the daemon processes that served it: whether its daemon line gave
-/// a connection its process, or else what the reading had to go on.
+/// what a build's trace says of the daemon processes that served it. that's whether its daemon
+/// line gave a connection its process, or else what the reading had to go on.
 fn daemon_of(trace: &Path) -> Result<String, HarnessError> {
     let text = std::fs::read_to_string(trace).map_err(io(trace))?;
     let lines = shikumi_trace::read(&text).map_err(engine_error)?;
@@ -461,8 +467,9 @@ fn daemon_of(trace: &Path) -> Result<String, HarnessError> {
 }
 
 /// the low-memory fall-back, on a workspace the Rust backend builds with this harness as its
-/// owner: three builds, each after an edit, with the filesystem made small before the second,
-/// which works on disk, and given its room back before the third, which works in memory again.
+/// owner. there are three builds, each after an edit. the filesystem is made small before the
+/// second, which works on disk, and given its room back before the third, which works in memory
+/// again.
 /// the worktree's sessions rest in the user's cache throughout.
 async fn fall_back(
     context: &Context<'_>,
@@ -538,7 +545,7 @@ async fn fall_back(
             memory_of(&trace)?,
         );
         // each pinned implementation's per-connection process is read from procfs as the build
-        // ends; only a real daemon shows its form was read right.
+        // ends. only a real daemon shows its form was read right.
         Said::checked(
             CASE,
             &format!("{step}: the daemon process that served it"),
@@ -586,7 +593,7 @@ async fn fall_back(
 }
 
 /// rustc in the owned sandbox, with its output's directory on a memory filesystem with less free
-/// than the output takes: without a disk to go on in, the build fails with rustc's own words for
+/// than the output takes. without a disk to go on in, the build fails with rustc's own words for
 /// it, and with one, the build succeeds. which way placement sends the run beside a disk is the
 /// engine's own tests' to check, since a crate this small is sent to disk before it starts.
 async fn rustc_fills<T: StoreTransport + Send + Sync + 'static>(
@@ -748,7 +755,7 @@ mod tests {
     }
 
     // a VM sized under the engine's line read `used` against `drained` on every step that
-    // expected memory, naming nothing; the check names the line and what the machine had.
+    // expected memory, naming nothing. the check names the line and what the machine had.
     #[test]
     fn a_machine_under_the_line_fails_the_case_naming_it() {
         let directory = tempfile::tempdir().unwrap();

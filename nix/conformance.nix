@@ -1,6 +1,6 @@
 # the conformance checks: one NixOS test per Nix implementation, with one VM for each transport
 # (the CLI, the daemon's socket, and `ssh-ng`), where an untrusted user runs `shikumi-conformance`
-# against that VM's own daemon. the checks themselves live in the Rust harness; this file only
+# against that VM's own daemon. the checks themselves live in the Rust harness. this file only
 # starts each machine with the right Nix and runs the binary.
 {
   pkgs,
@@ -8,7 +8,7 @@
   # the static busybox the engine's cases run in both executors.
   testBusybox,
   # every toolchain Shikumi builds with, the one `shikumi build` builds with unless told otherwise
-  # first: the Rust backend's cases build with each, the rest with the first.
+  # first. the Rust backend's cases build with each, the rest with the first.
   supportedToolchains,
   # extra harness arguments for every run, such as `[ "--perturb" "no-inputs" ]` or
   # `[ "--remove" "readdressing" ]`, to show the checks fail when a computation drifts or a step
@@ -27,10 +27,10 @@ let
   # the warm-against-fresh case's workspace, its crates already in the VM's store.
   ripgrep = import ./ripgrep.nix { inherit pkgs; };
 
-  # each transport's run gets a machine, and so a store, of its own, so the three run side by side:
+  # each transport's run gets a machine, and so a store, of its own, so the three run side by side.
   # in one store they couldn't, since each run reads the whole store and collects it (the
-  # harness's netzero and roots cases), and one run's collection would take what another's CLI
-  # added between two commands. the value is the machine's memory in MiB.
+  # harness's netzero and roots cases). one run's collection would take what another's CLI added
+  # between two commands. the value is the machine's memory in MiB.
   transports = {
     cli = 2048;
     # the memory root's case runs only here. a build places a run in memory only while the machine
@@ -96,12 +96,10 @@ let
           ${lib.escapeShellArgs extraArgs} \
           > "$HOME/report-$transport.txt" 2> "$HOME/stderr-$transport.txt"
       '';
-      # the `ssh-ng` run reaches its own machine, as the same untrusted user, through sshd. that
-      # proves the client speaks to `nix-daemon --stdio` and that trust follows the user the far
-      # side logs in as; it doesn't prove anything about a second store or a network between two
-      # machines.
-      # alice logs in to this machine as herself, so the far side of `ssh-ng` is the same
-      # untrusted user.
+      # the `ssh-ng` run reaches its own machine through sshd. alice logs in to this machine as
+      # herself, so the far side is the same untrusted user. that proves the client speaks to
+      # `nix-daemon --stdio` and that trust follows the user the far side logs in as. it proves
+      # nothing about a second store or a network between two machines.
       sshSetup = pkgs.writeShellScript "ssh-setup" ''
         set -euo pipefail
         shopt -s inherit_errexit
@@ -130,13 +128,15 @@ let
         users.users.alice.isNormalUser = true;
         virtualisation.memorySize = memorySize;
         # the harness works and writes its reports on this disk. the size holds the largest a run
-        # writes at once, with the cores below kept off it, and room to spare; the default is
-        # smaller than that. the socket's run builds ripgrep four times over, so its disk holds that.
+        # writes at once, with the cores below kept off it, and room to spare. the default is
+        # smaller than that. the socket's run builds ripgrep four times over, so its disk holds
+        # that.
         virtualisation.diskSize = if transport == "socket" then 8192 else 1536;
         # the wrong-address case has the CLI add a path these implementations' `nix` aborts on, so
         # a core is dumped by design, and as large as that process's memory. no case reads it and
-        # the VM is thrown away, so the crash is only logged. Storage alone still writes the core
-        # to disk while it's handled; with ProcessSizeMax 0 nothing is, as coredump.conf(5) says.
+        # the VM is thrown away, so the crash is only logged. `Storage` alone still writes the
+        # core to disk while it's handled. with `ProcessSizeMax` 0 nothing is, as coredump.conf(5)
+        # says.
         systemd.coredump.settings.Coredump = {
           Storage = "none";
           ProcessSizeMax = 0;
@@ -177,7 +177,10 @@ let
             node.wait_for_unit("memory-peak.service")
             if transport == "ssh":
                 node.succeed("su - alice -c ${sshSetup}")
-            status, _ = node.execute(f"su - alice -c '${run} {transport}'")
+            # no timeout, since the harness fails an operation left unanswered past its own
+            # deadline and names it. the driver's default of 15 minutes would cut a run that's
+            # only slow, on a slower or busier machine, and leave its report without its rows.
+            status, _ = node.execute(f"su - alice -c '${run} {transport}'", timeout=None)
             for kind in ["report", "stderr"]:
                 node.copy_from_machine(f"/home/alice/{kind}-{transport}.txt")
             report = node.succeed(f"cat /home/alice/report-{transport}.txt")
@@ -190,6 +193,9 @@ let
         with ThreadPoolExecutor(max_workers=len(nodes)) as runs:
             done = dict(zip(nodes, runs.map(run, nodes)))
         statuses = {transport: status for transport, (status, _) in done.items()}
+        # first, since a run that failed part way leaves its report short, and its rows can't be
+        # compared.
+        assert all(status == 0 for status in statuses.values()), f"shikumi-conformance exited {statuses}"
         # one derivation every run builds alike: its output path and NAR hash have to be the same
         # whichever transport's daemon built it.
         shared = {
@@ -197,12 +203,11 @@ let
             for transport, (_, report) in done.items()
         }
         assert shared["cli"] and all(lines == shared["cli"] for lines in shared.values()), shared
-        assert all(status == 0 for status in statuses.values()), f"shikumi-conformance exited {statuses}"
       '';
     };
 in
-# `memory`, in MiB, is what the gate admits each check by, since its VMs run at once: on the check's
-# attribute set, outside its derivation, so declaring it moves no build.
+# `memory`, in MiB, is what the gate admits each check by, since its VMs run at once. it's on the
+# check's attribute set, outside its derivation, so declaring it moves no build.
 lib.mapAttrs' (
   name: value:
   lib.nameValuePair "conformance-${name}" (
