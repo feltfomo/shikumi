@@ -66,7 +66,7 @@ const OWNER: &str = "SHIKUMI_DESCRIPTORS_OWNER";
 const SAW: &str = "the owner's program saw ";
 
 // an owner is started from a build that raised its limit, with no limit given back, and raises its
-// own; a program the owner starts still gets back the soft limit the build was started with, not
+// own. a program the owner starts still gets back the soft limit the build was started with, not
 // the build's raised one the owner inherited.
 #[test]
 fn a_program_an_owner_starts_gets_back_the_limit_its_build_was_given() {
@@ -160,7 +160,7 @@ fn ran_out() {
 }
 
 // grown once, the table holds as many descriptors as it was grown for, opened from several threads,
-// without growing again: a growth while threads share the table waits a grace period, which the
+// without growing again. a growth while threads share the table waits a grace period, which the
 // build's threads would wait behind.
 #[test]
 fn a_grown_table_holds_its_descriptors_without_growing() {

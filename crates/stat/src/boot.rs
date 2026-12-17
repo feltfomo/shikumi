@@ -1,5 +1,5 @@
-//! the boot a process runs in, which a cache or a kept session's record vouches for: the one input
-//! the boot reaches Shikumi through, so a test can name a file of its own rather than the
+//! the boot a process runs in, which a cache or a kept session's record vouches for. it's the one
+//! input the boot reaches Shikumi through, so a test can name a file of its own rather than the
 //! machine's.
 
 use std::io;
@@ -18,13 +18,13 @@ enum Named {
     File(PathBuf),
     /// the time the system says it booted, read where no file names the boot.
     BootTime,
-    /// no boot: a reader no binary gave its host's, which reads nothing of any machine.
+    /// no boot, for a reader no binary gave its host's, which reads nothing of any machine.
     Unknown,
 }
 
 impl Boot {
     /// the boot of the machine this process runs on. Linux's random driver names it with a UUID
-    /// made anew each boot (`Documentation/admin-guide/sysctl/kernel.rst`, `random`); macOS names
+    /// made anew each boot (`Documentation/admin-guide/sysctl/kernel.rst`, `random`). macOS names
     /// it by the time it booted, which `kern.boottime` gives.
     pub fn host() -> Self {
         if cfg!(target_os = "linux") {
@@ -36,7 +36,7 @@ impl Boot {
         }
     }
 
-    /// the boot a file written as `boot_id` is names.
+    /// the boot `file`, written as `boot_id` is, names.
     pub fn at(file: &Path) -> Self {
         Self {
             from: Named::File(file.to_owned()),
@@ -50,8 +50,8 @@ impl Boot {
         }
     }
 
-    /// the boot's identity; an error where it can't be read, or reads as nothing, where nothing
-    /// could tell its boot was over, so nothing written in it vouches by its stats.
+    /// the boot's identity. it's an error where it can't be read, or reads as nothing, since then
+    /// nothing could tell its boot was over, so nothing written in it vouches by its stats.
     pub fn id(&self) -> io::Result<String> {
         match &self.from {
             Named::File(at) => {
@@ -114,7 +114,7 @@ fn boot_time() -> io::Result<String> {
 mod tests {
     use super::*;
 
-    // a planted file names the boot its text gives, trimmed as Linux's has a newline; an empty one
+    // a planted file names the boot its text gives, trimmed as Linux's has a newline. an empty one
     // or a missing one names none.
     #[test]
     fn a_file_names_the_boot_its_text_gives() {

@@ -1,6 +1,6 @@
-//! every thread a Shikumi process starts outside its pools: named `shikumi-<name>`, carrying the
-//! call that started it as its site, counted as started and live for the readers, and joined by
-//! its owner, so none outlives what started it.
+//! every thread a Shikumi process starts outside its pools. each is named `shikumi-<name>`,
+//! carries the call that started it as its site, is counted as started and live for the readers,
+//! and is joined by its owner, so none outlives what started it.
 
 use std::panic::{Location, resume_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,7 +25,8 @@ pub fn counts() -> Counts {
 }
 
 /// counts a thread as started and live from before its spawn, and as ended when its work has
-/// returned or unwound; one whose spawn failed is dropped with its closure, unstarted work and all.
+/// returned or unwound. one whose spawn failed is dropped with its closure, unstarted work and
+/// all.
 struct Running;
 
 impl Running {
@@ -42,7 +43,7 @@ impl Drop for Running {
     }
 }
 
-/// `work` as the body of a thread started at `site`: counted, and named by its site for as long
+/// `work` as the body of a thread started at `site`, counted, and named by its site for as long
 /// as it runs.
 fn body<T>(site: &'static Location<'static>, work: impl FnOnce() -> T) -> impl FnOnce() -> T {
     let running = Running::count();
@@ -85,8 +86,8 @@ impl Spec {
         }
     }
 
-    /// starts `work` on this thread, for work with a reason not to be on a pool: one that waits
-    /// on a pipe, a child or a peer for as long as its owner lives. the owner joins it.
+    /// starts `work` on this thread, for work with a reason not to be on a pool, such as one that
+    /// waits on a pipe, a child or a peer for as long as its owner lives. the owner joins it.
     #[track_caller]
     pub fn dedicated<T: Send + 'static>(
         self,
@@ -120,7 +121,7 @@ pub fn dedicated<T: Send + 'static>(
     named(name).dedicated(work)
 }
 
-/// a scope [`beside`] opens: the one way to start a thread in it is [`Scope::start`] or
+/// a scope [`beside`] opens. the one way to start a thread in it is [`Scope::start`] or
 /// [`Spec::scoped`], each named and counted.
 #[derive(Debug, Clone, Copy)]
 pub struct Scope<'scope, 'env>(&'scope std::thread::Scope<'scope, 'env>);
@@ -174,7 +175,7 @@ impl<T: Send + 'static> Dedicated<T> {
 impl<T: Send + 'static> Drop for Dedicated<T> {
     /// joins the thread. on a thread of a Tokio runtime, a worker among them, the join is handed to
     /// that runtime's blocking pool rather than made here, so no worker waits for the thread, and
-    /// the runtime's shutdown waits for it as for any blocking job; its panic ends that job. a
+    /// the runtime's shutdown waits for it as for any blocking job. its panic ends that job. a
     /// drop made while its owner is already unwinding joins without resuming the thread's panic,
     /// since a second panic then would abort the process.
     fn drop(&mut self) {
@@ -182,7 +183,7 @@ impl<T: Send + 'static> Drop for Dedicated<T> {
             return;
         };
         // a thread that drops its own handle, as a committer's last user can inside its own
-        // work, can't wait for its own end; it's already on its way out.
+        // work, can't wait for its own end. it's already on its way out.
         if handle.thread().id() == std::thread::current().id() {
             return;
         }
@@ -207,7 +208,7 @@ mod tests {
     use super::*;
 
     // a dedicated thread is counted while it runs and named as asked, and its join gives back
-    // what it returned; one that panics has its panic resumed by `join`.
+    // what it returned. one that panics has its panic resumed by `join`.
     #[test]
     fn a_dedicated_thread_is_counted_named_and_joined() {
         let before = counts();
@@ -227,7 +228,7 @@ mod tests {
     }
 
     // a dedicated thread dropped on a runtime worker doesn't hold the worker until the thread
-    // ends: the thread waits for word the task sends only after the drop has returned, so a drop
+    // ends. the thread waits for word the task sends only after the drop has returned, so a drop
     // that joined on the worker would never return.
     #[test]
     fn dropping_a_dedicated_thread_on_a_worker_doesnt_block_it() {

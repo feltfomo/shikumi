@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-/// a part of a store delete, which a caller's mark times as a step of its own, so a reading tells
-/// the walk over what the job added from the daemon's work, and both from the wait for the
-/// blocking pool before them, which is the delete's wall outside its parts.
+/// a part of a store delete, which a caller's mark times as a step of its own. a reading then
+/// tells the walk over what the job added from the daemon's work. the delete's wall outside its
+/// parts is the wait for the blocking pool before them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeletePart {
     /// every path the job added looked for in the store, one `stat` each, so only those still
@@ -18,8 +18,8 @@ pub enum DeletePart {
     Start,
     /// the paths written to its standard input and the input closed.
     Name,
-    /// its exit waited for: the one daemon call it makes, split into the four parts below by the
-    /// lines the daemon logs as it goes, which the command passes on to its stderr.
+    /// its exit waited for. that's the one daemon call it makes, split into the four parts below
+    /// by the lines the daemon logs as it goes, which the command passes on to its stderr.
     Daemon,
     /// the names handed to the daemon and the collector's lock taken, which waits for any
     /// collection already running.
@@ -30,7 +30,7 @@ pub enum DeletePart {
     /// what's named walked and deleted, one log line a path. a delete whose every named path is
     /// live logs none, and its walk falls in the roots.
     Paths,
-    /// `.links` swept: every entry in it looked at, however few the job added, so its cost
+    /// `.links` swept. every entry in it is looked at, however few the job added, so its cost
     /// follows the store's size.
     Links,
 }
@@ -53,8 +53,8 @@ impl DeletePart {
         }
     }
 
-    /// what a line of the delete's stderr says the daemon has moved on to, if anything: the
-    /// lines Lix 2.95.4's `LocalStore::collectGarbage` logs at its default level, in
+    /// what a line of the delete's stderr says the daemon has moved on to, if anything. it reads
+    /// the lines Lix 2.95.4's `LocalStore::collectGarbage` logs at its default level, in
     /// `lix/libstore/gc.cc`, as it finishes taking the lock, starts deleting and starts the
     /// sweep, and its closing note once the sweep is over.
     fn moved_on(line: &str) -> Option<Progress> {
@@ -76,7 +76,7 @@ const PER_PATH: &str = "deleting '";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Progress {
     To(DeletePart),
-    /// past its last part: what's left is the command's summary and its exit.
+    /// past its last part. what's left is the command's summary and its exit.
     Done,
 }
 
@@ -93,10 +93,10 @@ impl Progress {
 }
 
 /// deletes the store paths a job added once its record is written, in one call, off the async
-/// workers: every deleting call sweeps the store's whole `.links` directory (CppNix 2.35.3,
+/// workers. every deleting call sweeps the store's whole `.links` directory (CppNix 2.35.3,
 /// `LocalStore::collectGarbage` in `src/libstore/gc.cc`, for `gcDeleteSpecific`), so it's one
-/// per job, never one per path. a path something still roots, such as a kept result, stays, and
-/// one already gone isn't named.
+/// per job, never one per path. a path something still roots, such as a kept result, stays. one
+/// already gone isn't named.
 pub async fn delete_added(added: Vec<String>) -> Result<(), String> {
     delete_added_by(added, delete_command(), |_| ()).await
 }
@@ -215,8 +215,9 @@ fn follow<M>(stderr: impl std::io::BufRead, mark: fn(DeletePart) -> M) -> String
     said
 }
 
-/// where [`settle`] reads the machine: the daemon's directory of each worker's temporary roots,
-/// one file named by the worker's pid, and the process table that says which pids are alive.
+/// where [`settle`] reads the machine. `temproots` is the daemon's directory of each worker's
+/// temporary roots, one file named by the worker's pid. `processes` is the process table that
+/// says which pids are alive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Workers {
     pub temproots: PathBuf,
@@ -412,10 +413,9 @@ mod tests {
         );
     }
 
-    // a store delete marks each of its parts in turn, each ending before the next starts, so a
-    // reading splits its wall between the walk over what the job added, the command's start, the
-    // names it's handed and the daemon's work; and the walk names only what's still there. a
-    // daemon that logs nothing leaves its whole wait in its lock.
+    // a store delete marks each of its parts in turn, each ending before the next starts. the
+    // walk names only what's still there. a daemon that logs nothing leaves its whole wait in its
+    // lock.
     #[test]
     fn a_store_delete_marks_its_walk_its_start_its_names_and_the_daemon_in_turn() {
         let directory = tempfile::tempdir().unwrap();
@@ -467,8 +467,8 @@ mod tests {
     }
 
     // a worker's roots file whose pid the process table lists holds the wait until the worker
-    // is gone from the table; one whose pid it doesn't list, or a name that isn't a pid, never
-    // does, and a daemon with no roots directory has nothing to wait for.
+    // is gone from the table. one whose pid it doesn't list, or a name that isn't a pid, never
+    // does. a daemon with no roots directory has nothing to wait for.
     #[test]
     fn settling_waits_for_the_workers_the_process_table_lists() {
         let directory = tempfile::tempdir().unwrap();
@@ -484,8 +484,8 @@ mod tests {
             std::fs::remove_dir(&removing).unwrap();
         });
         settle(&workers).unwrap();
-        // the worker's entry is gone once settling returns, whenever the remover's thread runs
-        // next: a time the remover took after removing it could fall after settling saw it gone.
+        // the remover may still be running after settling saw the entry gone, so this checks the
+        // entry rather than the remover's end.
         assert!(
             !exiting.exists(),
             "settling returned while a listed worker still held its roots"

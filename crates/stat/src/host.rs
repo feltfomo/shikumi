@@ -1,7 +1,7 @@
-//! the facts of the machine a process runs on that its readers need: the boot its caches and kept
-//! sessions vouch for, and the procfs it reads processes from. a binary makes them once, with
-//! [`Machine::here`], and hands them to every reader, so no reader takes the machine's on its own
-//! and a test gives its own.
+//! the facts of the machine a process runs on that its readers need. they're the boot its caches
+//! and kept sessions vouch for, and the procfs it reads processes from. a binary makes them once,
+//! with [`Machine::here`], and hands them to every reader, so no reader takes the machine's on its
+//! own and a test gives its own.
 
 use shikumi_parallel::sched::Procfs;
 
@@ -15,7 +15,7 @@ pub struct Machine {
 }
 
 impl Machine {
-    /// this machine's: the one place a binary reads them.
+    /// this machine's. it's the one place a binary reads them.
     pub fn here() -> Self {
         Self {
             boot: Boot::host(),
@@ -23,7 +23,7 @@ impl Machine {
         }
     }
 
-    /// none: a boot never known and a procfs with nothing in it, for a reader that's given no
+    /// none, a boot never known and a procfs with nothing in it. it's for a reader that's given no
     /// machine's, which then reads nothing of any machine.
     pub fn none() -> Self {
         Self {

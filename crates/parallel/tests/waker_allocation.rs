@@ -1,6 +1,6 @@
-//! what recording a blocking job's site costs the thread polling it: nothing allocated, however
-//! often the task's waker changes, since that thread is the runtime's. it's a binary of its own
-//! because its allocator counts what one thread allocates.
+//! what recording a blocking job's site costs the thread polling it, which is nothing allocated
+//! however often the task's waker changes, since that thread is the runtime's. it's a binary of
+//! its own because its allocator counts what one thread allocates.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -27,7 +27,7 @@ fn allocating() {
     }
 }
 
-// SAFETY: every call goes straight to the system allocator with the caller's own arguments; the
+// SAFETY: every call goes straight to the system allocator with the caller's own arguments. the
 // count is an atomic and the flag a const-initialized thread local, neither of which allocates.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -74,7 +74,7 @@ impl Wake for Task {
 }
 
 // a task moved between workers, or a future moved between tasks, is polled under a new waker each
-// time; the waker the job's wake fires is still the last one, and names the job's site.
+// time. the waker the job's wake fires is still the last one, and names the job's site.
 #[test]
 fn polling_a_recorded_job_under_a_changing_waker_allocates_nothing() {
     const WAKERS: usize = 8;

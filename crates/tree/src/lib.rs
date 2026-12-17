@@ -1,18 +1,14 @@
-//! what's done to a tree a program left or Shikumi made: removing it, whole or a bounded part at a
-//! time, emptying a directory of it but for what the caller keeps, giving its owner back the
-//! permissions a program took off it, making it read-only as a store path is, and copying a file
-//! out of it. a program owns the tree, so it can take any permission off anything in it, and
-//! while it still runs it can swap any directory for a link to anywhere its user can write. so
-//! every walk here goes by descriptor: each entry is opened or acted on relative to its parent's
-//! descriptor, never following a link, and a directory's owner permissions are put back through
-//! its own descriptor, so nothing here ever reaches outside the tree.
+//! what's done to a tree a program left or Shikumi made. that's removing it, whole or a bounded
+//! part at a time, emptying a directory of it but for what the caller keeps, giving its owner back
+//! the permissions a program took off it, making it read-only as a store path is, and copying a
+//! file out of it.
 //!
-//! Shikumi removes every tree through [`remove_tree`], which the gate's `lint-removal` check holds;
-//! its rule, in `tools/repo-check/src/removal.rs`, names the one exception. std's remover walks by
-//! descriptor and follows no link too, but it never gives the owner back a permission, so a
-//! directory a program made read-only stops it, and it holds a descriptor per level, so a tree
-//! deeper than the process's descriptor limit stops it as well. a walk here holds two at once, and
-//! a removal at most `KEPT_LISTINGS` listings and the top's parent.
+//! a program owns the tree, so it can take any permission off anything in it. while it still runs
+//! it can swap any directory for a link to anywhere its user can write. so every walk here goes by
+//! descriptor. each entry is opened or acted on relative to its parent's descriptor, never
+//! following a link, and a directory's owner permissions are put back through its own descriptor,
+//! so nothing here ever reaches outside the tree. docs/guides/rust-style.md, under Removing a
+//! tree, says why every tree is removed through [`remove_tree`].
 
 use std::ffi::{CStr, CString, OsStr};
 use std::io;
@@ -26,7 +22,7 @@ use rustix::io::Errno;
 /// the owner's read, write and search, which a walk needs on every directory it changes.
 const OWNER_ALL: Mode = Mode::RWXU;
 
-/// how an entry is opened only to name it, which needs no permission on it; where there's no
+/// how an entry is opened only to name it, which needs no permission on it. where there's no
 /// `O_PATH`, it's opened for reading.
 #[cfg(target_os = "linux")]
 const ONLY_PATH: OFlags = OFlags::PATH;
@@ -66,7 +62,7 @@ fn grant(fd: BorrowedFd<'_>, stat: &Stat, bits: Mode) -> io::Result<()> {
     if mode.contains(bits) {
         return Ok(());
     }
-    // an `O_PATH` descriptor can't be changed through `fchmod`; its `/proc` link can, and names
+    // an `O_PATH` descriptor can't be changed through `fchmod`. its `/proc` link can, and names
     // the file the descriptor holds, never whatever is at its old name now.
     #[cfg(target_os = "linux")]
     let granted = rustix::fs::chmod(format!("/proc/self/fd/{}", fd.as_raw_fd()), mode | bits);
@@ -188,7 +184,7 @@ enum Act {
     Enter,
     /// give the owner read on the regular file, which a walk into a directory gives it on that.
     Readable,
-    /// make it read-only as a store path is: a directory once everything in it is.
+    /// make it read-only as a store path is, a directory once everything in it is.
     Settle,
 }
 
@@ -200,11 +196,11 @@ enum Leaving {
     Enter,
     /// made read-only as a store path is, once everything in it is, then back up to its parent.
     Settle,
-    /// back up to its parent, and remove it there by this name: everything below goes too.
+    /// back up to its parent, and remove it there by this name. everything below goes too.
     Remove(CString),
 }
 
-/// a directory a walk is in: what it is, what's left of its names, and how to leave it.
+/// a directory a walk is in, with what it is, what's left of its names, and how to leave it.
 struct Frame {
     stat: Stat,
     names: std::vec::IntoIter<(CString, bool)>,
@@ -214,14 +210,16 @@ struct Frame {
 }
 
 /// walks the directory `top`, acting on each entry as `act` says, given the entry's path below
-/// `top`, by its bytes, and what it is; a directory that goes is emptied first, without asking
+/// `top`, by its bytes, and what it is. a directory that goes is emptied first, without asking
 /// about what's in it. an entry `stays` keeps whole by that path is left as it is, whatever it
-/// is, and never looked at: a walk that keeps most of a large directory pays for a name there,
+/// is, and never looked at, so a walk that keeps most of a large directory pays for a name there,
 /// not for a lookup. a directory `stays` calls the way to what's kept is walked into, whatever
-/// `act` says. a walk holds no more than a directory and one child open at once, whatever the
-/// tree's depth: it lists a directory whole, closes its parent, and comes back up through `..`,
-/// checking that's the directory it left, since a program can make a tree deeper than a process
-/// may hold descriptors.
+/// `act` says.
+///
+/// a walk holds no more than a directory and one child open at once, whatever the tree's depth,
+/// since a program can make a tree deeper than a process may hold descriptors. it lists a
+/// directory whole, closes its parent, and comes back up through `..`, checking that's the
+/// directory it left.
 fn walk<'f>(
     top: OwnedFd,
     top_stat: &Stat,
@@ -312,18 +310,22 @@ fn walk<'f>(
     }
 }
 
-/// removes the tree at `path`, or the file: every directory in it whatever permissions were taken
-/// off it, at any depth, and only what's in the tree, whatever it turns into meanwhile. the
+/// removes the tree at `path`, or the file. that's every directory in it whatever permissions were
+/// taken off it, at any depth, and only what's in the tree, whatever it turns into meanwhile. the
 /// directories above `path` are the caller's, and followed. a tree that's already gone, or whose
 /// parent is, is removed.
+///
+/// std's remover walks by descriptor and follows no link too, but it never gives the owner back a
+/// permission, so a directory a program made read-only stops it. it also holds a descriptor per
+/// level, so a tree deeper than the process's descriptor limit stops it as well.
 pub fn remove_tree(path: &Path) -> io::Result<()> {
     let mut removal = Removal::new(path);
     while !removal.step()? {}
     Ok(())
 }
 
-/// the directory above `child`, through its `..`, which has to be `expected`, the one the walk came
-/// down from: a program can move a directory while its tree is walked.
+/// the directory above `child`, through its `..`, which has to be `expected`, the one the walk
+/// came down from, since a program can move a directory while its tree is walked.
 fn up(child: BorrowedFd<'_>, expected: &Stat) -> io::Result<OwnedFd> {
     let parent = open_at(child, c"..", OFlags::RDONLY | OFlags::DIRECTORY)?;
     if !same(&rustix::fs::fstat(&parent)?, expected) {
@@ -343,9 +345,9 @@ fn moved() -> io::Error {
 const KEPT_LISTINGS: usize = 32;
 
 /// the removal of the tree at a path, or the file, one entry a step, which keeps where it is
-/// between steps: each directory on its way down is read once, by the listing it keeps open, so a
+/// between steps. each directory on its way down is read once, by the listing it keeps open, so a
 /// step reads one name whatever a directory's width, and the whole removal is linear in the tree.
-/// each file or link goes before the directory it's in; each directory is opened by descriptor,
+/// each file or link goes before the directory it's in. each directory is opened by descriptor,
 /// following no link, and taken away by its name in its parent only while that name is still the
 /// directory it emptied. a step that fails lets go of what it held, and the next starts again
 /// from the path.
@@ -365,7 +367,7 @@ enum Step {
     Read,
     /// it took away a directory it had emptied, below the top.
     Climbed,
-    /// it took away the top: the tree is gone.
+    /// it took away the top, so the tree is gone.
     Gone,
 }
 
@@ -383,7 +385,7 @@ enum Removing {
 /// a directory a removal is in.
 #[derive(Debug)]
 struct Level {
-    /// its listing, read as the removal goes; none for one above the deepest whose listing was let
+    /// its listing, read as the removal goes. none for one above the deepest whose listing was let
     /// go, past [`KEPT_LISTINGS`].
     listing: Option<Dir>,
     stat: Stat,
@@ -455,7 +457,7 @@ fn one(parent: &OwnedFd, levels: &mut Vec<Level>) -> io::Result<Step> {
         return Ok(Step::Read);
     }
     let at = listing.fd()?;
-    // what the listing says isn't a directory goes at once; one that became a directory since
+    // what the listing says isn't a directory goes at once. one that became a directory since
     // it was listed refuses (EISDIR, or EPERM where unlink(2) says so of a directory) and is
     // looked at, as is anything the listing can't name.
     let gone = match entry.file_type() {
@@ -493,7 +495,7 @@ fn one(parent: &OwnedFd, levels: &mut Vec<Level>) -> io::Result<Step> {
     Ok(Step::Read)
 }
 
-/// the first look at the tree at `path`: what's there goes at once unless it's a directory, which
+/// the first look at the tree at `path`. what's there goes at once unless it's a directory, which
 /// is walked.
 fn start(path: &Path) -> io::Result<Removing> {
     let (parent, name) = match open_parent(path) {
@@ -537,7 +539,7 @@ fn climb(parent: &OwnedFd, levels: &mut Vec<Level>) -> io::Result<bool> {
     if let Some(above) = levels.last_mut()
         && above.listing.is_none()
     {
-        // its listing was let go below the kept depth: it's found again through `..`.
+        // its listing was let go below the kept depth, so it's found again through `..`.
         above.listing = Some(Dir::new(up(listing.fd()?, &above.stat)?)?);
     }
     let at = match levels.last() {
@@ -584,10 +586,10 @@ pub fn empty(dir: BorrowedFd<'_>, keep: &mut dyn FnMut(&[u8]) -> Keep) -> io::Re
     walk(top, &stat, Some(keep), &mut |_, _| Act::Remove)
 }
 
-/// the times Nix gives every entry of a store path, a link's own included: a modification time one
-/// second after the epoch, the access time kept (cppnix 2.35.3
-/// src/libstore/posix-fs-canonicalise.cc:13-34, determinate 3.24.2 13-34, lix 2.95.4
-/// lix/libstore/local-store.cc:465-502, lix 2.96.0 475-512).
+/// the times Nix gives every entry of a store path, a link's own included. that's a modification
+/// time one second after the epoch, with the access time kept (CppNix 2.35.3
+/// src/libstore/posix-fs-canonicalise.cc:13-34, Determinate Nix 3.24.2 13-34, Lix 2.95.4
+/// lix/libstore/local-store.cc:465-502, Lix 2.96.0 475-512).
 const STORE_TIMES: rustix::fs::Timestamps = rustix::fs::Timestamps {
     last_access: rustix::fs::Timespec {
         tv_sec: 0,
@@ -599,8 +601,8 @@ const STORE_TIMES: rustix::fs::Timestamps = rustix::fs::Timestamps {
     },
 };
 
-/// what Nix leaves on an entry of a store path that isn't a link, from the same sources: no write
-/// for anyone, execute for everyone where the owner had it or it's a directory, and
+/// what Nix leaves on an entry of a store path that isn't a link, from the same sources. that's no
+/// write for anyone, execute for everyone where the owner had it or it's a directory, and
 /// [`STORE_TIMES`].
 fn settle(fd: &OwnedFd, stat: &Stat) -> io::Result<()> {
     let executable =
@@ -610,7 +612,7 @@ fn settle(fd: &OwnedFd, stat: &Stat) -> io::Result<()> {
     Ok(rustix::fs::futimens(fd, &STORE_TIMES)?)
 }
 
-/// settles the entry `name` under `at` that isn't a directory, opened without following a link;
+/// settles the entry `name` under `at` that isn't a directory, opened without following a link.
 /// a link keeps its mode, which nothing reads, and gets [`STORE_TIMES`] on itself, never on what
 /// it names.
 fn settle_at(at: BorrowedFd<'_>, name: &CStr) -> io::Result<()> {
@@ -645,7 +647,7 @@ pub fn canonical(path: &Path) -> io::Result<()> {
 /// makes everything below the directory at `path` read-only as a store path is, each directory
 /// once what it holds is, since a read-only directory refuses changes to its entries. `path`
 /// itself keeps its owner's permissions, for a caller that moves it to another parent first, which
-/// needs write on it for its `..`; [`canonical`] settles it after.
+/// needs write on it for its `..`. [`canonical`] settles it after.
 pub fn canonical_within(path: &Path) -> io::Result<()> {
     let (top, stat) = open_dir_path(path)?;
     walk(top, &stat, None, &mut |_, _| Act::Settle)
@@ -679,8 +681,8 @@ fn grant_below(top: OwnedFd, stat: &Stat) -> io::Result<()> {
 }
 
 /// gives the owner back what a program took off the output it left at `path`, its own run's, so
-/// whoever reads it next can, as a daemon's builder's output can be read by the daemon: read on
-/// every regular file, and read, write and search on every directory, at any depth. the
+/// whoever reads it next can, as a daemon's builder's output can be read by the daemon. that's
+/// read on every regular file, and read, write and search on every directory, at any depth. the
 /// directories above `path` are the caller's.
 pub fn reclaim(path: &Path) -> io::Result<()> {
     let (parent, name) = open_parent(path)?;
@@ -698,7 +700,7 @@ pub fn reclaim(path: &Path) -> io::Result<()> {
 }
 
 /// copies the regular file at `relative` below the directory open at `from` to a new file at
-/// `to`, with its executable bits, while the program that wrote it may still run: every directory
+/// `to`, with its executable bits, while the program that wrote it may still run. every directory
 /// on the way is opened without following a link, and the file has to be a regular file, so
 /// nothing outside `from` is ever read, and nothing that never ends, such as a FIFO, is waited
 /// on. the directories above `to` are the caller's.
@@ -760,7 +762,7 @@ mod tests {
     }
 
     // a program can take every permission off what it leaves, at any depth, and make a tree
-    // deeper than a process may hold descriptors; all of it goes.
+    // deeper than a process may hold descriptors. all of it goes.
     #[test]
     fn a_locked_tree_deeper_than_the_descriptor_limit_goes() {
         let directory = tempfile::tempdir().unwrap();
@@ -787,7 +789,7 @@ mod tests {
     }
 
     // a step of a removal reads at most one name, however wide a directory is, and the removal
-    // goes whole: two thousand files beside a directory of three.
+    // goes whole, here two thousand files beside a directory of three.
     #[test]
     fn a_removal_s_step_reads_at_most_one_name_however_wide_the_directory() {
         let directory = tempfile::tempdir().unwrap();
@@ -816,7 +818,7 @@ mod tests {
     }
 
     // a removal in small steps takes a locked tree deeper than the listings it keeps open, every
-    // level holding files, and follows no link: a link to a directory outside the tree goes, and
+    // level holding files, and follows no link. a link to a directory outside the tree goes, and
     // what it names stays.
     #[test]
     fn a_removal_in_steps_takes_a_deep_locked_tree_and_follows_no_link() {
@@ -909,7 +911,7 @@ mod tests {
     }
 
     // a store copy is a tree of read-only directories as deep as the source it copies, so its
-    // paths can outgrow the longest one the kernel takes; walked by descriptor, it goes whole.
+    // paths can outgrow the longest one the kernel takes. walked by descriptor, it goes whole.
     #[test]
     fn a_tree_deeper_than_the_longest_path_is_removed() {
         let directory = tempfile::tempdir().unwrap();
@@ -930,7 +932,7 @@ mod tests {
         assert!(!top.exists(), "the tree stayed");
     }
 
-    // a tree made canonical is what Nix leaves of a store path: read-only, execute where the owner
+    // a tree made canonical is what Nix leaves of a store path, read-only, execute where the owner
     // had it, its mtime 1, a link's own mtime included. what a link names outside the tree is
     // never touched.
     #[test]
@@ -969,7 +971,7 @@ mod tests {
         remove_tree(&tree).unwrap();
     }
 
-    // a path whose parent is gone is gone too, and removing it is done: a caller removing what may
+    // a path whose parent is gone is gone too, and removing it is done. a caller removing what may
     // already be gone, such as a session directory whose worktree's sessions were swept, takes
     // that as removed whichever level went first.
     #[test]
@@ -979,7 +981,7 @@ mod tests {
         remove_tree(&gone).unwrap();
     }
 
-    // emptying keeps what's named and the way to it, and nothing else, whatever its permissions:
+    // emptying keeps what's named and the way to it, and nothing else, whatever its permissions.
     // a kept name is left whatever it is, and one below a directory that goes, goes with it.
     #[test]
     fn emptying_keeps_only_what_s_named_and_the_way_to_it() {

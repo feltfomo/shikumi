@@ -1,9 +1,5 @@
-//! the `shikumi` command. it parses arguments and names each subcommand; the work and its errors
+//! the `shikumi` command. it parses arguments and names each subcommand. the work and its errors
 //! belong to the crate that owns the subcommand's concern.
-//!
-//! a subcommand writes to the process's stdout and stderr through handles that lock them for
-//! each write alone, never for its whole run: any thread of it printing, a worker's panic message
-//! among them, would otherwise wait for the run to end, which may be waiting on that thread.
 
 use std::process::ExitCode;
 
@@ -44,6 +40,10 @@ enum Command {
 }
 
 /// runs `command`, every reader of the machine's boot and processes given `machine`.
+///
+/// a subcommand writes to the process's stdout and stderr through handles that lock them for each
+/// write alone, never for its whole run. otherwise any thread of it printing, a worker's panic
+/// message among them, would wait for the run to end, which may be waiting on that thread.
 fn run(command: Command, machine: &shikumi_rust::Machine) -> Result<(), String> {
     match command {
         Command::Registry(args) => shikumi_registry::view::run(
@@ -79,7 +79,7 @@ fn run(command: Command, machine: &shikumi_rust::Machine) -> Result<(), String> 
 }
 
 fn main() -> ExitCode {
-    // the one place the command reads the machine's boot and processes from; every reader takes
+    // the one place the command reads the machine's boot and processes from. every reader takes
     // them from here.
     let machine = shikumi_rust::Machine::here();
     match run(Cli::parse().command, &machine) {
@@ -146,9 +146,9 @@ mod tests {
 
     // a thread writing to stderr while `shikumi build` runs, as a worker's panic message does,
     // finishes while the build is still waiting on its daemon. the build runs in this test
-    // binary's own process, so it reads the state of whoever runs the tests: the check runs in a
-    // child given a state directory of its own, and a home planted for it to find, which has to
-    // stay empty.
+    // binary's own process, so it would read the state of whoever runs the tests. the check runs
+    // in a child given a state directory of its own, and a home planted for it to find, which has
+    // to stay empty.
     #[test]
     fn a_thread_writing_to_stderr_mid_build_never_waits_for_the_build() {
         let directory = tempfile::tempdir().unwrap();
@@ -287,9 +287,9 @@ mod tests {
         );
     }
 
-    // the binary's heap asks for no transparent huge pages: the mapping mimalloc serves a large
+    // the binary's heap asks for no transparent huge pages. the mapping mimalloc serves a large
     // allocation from isn't advised `MADV_HUGEPAGE`, whose `hg` flag the kernel shows in the
-    // mapping's smaps entry, so a fault on it is the host's default rather than a huge page the
+    // mapping's smaps entry. so a fault on it is the host's default rather than a huge page the
     // heap asked for.
     #[test]
     #[cfg(target_os = "linux")]

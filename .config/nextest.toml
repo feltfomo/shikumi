@@ -1,5 +1,5 @@
-# every test has a deadline: a test still running after four periods is ended and fails by name,
-# so a deadlock costs minutes and says where it is, in the gate as at a desk. the period is twice
-# the slowest test's time on an idle machine, and four of them leave room for a gate under load.
+# every test has a deadline. a test still running after four periods is ended and fails by name, so
+# a deadlock costs minutes and says where it is, in the gate as at a desk. the period is twice the
+# slowest test's time on an idle machine, and four of them leave room for a gate under load.
 [profile.default]
 slow-timeout = { period = "30s", terminate-after = 4 }

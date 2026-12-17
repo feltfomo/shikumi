@@ -1,19 +1,22 @@
-//! the stat cache: each file's digest, and what a reader made of its bytes on the way, kept beside
-//! what `lstat` said of the file when it was hashed, so a later run rehashes only the files whose
-//! stat changed. which entries are trusted, and why that's sound, is in
+//! the stat cache. it keeps each file's digest, and what a reader made of its bytes on the way,
+//! beside what `lstat` said of the file when it was hashed, so a later run rehashes only the files
+//! whose stat changed. which entries are trusted, and why that's sound, is in
 //! docs/architecture/context-cache.md, under Cheap hits.
 //!
-//! it also owns what any cache that trusts a stat shares with it: the one rule for when a stat
-//! vouches for its file and when its digest has to, [`Kept`], a kept tree's record under that
-//! rule, [`Stat`] and its rule for a change made in the tick a run began, [`replace`], which
-//! writes a cache file whole, [`clock`], which takes a run's start, and [`Clock`], which reads the
-//! time for as long as its reader lives, [`Boot`], the boot a cache vouches for, [`sweep`], which
-//! removes what a killed process left of any of them, and [`temporary`], the one way any of them
-//! names what it hasn't finished.
+//! it also owns what any cache that trusts a stat shares with it:
+//!
+//! - the one rule for when a stat vouches for its file and when its digest has to;
+//! - [`Kept`], a kept tree's record under that rule;
+//! - [`Stat`] and its rule for a change made in the tick a run began;
+//! - [`replace`], which writes a cache file whole;
+//! - [`clock`], which takes a run's start, and [`Clock`], which reads the time for as long as its
+//!   reader lives;
+//! - [`Boot`], the boot a cache vouches for;
+//! - [`sweep`], which removes what a killed process left of any of them;
+//! - [`temporary`], the one way any of them names what it hasn't finished.
 //!
 //! one cache per checkout, since inode numbers and times belong to one checkout's files. where a
-//! cache lives, and which entries outlive a run, are its caller's. a file is read through a fixed
-//! buffer, so a large one is never whole in memory.
+//! cache lives, and which entries outlive a run, are its caller's.
 
 mod boot;
 mod host;
@@ -40,7 +43,8 @@ pub fn nanos(seconds: i64, nanos: i64) -> i128 {
     i128::from(seconds) * 1_000_000_000 + i128::from(nanos)
 }
 
-/// how much of a file is in memory at once while it's hashed.
+/// how much of a file is in memory at once while it's hashed, so a large one is never whole in
+/// memory.
 const BUFFER: usize = 64 << 10;
 
 /// what a stat says of a file that a change to it has to change. whether the stat follows a
@@ -84,8 +88,8 @@ impl Stat {
     }
 
     /// whether the file could have changed while, or after, it was read without its stat
-    /// showing it: it was changed no earlier than `began`, when the run that read it began, or
-    /// that moment isn't known.
+    /// showing it. that's when it was changed no earlier than `began`, when the run that read it
+    /// began, or when that moment isn't known.
     pub fn racy(&self, began: Option<i128>) -> bool {
         began.is_none_or(|began| self.mtime >= began || self.ctime >= began)
     }
@@ -103,7 +107,7 @@ pub enum Seen<A> {
     },
     /// a symlink, with its target as it reads.
     Symlink { target: String },
-    /// missing, a directory or anything else, or behind a directory that's a symlink: a file
+    /// missing, a directory or anything else, or behind a directory that's a symlink. a file
     /// reached through one is outside what its checkout tracks, however its path names it.
     Absent,
 }
@@ -112,7 +116,7 @@ pub enum Seen<A> {
 /// file whose stat holds is neither hashed nor read again.
 pub trait Reader {
     type Out;
-    /// names what this reader derives, and how: a cache written by a reader of another name or
+    /// names what this reader derives, and how. a cache written by a reader of another name or
     /// version is read as empty, so nothing it derived is served to this one. a reader whose
     /// output changes for the same bytes changes this.
     const IDENTITY: &'static str;
@@ -136,10 +140,10 @@ impl Reader for Nothing {
 struct Entry<A> {
     stat: Stat,
     /// none for an entry recorded by its stat alone, which vouches for the file's stat and not
-    /// its bytes: [`StatCache::holds`] trusts it, and [`StatCache::see`] hashes the file again.
+    /// its bytes. [`StatCache::holds`] trusts it, and [`StatCache::see`] hashes the file again.
     digest: Option<Sha256>,
     derived: A,
-    /// when the run that hashed the file began, which the entry is judged racy against: it stays
+    /// when the run that hashed the file began, which the entry is judged racy against. it stays
     /// with the entry, whichever run writes the cache next, so a run that keeps an entry without
     /// hashing its file never vouches for it. none when that run couldn't tell, which leaves the
     /// entry racy.
@@ -147,8 +151,9 @@ struct Entry<A> {
 }
 
 impl<A> Entry<A> {
-    /// whether the file's stat alone vouches for it: it's the stat the entry was recorded with,
-    /// in the boot that recorded it, and the file wasn't changed in the tick it was recorded in.
+    /// whether the file's stat alone vouches for it. it does when it's the stat the entry was
+    /// recorded with, in the boot that recorded it, and the file wasn't changed in the tick it was
+    /// recorded in.
     /// otherwise its digest decides, where the entry has one, and it's a miss where it hasn't.
     fn vouches(&self, stat: &Stat) -> bool {
         self.stat == *stat && !stat.racy(self.hashed)
@@ -170,7 +175,7 @@ struct Written<A> {
 }
 
 impl<A> Written<A> {
-    /// the entries as they're read in the boot `boot`: those another boot recorded, or that a
+    /// the entries as they're read in the boot `boot`. those another boot recorded, or that a
     /// boot nobody could name recorded, keep their digests and lose their stats' word, so each is
     /// hashed again before it's trusted, and the cache is this boot's from then on.
     fn in_boot(mut self, boot: Option<String>) -> Self {
@@ -206,10 +211,12 @@ where
     R::Out: Clone + Serialize + DeserializeOwned + Send + Sync,
 {
     /// the cache at `path` for the checkout at `root`, in `boot`. a cache that's missing,
-    /// unreadable, for another root, for another reader or from another boot starts empty: it only
-    /// ever saves work. a boot that names nothing leaves nothing an earlier run wrote trusted.
-    /// loading takes when this run began, marks the cache used beside it, and removes temporary
-    /// files beside it that a process that's gone left.
+    /// unreadable, for another root or for another reader starts empty, since it only ever saves
+    /// work. one from another boot keeps its digests, but no entry's stat vouches for its file
+    /// until the file is hashed again, as `Written::in_boot` says. a boot that names nothing
+    /// leaves nothing an earlier run wrote trusted. loading takes when this run began, marks the
+    /// cache used beside it, and removes temporary files beside it that a process that's gone
+    /// left.
     pub fn load_in(path: PathBuf, root: &str, boot: &Boot) -> Self {
         sweep(&path);
         let began = clock(&path).ok();
@@ -338,8 +345,8 @@ where
     }
 }
 
-/// whether a hash reads its thread's scheduler counters around itself: two reads of procfs a file,
-/// worth it only where the spread they give is written somewhere.
+/// whether a hash reads its thread's scheduler counters around itself. that's two reads of procfs
+/// a file, worth it only where the spread they give is written somewhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Counters {
     Read,
@@ -347,8 +354,8 @@ pub enum Counters {
 }
 
 /// the digest of a regular file's bytes, or of a symlink's target as it reads, as `stat` says the
-/// path is: a link is never read through. beside it, the hash's own spread over its one file, its
-/// counters read as `counters` says.
+/// path is. a link is never read through. beside it comes the hash's own spread over its one file,
+/// its counters read as `counters` says.
 fn own_digest(path: &Path, stat: &Stat, counters: Counters) -> io::Result<(Sha256, Spread)> {
     let read_counters = || match counters {
         Counters::Read => shikumi_parallel::sched::thread_counters(),
@@ -410,8 +417,8 @@ fn read<R: Reader>(path: &Path, mut reader: R) -> io::Result<(Sha256, R::Out, Sp
     Ok((digest, reader.finish(), times))
 }
 
-/// every directory, relative to `root`, between it and `files` that isn't a real directory: a
-/// symlink, or anything else. each directory is checked once, on Rayon's pool.
+/// every directory, relative to `root`, between it and `files` that isn't a real directory, such
+/// as a symlink. each directory is checked once, on Rayon's pool.
 fn behind_symlinks<'f>(root: &Path, files: &'f [String]) -> HashSet<&'f str> {
     let directories: HashSet<&str> = files.iter().flat_map(|file| ancestors(file)).collect();
     let directories: Vec<&str> = directories.into_iter().collect();
@@ -445,7 +452,6 @@ impl<A> Fresh<A> {
         self.0.extend(more.0);
     }
 
-    /// how many files were hashed afresh.
     pub fn len(&self) -> usize {
         self.0.len()
     }
@@ -517,7 +523,7 @@ pub fn fresh<T>(
 /// a new file at a [`fresh`] name, holding its lock, which says to [`sweep`] that its writer is
 /// alive for as long as the file stays open, in whatever pid namespace and with whatever pid. the
 /// file is made before it's locked, and a sweep removes a temporary only while it holds that lock,
-/// so one that took this file in between leaves the name pointing elsewhere: the writer checks it
+/// so one that took this file in between leaves the name pointing elsewhere. the writer checks it
 /// still names its file and takes another name if not.
 fn fresh_file(path: &Path, kind: Temporary) -> io::Result<(PathBuf, std::fs::File)> {
     loop {
@@ -540,7 +546,7 @@ fn same_file(path: &Path, file: &std::fs::File) -> io::Result<bool> {
     }
 }
 
-/// writes `bytes` to `path` whole: to a file beside it named for this process and write,
+/// writes `bytes` to `path` whole, to a file beside it named for this process and write,
 /// `<name>.tmp-<pid>-<n>`, then renamed over it, so a reader in another process sees the old file
 /// or the new one and never part of either. one left by a killed process is removed by [`sweep`].
 pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -553,9 +559,9 @@ pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
         })
 }
 
-/// the time now on the clock of the file system `path` is on: the mtime of a file written beside
-/// it, under a name only this write uses, and removed. one left by a killed process is removed
-/// by [`sweep`].
+/// the time now on the clock of the file system `path` is on. it's the mtime of a file written
+/// beside it, under a name only this write uses, and removed. one left by a killed process is
+/// removed by [`sweep`].
 pub fn clock(path: &Path) -> io::Result<i128> {
     let (own, file) = fresh_file(path, Temporary::Clock)?;
     let metadata = file.metadata();
@@ -581,9 +587,9 @@ impl Clock {
         Ok(Self { path, file })
     }
 
-    /// the time on the clock once it's past `after`: whatever a stat recorded then says of a file
+    /// the time on the clock once it's past `after`. whatever a stat recorded then says of a file
     /// last changed by `after` can't be racy. between looks it waits a tick of the system's
-    /// coarse clock rather than spinning, so it looks a few times at most; the file's time alone
+    /// coarse clock rather than spinning, so it looks a few times at most. the file's time alone
     /// decides when the clock is past `after`, whatever its own granularity.
     pub fn after(&self, after: i128) -> io::Result<i128> {
         let tick = tick();
@@ -698,7 +704,7 @@ mod tests {
     // run writing it after this one's write and before this one reads it back would move this
     // run's start past changes it hasn't seen. the marker here is a FIFO, so this load's write of
     // it can't finish until the other side opens it to read, which it does only after setting
-    // the marker's time an hour ahead: that ordering, not timing, puts the other run's write in
+    // the marker's time an hour ahead. that ordering, not timing, puts the other run's write in
     // between.
     #[test]
     fn a_run_s_start_is_its_own_whatever_another_run_writes_beside_it() {
@@ -719,7 +725,7 @@ mod tests {
             move || {
                 let times = [ahead, ahead];
                 // SAFETY: `name` is a NUL-terminated path and `times` two timespecs, both alive
-                // for the call; utimensat sets times by path without opening the FIFO.
+                // for the call. utimensat sets times by path without opening the FIFO.
                 let set =
                     unsafe { libc::utimensat(libc::AT_FDCWD, name.as_ptr(), times.as_ptr(), 0) };
                 assert_eq!(set, 0, "{}", io::Error::last_os_error());
@@ -740,7 +746,7 @@ mod tests {
     }
 
     /// rewrites the cache at `path` as if the run that hashed every entry began `began` seconds
-    /// from now: what a test needs to say which side of its files' changes the hashing falls on,
+    /// from now. a test needs it to say which side of its files' changes the hashing falls on,
     /// since it can't set a file's ctime.
     fn hashed(path: &Path, began: i64) {
         let mut cache: Written<serde_json::Value> =
@@ -805,7 +811,7 @@ mod tests {
     }
 
     /// a cache that holds `a.nix`'s current stat beside a digest of other content, which is what
-    /// a same-size write in the tick a run read the file leaves behind: every stat field matches.
+    /// a same-size write in the tick a run read the file leaves behind. every stat field matches.
     /// the entry was hashed by a run that began at `hashed`, or by default in the tick the file
     /// was written. a test can't make a real write keep ctime, so it writes that cache itself.
     fn stale(root: &Path, cache: &Path, hashed: Option<i128>) -> (Vec<String>, PathBuf, Sha256) {
@@ -842,7 +848,7 @@ mod tests {
         (files, path, old)
     }
 
-    // an entry another boot recorded is never trusted, however old its file's last change: an
+    // an entry another boot recorded is never trusted, however old its file's last change. an
     // unclean end can leave a file with its stat and other bytes, since nothing a cache records
     // is synced. the same entry recorded in this boot is trusted, which is what makes the boot
     // the reason.
@@ -869,7 +875,8 @@ mod tests {
 
     // hashed by a run that began in the same tick as the file's last change, the entry is racily
     // clean and its file is hashed again, so the edit is seen. the cache was written a tick later,
-    // which is the blind spot of Git's rule: it judges an entry by when its index was written.
+    // which is the blind spot of Git's rule, since it judges an entry by when its index was
+    // written.
     #[test]
     fn an_edit_in_the_tick_the_run_read_the_file_is_caught_though_the_cache_is_later() {
         let root = tempfile::tempdir().unwrap();
@@ -897,7 +904,7 @@ mod tests {
     }
 
     // a run that keeps a racy entry without hashing its file, since it saw only part of the set,
-    // and writes the cache for an entry it did hash, leaves the racy one judged as it was: a
+    // and writes the cache for an entry it did hash, leaves the racy one judged as it was. a
     // later run hashes the file, rather than trusting the stale digest because the cache is new.
     #[test]
     fn a_run_that_keeps_a_racy_entry_unseen_never_vouches_for_it() {
@@ -1036,7 +1043,7 @@ mod tests {
     }
 
     // what a reader derived is kept with the entry, so a hit gives it back without the file being
-    // read again; a reader of another identity never gets it, however the file's stat holds.
+    // read again. a reader of another identity never gets it, however the file's stat holds.
     #[test]
     fn what_a_reader_derived_comes_back_only_to_the_same_reader() {
         let root = tempfile::tempdir().unwrap();
@@ -1094,7 +1101,7 @@ mod tests {
         drop(writing);
     }
 
-    // a file far larger than the buffer is hashed through it: the process's peak memory grows by
+    // a file far larger than the buffer is hashed through it, so the process's peak memory grows by
     // nowhere near the file's size. the file is sparse, so writing it costs no disk.
     #[test]
     fn a_large_file_is_hashed_without_being_held_in_memory() {

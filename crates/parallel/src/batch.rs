@@ -1,7 +1,6 @@
 //! running a batch of jobs a bounded number at once, each starting as soon as every job it waits
 //! for has finished, with the results in the batch's order whatever order the jobs finish in.
-//! the batch owns its jobs: dropping it aborts them, a blocking one only if it hasn't started.
-//! building and walking the order is linear in jobs plus the waits between them.
+//! docs/architecture/execution.md, under The core, says what a batch owns and what it costs.
 
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
@@ -12,8 +11,8 @@ use tokio::task::JoinSet;
 
 use crate::NamingWaker;
 
-/// which jobs of a batch wait for which: the one rule for ordering a batch whose items depend on
-/// each other, whether it's scheduled as it runs or sent in one stream.
+/// which jobs of a batch wait for which. it's the one rule for ordering a batch whose items depend
+/// on each other, whether it's scheduled as it runs or sent in one stream.
 #[derive(Debug)]
 pub struct Graph {
     waiting: Vec<usize>,
@@ -149,7 +148,7 @@ where
     }
 }
 
-/// the one scheduler both kinds of batch run on: `start` puts job `at` in the set, and `accept`
+/// the one scheduler both kinds of batch run on. `start` puts job `at` in the set, and `accept`
 /// turns what it ended with into its result or the batch's error. a blocking job's result is
 /// handed over by a wake on its thread, so the set is polled with a waker naming `site`, the call
 /// that started every job of the batch.
@@ -245,7 +244,7 @@ mod tests {
     }
 
     // job 1 waits for job 0, and job 2 is unrelated and held until job 1 has started. job 1 has
-    // to start while job 2 still runs: grouping jobs into waves would hold it until job 2 ends.
+    // to start while job 2 still runs. grouping jobs into waves would hold it until job 2 ends.
     #[test]
     fn a_job_starts_once_its_own_inputs_finish_not_its_whole_level() {
         let (started, starting) = std::sync::mpsc::channel::<()>();
@@ -314,7 +313,7 @@ mod tests {
         assert_eq!(panic.downcast_ref::<&str>(), Some(&"in the item"));
     }
 
-    // two at once, the first item finishes only after the second has: they run side by side, and
+    // two at once, the first item finishes only after the second has. they run side by side, and
     // come back in their order, not the order they finished in.
     #[test]
     fn items_are_placed_side_by_side_and_come_back_in_order() {
@@ -344,7 +343,7 @@ mod tests {
         assert_eq!(placed, [(0, true), (1, true)], "{placed:?}");
     }
 
-    // one at a time, items never overlap: the bound is the width the caller gives.
+    // one at a time, items never overlap, since the bound is the width the caller gives.
     #[test]
     fn items_are_placed_no_wider_than_the_width() {
         let running = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));

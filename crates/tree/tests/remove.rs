@@ -1,4 +1,4 @@
-//! what removing a tree a program left does when the program is still changing it: the remover
+//! what removing a tree a program left does when the program is still changing it. the remover
 //! never acts outside the tree, whatever a directory in it turns into while it walks.
 
 use std::io;
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 const TREE: &str = "SHIKUMI_REMOVE_TREE";
 const VICTIM: &str = "SHIKUMI_REMOVE_VICTIM";
 
-/// removes the tree its environment names and prints how that went; run by [`tracer`] in a
+/// removes the tree its environment names and prints how that went. [`tracer`] runs it in a
 /// process of its own, which it traces.
 #[test]
 #[ignore = "a child process of a_directory_swapped_for_a_link_mid_removal_leads_nowhere"]
@@ -61,7 +61,7 @@ fn tracer() {
         std::os::unix::fs::symlink(&victim, &swapped).unwrap();
         true
     });
-    // the trace reaped the child, so this only lets go of its handle; what it printed is still
+    // the trace reaped the child, so this only lets go of its handle. what it printed is still
     // in the pipe.
     let _ = child.wait();
     let mut stdout = String::new();
@@ -71,8 +71,8 @@ fn tracer() {
 }
 
 // a program still writing in a tree as it's removed can swap a directory in it for a link to
-// anywhere the user can write, such as their home, between the remover looking at it and acting on
-// it. the remover runs traced, and the swap is made the moment one of its calls has named the
+// anywhere the user can write, such as their home, between the remover looking at it and acting
+// on it. the remover runs traced, and the swap is made the moment one of its calls has named the
 // directory, so the remover's next step meets the link every time.
 #[test]
 fn a_directory_swapped_for_a_link_mid_removal_leads_nowhere() {
@@ -122,7 +122,7 @@ const PATH_CALLS: [(libc::c_long, usize); 6] = [
 
 /// traces `pid`, which asked to be traced and stops at its exec, and every thread it starts,
 /// until it ends. when one of the calls in [`PATH_CALLS`] returns, `swap` is called with its path
-/// once; it says whether it acted, and the count of times it did is returned.
+/// once. it says whether it acted, and the count of times it did is returned.
 fn trace(pid: libc::pid_t, mut swap: impl FnMut(&[u8]) -> bool) -> usize {
     let mut status = 0;
     // SAFETY: waitpid writes the status into a live local.

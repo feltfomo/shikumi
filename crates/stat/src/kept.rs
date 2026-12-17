@@ -1,7 +1,7 @@
-//! a kept tree's record: each file's stat and digest, taken when the tree was kept, which says
+//! a kept tree's record, each file's stat and digest taken when the tree was kept, which says
 //! later whether the tree is still what was kept. it's the stat cache's rule for trusting a file,
-//! held as bytes for whoever stores the record, so the rule has one home: a stat that holds in
-//! the boot that recorded it vouches for its file, and otherwise the digest decides.
+//! held as bytes for whoever stores the record, so the rule has one home. a stat that holds in the
+//! boot that recorded it vouches for its file, and otherwise the digest decides.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -13,7 +13,7 @@ use shikumi_derivation::Sha256;
 
 use crate::{Clock, Counters, Entry, Nothing, Reader, Stat, Written, own_digest};
 
-/// what a record calls the tree it's of, in place of a checkout's root: a kept tree is found by
+/// what a record calls the tree it's of, in place of a checkout's root. a kept tree is found by
 /// whoever stores its record, never by the record.
 const TREE: &str = "kept";
 
@@ -21,7 +21,7 @@ const TREE: &str = "kept";
 #[derive(Debug, Clone)]
 pub struct Kept(Written<()>);
 
-/// digests of files whose bytes were vouched for, by the file: its inode with the size and
+/// digests of files whose bytes were vouched for, by the file's inode with the size and
 /// modification time it had. a hard link shares all three, and a file made later in an inode
 /// another file freed has a later time, so its bytes are never taken for the freed one's.
 #[derive(Debug, Clone, Default)]
@@ -56,7 +56,7 @@ impl Known {
 pub enum Holds {
     /// every file's stat vouched for it.
     ByStats,
-    /// every file is as recorded, and at least one needed its bytes hashed to say so: its stat
+    /// every file is as recorded, and at least one needed its bytes hashed to say so. its stat
     /// moved, as a hard link made to it or removed from it moves its ctime, or the record is
     /// another boot's. a record taken again now would vouch by stats alone.
     ByBytes,
@@ -71,15 +71,15 @@ enum Stop {
     Failed(io::Error),
 }
 
-/// one listed file as a record takes it: its entry, with its hash's spread where it was hashed
+/// one listed file as a record takes it, its entry with its hash's spread where it was hashed
 /// here.
 type Listed = (String, Entry<()>, Option<Spread>);
 
 impl Kept {
     /// records `files`, the tree at `root` as its caller listed it with a stat of each, in the
     /// boot `boot`, begun once `clock` has passed the last change to any of them, so no stat is
-    /// recorded in the tick its file changed in. every file has a digest: one `known` has is its,
-    /// a file whose bytes were already vouched for, and every other is hashed here, on Rayon's
+    /// recorded in the tick its file changed in. every file has a digest. a file whose bytes were
+    /// already vouched for takes the one `known` has, and every other is hashed here, on Rayon's
     /// pool. returns the record, the files it hashed and where their hashing went, its counters
     /// read as `counters` says. a symlink is known by its target, never by what it points at.
     pub fn record(
@@ -137,7 +137,7 @@ impl Kept {
         ))
     }
 
-    /// the record `bytes` hold, as it's read in the boot `boot`; none where they aren't one.
+    /// the record `bytes` hold, as it's read in the boot `boot`. none where they aren't one.
     pub fn from_bytes(bytes: &[u8], boot: Option<String>) -> Option<Self> {
         let written: Written<()> = serde_json::from_slice(bytes).ok()?;
         (written.root == TREE && written.reader == Nothing::IDENTITY)
@@ -149,8 +149,8 @@ impl Kept {
     }
 
     /// whether `files`, relative to `root`, each with the stat its caller took of it, are exactly
-    /// the files recorded, each as its entry says: by its stat where that vouches for it, and
-    /// otherwise by its bytes against its digest, hashed on Rayon's pool. the first file that
+    /// the files recorded, each as its entry says. that's by its stat where that vouches for it,
+    /// and otherwise by its bytes against its digest, hashed on Rayon's pool. the first file that
     /// doesn't hold, or can't be read, ends the check, since the tree doesn't hold either way.
     pub fn holds(&self, root: &Path, files: &[(String, Stat)]) -> io::Result<Holds> {
         if files.len() != self.0.files.len() {
@@ -192,9 +192,9 @@ impl Kept {
         }
     }
 
-    /// each recorded file's digest, by the file it was recorded of: what a tree that shares those
+    /// each recorded file's digest, by the file it was recorded of. a tree that shares those
     /// files, such as a link of this one or a session that kept this one's work products, records
-    /// without hashing them again.
+    /// them without hashing them again.
     pub fn known(&self) -> Known {
         Known(
             self.0
@@ -205,7 +205,6 @@ impl Kept {
         )
     }
 
-    /// the recorded files' inodes.
     pub fn inodes(&self) -> HashSet<u64> {
         self.0
             .files
@@ -214,12 +213,10 @@ impl Kept {
             .collect()
     }
 
-    /// the recorded files' names.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.0.files.keys().map(String::as_str)
     }
 
-    /// how many files the record holds.
     pub fn len(&self) -> usize {
         self.0.files.len()
     }
@@ -304,7 +301,7 @@ mod tests {
         assert_eq!(holds(&kept, root.path(), &["a", "b"]), Holds::No);
     }
 
-    // a link made to a kept file moves its ctime, so its stat no longer vouches for it; its bytes
+    // a link made to a kept file moves its ctime, so its stat no longer vouches for it. its bytes
     // still hold, and a record taken again with the digests it had hashes nothing.
     #[test]
     fn a_file_whose_stat_moved_holds_by_its_bytes() {
@@ -325,7 +322,7 @@ mod tests {
         assert_eq!(holds(&again, root.path(), &["a"]), Holds::ByStats);
     }
 
-    // another boot's record vouches for nothing by stats: a file torn by an unclean end keeps its
+    // another boot's record vouches for nothing by stats. a file torn by an unclean end keeps its
     // stat, so only its bytes tell, and a whole one holds by them.
     #[test]
     fn another_boot_s_record_holds_only_by_its_bytes() {
@@ -343,7 +340,7 @@ mod tests {
         assert_eq!(holds(&unknown, root.path(), &["a"]), Holds::ByBytes);
     }
 
-    // a link recorded is known by its target, as the tree holds it: the file it points at is
+    // a link recorded is known by its target, as the tree holds it. the file it points at is
     // outside what was recorded, so writing that file isn't a change, and pointing it elsewhere
     // is.
     #[test]

@@ -1,13 +1,14 @@
-//! starting a program from async code. Tokio's `Command::spawn` is std's spawn on the thread that
-//! calls it, which waits there for the child's exec, and its `output` and `status` call it as their
-//! futures are made (tokio 1.54.1, `tokio/src/process/mod.rs`, `Command::spawn`, `status` and
-//! `output`), so a spawn on one of the runtime's workers holds every task queued there for as long
-//! as the exec takes. a command with a hook between fork and exec makes std fork the whole process
-//! rather than spawn it (Rust 1.99.0 and 1.100.0, `library/std/src/sys/process/unix/unix.rs`,
-//! `Command::posix_spawn`, which steps aside for a command with closures, and `spawn`), a copy of
-//! its page tables. every program a Shikumi process starts
-//! from async code is started here instead, on the blocking pool, with the call that started it
-//! recorded as every blocking job's is.
+//! starting a program from async code, on the blocking pool, with the call that started it
+//! recorded as every blocking job's is. every program a Shikumi process starts from async code
+//! starts here.
+//!
+//! Tokio's `Command::spawn` is std's spawn on the thread that calls it, which waits there for the
+//! child's exec. its `output` and `status` call it as their futures are made (tokio 1.54.1,
+//! `tokio/src/process/mod.rs`, `Command::spawn`, `status` and `output`). a spawn on one of the
+//! runtime's workers would hold every task queued there for as long as the exec takes. a command
+//! with a hook between fork and exec makes std fork the whole process rather than spawn it, a copy
+//! of its page tables (Rust 1.99.0 and 1.100.0, `library/std/src/sys/process/unix/unix.rs`,
+//! `Command::posix_spawn`, which steps aside for a command with closures, and `spawn`).
 
 use std::future::Future;
 use std::io;
@@ -33,7 +34,7 @@ pub fn spawn(
 }
 
 /// [`spawn`], with `before` run on the thread that spawns, just before the spawn, and what it
-/// gives back beside the child: a timer read there starts where one around std's synchronous
+/// gives back beside the child. a timer read there starts where one around std's synchronous
 /// spawn starts, after any wait for a pool thread.
 #[track_caller]
 pub fn spawn_after<T: Send + 'static>(
@@ -100,7 +101,7 @@ mod tests {
     }
 
     // a reading taken before a spawn is taken on the spawning thread, once a pool thread is free
-    // for it, as a timer around std's synchronous spawn starts: with the pool's one thread busy
+    // for it, as a timer around std's synchronous spawn starts. with the pool's one thread busy
     // until the spawn has been asked for, the reading comes after the busy job has ended, not
     // before it.
     #[test]
@@ -149,7 +150,7 @@ mod tests {
     const EXEC_AFTER: Duration = Duration::from_millis(300);
 
     // a child slow to exec holds whatever thread spawns it until the exec, so a spawn started
-    // on the runtime's one worker must leave it free: a task queued beside it runs while the
+    // on the runtime's one worker must leave it free. a task queued beside it runs while the
     // spawn is still waiting for the child, which it can only do if the spawn yielded the worker.
     #[test]
     fn a_spawn_leaves_the_worker_that_started_it_free() {
@@ -170,7 +171,7 @@ mod tests {
                 Ok(())
             };
             // SAFETY: the hook runs in the child between fork and exec, where only
-            // async-signal-safe calls may be made; it makes one, `nanosleep`, and touches no
+            // async-signal-safe calls may be made. it makes one, `nanosleep`, and touches no
             // memory the parent shares.
             unsafe { command.pre_exec(wait_to_exec) };
             let started = Instant::now();

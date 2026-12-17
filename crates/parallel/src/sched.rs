@@ -31,7 +31,7 @@ pub fn thread_counters() -> Option<Schedstat> {
     use std::os::unix::fs::FileExt;
 
     // opened once per thread, on that thread, since /proc/thread-self names the thread that opens
-    // it; a thread whose open failed doesn't try again.
+    // it. a thread whose open failed doesn't try again.
     struct Reader {
         file: std::fs::File,
         thread: u32,
@@ -105,8 +105,8 @@ pub fn schedstat(text: &[u8]) -> Option<(u64, u64)> {
 }
 
 /// how a process's start, which procfs gives in clock ticks since boot, reads on the monotonic
-/// clock: the ticks in a second, and how far the boot clock, which also counts time suspended, ran
-/// ahead of the monotonic clock as this was read.
+/// clock. it holds the ticks in a second, and how far the boot clock, which also counts time
+/// suspended, ran ahead of the monotonic clock as this was read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StartClock {
     pub ticks_per_second: u64,
@@ -114,8 +114,8 @@ pub struct StartClock {
 }
 
 impl StartClock {
-    /// the tick `ticks` since boot names, as the stretch of the monotonic clock it covers: a start
-    /// is known only to the tick it fell in.
+    /// the tick `ticks` since boot names, as the stretch of the monotonic clock it covers, since a
+    /// start is known only to the tick it fell in.
     pub fn monotonic(self, ticks: u64) -> Option<(u64, u64)> {
         let tick_ns = 1_000_000_000u64.checked_div(self.ticks_per_second)?;
         let start = ticks
@@ -205,8 +205,8 @@ pub fn start_clock() -> Result<StartClock, StartClockError> {
     Err(StartClockError::Unsupported)
 }
 
-/// where processes are read, and how their starts read on the monotonic clock: this machine's,
-/// which a binary makes once for every reader, or one a test plants.
+/// where processes are read, and how their starts read on the monotonic clock. it's this
+/// machine's, which a binary makes once for every reader, or one a test plants.
 #[derive(Debug, Clone)]
 pub struct Procfs {
     pub root: std::path::PathBuf,
@@ -285,7 +285,7 @@ mod tests {
     }
 
     // a name may hold spaces and parentheses, so the fields start after its last `)`, the state
-    // first; a line with no name is no line.
+    // first. a line with no name is no line.
     #[test]
     fn a_stat_line_s_fields_start_after_its_name_s_last_parenthesis() {
         let (name, fields) = stat_fields(b"42 (a (b) c) S 1  7\n").unwrap();
@@ -295,7 +295,7 @@ mod tests {
     }
 
     // on a machine that never suspended the boot clock equals the monotonic clock, and both move
-    // on between two reads, here 100 ns apart: the clock still comes back, the boot clock no
+    // on between two reads, here 100 ns apart. the clock still comes back, the boot clock no
     // further ahead than the time between the reads.
     #[test]
     fn two_equal_clocks_read_one_after_the_other_give_a_start_clock() {
@@ -313,8 +313,8 @@ mod tests {
         );
     }
 
-    // each refusal says what failed: the tick count, which clock's read, and never the kernel's
-    // boot clock as missing when it was read.
+    // each refusal says what failed, the tick count or which clock's read. it never names the
+    // kernel's boot clock as missing when it was read.
     #[test]
     fn a_start_clock_that_cant_be_read_says_what_failed() {
         let refused = |ticks, read: &dyn Fn(Clock) -> Result<u64, StartClockError>| {

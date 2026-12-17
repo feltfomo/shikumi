@@ -39,7 +39,7 @@ pub fn limit(cores: NonZeroUsize) -> Result<(), rayon::ThreadPoolBuildError> {
 
 /// how many bytes CPU-bound work, such as hashing or scanning one NAR, has to cover before it's
 /// worth handing to the pool. below this the work costs less than waking a pool thread and taking
-/// its result back, so it runs where it is; most store paths are far smaller.
+/// its result back, so it runs where it is. most store paths are far smaller.
 pub const POOL_FROM: usize = 1 << 20;
 
 /// what seeing one file costs, its stat and the little that follows, in the bytes of hashing
@@ -47,8 +47,8 @@ pub const POOL_FROM: usize = 1 << 20;
 pub const STAT: usize = 4 << 10;
 
 /// the fewest items of a batch, each costing `each` bytes of hashing or what costs as much, that
-/// are worth a pool thread of their own: an iterator given this as its least length splits no
-/// finer, so a batch smaller than [`POOL_FROM`]'s worth runs on the thread that holds it and
+/// are worth a pool thread of their own. an iterator given this as its least length splits no
+/// finer. a batch smaller than [`POOL_FROM`]'s worth then runs on the thread that holds it and
 /// wakes no other, whose spin waiting for more work would cost more than the batch.
 pub const fn least(each: usize) -> usize {
     let least = POOL_FROM / each;
@@ -61,15 +61,11 @@ pub fn threads() -> usize {
 }
 
 /// starts `work` on the data-parallel pool, Rayon's global one, and returns a future that waits
-/// for it without holding the calling thread, so async code hands its CPU-bound batches, such as
-/// hashing and serializing manifests, here. `work` parallelizes itself with Rayon's iterators,
-/// whose indexed ones collect in input order whatever order the work finishes in, so a result
-/// that's a contract, such as a manifest tree's addresses, keeps it. a panic in it carries on in
-/// the caller, as it would have if the work had run there.
+/// for it without holding the calling thread. a panic in `work` carries on in the caller.
 ///
 /// the work starts now, not at the future's first poll, so a caller can hand off a batch and go
-/// on with its own work while the pool runs it. dropping the future doesn't stop the work: it's
-/// CPU-bound and finishes on its own, and its result is dropped.
+/// on with its own work while the pool runs it. dropping the future doesn't stop the work, which
+/// finishes on its own, and its result is dropped.
 #[track_caller]
 pub fn run<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
@@ -103,9 +99,9 @@ pub fn run<T: Send + 'static>(
 /// thread it would hold every other task there for that long. like [`run`], the work starts now,
 /// so a caller lets go of what it no longer reads and awaits the freeing beside its other work.
 ///
-/// it isn't split across the pool: what the pool made was allocated by many threads, and freeing
-/// it from many more makes each free take the arena of the thread that allocated it, so the
-/// threads queue on each other's arenas and spend more CPU than one thread freeing it all.
+/// it isn't split across the pool. what the pool made was allocated by many threads, and freeing
+/// it from many more makes each free take the arena of the thread that allocated it. the threads
+/// then queue on each other's arenas and spend more CPU than one thread freeing it all.
 #[track_caller]
 pub fn free<T: Send + 'static>(value: T) -> impl Future<Output = ()> + Send + 'static {
     run(move || drop(value))
@@ -119,8 +115,8 @@ pub fn monotonic_ns() -> u64 {
         .expect("CLOCK_MONOTONIC exists on every platform Shikumi builds for, counting from boot")
 }
 
-/// `clock` in nanoseconds, by `clock_gettime`: the error the system gave, or the reading where it
-/// doesn't fit, otherwise.
+/// `clock` in nanoseconds, by `clock_gettime`. the error is the one the system gave, or the
+/// reading where it doesn't fit.
 pub(crate) fn read_clock(clock: libc::clockid_t) -> Result<u64, String> {
     let mut now = libc::timespec {
         tv_sec: 0,
@@ -138,7 +134,8 @@ pub(crate) fn read_clock(clock: libc::clockid_t) -> Result<u64, String> {
 }
 
 /// when a job was handed to its pool, taken up by one of the pool's threads, and ended, each a
-/// [`monotonic_ns`] reading: what an awaiter waited for the pool and for the job's own work.
+/// [`monotonic_ns`] reading. they say what an awaiter waited for the pool and for the job's own
+/// work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JobTimes {
     pub handed_ns: u64,
@@ -168,7 +165,7 @@ impl Times {
         Arc::new(times)
     }
 
-    /// the times so far; the job's thread wrote them before the wake that reads them, which the
+    /// the times so far. the job's thread wrote them before the wake that reads them, which the
     /// wake's own synchronization orders.
     fn read(&self) -> JobTimes {
         JobTimes {
@@ -200,8 +197,8 @@ thread_local! {
     };
 }
 
-/// the task this thread's work is for, as its caller numbered it: the task being polled, on a
-/// runtime's thread, and the task that started the job, on a pool's. none elsewhere.
+/// the task this thread's work is for, as its caller numbered it. on a runtime's thread it's the
+/// task being polled, and on a pool's the task that started the job. none elsewhere.
 pub fn owner() -> Option<u64> {
     OWNER.try_with(Cell::get).ok().flatten()
 }
@@ -219,7 +216,7 @@ pub fn owning<R>(task: Option<u64>, work: impl FnOnce() -> R) -> R {
     work()
 }
 
-/// a wait Shikumi makes on purpose, [`sleep`]'s or [`pause`]'s: where it was made, for which
+/// a wait Shikumi makes on purpose, [`sleep`]'s or [`pause`]'s, with where it was made, for which
 /// task, and when it began and ended, each a [`monotonic_ns`] reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sleep {
@@ -229,8 +226,9 @@ pub struct Sleep {
     pub to_ns: u64,
 }
 
-/// the sleeps a thread made while something was told of them: a job on a pool thread, or a
-/// watched poll on the runtime's. kept only while told, so a thread nothing reads holds none.
+/// the sleeps a thread made while something was told of them, a job on a pool thread or a
+/// watched poll on the runtime's. they're kept only while told, so a thread nothing reads holds
+/// none.
 struct Slept {
     told: Cell<bool>,
     sleeps: RefCell<Vec<Sleep>>,
@@ -245,10 +243,10 @@ fn slept(sleep: Sleep) {
 }
 
 /// runs `work` with the sleeps it makes on this thread kept, the ones before it let go. they stay
-/// on the thread once it returns, for [`sleeps`] to take: a blocking job's are taken by the wake
-/// that hands its result over, on the same thread, and a poll's by its watcher, as the poll
-/// returns. the data-parallel pool's work never sleeps, and Rayon runs another job inside a
-/// `join` on the same stack, which would let go of the outer job's, so its jobs aren't told.
+/// on the thread once it returns, for [`sleeps`] to take. a blocking job's are taken by the wake
+/// that hands its result over, on the same thread. a poll's are taken by its watcher, as the
+/// poll returns. the data-parallel pool's jobs aren't told. their work never sleeps, and Rayon
+/// runs another job inside a `join` on the same stack, which would let go of the outer job's.
 pub fn telling<R>(work: impl FnOnce() -> R) -> R {
     let outer = SLEPT
         .try_with(|slept| {
@@ -287,7 +285,7 @@ pub fn sleep(duration: Duration) -> impl Future<Output = ()> + Send + 'static {
 }
 
 /// holds this thread for `duration`, inside a blocking job or a thread of Shikumi's own, and
-/// tells the job's awaiter where and for how long: what a look between tries waits.
+/// tells the job's awaiter where and for how long. it's what a look between tries waits.
 #[track_caller]
 pub fn pause(duration: Duration) {
     let site = Location::caller();
@@ -302,26 +300,26 @@ pub fn pause(duration: Duration) {
 }
 
 /// the file and line of the call that started the job this thread runs, or whose result's wake
-/// this thread fires: none anywhere else.
+/// this thread fires. none anywhere else.
 pub fn site() -> Option<&'static Location<'static>> {
     SITE.try_with(Cell::get).ok().flatten()
 }
 
 /// the times of the job whose result's wake this thread fires, read only where [`site`] names
-/// one too: a blocking thread keeps its last job's times until its next job, while its site goes
+/// one too. a blocking thread keeps its last job's times until its next job, while its site goes
 /// with the wake. none on a running job's own thread, since its end isn't known until it returns.
 pub fn job() -> Option<JobTimes> {
     JOB.try_with(Cell::get).ok().flatten()
 }
 
-/// [`job`]'s times, taken, so the next reader on this thread finds none: a job's result's wake
+/// [`job`]'s times, taken, so the next reader on this thread finds none. a job's result's wake
 /// passes through every watcher between the job and its task, and only the first records it.
 pub fn take_job() -> Option<JobTimes> {
     JOB.try_with(Cell::take).ok().flatten()
 }
 
 /// names a thread Shikumi starts outside its pools by the call that makes this, the thread's first
-/// statement, for as long as the guard lives: a wake the thread fires then carries the site, as a
+/// statement, for as long as the guard lives. a wake the thread fires then carries the site, as a
 /// pool job's does.
 #[track_caller]
 pub fn thread_site() -> ThreadSite {
@@ -442,18 +440,19 @@ impl NamingWaker {
     }
 }
 
-/// the name every thread of a build's runtime takes, workers and blocking threads alike: what a
-/// system-wide capture finds it by, its whole name in the kernel's 15 bytes of a thread's name.
+/// the name every thread of a build's runtime takes, workers and blocking threads alike. a
+/// system-wide capture finds it by this name, which fits whole in the kernel's 15 bytes of a
+/// thread's name.
 pub const RUNTIME_THREAD: &str = "shikumi-runtime";
 
-/// builds a build's runtime: `cores` workers, the cores the process may use as its caller counted
-/// them, which steal ready tasks from each other's queues. a task queued behind a worker that's
-/// held waits at most for that hold, unless another worker finds it first: Tokio wakes another
-/// worker for it only through workers that come back to their queues;
-/// `hooks` set on the builder, such as the trace's; and its blocking pool's threads already
-/// started, as many again, kept for the runtime's life. the blocking count isn't a cap: a job
-/// finding no idle thread past it still starts one, which stays as well. dropping the runtime
-/// wakes and ends them all.
+/// builds a build's runtime. it has `cores` workers, the cores the process may use as its caller
+/// counted them, and `hooks` set on the builder, such as the trace's. its blocking pool has as
+/// many threads started ahead, kept for the runtime's life. that count isn't a cap. a job finding
+/// no idle thread past it still starts one, which stays as well. dropping the runtime wakes and
+/// ends them all. docs/architecture/execution.md, "The core", says why it has this shape.
+///
+/// a task queued behind a held worker waits for that hold unless another worker finds it first.
+/// Tokio wakes another worker for it only through workers that come back to their queues.
 pub fn runtime(
     cores: NonZeroUsize,
     hooks: impl FnOnce(&mut tokio::runtime::Builder) -> &mut tokio::runtime::Builder,
@@ -466,7 +465,8 @@ pub fn runtime(
         .enable_all();
     // the LIFO slot is the one queue work-stealing can't reach, so a task woken into it waits for
     // whatever its worker does next. Tokio's attempt to make it stealable was reverted in 1.52.2,
-    // so it stays off until upstream changes that (tokio-rs/tokio#4941); a Tokio bump re-checks it.
+    // so it stays off until upstream changes that (tokio-rs/tokio#4941). a Tokio bump re-checks
+    // it.
     builder.disable_lifo_slot();
     // an idle blocking thread otherwise ends after Tokio's ten-second keep-alive, and the next
     // burst starts it again (tokio 1.54.1, runtime/blocking/pool.rs, `KEEP_ALIVE` and
@@ -482,23 +482,23 @@ pub fn runtime(
     Ok(runtime)
 }
 
-/// the most threads a runtime's blocking pool makes: Tokio's own default (tokio 1.54.1,
-/// runtime/builder.rs, `max_blocking_threads`), set on [`runtime`] so it's one number here. past it
-/// a job waits in Tokio's queue for a thread rather than making one.
+/// the most threads a runtime's blocking pool makes. it's Tokio's own default (tokio 1.54.1,
+/// runtime/builder.rs, `max_blocking_threads`), set on [`runtime`] so it's one number here. past
+/// it a job waits in Tokio's queue for a thread rather than making one.
 pub const BLOCKING_CAP: usize = 512;
 
 /// makes the current runtime's blocking pool hold `threads` threads, up to [`BLOCKING_CAP`], before
-/// the work that needs them, so none of that work's jobs finds no thread idle and makes one, which
-/// Tokio does holding the lock every job's start takes. the threads are made from a pool thread,
-/// never a worker, and it returns once the job each was made for has run, which no other blocking
-/// work can hold up; a thread is idle a moment after its job ends, so a job started in that moment
-/// may make one thread more, a thread's cost and never a wait. off a runtime it does nothing.
+/// the work that needs them. docs/architecture/execution.md, "The core", says why. the threads are
+/// made from a pool thread, never a worker. it returns once the job each was made for has run,
+/// which no other blocking work can hold up. a thread is idle a moment after its job ends, so a
+/// job started in that moment may make one thread more, a thread's cost and never a wait. off a
+/// runtime it does nothing.
 pub async fn start_ahead(threads: usize) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
     // a gate job takes an idle thread before Tokio makes one, so there's one for every thread
-    // wanted that isn't busy already: those the pool has idle, then those it makes.
+    // wanted that isn't busy already. those the pool has idle go first, then those it makes.
     let metrics = handle.metrics();
     let busy = metrics
         .num_blocking_threads()
@@ -549,10 +549,12 @@ impl Ran {
 /// spawn that finds no thread idle (tokio 1.54.1, runtime/blocking/pool.rs,
 /// `Spawner::spawn_thread`), so they all exist when this returns, though some may not have come up
 /// yet. every job waits until all of them are running, each on a thread of its own, so none ends
-/// and takes another's job in place of a new thread, and the returned [`Ran`] is done once every
-/// thread has come up and run its job. a spawn Tokio queued instead, when the system refused a
-/// thread for the moment, would leave the others waiting with no thread to run it, so when fewer
-/// threads came than the jobs need, they're let go and run where they can.
+/// and takes another's job in place of a new thread. the returned [`Ran`] is done once every
+/// thread has come up and run its job.
+///
+/// when the system refuses a thread for the moment, Tokio queues the spawn instead. the other
+/// jobs would then wait with no thread to run it, so when fewer threads came than the jobs need,
+/// they're let go and run where they can.
 fn start_blocking_threads(handle: &tokio::runtime::Handle, threads: usize) -> Arc<Ran> {
     let ran = Arc::new(Ran {
         of: threads,
@@ -567,7 +569,7 @@ fn start_blocking_threads(handle: &tokio::runtime::Handle, threads: usize) -> Ar
     );
     for _ in 0..threads {
         let (up, ran) = (Arc::clone(&up), Arc::clone(&ran));
-        // the handle is let go: the job ends once every job is running, and the runtime joins
+        // the handle is let go. the job ends once every job is running, and the runtime joins
         // its thread when it's dropped.
         drop(handle.spawn_blocking(move || {
             up.running(threads);
@@ -611,7 +613,7 @@ impl Up {
 
 /// `work`, made to name `site` as its thread's while it runs on the blocking pool, its take and
 /// end written into `times` and its sleeps kept. the times and sleeps stay on the thread once it
-/// returns: Tokio fires the wake that hands its result over on this thread right after (tokio
+/// returns. Tokio fires the wake that hands its result over on this thread right after (tokio
 /// 1.54.1, runtime/task/harness.rs, `Harness::complete`), and the next job clears them as it
 /// starts. a wake fired here later, by a job Tokio started itself, names no site, which is what
 /// keeps a reader from taking these times for that job's.
@@ -648,17 +650,16 @@ pub fn blocking<R: Send + 'static>(
     }
 }
 
-/// the threads the current runtime's blocking pool has made so far; none off a runtime. [`runtime`]
-/// keeps every one for the runtime's life, so the count only grows, and its growth past the threads
-/// [`runtime`] starts ahead is the jobs that found none idle and made one, which Tokio does holding
-/// the pool's lock every other job's start takes.
+/// the threads the current runtime's blocking pool has made so far, none off a runtime.
+/// [`runtime`] keeps every one for the runtime's life, so the count only grows. its growth past
+/// the threads [`runtime`] starts ahead is the jobs that found none idle and made one.
 pub fn blocking_threads() -> Option<usize> {
     tokio::runtime::Handle::try_current()
         .ok()
         .map(|handle| handle.metrics().num_blocking_threads())
 }
 
-/// starts `work` on the current runtime's blocking pool now, for a caller that keeps the handle:
+/// starts `work` on the current runtime's blocking pool now, for a caller that keeps the handle
 /// to map a failed job its own way, or to let it run on unawaited. it panics outside a runtime,
 /// as Tokio's `spawn_blocking` does.
 #[track_caller]
@@ -666,9 +667,9 @@ pub fn start_blocking<R: Send + 'static>(work: impl FnOnce() -> R + Send + 'stat
     start(Location::caller(), work)
 }
 
-/// [`start_blocking`], naming `site` as the call that started the job: for a caller that takes
-/// its own caller's site with `#[track_caller]` and starts the job later, inside a future, where
-/// the job's own call site would name only the caller.
+/// [`start_blocking`], naming `site` as the call that started the job. it's for a caller that
+/// takes its own caller's site with `#[track_caller]` and starts the job later, inside a future,
+/// where the job's own call site would name only the caller.
 pub fn start_blocking_from<R: Send + 'static>(
     site: &'static Location<'static>,
     work: impl FnOnce() -> R + Send + 'static,
@@ -736,8 +737,8 @@ mod tests {
     }
 
     // a pool that can't make as many threads as asked for, here one capped at two asked for
-    // four, as one the system refuses a thread does: the jobs started on the threads it made are
-    // let go rather than waiting for the rest, the queued ones run on those threads after, and
+    // four, as one the system refuses a thread does. the jobs started on the threads it made are
+    // let go rather than waiting for the rest, and the queued ones run on those threads after.
     // `start_ahead` returns once all four have run. the deadline only catches a wait that never
     // ends.
     #[test]
@@ -757,7 +758,7 @@ mod tests {
     }
 
     // set-up's wait for the threads it started ends once they've run, whatever other blocking
-    // work runs beside it: here, between the start and the wait, other jobs take every idle
+    // work runs beside it. here, between the start and the wait, other jobs take every idle
     // thread but one fewer than it started, the thread that started them included, and hold them
     // until `start_ahead` has returned. the deadline only catches a wait that never ends.
     #[test]
@@ -799,8 +800,8 @@ mod tests {
         });
     }
 
-    // the contract order: results come back in input order whichever item finishes first, and
-    // the early items are made to finish last here.
+    // results come back in input order whichever item finishes first. the early items are made
+    // to finish last here.
     #[test]
     fn parallel_results_keep_input_order() {
         let ordered: Vec<u64> = block_on(run(|| {
@@ -815,8 +816,8 @@ mod tests {
         assert_eq!(ordered, (0..64u64).map(|i| i * i).collect::<Vec<_>>());
     }
 
-    // a reader hands a batch to the pool and goes on reading while it's hashed; work that waited
-    // for its future's first poll ran only when the reader next waited, after the reading.
+    // a reader hands a batch to the pool and goes on reading while it's hashed. work that waited
+    // for its future's first poll would run only when the reader next waited, after the reading.
     #[test]
     fn the_work_starts_before_its_future_is_polled() {
         let (started, starting) = std::sync::mpsc::channel();
@@ -835,7 +836,7 @@ mod tests {
         site.map(|site| (site.file(), site.line()))
     }
 
-    // each start names its own call, on the thread running the job, whichever pool runs it; the
+    // each start names its own call, on the thread running the job, whichever pool runs it. the
     // lazy one names where it was made, not where it was first polled.
     #[test]
     fn a_job_runs_with_the_site_that_started_it() {
@@ -936,7 +937,7 @@ mod tests {
 
     // a grant made during a build finds a thread waiting rather than starting one on a worker.
     // every thread the runtime starts runs Tokio's start hook, its workers too, which park while
-    // they have no task; the rest are the pool's, started by the runtime's build with no job
+    // they have no task. the rest are the pool's, started by the runtime's build with no job
     // submitted. once each pool thread has gone back to sleeping in Tokio's wait, a burst of as
     // many jobs, each held until all of them run at once so no thread can take two, starts no
     // more. a thread still between its warm-up job and that wait would make the burst start one
@@ -1062,8 +1063,8 @@ mod tests {
                 .all(|thread| thread.state == 'S' && thread.futex == Some(word))
     }
 
-    // a pool whose threads all sleep on one futex word is idle; one with a thread asleep on
-    // another word, as a worker waits on the pool's mutex before it counts itself idle, isn't, and
+    // a pool whose threads all sleep on one futex word is idle. one with a thread asleep on
+    // another word, as a worker waits on the pool's mutex before it counts itself idle, isn't.
     // neither is one with a thread running or one short of its count.
     #[test]
     fn a_pool_is_idle_only_with_every_thread_asleep_on_one_word() {
@@ -1133,9 +1134,9 @@ mod tests {
     /// poll and the others from their unpark hooks.
     #[derive(Default)]
     struct Planted {
-        /// the workers parked now: their park hook ran and their unpark hook hasn't since.
+        /// the workers parked now, whose park hook ran and whose unpark hook hasn't since.
         parked: std::sync::Mutex<std::collections::HashSet<std::thread::ThreadId>>,
-        /// the worker a task holds; once it's set, every other worker is held as it unparks, until
+        /// the worker a task holds. once it's set, every other worker is held as it unparks, until
         /// the task queued behind that worker has run.
         holding: std::sync::Mutex<Option<std::thread::ThreadId>>,
         ran: std::sync::Mutex<bool>,
@@ -1170,7 +1171,7 @@ mod tests {
 
     // a task queued behind a held worker waits for that hold and no longer. one worker spawns a
     // task into its own queue and then holds itself, while the other is held from its next
-    // unpark until that task has run, so nothing else can take the task: it runs on the held
+    // unpark until that task has run, so nothing else can take the task. it runs on the held
     // worker as the hold ends, the first task that worker polls after the one that held it.
     #[test]
     fn a_task_queued_behind_a_held_worker_waits_no_longer_than_the_hold() {
@@ -1252,7 +1253,7 @@ mod tests {
     }
 
     // a runtime's blocking pool counts the threads it started ahead, and jobs past those that
-    // must all run at once make more, which the count shows; off a runtime there's none to count.
+    // must all run at once make more, which the count shows. off a runtime there's none to count.
     #[test]
     fn the_blocking_pool_s_threads_count_those_started_ahead_and_each_made_after() {
         assert_eq!(blocking_threads(), None);
