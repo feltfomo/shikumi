@@ -9,19 +9,20 @@ What it gives you: [execution](../capabilities/execution.md).
 
 ## The core
 
-One process per command. One Tokio runtime per process. CPU work such as hashing and scanning runs on
-the data-parallel pool or the blocking pool and never on the runtime's workers. `shikumi-parallel`,
-in `crates/parallel/`, owns both pools: every job either runs is started through it, which records the
-call that started the job for the trace's wake lines. It owns every thread a process starts outside
-the pools, each named, counted and joined by its owner, and every program a process starts from
-async code, which it spawns on the blocking pool rather than on a worker.
+One process per command. One Tokio runtime per process. CPU work such as hashing and scanning runs
+on the data-parallel pool or the blocking pool and never on the runtime's workers.
+`shikumi-parallel`, in `crates/parallel/`, owns both pools: every job either runs is started through
+it, which records the call that started the job for the trace's wake lines. It owns every thread a
+process starts outside the pools, each named, counted and joined by its owner, and every program a
+process starts from async code, which it spawns on the blocking pool rather than on a worker.
 
-It also builds a build's runtime: a worker for each core the build is given, counted at run time with
-affinity and cgroup limits, and a blocking pool that starts as many threads before the build begins.
-The workers steal ready tasks from each other, but a task queued behind a worker that's held waits
-for that hold unless another worker finds it first, so no task may hold its worker. The pool keeps every thread it starts for the runtime's life, so a job started during the
-build finds a thread waiting and no worker stops to start one. The build's own future runs as a task
-on the workers, never on the thread that started the runtime.
+It also builds a build's runtime: a worker for each core the build is given, counted at run time
+with affinity and cgroup limits, and a blocking pool that starts as many threads before the build
+begins. The workers steal ready tasks from each other, but a task queued behind a worker that's held
+waits for that hold unless another worker finds it first, so no task may hold its worker. The pool
+keeps every thread it starts for the runtime's life, so a job started during the build finds a
+thread waiting and no worker stops to start one. The build's own future runs as a task on the
+workers, never on the thread that started the runtime.
 
 A job that finds no thread idle makes one, and Tokio makes it holding the lock every job's start
 takes, so every other start waits out the thread's making. So in the build's run set-up, before any
@@ -35,22 +36,25 @@ thread, never a worker. The trace's build line says the pool's threads as the un
 they ended, and the two are equal when no unit's job made one.
 
 Every task belongs to the command that started it and is cancelled with it; Ctrl-C stops outstanding
-builds through the transport before the process exits.
+builds through the transport before the process exits. A batch of jobs, `shikumi_parallel::batch`,
+owns its jobs the same way: dropping it aborts them, a blocking one only if it hasn't started.
+Building and walking a batch's order is linear in its jobs plus the waits between them.
 
 **Current:** the engine, `shikumi-engine` in `crates/engine/`, owns a build's concurrency and
-cancellation. One set of build slots bounds how many units' processes run at once, whichever executor
-runs them; the daemon's `max-jobs` is counted per connection, so it never does. Each unit is a task
-in one set owned by the build, so dropping the build's future aborts every unit. A sandboxed program
-dies with its whole process tree, and the transport's connections close, which makes the daemon stop
-their builds and drop their temporary roots. `interruptible` drops the build on Ctrl-C.
+cancellation. One set of build slots bounds how many units' processes run at once, whichever
+executor runs them; the daemon's `max-jobs` is counted per connection, so it never does. Each unit
+is a task in one set owned by the build, so dropping the build's future aborts every unit. A
+sandboxed program dies with its whole process tree, and the transport's connections close, which
+makes the daemon stop their builds and drop their temporary roots. `interruptible` drops the build
+on Ctrl-C.
 
 ## Executors
 
 Two executors run the same action records, and a backend never knows which executor ran an action.
-An action is a unit's program with its arguments and environment, its declared inputs as store paths,
-the output family its flags put it in, and whether it compiles or links. It writes one output, `out`.
-It defines its own derivation, and that derivation's path is the action's identity, which the action
-index keys on.
+An action is a unit's program with its arguments and environment, its declared inputs as store
+paths, the output family its flags put it in, and whether it compiles or links. It writes one
+output, `out`. It defines its own derivation, and that derivation's path is the action's identity,
+which the action index keys on.
 
 | Executor | Runs | Its outputs |
 | --- | --- | --- |
@@ -58,9 +62,9 @@ index keys on.
 | One derivation per unit, over the daemon socket | confirmation of asserted outputs, CI, the push path, remote builders | built |
 
 - **The owned sandbox.** Shikumi runs the program itself in an unprivileged namespace sandbox, keeps
-  the output in its own cache, as [the cache](cache.md) says, and seeds a unit's warm state there, as
-  [Rust below the crate](rust-incremental.md) describes. What it isolates and how is on
-  [its own page](sandbox.md).
+  the output in its own cache, as [the cache](cache.md) says, and seeds a unit's warm state there,
+  as [Rust below the crate](rust-incremental.md) describes. What it isolates and how is on [its own
+  page](sandbox.md).
 - **One derivation per unit** is the sandboxed build that makes an output built, and the only kind a
   shared cache or a remote builder sees. Its output is built unless one of its inputs is asserted.
   Batched derivations aren't built.
@@ -80,30 +84,30 @@ index keys on.
 
 ## Where outputs go while units run
 
-An owned unit's output stays where its run wrote it, and its dependents bind it from there. Nothing is
-added to the store or recorded in the state database while units run. A gatherer beside the schedule
-takes each output as its unit sends it, with what it will record of it, and holds it until every unit
-is done.
+An owned unit's output stays where its run wrote it, and its dependents bind it from there. Nothing
+is added to the store or recorded in the state database while units run. A gatherer beside the
+schedule takes each output as its unit sends it, with what it will record of it, and holds it until
+every unit is done.
 
 The one exception is a unit built as a derivation, whose daemon reads its inputs from the store. The
 gatherer publishes those first, with what they refer to, when it asks: from their run directories,
-from the copies [Shikumi's cache](cache.md) holds, or from the plan's kept inputs, in one hold and one
-add, each path after those it refers to.
+from the copies [Shikumi's cache](cache.md) holds, or from the plan's kept inputs, in one hold and
+one add, each path after those it refers to.
 
 An output is hashed and scanned for references as it streams from its run directory through a
 buffer, so no output is ever whole in memory. A node is staged the same way, and recorded nowhere,
 since no action made it.
 
-Each build's run directories are in one directory of the build's own, and a dependent binds an output
-from its run directory, under a lease its run holds until its process exits. A build that fails or is
-dropped removes what's left of its directories once it's done.
+Each build's run directories are in one directory of the build's own, and a dependent binds an
+output from its run directory, under a lease its run holds until its process exits. A build that
+fails or is dropped removes what's left of its directories once it's done.
 
 ## The trace's spans
 
-Every build can record a [trace](contracts.md#the-build-trace) of where its time went. An owned unit's
-line in it holds the parts its setup took, from the engine's own steps through the sandbox's either
-side of the process's start. It also holds the parts its program's own work around its tool took, as
-the program stamped them, each inside the unit's setup and compile spans.
+Every build can record a [trace](contracts.md#the-build-trace) of where its time went. An owned
+unit's line in it holds the parts its setup took, from the engine's own steps through the sandbox's
+either side of the process's start. It also holds the parts its program's own work around its tool
+took, as the program stamped them, each inside the unit's setup and compile spans.
 
 The engine's own end, taking the build apart before its tidy and rooting, is a span of the build's.
 So is a Rust build's own work after the engine returns: giving its outputs their stable names in the
@@ -140,15 +144,15 @@ its local list: the trace's `rooting-files` step. Otherwise the write adds a man
 the root, which are daemon requests: a `rooting` step.
 
 A build that handed its owner runs' keeps leaves the write to the owner, which it starts anyway, so
-the write is off the build's path. Otherwise the build writes a files-alone generation itself, and leaves
-one that asks the store to the owner, or makes it itself where no owner runs. Either writer's step
-says which the write was. The build starts an owner whenever it handed the cache anything or its runs
-left sessions to keep.
+the write is off the build's path. Otherwise the build writes a files-alone generation itself, and
+leaves one that asks the store to the owner, or makes it itself where no owner runs. Either writer's
+step says which the write was. The build starts an owner whenever it handed the cache anything or
+its runs left sessions to keep.
 
-The build names its set for the owner under `ingest.lock` beside the generations, the lock that keeps
-one writer of a worktree's generations at a time; a wait for it is a queue for the `ingest` resource.
-A build that writes its own generation takes the same lock, and an earlier build's named set is older
-than that write, so it's forgotten. Then the build hands over and returns.
+The build names its set for the owner under `ingest.lock` beside the generations, the lock that
+keeps one writer of a worktree's generations at a time; a wait for it is a queue for the `ingest`
+resource. A build that writes its own generation takes the same lock, and an earlier build's named
+set is older than that write, so it's forgotten. Then the build hands over and returns.
 
 ## The ingest owner
 
@@ -169,8 +173,8 @@ the store-homed outputs the build reused stay held from before the build lets go
 held them itself and rooted the generation that names them.
 
 That rests on two things. Each connection is served by a daemon process of its own, whose temporary
-roots go when the connection ends: CppNix 2.35.3 and Determinate Nix 3.24.2 fork one per connection in
-`src/nix/unix/daemon.cc`, and Lix 2.95.4 and 2.96.0 start a subdaemon per connection in
+roots go when the connection ends: CppNix 2.35.3 and Determinate Nix 3.24.2 fork one per connection
+in `src/nix/unix/daemon.cc`, and Lix 2.95.4 and 2.96.0 start a subdaemon per connection in
 `lix/nix/daemon.cc`. And a connection ends only when the last descriptor of its socket closes, in
 whichever process.
 
@@ -186,9 +190,10 @@ build's keep does, its record taken as it's kept, so it's every worktree's to se
 keeps them all as it starts and beside whatever compiles, letting each key's lock go as its slot is
 kept.
 
-Then it writes the named set's generation. Its last work is
-[the memory root's upkeep](memory-root.md), which lands what the front tier holds in the disk tier,
-and the cache's eviction.
+Then it writes the named set's generation. With the worktree's ingest lock let go, it removes what
+the worktree's builds set aside, which is all an owner started with `--set-aside-only` does. Its
+last work is [the memory root's upkeep](memory-root.md), which lands what the front tier holds in
+the disk tier, and the cache's eviction.
 
 A run of the next build that wants a key whose keep the owner hasn't made yet, in the owner's first
 moments, finds its lock held and seeds as a run whose key another run holds does. Every owner holds
@@ -199,24 +204,25 @@ owners append what they say to `ingest.log` beside the generations, started agai
 ### Where no owner can run
 
 A build that can't start the owner, or can't hand it its hold, does the owner's work itself before
-returning, its keeps among it: the same promise, kept slower, not a second path. That's the case over
-`ssh-ng`, whose connections are an ssh process's pipes and can't be handed on. One whose owner
+returning, its keeps among it: the same promise, kept slower, not a second path. That's the case
+over `ssh-ng`, whose connections are an ssh process's pipes and can't be handed on. One whose owner
 couldn't start says why, since the person sees a build that took longer.
 
 ### After the owner is killed
 
-An owner killed before it keeps a run leaves the key's slot as a killed run's keep does. The next run
-of the key finds a session no keep recorded and sets it aside, so it costs that run its seed, never a
-session nobody checked. A named set it didn't write stays named for the next writer.
+An owner killed before it keeps a run leaves the key's slot as a killed run's keep does. The next
+run of the key finds a session no keep recorded and sets it aside, so it costs that run its seed,
+never a session nobody checked. A named set it didn't write stays named for the next writer.
 
 ## Executables
 
-A build places each executable at a stable path, `.shikumi/bin/<package>/` in the worktree, by a link
-to its output's stable name in the cache. The link is made beside it and renamed over what was there,
-so a program still running from there keeps the file it started from.
+A build places each executable at a stable path, `.shikumi/bin/<package>/` in the worktree, by a
+link to its output's stable name in the cache. The link is made beside it and renamed over what was
+there, so a program still running from there keeps the file it started from.
 
 Where the memory filesystem forbids execution, the memory root's mount flag says so, and an
-executable whose copy is in the front tier is placed by a copy instead, which the build says by name.
+executable whose copy is in the front tier is placed by a copy instead, which the build says by
+name.
 
 The flag is read once for each cache tier, not once an executable. The stable names and the front
 tier's sides are known once the build is placed, so they're read beside the build, and the install
@@ -235,35 +241,35 @@ publishing uses, and leaves one the store already holds as it is. That's the tes
 per binary's bytes, never the build's.
 
 It places only what the place doesn't already name, by its link or by that record, and removes
-nothing else, so a package's executables an earlier build placed stay. The links and copies go side by
-side on the blocking pool, as many at once as the build's limit on its cores allows. One that can't be
-placed is reported at its stable name with a warning; it fails nothing.
+nothing else, so a package's executables an earlier build placed stay. The links and copies go side
+by side on the blocking pool, as many at once as the build's limit on its cores allows. One that
+can't be placed is reported at its stable name with a warning; it fails nothing.
 
 ## The project model
 
 `rust-project.json` names each output it lists, a package's root, a build script's `OUT_DIR` and a
-proc macro's dylib, by its stable name in the cache, so writing it waits for nothing the owner does. A
-name stays the same while its copy moves between tiers, so the model never has to be written again for
-that. An editor loads a proc macro's dylib as code, so where its copy is on a filesystem that runs no
-programs, the model names a copy of the dylib under `.shikumi/proc-macros/` in the worktree instead,
-which the build says by name.
+proc macro's dylib, by its stable name in the cache, so writing it waits for nothing the owner does.
+A name stays the same while its copy moves between tiers, so the model never has to be written again
+for that. An editor loads a proc macro's dylib as code, so where its copy is on a filesystem that
+runs no programs, the model names a copy of the dylib under `.shikumi/proc-macros/` in the worktree
+instead, which the build says by name.
 
 ## What the trace names of the hand-over
 
 A build's line names the outputs it handed the cache, in `handed`, the store paths its walk's hold
-named, in `held`, and the store part of a generation it wrote, in `rooted`. So a reader can check that
-none of them is an output whose home is the cache.
+named, in `held`, and the store part of a generation it wrote, in `rooted`. So a reader can check
+that none of them is an output whose home is the cache.
 
-An owner a build started writes its own trace beside the build's, with `.ingest` appended to its name.
-Its line names the store part of the generation it wrote, in `rooted`. It counts what the sessions it
-kept for the build reused and, in `copied`, the output bytes it copied to the disk tier. Each keep is
-a span of its run's unit, and each part of its upkeep a span of its own.
-The build's line counts only the sessions it kept itself, so the build reused the sum of the two.
+An owner a build started writes its own trace beside the build's, with `.ingest` appended to its
+name. Its line names the store part of the generation it wrote, in `rooted`. It counts what the
+sessions it kept for the build reused and, in `copied`, the output bytes it copied to the disk tier.
+Each keep is a span of its run's unit, and each part of its upkeep a span of its own. The build's
+line counts only the sessions it kept itself, so the build reused the sum of the two.
 
-`shikumi ingest --wait` returns once the worktree's owners are done, doing the owner's work if none is
-at it, and writes its trace with `.wait` appended. The benchmark harness waits on it outside a build's
-timer, recording the wait beside the row, and adds the owner's count to the build's. `OwnerTrace` in
-`shikumi-rust` names both.
+`shikumi ingest --wait` returns once the worktree's owners are done, doing the owner's work if none
+is at it, and writes its trace with `.wait` appended. The benchmark harness waits on it outside a
+build's timer, recording the wait beside the row, and adds the owner's count to the build's.
+`OwnerTrace` in `shikumi-rust` names both.
 
 ## One rule
 
@@ -281,11 +287,11 @@ File work of Shikumi's own beside a compiler is what a unit's start and its outp
 - emptying the slot's view of the last run's mountpoints;
 - reclaiming the output, copying out a released metadata file, addressing it and staging it.
 
-The hand-over, the state database's records and the warm finish all come once every unit is done. The
-owner's keep of each run is made as soon as the owner starts, beside whatever compiles. A key still
-held when the next build seeds sends that build's run to a directory of its own, seeded slowly and
-kept at that build's end, while a keep only removes the slot's seed record and records the stats of
-the slot's files.
+The hand-over, the state database's records and the warm finish all come once every unit is done.
+The owner's keep of each run is made as soon as the owner starts, beside whatever compiles. A key
+still held when the next build seeds sends that build's run to a directory of its own, seeded slowly
+and kept at that build's end, while a keep only removes the slot's seed record and records the stats
+of the slot's files.
 
 Any filesystem's locks slow a compiler that shares them with a writer, as btrfs's tree locks and
 rename mutex were measured slowing rustc. So the owner's copies to the disk tier run in the upkeep
@@ -305,19 +311,19 @@ tier, so none is left without its bytes, and the next build runs the lost units 
 
 ## References and closures
 
-Each path's references are asked of the store once, by whichever unit needs them first, and kept, each
-path named by a dense id. An input path's closure is kept too, once a unit has made it, so a unit's
-closure is the union of its inputs' kept closures. The union is made without the table's lock, and
-when one input's closure covers the rest it's that closure itself, shared. A recorded path naming
-different references clears the kept closures, which are made again on next use.
+Each path's references are asked of the store once, by whichever unit needs them first, and kept,
+each path named by a dense id. An input path's closure is kept too, once a unit has made it, so a
+unit's closure is the union of its inputs' kept closures. The union is made without the table's
+lock, and when one input's closure covers the rest it's that closure itself, shared. A recorded path
+naming different references clears the kept closures, which are made again on next use.
 
 ## An engine's directory
 
 Each engine's builds' directories, slot views and jobservers are in a directory of its own in the
-work directory, named for that engine alone, since a pid is reused and repeats across PID namespaces.
-A lock beside it is held while anything of the engine's may write there. The directory and its lock
-go when the engine ends, and the next engine to start removes those of every engine whose lock it can
-take, one that was killed among them.
+work directory, named for that engine alone, since a pid is reused and repeats across PID
+namespaces. A lock beside it is held while anything of the engine's may write there. The directory
+and its lock go when the engine ends, and the next engine to start removes those of every engine
+whose lock it can take, one that was killed among them.
 
 A run that keeps no session works in a directory of its own in its engine's directory: one whose key
 another run holds, and every run of a build without a sessions directory.

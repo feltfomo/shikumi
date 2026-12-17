@@ -12,10 +12,9 @@ the daemon's cgroup, `system-nix\x2ddaemon.slice`, which counts every connection
 paths were deleted before the next. It ran on a 16-core machine with Lix 2.95.4's daemon, at a load of
 3.0 to 3.8.
 
-On that machine the daemon runs at `SCHED_IDLE`, and so does a job its run queue starts with piped
-output: `ps -eo cls` in a job started the same way showed the job's process and both `nix-daemon`
-processes at `IDL`. The figures hold for that pairing, the client and the daemon both at the idle
-class.
+The daemon and the bench both ran at `SCHED_IDLE`: `ps -eo cls` in a job started the same way
+showed the job's process and both `nix-daemon` processes at `IDL`. The figures hold for that
+pairing, the client and the daemon both at the idle class.
 
 ## What it took
 

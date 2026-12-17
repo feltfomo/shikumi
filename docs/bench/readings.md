@@ -2,16 +2,19 @@
 
 These readers take a job's `--records` and the traces it kept, and break its Shikumi builds down
 after the fact: where a late step's time went, whether a build kept its outputs off the store, and
-how its units' tool time splits by how they ran. `bar thread` reads a single capture instead, for any
-thread it followed.
+how its units' tool time splits by how they ran. `bar thread` reads a single capture instead, for
+any thread it followed.
+
+<!-- long-page: one job's readings, read across, whose headings the bench's tests hold -->
+
 
 ## A build's timeline
 
 `shikumi-bench bar late --records <file> --traces <dir>` prints each Shikumi build's timeline from
-its trace alone. Every step is in a stage: start, inputs, units, sessions or end. A step is late when
-it started, or asked for a resource, more than the late bound after it was ready, once its wait for
-a CPU is taken off. Its stretch from ready to start is placed on what the trace says was waited on
-over it, and what no line covers is unaccounted, so the parts always add up to the stretch.
+its trace alone. Every step is in a stage: start, inputs, units, sessions or end. A step is late
+when it started, or asked for a resource, more than the late bound after it was ready, once its wait
+for a CPU is taken off. Its stretch from ready to start is placed on what the trace says was waited
+on over it, and what no line covers is unaccounted, so the parts always add up to the stretch.
 
 ```text
 cold c round 0, start: state
@@ -23,8 +26,9 @@ cold c round 0, start: state
 
 ### What a stretch is placed on
 
-A step takes the busy and held polls of every task, since they held the thread every task runs on, and
-every other wait only of its own task. An instant two lines cover goes to the first in this table.
+A step takes the busy and held polls of every task, since they held the thread every task runs on,
+and every other wait only of its own task. An instant two lines cover goes to the first in this
+table.
 
 | Part | Comes from |
 | --- | --- |
@@ -44,10 +48,10 @@ every other wait only of its own task. An instant two lines cover goes to the fi
 It opens with a few sentences: how many steps started late across the builds and their time from
 ready to start, how much of it no trace line places, and the stage and workspace most of it was in.
 They name the part most of that went to, which names the call site where the trace has one. Where a
-build's gap to Cargo is known, they also give the widest gap, slower or faster in words, and what the
-handoffs on its critical path took. Its sentences wrap to a terminal's width, so a pager that cuts
-long lines cuts none of them. Every table after lines up in a terminal, its units in its headers,
-times to the tenth of a millisecond or the hundredth of a second.
+build's gap to Cargo is known, they also give the widest gap, slower or faster in words, and what
+the handoffs on its critical path took. Its sentences wrap to a terminal's width, so a pager that
+cuts long lines cuts none of them. Every table after lines up in a terminal, its units in its
+headers, times to the tenth of a millisecond or the hundredth of a second.
 
 1. Per stage and workspace, side by side: the steps its builds ran, the late ones, their time from
    ready to start, the longest, and the part most of it went to.
@@ -67,8 +71,8 @@ times to the tenth of a millisecond or the hundredth of a second.
    the gap the handoffs leave to place elsewhere; a faster build has no gap to place.
 7. Each handoff on the critical path, cut where the program said its output was written, where the
    output released the dependent, where the dependent was ready and where it started, each stretch
-   with what held it. A fused pair's handoff starts where Shikumi read rustc's metadata line; the time
-   from rustc writing the line to the read isn't in the trace.
+   with what held it. A fused pair's handoff starts where Shikumi read rustc's metadata line; the
+   time from rustc writing the line to the read isn't in the trace.
 8. The critical path inside its units, after the handoff into each: every unit that queued 1 ms or
    more on it, and its last unit, each with its queues, its steps and the remainder neither covers.
 9. Each build's trace lines, and its wait lines by kind, which the recording's cost is counted by,
@@ -100,29 +104,29 @@ site. A park ended by a wake from a blocking-pool job or a thread, that no wake 
 kernel chain names, is a remainder of its own, on a line of its own.
 
 The bench reads the capture itself, on every core. It reads within the late steps' windows, and
-further around any step whose worker's switches don't reach its start or end, up to the ends
-of the step's build. Its kernel frames are named from this boot's `/proc/kallsyms`, so a capture from
+further around any step whose worker's switches don't reach its start or end, up to the ends of the
+step's build. Its kernel frames are named from this boot's `/proc/kallsyms`, so a capture from
 another boot is refused.
 
 A capture that also records user chains, `-g` without `--kernel-callchains`, names an off-CPU
-stretch by the code it was called from as well: its innermost user frames, each named from the symbol
-table of the file its process had mapped there, demangled, without debug information. The file is
-read where the capture's mapping record says, and a file whose inode isn't the one mapped names no
-frame. The device isn't compared, since the one the kernel records for a mapping needn't be the one
-`stat` gives the file, as on btrfs. A frame-pointer walk gives frames only as far as the code keeps
-its frame pointers.
+stretch by the code it was called from as well: its innermost user frames, each named from the
+symbol table of the file its process had mapped there, demangled, without debug information. The
+file is read where the capture's mapping record says, and a file whose inode isn't the one mapped
+names no frame. The device isn't compared, since the one the kernel records for a mapping needn't be
+the one `stat` gives the file, as on btrfs. A frame-pointer walk gives frames only as far as the
+code keeps its frame pointers.
 
 A stretch whose worker was parked when its step became ready names that park from the trace's wake
 lines: when it began and ended and what ended it, and which of the build's other workers weren't
 parked then and could have taken the step. Which worker Tokio notified for the step's task, and when
 the kernel woke the parked one, aren't in any record, and the line says so.
 
-With user chains, a stretch spent waiting in a futex also names who held the lock. The code that took
-it is the first frame of the wait's user chain past the C library's call and the standard library's
-lock. A thread of the build switched out inside that same code, and not waiting itself, while the
-stretch ran, or as long again before it, is named as holding it, with where its kernel chain says it
-was. A holder that held the lock on its CPU throughout never switches out, so the line says no holder
-switched out inside that code.
+With user chains, a stretch spent waiting in a futex also names who held the lock. The code that
+took it is the first frame of the wait's user chain past the C library's call and the standard
+library's lock. A thread of the build switched out inside that same code, and not waiting itself,
+while the stretch ran, or as long again before it, is named as holding it, with where its kernel
+chain says it was. A holder that held the lock on its CPU throughout never switches out, so the line
+says no holder switched out inside that code.
 
 ### Wakeups
 
@@ -135,23 +139,23 @@ directory, `/sys/kernel/tracing`.
 ### What the thread ran
 
 With `--cpu`, a system-wide capture of `cpu-clock` at a fixed period with kernel chains, on the
-monotonic clock, `bar late` names what each late step's worker ran, which a switch capture
-can't, and what each held poll's worker ran over its hold, under the step its task held under or
-between its task's steps. Record it with `perf record -a -e cpu-clock -c <ns> -g --kernel-callchains -k
-CLOCK_MONOTONIC --no-buildid`. A capture sampled at a frequency is refused by name, since its samples
-stand for different times.
+monotonic clock, `bar late` names what each late step's worker ran, which a switch capture can't,
+and what each held poll's worker ran over its hold, under the step its task held under or between
+its task's steps. Record it with `perf record -a -e cpu-clock -c <ns> -g --kernel-callchains -k
+CLOCK_MONOTONIC --no-buildid`. A capture sampled at a frequency is refused by name, since its
+samples stand for different times.
 
-Every capture the bench reads is recorded with `--no-buildid`. Without it, perf ends a recording with
-a pass over every event it wrote to collect build IDs, on one core (perf 7.3.1,
+Every capture the bench reads is recorded with `--no-buildid`. Without it, perf ends a recording
+with a pass over every event it wrote to collect build IDs, on one core (perf 7.3.1,
 tools/perf/builtin-record.c, `record__finish_output` and `process_buildids`), which on a large
-capture holds the run long after its last build. The bench names kernel frames from
-`/proc/kallsyms` and files from the capture's MMAP records, so it reads no build ID.
+capture holds the run long after its last build. The bench names kernel frames from `/proc/kallsyms`
+and files from the capture's MMAP records, so it reads no build ID.
 
 Each sample inside the step is in the kernel, named by its kernel chain to where the thread entered
-the kernel, or in the program, and each stands for one period. The rest of the step, off its CPU or between two
-samples, is the remainder. A step's worker is the thread its counters name. In a trace from before
-workers, it's the `shikumi` main thread that took that name last before the build's trace began, so
-an owner started after it isn't read as the build.
+the kernel, or in the program, and each stands for one period. The rest of the step, off its CPU or
+between two samples, is the remainder. A step's worker is the thread its counters name. In a trace
+from before workers, it's the `shikumi` main thread that took that name last before the build's
+trace began, so an owner started after it isn't read as the build.
 
 ### What the kernel side prints
 
@@ -166,17 +170,18 @@ What each of those waits waited behind is [a reading of its own](admission.md).
 ## What a build met of the machine's memory
 
 `bar faults` reads each timed build of a job, Shikumi's and Cargo's in the same rounds, from two
-system-wide captures on the monotonic clock, the job's `cores record`, its kept traces, and a copy of
-`/proc/self/mountinfo` taken while the captures ran, `--mounts`. One capture is every major fault
+system-wide captures on the monotonic clock, the job's `cores record`, its kept traces, and a copy
+of `/proc/self/mountinfo` taken while the captures ran, `--mounts`. One capture is every major fault
 with its address, `perf record -a -e major-faults -c 1 -d --no-buildid --no-buildid-mmap`, and one
 every context switch, `perf record -a -e context-switches -c 1 --no-buildid`. A build is the process
 the bench started inside its timed step and every process whose parents lead to it, from its exec's
 COMM record for its record's wall. The builds are read side by side, on every core.
 
-For each build it prints the wall, its major faults and its switches. Then the time its threads spent
-switched out before their faults, and by file each fault's region and that time. A fault's file is
-the region its process, or the parent it forked from, had mapped at the fault's address, from the
-capture's MMAP records. Each file has a place, from its mapping's device in the mount table:
+For each build it prints the wall, its major faults and its switches. Then the time its threads
+spent switched out before their faults, and by file each fault's region and that time. A fault's
+file is the region its process, or the parent it forked from, had mapped at the fault's address,
+from the capture's MMAP records. Each file has a place, from its mapping's device in the mount
+table:
 
 | Place | The device's filesystem | A fault there is |
 | --- | --- | --- |
@@ -191,12 +196,12 @@ fault capture is recorded with for that reason. A bind mount keeps its source's 
 bound at `/build/incremental` has the place of the directory it's bound from.
 
 The same figures follow for the build's first 50 ms, and for each step of a Shikumi build that
-started late, over its stretch from when it could start to when it did, on the worker that started it
-alone.
+started late, over its stretch from when it could start to when it did, on the worker that started
+it alone.
 
 A fault's stretch runs from its thread's switch-out to its return on the fault's CPU, which the last
-switch-out there marks. It counts only when the thread came back within 1 ms of the fault's end. Each
-limit is printed beside the figures:
+switch-out there marks. It counts only when the thread came back within 1 ms of the fault's end.
+Each limit is printed beside the figures:
 
 - a fault that blocked twice keeps only its last stretch, so it reads short;
 - a fault with no such stretch, one that didn't block or whose stretch wasn't recorded, is counted
@@ -237,11 +242,11 @@ printed a different number of than the file holds, is refused.
 - it placed no executable by copy where the memory root's filesystem runs programs.
 
 A short-memory row's build also worked on disk as it started short of the reserve. Its build line's
-`short` says so of its run directories, its runs' sessions and the copies it handed alike. Its record
-says the worktree's sessions were all at rest on disk once its owner was done, nothing of them left in
-the memory root. How its units seeded isn't held to anything here: a unit whose key has no session, or
-whose seed doesn't check out, runs unseeded wherever its session is, and `bar units` shows how each
-one ran.
+`short` says so of its run directories, its runs' sessions and the copies it handed alike. Its
+record says the worktree's sessions were all at rest on disk once its owner was done, nothing of
+them left in the memory root. How its units seeded isn't held to anything here: a unit whose key has
+no session, or whose seed doesn't check out, runs unseeded wherever its session is, and `bar units`
+shows how each one ran.
 
 An edit-beside-owner-copy row's build started while an owner of its worktree was at work, as its
 record says.
@@ -249,7 +254,8 @@ record says.
 It prints each check's builds held, broken and not observed, names every broken one, and fails when
 one is. Beside the checks it prints, for each build untimed builds came before, whether an owner was
 at work as it started. It also prints each build's owners' keeps from their spans, over their window
-from the first's start to the last's end and summed, and the output bytes their line says they copied.
+from the first's start to the last's end and summed, and the output bytes their line says they
+copied.
 
 ## Tool time by how units ran
 
@@ -285,22 +291,23 @@ share of all of them. The manifest is a published schema at version 1.0.
 
 ## Each unit's compiler against Cargo's
 
-A bar job run with `--comparison` builds both sides with the checkout's `comparison-toolchain`, whose
-`rustc` is the bench's `rustc-timer`, and gives Cargo that rustc as `RUSTC`. The timer runs the real
-rustc beside it and writes one line per run on stderr: its arguments, its environment, its wall on
-the monotonic clock and the CPU `wait4` gave back. That line passes through the Rust builder and
-through Cargo as text, and `--traces` keeps each tool's stderr per round. The comparison job's rows
-are its own, never the timed bar's.
+A bar job run with `--comparison` builds both sides with the checkout's `comparison-toolchain`,
+whose `rustc` is the bench's `rustc-timer`, and gives Cargo that rustc as `RUSTC`. The timer runs
+the real rustc beside it and writes one line per run on stderr: its arguments, its environment, its
+wall on the monotonic clock and the CPU `wait4` gave back. That line passes through the Rust builder
+and through Cargo as text, and `--traces` keeps each tool's stderr per round. The comparison job's
+rows are its own, never the timed bar's.
 
 ```sh
 shikumi-bench bar compared --records <file> --traces <dir> --candidate <shikumi build>
 ```
 
 `bar compared` joins the two tools' runs by crate, version, crate type and test flag, a fused pair's
-one rustc against Cargo's one. Per unit and tool it prints the median and spread of wall and CPU over
-the rounds, and a unit differs only where the medians differ by more than both spreads. A wall that
-differs at equal CPU reads as the slower tool waiting inside rustc, and a CPU that differs as
-different work; a spread much wider under one tool is named. Below five rounds no unit gets a reading.
+one rustc against Cargo's one. Per unit and tool it prints the median and spread of wall and CPU
+over the rounds, and a unit differs only where the medians differ by more than both spreads. A wall
+that differs at equal CPU reads as the slower tool waiting inside rustc, and a CPU that differs as
+different work; a spread much wider under one tool is named. Below five rounds no unit gets a
+reading.
 
 A run is on Shikumi's critical path where the path's spans name its package and version and most of
 its wall falls inside the path's stretches.
@@ -328,7 +335,8 @@ Only what the tools asked rustc for differently counts as a difference. Paths an
 names, and a variable only one side has is named without its value. `CARGO_MANIFEST_DIR` and
 `CARGO_MANIFEST_PATH` compare as the package they name, since Shikumi's are in the store and Cargo's
 in a checkout. A `-C` flag that spells out rustc's default reads the same as leaving it off:
-`opt-level=0`, debug assertions on at opt-level 0, and overflow checks as debug assertions have them.
+`opt-level=0`, debug assertions on at opt-level 0, and overflow checks as debug assertions have
+them.
 
 While it reads the kept traces, a read that runs past a second says on stderr, each second, that
 it's still reading. The report on stdout is the same whether or not that shows.
@@ -345,10 +353,11 @@ a jj v0.47.1 cold build ran, beside what the build's trace says the reserve did.
 | a cold row, one round, with per-thread captures of the runtime thread | 3.11 GiB | drained: 965 units ran with their session on disk, and no run was stopped |
 | a cold row, one round, with the build's timeline and no capture | 11.44 GiB | used: no run was stopped and no session placed on disk |
 
-In the second job the drop was the memory root's own pages. Over Shikumi's build, as the minute lines
-gave it, `MemAvailable` fell 10.8 GB while `Shmem` rose 10.3 GB and the root 10.5 GB. Anonymous pages
-moved 0.65 GB and the slab stayed near 1 GB. The root's pages, the runs' and sessions' files in the
-memory filesystem, are what a run in memory spends, and they're what the reserve's readings count.
+In the second job the drop was the memory root's own pages. Over Shikumi's build, as the minute
+lines gave it, `MemAvailable` fell 10.8 GB while `Shmem` rose 10.3 GB and the root 10.5 GB.
+Anonymous pages moved 0.65 GB and the slab stayed near 1 GB. The root's pages, the runs' and
+sessions' files in the memory filesystem, are what a run in memory spends, and they're what the
+reserve's readings count.
 
 ## The reserve's charge
 
@@ -395,6 +404,6 @@ journal costs about 0.64 ms.
 ## A capture's records counted
 
 `shikumi-bench perf-stats <file>...` counts each perf.data file's records by type on every core. It
-writes, beside each as `<file>.stats.txt`, the totals `perf report --stats` prints, which perf counts
-on one thread. A file it can't count gets its error there instead, and one of compressed records is
-refused, since the events inside them aren't counted.
+writes, beside each as `<file>.stats.txt`, the totals `perf report --stats` prints, which perf
+counts on one thread. A file it can't count gets its error there instead, and one of compressed
+records is refused, since the events inside them aren't counted.

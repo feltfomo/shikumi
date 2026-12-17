@@ -8,12 +8,13 @@ every supported Nix implementation in a VM of its own, as a user the daemon does
 | --- | --- |
 | Nix evaluation and module behavior tested in pure Nix with nix-unit and flake checks | Current |
 | Rust behavior tested with nextest | Current |
-| Store paths, transports and cutoff conformance-tested against all three, on Linux | Current |
+| Store paths, transports and cutoff conformance-tested against all three | Current |
 | Benchmark fixtures, in [the benchmark harness](../bench/README.md) | Current |
 
-[The root AGENTS.md](../../AGENTS.md#gates) lists every check of the gate. How the transports and the
-derivation crate the conformance checks hold work is in [the store transport](../architecture/store-transport.md)
-and [derivations and early cutoff](../architecture/cutoff.md).
+[The root AGENTS.md](../../AGENTS.md#the-checks) lists every check of the gate. How the transports
+and the derivation crate the conformance checks hold work is in [the store
+transport](../architecture/store-transport.md) and [derivations and early
+cutoff](../architecture/cutoff.md).
 
 ## Declarations and the registry
 
@@ -22,9 +23,9 @@ check runs the declaration layer's nix-unit tests against fixture repositories a
 system.
 
 The `registry-no-builds-*` checks, one per Nix implementation, hold the declarations each
-implementation serializes from those fixtures to one tracked reference. The checker's tests hold what
-those declarations give: the document and the rendered findings. For a fixture whose declarations
-fail to evaluate:
+implementation serializes from those fixtures to one tracked reference. The checker's tests hold
+what those declarations give: the document and the rendered findings. For a fixture whose
+declarations fail to evaluate:
 
 - each implementation's failures have to classify as one tracked reference;
 - every project evaluated beside the others on one core has to match it evaluated alone;
@@ -35,7 +36,7 @@ fail to evaluate:
 
 ## Store conformance
 
-Status: current on Linux; unverified on macOS.
+Status: current.
 
 Every store path Shikumi computes has to equal, bit for bit, what each Nix implementation computes.
 Both store transports, early cutoff and roots have to work against each one as a user the daemon
@@ -136,9 +137,9 @@ Shikumi makes the link and registers an indirect root instead, the same on every
 ### Showing the checks fail
 
 The harness exits non-zero when any value differs. `--perturb <case>` alters one case's computed
-values, and `--remove readdressing` or `--remove root` leaves that step out, to show the checks fail.
-A run that can't write its report, as on a full disk, exits 2 naming the stream and why, after its
-own error.
+values, and `--remove readdressing` or `--remove root` leaves that step out, to show the checks
+fail. A run that can't write its report, as on a full disk, exits 2 naming the stream and why, after
+its own error.
 
 Each run marks its work directory unfinished until it ends. A run that finds an earlier run's mark
 fails its `earlier-run` check, naming that run's transport, so a failure an earlier run left behind
@@ -146,16 +147,14 @@ in the same work directory reads as such.
 
 ### The VMs
 
-| VM | Memory | Disk |
-| --- | --- | --- |
-| the socket's | 6 GiB, since the memory root's case runs only there and needs the reserve, its margin and four runs' room available while rustc runs | 1536 MiB |
-| the CLI's and `ssh-ng`'s | 2 GiB | 1536 MiB |
+[nix/conformance.nix](../../nix/conformance.nix) sets each VM's memory, in `transports`, and its
+disk, in `virtualisation.diskSize`, with the reason for each size beside it. The socket's VM is the
+largest in both, since the memory root's case runs only there and its run builds the most.
 
-Each VM prints its guest's memory peak beside its report. The disk holds the most a run keeps on it
-at once, its Rust cases' work directories together, with room to spare.
+Each VM prints its guest's memory peak beside its report.
 
 The VMs keep no core dumps. The CLI's wrong-address case has `nix copy` add a path that all four
 abort on, by design, and that process's core would fill the disk; the crash is still logged.
 
-The checks need KVM, so they don't run on macOS. The Determinate Nix build leaves out its wasm
+The checks need KVM. The Determinate Nix build leaves out its wasm
 builtins, Sentry and OpenTelemetry, none of which touch the store.

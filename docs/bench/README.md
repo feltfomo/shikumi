@@ -1,9 +1,10 @@
 # Benchmark harness
 
 `shikumi-bench`, in `bench/`, measures every speed claim Shikumi makes, every candidate's and every
-backend's, with the same fixtures, as [the philosophy](../philosophy.md#speed-is-measured-not-claimed)
-requires. It's Shikumi's own measurement tooling, not something a repository uses, so it has these
-pages rather than a place among [the capabilities](../capabilities/README.md). Its status is current.
+backend's, with the same fixtures, as [the
+philosophy](../philosophy.md#speed-is-measured-not-claimed) requires. It's Shikumi's own measurement
+tooling, not something a repository uses, so it has these pages rather than a place among [the
+capabilities](../capabilities/README.md). Its status is current.
 
 How it works: [the benchmark harness](../architecture/bench.md).
 

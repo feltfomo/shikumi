@@ -16,9 +16,9 @@ Everything in these pages is an accepted target unless it says it's current, and
   [the store transport](store-transport.md), and the re-addressing and rooting that
   [early cutoff](cutoff.md#early-cutoff) and [roots](roots-and-state.md) rest on;
 - the core's state and execution: the per-user state database, the records, confirmation and push
-  path of [provenance](provenance.md), and [execution](execution.md), which is the action record, the
-  dataflow scheduler, both executors, the build trace and the Rust
-  [language backend](rust-backend.md);
+  path of [provenance](provenance.md), and [execution](execution.md), which is the action record,
+  the dataflow scheduler, both executors, the build trace and the Rust [language
+  backend](rust-backend.md);
 - [the declaration layer](declarations.md)'s composition, catalog, checker, registry document and
   toolchain context;
 - [the context cache](context-cache.md) and [the lock](lock.md) they're evaluated through.

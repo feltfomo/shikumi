@@ -6,10 +6,10 @@ How to write and keep an architecture page: the map at
 its twin in `capabilities/`, the part of the same file name, as "What it gives you:", where one
 exists.
 
-An architecture page is for an engineer who is about to change the system, or who needs to know where
-a change belongs. It answers what the system is for, who owns each part, how work moves through it,
-how long each thing lives, where it may be extended, which invariants protect it, what it depends on
-and how it fails. It's the map. Exact semantics live in the contracts it links to.
+An architecture page is for an engineer who is about to change the system, or who needs to know
+where a change belongs. It answers what the system is for, who owns each part, how work moves
+through it, how long each thing lives, where it may be extended, which invariants protect it, what
+it depends on and how it fails. It's the map. Exact semantics live in the contracts it links to.
 
 ## What a page covers
 
@@ -22,9 +22,9 @@ concern has one owner. If two places decide the same thing, the page says which 
 and treats the other as a defect to fix, not a second rule to describe.
 
 Core flow is the path a normal piece of work takes, start to finish, and where each step runs: which
-process, which thread or pool, inside the Nix sandbox or outside it, on the evaluator or in the core.
-Execution placement is part of the architecture. A page that says "the evaluator isn't in the edit
-loop" while the code calls it on every edit is wrong in a way that costs someone a measurement.
+process, which thread or pool, inside the Nix sandbox or outside it, on the evaluator or in the
+core. Execution placement is part of the architecture. A page that says "the evaluator isn't in the
+edit loop" while the code calls it on every edit is wrong in a way that costs someone a measurement.
 
 Lifetimes say what is created and destroyed together: a process, a command, a build, a worktree, a
 service, a store path and its GC root. Say which lifetime holds which resource and what ends it.
@@ -34,10 +34,10 @@ extension plugs into, with the contract that governs each. Registering an extens
 place is ordinary integration. What signals a wrong seam is one extension's policy duplicated into
 the core.
 
-Protected invariants are the rules a change must not break. State each as a rule a reviewer can check,
-and link the contract or test that holds it. Keep four things apart: what the code does today, the
-invariants it's required to hold, known places where it doesn't hold one yet, and improvements
-accepted for later.
+Protected invariants are the rules a change must not break. State each as a rule a reviewer can
+check, and link the contract or test that holds it. Keep four things apart: what the code does
+today, the invariants it's required to hold, known places where it doesn't hold one yet, and
+improvements accepted for later.
 
 Code that breaks an established invariant is a defect, recorded as a known violation with its owner.
 It doesn't demote the invariant to a future target. Only a guarantee the system never claimed, a
@@ -53,9 +53,10 @@ what's refused, what stops the whole operation, and what the system never does o
 
 ## Shape
 
-There's no template. A page writes the sections it needs, in the order its reader needs them, and one
-concern can take a page while another takes a sentence. Don't impose a named industry pattern on a
-system that wasn't built as one, and don't describe the system in a vocabulary its code doesn't use.
+There's no template. A page writes the sections it needs, in the order its reader needs them, and
+one concern can take a page while another takes a sentence. Don't impose a named industry pattern on
+a system that wasn't built as one, and don't describe the system in a vocabulary its code doesn't
+use.
 
 Use a diagram where it explains a real flow or dependency direction that prose would make the reader
 assemble in their head. Draw it in Mermaid, as [the writing guide](writing.md#show-before-you-tell)
@@ -86,13 +87,13 @@ event, as the writing guide's history rule allows.
 who finds the code and the page disagreeing treats it as a defect in whichever is wrong, and source
 wins until someone decides otherwise.
 
-The architecture can evolve. An owner can split, a flow can move to another process, an invariant can
-be replaced by a better one. That happens as an explicit, reviewed change that states the old shape,
-the new shape and why, and lands with its contracts and tests. It never happens by a feature quietly
-working around the old rule.
+The architecture can evolve. An owner can split, a flow can move to another process, an invariant
+can be replaced by a better one. That happens as an explicit, reviewed change that states the old
+shape, the new shape and why, and lands with its contracts and tests. It never happens by a feature
+quietly working around the old rule.
 
-Difficulty doesn't license a bypass. If honouring an invariant makes a fix hard, the fix is harder; it
-doesn't get to break the invariant locally, add a special case beside the owner or leave the page
+Difficulty doesn't license a bypass. If honouring an invariant makes a fix hard, the fix is harder;
+it doesn't get to break the invariant locally, add a special case beside the owner or leave the page
 describing a rule the code doesn't keep. When the invariant itself is wrong, say so and change it
 through review.
 

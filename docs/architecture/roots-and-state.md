@@ -1,48 +1,48 @@
 # Roots and state
 
 A worktree keeps its live outputs rooted through generations of manifests, a shared warm manifest
-keeps recently hit outputs past their worktree, and the daemon's collection takes the rest. The action
-index, provenance records and every other piece of shared state live in one per-user state database
-that every command writes through transactions.
+keeps recently hit outputs past their worktree, and the daemon's collection takes the rest. The
+action index, provenance records and every other piece of shared state live in one per-user state
+database that every command writes through transactions.
 
 What it gives you: [roots and state](../capabilities/roots-and-state.md).
 
 ## Action index
 
-The action index is a Shikumi-level index of which unit outputs are known to exist locally and in each
-binary cache, so the core asks a cache only for paths it expects to find. A cache can publish one
-manifest per commit, so a fresh worktree fetches one manifest and then targeted NARs.
+The action index is a Shikumi-level index of which unit outputs are known to exist locally and in
+each binary cache, so the core asks a cache only for paths it expects to find. A cache can publish
+one manifest per commit, so a fresh worktree fetches one manifest and then targeted NARs.
 
 **Current:** the local index, a row per action's derivation naming the content-addressed output it
-gave, whichever executor ran it, in the state database. It's a hint: what decides is the output's home,
-a stat of the cache's copy or a hold of the store's, as [Shikumi's cache](cache.md#one-home-per-output)
-says. A store-homed row whose output the store has lost goes at the warm manifest's next refresh. The
-binary cache side is a target.
+gave, whichever executor ran it, in the state database. It's a hint: what decides is the output's
+home, a stat of the cache's copy or a hold of the store's, as [Shikumi's
+cache](cache.md#one-home-per-output) says. A store-homed row whose output the store has lost goes at
+the warm manifest's next refresh. The binary cache side is a target.
 
 ## GC roots
 
 Each build's generation is identified by one manifest path computed over its whole live set, the
 outputs the store is home to and those the cache is home to alike, which needs no store call. What's
-added to the store and rooted is a second tree over the store part only: the outputs whose home is the
-store. The worktree roots it at `.shikumi/roots/`, beside a
-bounded number of previous generations. A deleted worktree leaves a dangling root, which the next GC
-drops along with whatever only it held.
+added to the store and rooted is a second tree over the store part only: the outputs whose home is
+the store. The worktree roots it at `.shikumi/roots/`, beside a bounded number of previous
+generations. A deleted worktree leaves a dangling root, which the next GC drops along with whatever
+only it held.
 
 **Current**, in `shikumi-outputs`:
 
 ### Manifests
 
-A manifest is a content-addressed path listing the paths it names and referring to them. A set larger
-than 4096 paths is a tree of manifests split by the paths' hash characters. A path's place depends only
-on its own hash, so a build that changes a few outputs re-adds the few manifests above them and finds
-the rest valid.
+A manifest is a content-addressed path listing the paths it names and referring to them. A set
+larger than 4096 paths is a tree of manifests split by the paths' hash characters. A path's place
+depends only on its own hash, so a build that changes a few outputs re-adds the few manifests above
+them and finds the rest valid.
 
 ### Generations
 
-`Generations` keeps a directory's newest generations, numbered, each a plain link to its manifest. The
-directory registers one indirect root, `root`, on a manifest naming the kept generations' manifests.
-The daemon's collector walks each root's closure on its own, so one root per generation would walk
-every output they share once per generation; one root walks the union once.
+`Generations` keeps a directory's newest generations, numbered, each a plain link to its manifest.
+The directory registers one indirect root, `root`, on a manifest naming the kept generations'
+manifests. The daemon's collector walks each root's closure on its own, so one root per generation
+would walk every output they share once per generation; one root walks the union once.
 
 Writers take the directory's lock file. Every link appears by a rename, and the new `root` replaces
 the old one before an older generation's link goes, so the directory always roots a whole set of
@@ -58,16 +58,16 @@ A build's set is its units' outputs, each local where the cache is its home. `Ro
 
 Each generation lists its identity and the paths it holds locally in a file beside its link, written
 before the link. So the next build, a no-op among them, finds them without the store; a generation
-without one holds nothing locally. A dropped generation's list goes with its link, and what it listed
-stops being live. A list of warm-state snapshots beside a generation is nothing's, and the next look
-under the directory's lock removes it.
+without one holds nothing locally. A dropped generation's list goes with its link, and what it
+listed stops being live. A list of warm-state snapshots beside a generation is nothing's, and the
+next look under the directory's lock removes it.
 
 ### Writing by files alone
 
-A generation whose store tree's top is the newest generation's, and whose root over the tops that stay
-is the root the link names, is written by files alone. That's a link to the same manifest and its
-lists, and an older generation dropped by removing its link and its lists. Telling takes two computed
-paths and two links read. The trace says which a write was, `rooting-files` or `rooting`.
+A generation whose store tree's top is the newest generation's, and whose root over the tops that
+stay is the root the link names, is written by files alone. That's a link to the same manifest and
+its lists, and an older generation dropped by removing its link and its lists. Telling takes two
+computed paths and two links read. The trace says which a write was, `rooting-files` or `rooting`.
 
 A write that changes the store part adds the store tree and registers the root. A build that leaves
 its runs' keeps to the worktree's ingest owner leaves that write to it too, since it starts one
@@ -78,37 +78,26 @@ snapshots between its outputs and its local paths reads that listing as nothing.
 
 ### A moved worktree
 
-A worktree moved or copied keeps its links, but the daemon's registration of its root names where the
-link was made, so the next collection would drop it and take what it roots. A build whose set is
+A worktree moved or copied keeps its links, but the daemon's registration of its root names where
+the link was made, so the next collection would drop it and take what it roots. A build whose set is
 unchanged registers the root again when the registration doesn't point back.
 
 ### The no-op guards
 
-A build that roots its outputs decides from files whether it needs the daemon at all. The guards hold
-when:
-
-- the store is the local daemon's, at the store directory its files are in;
-- the plan came from its cache;
-- the generations' links and the root name manifests on disk, and the root names exactly the kept
-  generations;
-- every unit was found, and their outputs are the newest generation's set, its identity and its local
-  list included;
-- the daemon's registration of the root points back at its link;
-- every path of that set is on disk, in the store or, for one the cache holds, at its copy.
-
-`Guard` in `shikumi-outputs` is their one definition. They read links, the generation's lists and stat
-paths, never the store's database. They're worth their checks because a connection costs the daemon's
-start, and Lix starts a whole process for each connection on every platform, where CppNix and
-Determinate fork without exec.
+A build that roots its outputs decides from files whether it needs the daemon at all. Its guards are
+the variants of `Guard` in `shikumi-outputs`, each beside what it holds. They read links, the
+generation's lists and stat paths, never the store's database. They're worth their checks because a
+connection costs the daemon's start, and Lix starts a whole process for each connection on every
+platform, where CppNix and Determinate fork without exec.
 
 A validity query reads only the database's registrations, never the files, so a path removed outside
 Nix's rules passes it and fails the stat. The one case the query catches and the guards miss is a
 registration lost with its files still there.
 
 The guards take the registrations to be under `/nix/var/nix/gcroots/auto`, as CppNix 2.35.3 and Lix
-2.95.4 and 2.96.0 make them (`addIndirectRoot` in `gc.cc`). How they behave on installs outside NixOS,
-Determinate's daemon among them, isn't verified; a daemon that keeps its registrations elsewhere fails
-the registration guard, which costs the build a query.
+2.95.4 and 2.96.0 make them (`addIndirectRoot` in `gc.cc`). How they behave on installs outside
+NixOS, Determinate's daemon among them, isn't verified; a daemon that keeps its registrations
+elsewhere fails the registration guard, which costs the build a query.
 
 ### Only through the local daemon
 
@@ -117,32 +106,33 @@ transport refuses it.
 
 ### Holds
 
-Every check whose answer decides what's reused, named or rooted is a hold, not a bare validity query.
-The transport takes the daemon's temporary roots on the paths, on a connection kept for the hold, and
-then asks which are valid. A path found valid stays valid until the caller drops the hold, whoever
-collects meanwhile.
+Every check whose answer decides what's reused, named or rooted is a hold, not a bare validity
+query. The transport takes the daemon's temporary roots on the paths, on a connection kept for the
+hold, and then asks which are valid. A path found valid stays valid until the caller drops the hold,
+whoever collects meanwhile.
 
 A hold grows: a build puts every check it makes into one, rooting its outputs included, on one
-connection. The hold takes it from the pool's idle ones or opens it on its first check, so it pays at
-most one handshake however many it makes. Checks made at once go to the daemon together, as one
-request, so a thousand units finding index hits at once wait for a few round trips, not a thousand in
-turn.
+connection. The hold takes it from the pool's idle ones or opens it on its first check, so it pays
+at most one handshake however many it makes. Checks made at once go to the daemon together, as one
+request, so a thousand units finding index hits at once wait for a few round trips, not a thousand
+in turn.
 
 Building a manifest tree, writing a generation, refreshing the warm manifest, re-addressing and
 pushing each hold what they found until they've added, rooted or uploaded it. A path about to be
-produced is held before it exists. One derivation per unit holds a unit's `.drv` and its output before
-adding the one and building the other, so each stays held whichever connection or process adds, builds
-or reads it.
+produced is held before it exists. One derivation per unit holds a unit's `.drv` and its output
+before adding the one and building the other, so each stays held whichever connection or process
+adds, builds or reads it.
 
 The CLI transport keeps no connection between commands, so a hold keeps a process instead,
-`nix-store --serve --write`. Its serve protocol takes a temporary root on every path it's asked about,
-valid or not yet, and keeps it until the process exits. It exits with its holder, killed or not, once
-its input closes.
+`nix-store --serve --write`. Its serve protocol takes a temporary root on every path it's asked
+about, valid or not yet, and keeps it until the process exits. It exits with its holder, killed or
+not, once its input closes.
 
 ## Eviction
 
-Nix GC has no notion of least recently used, so Shikumi keeps a warm manifest of recently hit outputs
-with its own last-used times, shared by every worktree, and leaves the rest to the daemon's GC.
+Nix GC has no notion of least recently used, so Shikumi keeps a warm manifest of recently hit
+outputs with its own last-used times, shared by every worktree, and leaves the rest to the daemon's
+GC.
 
 **Current:** `WarmManifest` in `shikumi-outputs`. A hit writes the last-used time to the state
 database. A refresh drops what expired and what the store doesn't hold, and roots the rest as one
@@ -150,32 +140,42 @@ generation in the user's state directory, so what expired is collectable as soon
 
 The same refresh retires the action index. It asks the store about the warm outputs and every action
 row's output whose home is the store in one batched check under one hold. It drops the warm rows and
-action rows whose output is gone in one transaction; a cache-homed row goes only at
-[the cache's eviction](cache.md#eviction). Action outputs it finds valid stay in the index but aren't
-rooted, since only a hit makes an output warm. The scheduler that hits and refreshes it isn't built.
+action rows whose output is gone in one transaction; a cache-homed row goes only at [the cache's
+eviction](cache.md#eviction). Action outputs it finds valid stay in the index but aren't rooted,
+since only a hit makes an output warm. The scheduler that hits and refreshes it isn't built.
 
 ## Non-redistributable marks
 
-Non-redistributable marks travel with an output, and the push path refuses to upload a marked path to a
-public cache. They're current, in the same record as provenance.
+Non-redistributable marks travel with an output, and the push path refuses to upload a marked path
+to a public cache. They're current, in the same record as provenance.
 
 ## One owner for shared state
 
-Commands run concurrently: two builds in two worktrees, or a build beside a format. The action index,
-provenance records and the warm manifest with its last-used times live in one per-user state database that every command writes through transactions, so the database
-is their single owner. Each worktree's root generations are written by atomic rename under a
-per-worktree lock. The database's schema is versioned, with migrations, as
-[the contracts](contracts.md#the-state-database) explain.
+Commands run concurrently: two builds in two worktrees, or a build beside a format. The action
+index, provenance records and the warm manifest with its last-used times live in one per-user state
+database that every command writes through transactions, so the database is their single owner. Each
+worktree's root generations are written by atomic rename under a per-worktree lock. The database's
+schema is versioned, with migrations, as [the contracts](contracts.md#the-state-database) explain.
 
-**Current:** `shikumi-state` owns the file, `state.sqlite` under `$XDG_STATE_HOME/shikumi`, and is the
-only code that opens it. It holds provenance records with each output's home, the local action index
-and source-reads index, the warm manifest's times, the records of kept incremental sessions, Shikumi's
-cache's rows and the registry of the user's worktrees.
+**Current:** `shikumi-state` owns the file, `state.sqlite` under `$XDG_STATE_HOME/shikumi`, and is
+the only code that opens it. It holds:
+
+- provenance records, with each output's home and its non-redistributable mark;
+- the local action index, with every output each derivation gave;
+- the source-reads index;
+- the warm manifest's times;
+- the records of kept incremental sessions;
+- what's known of each derivation's reproducibility;
+- which metadata output each codegen output's compile released, so a pair is reused whole;
+- Shikumi's cache's rows;
+- the registry of the user's worktrees.
+
+`MIGRATIONS` in `shikumi-state`'s `schema` module creates each table and says what it holds.
 
 ### Transactions
 
-It's SQLite in WAL mode, so reads run beside a write. Every write transaction starts with
-`BEGIN IMMEDIATE`, taking the write lock before it reads, so two commands can't both read a value and lose
+It's SQLite in WAL mode, so reads run beside a write. Every write transaction starts with `BEGIN
+IMMEDIATE`, taking the write lock before it reads, so two commands can't both read a value and lose
 one's update. A transaction that finds another command holding the lock waits for it.
 
 ### Durability
@@ -183,23 +183,22 @@ one's update. A transaction that finds another command holding the lock waits fo
 A commit's durability is a property of what it wrote, each kind of write declaring what losing it
 costs. `Kind` in `shikumi-state`'s `durability` module is the one list.
 
-- A commit carrying a provenance record, a record carried to a content-addressed path, or a confirmed
-  or refused one waits for the disk before anyone hears it committed. A path the push only reaches
-  passes with no record, and a derivation built from an input with no record is recorded built. So a
-  record lost to a power cut while the daemon's registration survives would let an asserted output's
-  bytes reach a shared cache.
+- A commit carrying a provenance record, a record carried to a content-addressed path, or a
+  confirmed or refused one waits for the disk before anyone hears it committed. A path the push only
+  reaches passes with no record, and a derivation built from an input with no record is recorded
+  built. So a record lost to a power cut while the daemon's registration survives would let an
+  asserted output's bytes reach a shared cache.
 - An eviction waits too, since it changes provenance records. So does a write of where the cache
   holds a path, and of its landing: lost, a record would name the cache as a home whose copy no row
   says where to find, or a front-tier copy the owner already removed.
-- A commit of writes whose loss is a miss doesn't wait: the action index's entries, a pair's
-  recorded partner, source reads, kept sessions' records, the warm manifest's times, the worktree registry, and the forgets and
-  refreshes of each. The database runs `synchronous=NORMAL`, whose WAL keeps it whole and
-  can lose only the last commits, and a durable commit syncs the WAL, which makes every earlier commit
-  durable with it.
+- A commit of writes whose loss is only a miss doesn't wait. `Kind` marks each such kind `Lossy`,
+  with what losing it costs. The database runs `synchronous=NORMAL`, whose WAL keeps it whole and
+  can lose only the last commits, and a durable commit syncs the WAL, which makes every earlier
+  commit durable with it.
 - A group mixing both waits.
 
-A reused source-reads record is refreshed only once it's older than a quarter of its expiry, once per
-build, so most builds that reuse one write nothing.
+A reused source-reads record is refreshed only once it's older than a quarter of its expiry, once
+per build, so most builds that reuse one write nothing.
 
 ### The committer
 
@@ -210,8 +209,8 @@ thousand, so their records share a few commits rather than each paying an fsync 
 lock, and the lock is only ever contended between processes. The queue is bounded, and the committer
 ends with the database, after answering what's queued. A caller that traces its write gets back when
 each part of it ran: its wait in the queue, the transaction's wait for the write lock, the group's
-other writes before and after its own, its own run, the commit, and any WAL sync, with the WAL's size
-in pages as the commit wrote it.
+other writes before and after its own, its own run, the commit, and any WAL sync, with the WAL's
+size in pages as the commit wrote it.
 
 The committer's connection never checkpoints: SQLite's automatic checkpoint is off on it, and its
 start fails if SQLite refuses that, so no commit pays for the WAL's size. The WAL is copied into the
@@ -221,9 +220,9 @@ before it returns.
 ### Reads
 
 Reads run off the runtime's workers: an async caller's on Tokio's blocking pool, and a unit's own
-lookups in dataflow inside its decision's job on the data-parallel pool. No more run at once than the
-connections the database keeps open for them, and a read past them waits for one to come back. So a
-wide build's thousand lookups queue for a connection rather than each opening one.
+lookups in dataflow inside its decision's job on the data-parallel pool. No more run at once than
+the connections the database keeps open for them, and a read past them waits for one to come back.
+So a wide build's thousand lookups queue for a connection rather than each opening one.
 
 ### Migrations
 

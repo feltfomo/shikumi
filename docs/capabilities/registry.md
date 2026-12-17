@@ -42,10 +42,11 @@ neither is a package. The document names packages by their catalog name and hold
 
 ## Identical across worktrees
 
-Two worktrees of one commit, at any paths, with any untracked files, produce the same bytes, on every
-supported Nix. Every implementation serializes the same declarations and yields the same findings for
-a declaration that doesn't inspect the evaluator. One that asks which evaluator it runs on, through
-`builtins.nixVersion` or a test for a builtin, gets that evaluator's answer, as Nix gives it.
+Two worktrees of one commit, at any paths, with any untracked files, produce the same bytes, on
+every supported Nix. Every implementation serializes the same declarations and yields the same
+findings for a declaration that doesn't inspect the evaluator. One that asks which evaluator it runs
+on, through `builtins.nixVersion` or a test for a builtin, gets that evaluator's answer, as Nix
+gives it.
 
 A string that carries the repository's location or a store path is refused. Source positions are
 relative to the repository root, and the evaluation sees no environment variables.
@@ -57,16 +58,16 @@ Producing the document writes nothing in the checkout.
 ## The viewer
 
 The viewer prints the project list, one project's detail, the document, its findings, the
-declarations as Shikumi read them, the toolchain context, the schemas and the declarations reference.
-It runs from the repository root or is given `--root`. It refuses a document with a diagnostic the
-same way every consumer does, rendering each finding against the repository's files.
+declarations as Shikumi read them, the toolchain context, the schemas and the declarations
+reference. It runs from the repository root or is given `--root`. It refuses a document with a
+diagnostic the same way every consumer does, rendering each finding against the repository's files.
 
 Given `--trace <file>`, a view that composes writes the run's build trace there, as `shikumi build
---trace` does. It has a span for each evaluation, each step of placing its keyed copies, and each step of
-setting up the store an evaluation reads. The keyed-copy stage's span also says its work by kind over
-its files, and how long its workers waited with no file in hand.
+--trace` does. It has a span for each evaluation, each step of placing its keyed copies, and each
+step of setting up the store an evaluation reads. The keyed-copy stage's span also says its work by
+kind over its files, and how long its workers waited with no file in hand.
 
-```fish
+```
 shikumi registry list
 shikumi registry show web
 shikumi registry document --focus web

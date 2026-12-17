@@ -30,8 +30,8 @@ shows the thing fastest: a diagram, a snippet, or for a reference page a table. 
 detail start.
 
 - **Diagrams:** draw one for any structure, flow or ownership split that takes more than a paragraph
-  to describe. Use Mermaid in a fenced `mermaid` block, which GitHub renders. Keep a diagram to about
-  a dozen nodes, and split it by zoom level when it grows past that.
+  to describe. Use Mermaid in a fenced `mermaid` block, which GitHub renders. Keep a diagram to
+  about a dozen nodes, and split it by zoom level when it grows past that.
 - **Snippets:** show real usage for any command, interface, file format or config. Copy it from
   something that runs, label the fence with its language, and cut it down to the part that matters.
   A feature that isn't built has no snippet yet; don't invent one.
@@ -73,20 +73,86 @@ Leave these out:
 - emoji, decorative arrows and smart quotes
 - the history of how a design got here, unless the live design looks wrong without it
 
-A doc states what's true of the product. Progress through a plan, such as "in progress" or a
-roadmap's stage names, belongs in the planning record outside this repository. A capability's status
-is the exception, in the vocabulary [the capability-pages guide](capability-pages.md#status)
-defines.
+A doc states what's true of the product now. The one exception is a capability's status, which can
+name a target not built yet, in the vocabulary
+[the capability-pages guide](capability-pages.md#status) defines.
 
 ## Code comments
 
-Comments follow the same rules, at the scale of a line. A comment explains the constraint or failure
-the code guards against, never what the code does. Don't restate a signature, narrate steps, add
-divider comments or comment every function regardless of complexity.
+A comment says what the code can't. It gives the constraint, the failure or the fact from outside
+that a reader can't get from the code: what an upstream tool prints, why a bound is what it is,
+which case a branch guards. It never says what a name, a type or the body already says, and it
+never argues that the code is correct. That argument goes in a test or the commit.
+
+### Put each sentence where it belongs
+
+Each sentence goes at the narrowest place that owns it.
+
+- A file's header says what the file owns. After that it holds only what's true across the whole
+  file, which no single function, type, branch or value owns.
+- The reason for one step, case or value goes at that step, case or value.
+- A list of cases, kinds, fields or formats is a reference. It goes where they're defined, or on a
+  page in [the reference](../reference/README.md) that the comment links.
+- Flow across components, cost growth, lifetimes and failure behaviour go in
+  [the architecture](../architecture/README.md), linked from the code, never restated there.
+- Measured figures leave comments for [the records](../records/) or the benchmark pages, where a
+  new measurement updates them.
+
+Length follows from placement. A header whose every sentence passes stays whole, however long. One
+that fails is wrong, however short. A change that adds to a header sorts the whole header again,
+and whatever fails moves to its home in the same change.
+
+### Write short sentences
+
+Write short, plain sentences, one idea each. Don't chain clauses with colons and semicolons; split
+them. When a comment names more than two things, give each its own sentence or list item. Prefer
+plain words to stacked nouns: "the files a run reads", not "a run's source-read set".
+
+Don't document an item whose name and type already say it, such as "the unit's name" on a field
+called `name`. Document one when its name and type leave out something a caller needs: units,
+ownership, an invariant, when it's empty or absent, or what it costs.
+
+### An example
+
+`nix/declarations-no-builds.sh` opened with a 63-line header. Most of it described each step the
+script runs, the order they run in, the space they share and a rule about pipes:
+
+```bash
+# `fixtures`: what an implementation decides is the serialized declarations, so each fixture
+# repository goes through the producer once and has to come out as
+# REFERENCES/<fixture>/declarations.json byte for byte, with the location of the store copy it was
+# evaluated from written as `@root@`. ...
+#
+# the steps run side by side, but for those in `alone`, which run one after another beside the
+# rest. ...
+#
+# under pipefail no reader that stops early, such as `grep -q` or `head`, reads from a pipe: ...
+```
+
+Sorted by these rules, the header keeps what the file owns and how it's called:
+
+```bash
+# the `registry-no-builds-*` checks' body, run once per Nix implementation with that
+# implementation's `nix-instantiate` first on PATH, beside `shikumi` and `git`.
+#
+# usage: declarations-no-builds.sh LAYER NIXPKGS FIXTURES PLANTED REFERENCES REPOSITORY NIXPKGS_HASH
+#        UNWRAPPED OUT [STEP...]
+```
+
+Each step's paragraph moved to its `step_` function, and the sentence about `alone` moved to the
+array. The rule about pipes went, because [the Nix style guide](nix-style.md#shell-in-nix) states it
+and the gate's `lint-pipes` check holds it.
+
+### Rules for every comment
 
 - No sentence in a comment starts with a capital letter unless the word needs one: a name, an
   acronym, an identifier or a marker such as `TODO:`. That covers `//`, `///`, `//!`, `/* */` and
   `#` alike, and every sentence, not only the first. Pages and headings keep normal capitalization.
+- A comment line, like a Markdown line, is at most 100 columns wide, the width rustfmt and nixfmt
+  lay code out to. Neither formatter wraps a comment, so the gate's `width` check holds it. A line
+  that can't break is exempt: a table row, a line of a fenced code block, or one whose overlong
+  word, such as a link, wouldn't fit on a line of its own.
+- No divider comments: a comment that's only a run of `-`, `=`, `*` or `#`.
 - A comment is true of the whole file it sits in, not just its hunk. Touching a file brings every
   comment in it into line with this section, including comments you didn't write.
 - A module's `//!` comment says in plain words what it owns, never just its name.
@@ -98,6 +164,9 @@ divider comments or comment every function regardless of complexity.
 - A TODO names the concrete condition it waits on.
 - No attribution, model or tool names, task ids or plan stage labels in source or commit messages.
 
+The gate's `comments` check holds the capital letters and the dividers. Placement, restatement and
+density stay with review.
+
 Fixed legal and third-party notices are exempt and stay exactly as written.
 
 ## Before you finish
@@ -107,6 +176,6 @@ Fixed legal and third-party notices are exempt and stay exactly as written.
 - No paragraph runs long, which `docs-length` holds, and no table cell is a sentence.
 - Every snippet came from something that runs.
 - Every link resolves, which the gate's `links` check holds.
-- Nothing names a private consumer or the maintainer's machines, which the `private-names` check holds
-  for exact names and your review holds for descriptions.
+- Nothing names a private consumer or the maintainer's machines, which the `private-names` check
+  holds for exact names and your review holds for descriptions.
 - Every comment in a file you touched still holds against the whole file.

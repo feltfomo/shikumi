@@ -10,22 +10,13 @@ layout and lints; this page covers what it can't check.
 
 ## What the gate holds
 
-[The root AGENTS.md's Gates section](../../AGENTS.md#gates) lists the `format`, `clippy` and `nextest`
-checks. rustfmt runs with its defaults; the repository has no rustfmt config file. Clippy runs over
-tests and binaries as well as libraries with warnings denied, so a lint set to `warn` fails the gate
-as surely as one set to `deny`.
+[The root AGENTS.md's list of checks](../../AGENTS.md#the-checks) lists the `format`, `clippy` and
+`nextest` checks. rustfmt runs with its defaults; the repository has no rustfmt config file. Clippy
+runs over tests and binaries as well as libraries with warnings denied, so a lint set to `warn`
+fails the gate as surely as one set to `deny`.
 
-The root `Cargo.toml` sets these lints for the whole workspace:
-
-| Lint | Level | Why it's on |
-| --- | --- | --- |
-| `unsafe_op_in_unsafe_fn` | deny | an unsafe operation needs its own block, even in an unsafe fn |
-| `missing_debug_implementations` | warn | every public type can be printed in a failure |
-| `unreachable_pub` | warn | `pub` means reachable from outside the crate |
-| `clippy::dbg_macro` | deny | no debugging leftovers |
-| `clippy::multiple_unsafe_ops_per_block` | deny | an `unsafe` block wraps one operation |
-| `clippy::todo` | deny | no unfinished code paths |
-| `clippy::undocumented_unsafe_blocks` | deny | every `unsafe` block says why it's sound |
+The root `Cargo.toml`'s `[workspace.lints]` sets the lints every crate takes, each with a comment
+saying why it's on. That table is the one list of them; this page doesn't repeat it.
 
 Every crate opts in with `[lints] workspace = true`, and a new crate does the same; the gate's
 `lint-manifests` check fails a crate manifest without it. A finding is fixed, not silenced: nothing
@@ -33,20 +24,27 @@ in the tree carries an `#[allow]` or `#[expect]`.
 
 ## Workspace and manifests
 
-- One Cargo workspace at the root, with resolver 3, edition 2024 and `rust-version = "1.89"`. A
-  crate takes its edition, `rust-version`, licence and repository from `[workspace.package]`.
+- One Cargo workspace at the root. A crate takes its edition, `rust-version`, licence and repository
+  from the root `Cargo.toml`'s `[workspace.package]`.
 - Dependencies follow [contributing's rules](contributing.md#dependencies). A crate never names
   its own version of a shared dependency.
 - A crate that isn't for publishing says `publish = false` and has a one-line `description`.
-- The gate builds with the toolchain nixpkgs pins, not with 1.89, so the declared minimum isn't
-  checked. Don't rely on it as tested.
+- The gate builds with the toolchain nixpkgs pins, not with the declared `rust-version`, so that
+  minimum isn't checked. Don't rely on it as tested.
 
 ## Errors
 
 - A library's errors are its own types: an enum or a newtype with a hand-written `Display` and an
-  empty `impl std::error::Error`. The tree uses neither `anyhow` nor `thiserror`.
+  empty `impl std::error::Error`, which the gate's `lint-errors` check holds.
+- An error's message includes its cause, and its `source()` returns none. Every binary prints an
+  error by its message alone, so a cause in both would print twice under a reporter that walks the
+  chain, and nothing here walks it.
 - An error carries the context a reader needs to act, such as the path that failed to open or the
   scenario that broke, in its message.
+- The tree uses neither `anyhow` nor `thiserror`. `thiserror`'s `#[from]` and `transparent` set
+  `source()`, which this convention leaves empty, and a message that lists paths or warnings needs a
+  hand-written `Display` anyway. What it would replace is an empty `impl Error` and a `From` impl
+  per wrapped error.
 - A binary's `main` returns `ExitCode` and prints `<binary>: <message>` to stderr on failure.
 - `expect` is for an invariant the code already guarantees, and its message states that invariant:
   `"a schema always serializes"`, not `"failed"`. `unwrap` appears outside tests only on writes to a
@@ -108,8 +106,8 @@ names in `names`.
 ## Unsafe code
 
 `unsafe` is allowed where it's the only way to reach the platform, such as `getrusage` through
-`libc`. Each `unsafe` block is as small as the call it wraps, and carries a `// SAFETY:` comment that
-says why every requirement of that call holds there. The gate holds both halves: Clippy's
+`libc`. Each `unsafe` block is as small as the call it wraps, and carries a `// SAFETY:` comment
+that says why every requirement of that call holds there. The gate holds both halves: Clippy's
 `multiple_unsafe_ops_per_block` refuses a block with more than one unsafe operation, and
 `undocumented_unsafe_blocks` one without the comment right above it. Whether the comment's reasons
 are true is still held in review.
@@ -117,42 +115,46 @@ are true is still held in review.
 ## Removing a tree
 
 A tree is removed through `shikumi_tree::remove_tree`, never std's or Tokio's `remove_dir_all`.
-[shikumi-tree's header](../../crates/tree/src/lib.rs) says what its walk holds that theirs
-doesn't, and the gate's `lint-removal` check fails a `remove_dir_all` anywhere else.
+`remove_tree`'s doc in [shikumi-tree](../../crates/tree/src/lib.rs) says what its walk holds that
+theirs doesn't, and the gate's `lint-removal` check fails a `remove_dir_all` anywhere else.
 
 ## Concurrency
 
-Independent work runs on every core, on `shikumi-parallel`'s data-parallel pool, as `repo-check`
-does, sized from `available_parallelism` at run time. Where output is a contract, it stays in input
-order whatever order the work finishes in.
+[The shikumi-parallel reference](../reference/parallel.md) says which call to reach for. These are
+the rules behind it.
 
-A measurement is the exception: it runs alone, so it doesn't measure its neighbours. The Cargo
-baseline measures from one thread, because its CPU time comes from `RUSAGE_CHILDREN`, which another
-thread reaping a child would disturb.
+- Independent work runs on every core. A CPU-bound batch, such as hashing, parsing or scanning many
+  items, runs on the data-parallel pool, Rayon's global one, sized from `available_parallelism` at
+  run time. Async code hands it over with `shikumi_parallel::run`, so it never runs on a runtime
+  worker.
+- Where output is a contract, it stays in input order whatever order the work finishes in.
+- One Tokio runtime per process. A build's is `shikumi_parallel::runtime`: one worker per core the
+  build may use, its blocking threads started ahead and kept, and the LIFO slot off.
+  [The architecture](../architecture/execution.md#the-core) says why. A harness that drives one
+  operation at a time, such as the conformance harness, uses one current-thread runtime.
+- A blocking call in async code goes to the blocking pool through `shikumi_parallel::blocking`, and
+  a program starts through `shikumi_parallel::process`. The gate's `lint-blocking` check fails a
+  `spawn_blocking`, a `tokio::fs` call or a `tokio::process` spawn anywhere else, since Tokio would
+  run those without naming where they started, and its spawn waits on the worker for the program's
+  exec.
+- No std or parking_lot guard, and no `RefCell` borrow, is held across an `.await`. Clippy's
+  `await_holding_lock` and `await_holding_refcell_ref` hold it. A Tokio mutex is held across one
+  only when the guarded work is itself async, such as reading the jobserver's pipe.
+- Concurrent work has an owner. Independent CLI invocations and daemon requests run as tasks in a
+  `JoinSet` with a bounded number in flight, owned by the call that started them.
+- A child process is killed, and a daemon connection closed, when the future that holds it is
+  dropped. A connection goes back to its pool only after an operation finished cleanly.
+- A wait made on purpose goes through `shikumi_parallel::sleep` or `pause`, which tell the build's
+  trace where and how long. `lint-sleeps` fails a bare std or Tokio sleep in product code.
+- A thread with a reason not to be on a pool, one that waits on a pipe, a child or a peer, starts
+  through `shikumi_parallel::thread`, named, counted and joined by its owner. `lint-threads` fails
+  std's spawn, scope or builder, or a Rayon pool of its own, anywhere else.
+- No allocation or clone inside a loop without a reason. Reuse a buffer or a collection across
+  iterations, and take a reference where the loop doesn't need to own the value. Review holds this.
 
-Async code runs on Tokio, one runtime per process, as [the architecture](../architecture/execution.md#the-core)
-says. The store transport's operations are async, and the conformance harness drives them from one
-current-thread runtime. Independent CLI invocations and daemon requests run as tasks in a `JoinSet`
-with a bounded number in flight, owned by the call that started them. A child process is killed, and
-a daemon connection closed, when the future that holds it is dropped; a connection goes back to its
-pool only after an operation finished cleanly.
-
-Blocking work in async code goes to the blocking pool through
-[shikumi-parallel](../../crates/parallel/src/lib.rs), which names the call that started each job in
-the trace's wake lines, and the gate's `lint-blocking` check fails a `spawn_blocking` or a `tokio::fs`
-call anywhere else, since Tokio runs those on the same pool without a site. A program is started
-through `shikumi_parallel::process`, whose spawn runs on that pool too: Tokio's own spawns on the
-calling thread and waits there for the program's exec, so the same check fails `tokio::process`.
-
-A wait made on purpose goes through `shikumi_parallel::sleep` on the runtime or `pause` on a
-blocking thread, which tell the build's trace where it was made and how long it took, and
-`lint-sleeps` fails a bare std or Tokio sleep in product code.
-
-A thread with a reason not to be on a pool, one that waits on a pipe, a child or a peer, is started
-through `shikumi_parallel::thread`: `dedicated` for one its owner joins, `beside` for a scope whose
-threads end with it. Each is named, counted for the readers and joined by its owner, and a drop on a
-runtime worker hands the join to the blocking pool. `lint-threads` fails std's spawn, scope or
-builder, or a Rayon pool of its own, anywhere else.
+A measurement is the exception to every core: it runs alone, so it doesn't measure its neighbours.
+The Cargo baseline measures from one thread, because its CPU time comes from `RUSAGE_CHILDREN`,
+which another thread reaping a child would disturb.
 
 ## Algorithms
 

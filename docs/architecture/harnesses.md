@@ -6,10 +6,10 @@ and both build side by side in the gate.
 
 ## The fixture generators
 
-`shikumi-fixtures`, in `crates/fixtures/`, owns the seeded generators of the workspaces the harnesses
-build. The Rust workspace generator lays out a hub crate, layers of crates each reaching it, and an
-optional large crate on top, from a seed and a shape. Its parameters are part of
-[the benchmark records' contract](contracts.md), so a seed's workspace is the same bytes in every
+`shikumi-fixtures`, in `crates/fixtures/`, owns the seeded generators of the workspaces the
+harnesses build. The Rust workspace generator lays out a hub crate, layers of crates each reaching
+it, and an optional large crate on top, from a seed and a shape. Its parameters are part of [the
+benchmark records' contract](contracts.md), so a seed's workspace is the same bytes in every
 release. Its random numbers come from a SplitMix64 written in the crate, since a library generator's
 values may change between versions.
 
@@ -28,7 +28,7 @@ lines it logs into its lock, its roots, its paths and its sweep. Each part runs 
 caller gives, and the bench's mark times each as a job step. A failed delete quotes its log
 without its per-path lines.
 
-Before a collection, `settle` waits for the daemon's workers to let go of their temporary roots, as a
-client sees its connection close before its worker has exited. It reads the daemon's
+Before a collection, `settle` waits for the daemon's workers to let go of their temporary roots, as
+a client sees its connection close before its worker has exited. It reads the daemon's
 temporary-roots directory and the process table through one `Workers` input. The machine's are the
 default, and a test plants both.

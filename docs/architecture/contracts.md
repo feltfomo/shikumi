@@ -15,7 +15,7 @@ contract a build's every reader shares, so its lines are described here.
 | Lock `shikumi.lock` | JSON lines, one artifact per line, sorted and sharded, with `lock.schema.json` for `lock.json` and `lock-entry.schema.json` for a line, version 1.0 | `shikumi-lock` | the producer, reviewers, grep | Current |
 | Toolchain context `shikumi.toolchain-context` | JSON with a schema, `toolchain-context.schema.json` version 1.0, unpublished | `shikumi-registry`'s producer, from the catalog | backends and shells, once they exist | Current |
 | Build trace | JSON lines with a schema, `trace.schema.json` version 15.8, which reads 15.0 to 15.8, each minor additive | core | benchmarks, profiling tools | Current |
-| Additions journal | JSON lines with a schema, `journal.schema.json` version 1.0, beside a build's trace with `.added` after its name, appended as each store path is added and removed once the trace is written | core | `shikumi-bench journal`, whose list the store recorder takes as `--added` for a build ended before it wrote its trace | Current |
+| Additions journal | JSON lines with a schema, `journal.schema.json` version 1.0, beside a build's trace with `.added` after its name, appended as each store path is added and removed once the trace is written | core | `shikumi-bench journal`, which lists the store paths a build ended before it wrote its trace added | Current |
 | Cache manifest | JSON with a schema | core | core on other machines | Accepted target |
 | Benchmark record | JSON lines with a schema, `record.schema.json` version 18.6, which reads 14.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims | Current |
 | Operation counts | JSON lines with a schema, `counts.schema.json` version 1.2, which reads 1.0 | benchmark harness | the bar's verdict, every report of a build's filesystem, mount and connection work | Current |
@@ -36,13 +36,13 @@ Thirteen contracts are current:
 ## The build trace
 
 A trace is a header line, then a line per run of a step, then a line per unit, then wait lines, then
-lock lines, then wake lines, and it ends with a build line. Every time is on the monotonic clock from the trace's
-start.
+lock lines, then wake lines, and it ends with a build line. Every time is on the monotonic clock
+from the trace's start.
 
 ### The header
 
-The header holds when the trace started on the Unix clock and on the machine's monotonic clock, which
-puts the spans on the clock of whatever process timed the build.
+The header holds when the trace started on the Unix clock and on the machine's monotonic clock,
+which puts the spans on the clock of whatever process timed the build.
 
 ### Spans and their releases
 
@@ -60,14 +60,14 @@ work. A step it names was written before it and ended by its start, which readin
 
 A run that stopped before its program's exit was read, as a failed build stops the units still
 running, still has its step's span. The span runs from just before its program started to the moment
-it stopped, and says it stopped. So a release part way through a pair's process that was then stopped
-has a span to name, and a failed build's trace reads like any other.
+it stopped, and says it stopped. So a release part way through a pair's process that was then
+stopped has a span to name, and a failed build's trace reads like any other.
 
-A span timed on one of the build's runtime workers also gives that worker's time on a CPU and its run
-delay, the time it sat runnable waiting for a CPU, read from its schedstat beside the span's start and
-end, with the worker's thread id. A span that starts on one worker and ends on another gives none. A
-queue asked for or granted on a worker gives the same counters beside its ask and its grant. A span,
-ask or grant read on another thread or in another process gives none.
+A span timed on one of the build's runtime workers also gives that worker's time on a CPU and its
+run delay, the time it sat runnable waiting for a CPU, read from its schedstat beside the span's
+start and end, with the worker's thread id. A span that starts on one worker and ends on another
+gives none. A queue asked for or granted on a worker gives the same counters beside its ask and its
+grant. A span, ask or grant read on another thread or in another process gives none.
 
 A span still names the thread its start was read on, a worker or any other, so a capture of that
 thread's switches can read it. A trace from before the build had workers names no thread, and its
@@ -80,12 +80,12 @@ reused. Where its program said, it gives when the tool it runs started and exite
 stamps rustc's start and exit on the clock the trace reads and prints them in a line the backend
 names, which the engine keeps out of what the program printed.
 
-The same line holds each part of the unit's setup and of its program's work around its tool, and each
-bounded resource the unit held, with when it was granted and given back, and the height its build's
-queue ordered its claims by, so a reading can tell which of the units waiting on a resource was the
-most urgent. Its unmounts part also says
-how many of its slot's last entries it took down and the CPU its slot's process spent on them. Beside
-the part's wall time, that tells work from waiting, on the kernel's mount lock among others.
+The same line holds each part of the unit's setup and of its program's work around its tool, and
+each bounded resource the unit held, with when it was granted and given back, and the height its
+build's queue ordered its claims by, so a reading can tell which of the units waiting on a resource
+was the most urgent. Its unmounts part also says how many of its slot's last entries it took down
+and the CPU its slot's process spent on them. Beside the part's wall time, that tells work from
+waiting, on the kernel's mount lock among others.
 
 A unit that ran and whose derivation is marked as giving different bytes from one build to the next
 says so on its line, with how that was found: a rebuild of it met an earlier build's other bytes, or
@@ -99,36 +99,36 @@ ended. It says what was waited on, where in the code the wait came from, what it
 that has a name, and when it was asked for, began and ended. Only a job begins after its ask, when
 a pool thread takes it up.
 
-The kinds of wait, each with what it's written for, are `WaitKind` in
-[the trace crate](../../crates/trace/src/lib.rs), and [the trace's schema](../../crates/trace/schema/trace.schema.json)
-lists their names. Each kind has one recorder. A job's line is recorded by the wake that hands its
-result over, on the job's thread, and a sleep's by that wake or by the watched poll it ended in. A
-lock take's comes from the hook its taker gives the lock's one taking function, and a database
-retry's from the observer the build opens the database with.
+The kinds of wait, each with what it's written for, are `WaitKind` in [the trace
+crate](../../crates/trace/src/lib.rs), and [the trace's
+schema](../../crates/trace/schema/trace.schema.json) lists their names. Each kind has one recorder.
+A job's line is recorded by the wake that hands its result over, on the job's thread, and a sleep's
+by that wake or by the watched poll it ended in. A lock take's comes from the hook its taker gives
+the lock's one taking function, and a database retry's from the observer the build opens the
+database with.
 
 A watched task's own poll records its busy polls, each with how long its own work ran on its CPU as
-its thread's readings bound it, so no time it spent off its CPU reads as its work. The runtime's poll
-hooks record a held poll of any
-task on the build's runtime, with the worker's thread, the wait for a CPU as the worker's readings
-bound it, and, where the kernel counts them, the thread's page faults and switches. A job awaited by
-a task nothing watches is recorded by no one.
+its thread's readings bound it, so no time it spent off its CPU reads as its work. The runtime's
+poll hooks record a held poll of any task on the build's runtime, with the worker's thread, the wait
+for a CPU as the worker's readings bound it, and, where the kernel counts them, the thread's page
+faults and switches. A job awaited by a task nothing watches is recorded by no one.
 
-Every watched task gets a number in its trace, and each wait line and span names the task it was made
-for: a job's line the task that started it, a busy poll's the task polled, and a sleep, a lock take, a
-retry or a span the task being polled, or whose job was running, as it was recorded. So a reader can
-tell a step's own waits from the waits of the tasks running beside it. A line nothing watched made
-names none.
+Every watched task gets a number in its trace, and each wait line and span names the task it was
+made for: a job's line the task that started it, a busy poll's the task polled, and a sleep, a lock
+take, a retry or a span the task being polled, or whose job was running, as it was recorded. So a
+reader can tell a step's own waits from the waits of the tasks running beside it. A line nothing
+watched made names none.
 
 ### Lock lines
 
-A lock line is written for each lock file the process held, through a take whose hook its trace gave,
-in the order taken. It names the lock's path, the code that asked for the hook, the task, and the
-step of the shortest span of that task covering the take, or of a span outside every task for a take
-outside every task, as an owner's are. It runs from when the take held the lock to
-when the lock went: the lock is its open file's, so the release is read just after that file
-closes. A lock the process still held as its trace finished, as an owner holds the ingest lock past
-its trace, has no release. A lock wait in one process's trace and a hold of the same path in another's
-put side by side on the monotonic clock say who held the lock over the wait.
+A lock line is written for each lock file the process held, through a take whose hook its trace
+gave, in the order taken. It names the lock's path, the code that asked for the hook, the task, and
+the step of the shortest span of that task covering the take, or of a span outside every task for a
+take outside every task, as an owner's are. It runs from when the take held the lock to when the
+lock went: the lock is its open file's, so the release is read just after that file closes. A lock
+the process still held as its trace finished, as an owner holds the ingest lock past its trace, has
+no release. A lock wait in one process's trace and a hold of the same path in another's put side by
+side on the monotonic clock say who held the lock over the wait.
 
 ### Seeds
 
@@ -139,24 +139,26 @@ and an owner's trace carries a span for each part of its upkeep: `memory-sweep`,
 
 ### Wake lines
 
-A wake line is written for each time one of the build's runtime workers parked and came back, and for
-each input the gatherer took, saying which arm of its wait took it. The runtime's park and unpark hooks
-record each worker's, with its counters and thread id, and whether it blocked. Linux counts the
-worker's voluntary switches: one counted since the park means it waited, while none means the
-runtime's driver had an event ready at once. A kernel that keeps no such count leaves it unmeasured.
+A wake line is written for each time one of the build's runtime workers parked and came back, and
+for each input the gatherer took, saying which arm of its wait took it. The runtime's park and
+unpark hooks record each worker's, with its counters and thread id, and whether it blocked. Linux
+counts the worker's voluntary switches: one counted since the park means it waited, while none means
+the runtime's driver had an event ready at once. A kernel that keeps no such count leaves it
+unmeasured.
 
 Each unpark also says what woke a worker. The build's root future and each task the engine's
 scheduler spawns are wrapped so their wakers mark, as they fire, where the wake came from: another
 thread, the blocking pool, the data-parallel pool, or Tokio's driver on a parked worker. The driver
 covers I/O, signals and timers without saying which, since Tokio's stable API doesn't.
 
-The mark is the build's, not a worker's, since Tokio picks which worker a wake unparks: the first mark
-since any worker last came back is the one the next unpark writes, and a mark from a job of either
-pool also names the file and line of the call that started the job. With none, the unpark hook names
-a task no wrapper watches that another thread woke, which waits in the runtime's global queue, or
-calls the wake unseen. A worker that polls the driver without parking, as Tokio's maintenance does,
-runs no hooks: that poll is no park and writes no line, and a watched wake it fires marks nothing.
-So a reading puts each wait of the workers on what ended it, with no profiler beside the build.
+The mark is the build's, not a worker's, since Tokio picks which worker a wake unparks: the first
+mark since any worker last came back is the one the next unpark writes, and a mark from a job of
+either pool also names the file and line of the call that started the job. With none, the unpark
+hook names a task no wrapper watches that another thread woke, which waits in the runtime's global
+queue, or calls the wake unseen. A worker that polls the driver without parking, as Tokio's
+maintenance does, runs no hooks: that poll is no park and writes no line, and a watched wake it
+fires marks nothing. So a reading puts each wait of the workers on what ended it, with no profiler
+beside the build.
 
 ### The build line
 
@@ -165,12 +167,12 @@ incremental sessions, the line says how many work products those took from the s
 seeded with, since a session is kept after its unit's line.
 
 The line names every store path it added: the engine records each where it adds it or has it built,
-and the paths its roots' links gained, so a measurement can delete what each of its jobs made. It names
-the outputs it handed Shikumi's cache and how it placed its executables, and an owner's names what it
-copied to the cache's disk tier. A build that fails still writes its trace, ending in a failed line
-that names what it added before it stopped. A trace whose steps break its rules is written as its
-header and that failed line alone, since what the build added is in the store whatever its steps
-say, and the rule it broke fails the build.
+and the paths its roots' links gained, so a measurement can delete what each of its jobs made. It
+names the outputs it handed Shikumi's cache and how it placed its executables, and an owner's names
+what it copied to the cache's disk tier. A build that fails still writes its trace, ending in a
+failed line that names what it added before it stopped. A trace whose steps break its rules is
+written as its header and that failed line alone, since what the build added is in the store
+whatever its steps say, and the rule it broke fails the build.
 
 A build run on a runtime also says how many threads that runtime's blocking pool had made as its
 units began and as they ended. The pool keeps every thread it makes, so the growth between them is
@@ -183,5 +185,5 @@ the same build agree.
 
 ## The state database
 
-The state database isn't a contract: no other program reads it. It's the core's internal state, with a
-versioned schema and migrations so a newer Shikumi opens an older database.
+The state database isn't a contract: no other program reads it. It's the core's internal state, with
+a versioned schema and migrations so a newer Shikumi opens an older database.

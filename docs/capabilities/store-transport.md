@@ -14,8 +14,8 @@ How it works: [the store transport](../architecture/store-transport.md).
 ## Transport
 
 Both executors use the worker protocol over the local daemon's socket by default. A build reads the
-client's Nix configuration only once a derivation build needs it. What each implementation answers an
-untrusted user is on [the testing page](testing.md#what-each-daemon-answers-an-untrusted-user).
+client's Nix configuration only once a derivation build needs it. What each implementation answers
+an untrusted user is on [the testing page](testing.md#what-each-daemon-answers-an-untrusted-user).
 
 ## Remote cache and builders
 

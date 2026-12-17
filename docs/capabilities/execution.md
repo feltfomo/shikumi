@@ -18,7 +18,6 @@ How it works: [execution](../architecture/execution.md).
 | One derivation per unit | Current |
 | A build that never waits on the store for what it made | Current |
 | An owner's keeps at once, its landing and eviction off every build | Current |
-| Every unit as a derivation on macOS | Current, unverified on macOS |
 | Build traces | Current |
 | Affected query, dependency queries, "why did this rebuild" | Accepted target |
 
@@ -35,11 +34,6 @@ The owned sandbox, its scheduling, the memory root and Shikumi's cache have part
 The daemon builds each unit in its own sandbox, and its output is re-addressed by content. Batched
 derivations aren't provided.
 
-## macOS
-
-There's no per-unit sandbox on macOS, since no Seatbelt profile provides one, so every unit runs as a
-derivation there.
-
 ## Stopping a build
 
 | Stop | What's kept |
@@ -50,16 +44,16 @@ derivation there.
 
 ## Never waiting on the store for what it made
 
-A build asks the daemon only about store paths: its toolchain, its added inputs, its derivations, the
-outputs whose home is the store, and a generation write whose store part changed. What the owned
-sandbox makes goes to Shikumi's cache, read and written without the daemon. It reaches the store only
-when something asks the store for it: a unit built as a derivation, for its inputs, or a
+A build asks the daemon only about store paths: its toolchain, its added inputs, its derivations,
+the outputs whose home is the store, and a generation write whose store part changed. What the owned
+sandbox makes goes to Shikumi's cache, read and written without the daemon. It reaches the store
+only when something asks the store for it: a unit built as a derivation, for its inputs, or a
 confirmation.
 
-While a build's compilers run, Shikumi writes nothing of its own beyond starting each unit and handing
-its output back. Its hand-over, state records and kept sessions wait until its units are done, and
-the worktree's ingest owner keeps the sessions as soon as it starts, beside whatever compiles.
-[The hand-over](../architecture/execution.md#the-hand-over) says how.
+While a build's compilers run, Shikumi writes nothing of its own beyond starting each unit and
+handing its output back. Its hand-over, state records and kept sessions wait until its units are
+done, and the worktree's ingest owner keeps the sessions as soon as it starts, beside whatever
+compiles. [The hand-over](../architecture/execution.md#the-hand-over) says how.
 
 ## Traces
 
@@ -80,12 +74,12 @@ Traces are maintained product. A trace records:
   once nothing needs them;
 - the outputs it handed Shikumi's cache.
 
-A build that fails still writes its trace, ending in a failed line that names what it added before it
-stopped, and a benchmark job deletes those as it deletes a finished build's. So does a build whose
-trace breaks the trace's rules: its trace is its header and that failed line alone. The lines are described
-in [the contracts](../architecture/contracts.md#the-build-trace).
+A build that fails still writes its trace, ending in a failed line that names what it added before
+it stopped, and a benchmark job deletes those as it deletes a finished build's. So does a build
+whose trace breaks the trace's rules: its trace is its header and that failed line alone. The lines
+are described in [the contracts](../architecture/contracts.md#the-build-trace).
 
 ## Queries
 
-Given a change, the affected query reports every unit, test and verb it affects, and scopes a gate to
-them. The other queries are dependencies, reverse dependencies, and why a unit rebuilt.
+Given a change, the affected query reports every unit, test and verb it affects, and scopes a gate
+to them. The other queries are dependencies, reverse dependencies, and why a unit rebuilt.

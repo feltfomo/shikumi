@@ -22,5 +22,5 @@ are accepted targets like the rest of the architecture, except those marked curr
 | The registry document holds no store paths and is identical across worktrees of one commit | [declaration layer](declarations.md) | the checker refusing a store reference or the repository's location, and taking the hash out of every store path a finding quotes, and the `registry-worktrees` gate check, which compares two worktrees with different untracked files and plants the location's name and a listing of the repository, which have to give the two the same findings while a control evaluating each checkout itself tells them apart; current, with the limits under the context cache |
 | A cache hit is what a miss would give | [the context cache](context-cache.md) | the registry crate's tests, which change each part of the key alone and have to miss; current |
 
-The owned sandbox's escape tests read undeclared files and store paths from inside it, and attack its
-mounts, descriptors, network and process tree.
+The owned sandbox's escape tests read undeclared files and store paths from inside it, and attack
+its mounts, descriptors, network and process tree.

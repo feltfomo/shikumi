@@ -1,9 +1,8 @@
 # Contributing
 
-Everyone who changes this repository reads this page, people and agents both. It covers the dev
-shell, the gate, the benchmark harness, tests, dependencies and scratch. [The philosophy](../philosophy.md)
-has the reasons behind these rules, and [working as an agent](agents.md) adds the rules that apply only to
-agents.
+Everyone who changes this repository reads this page. It covers the dev shell the flake offers, the
+gate, the benchmark harness, tests, dependencies and what Git ignores. [The
+philosophy](../philosophy.md) has the reasons behind these rules.
 
 The tree holds three things. The repository's own tooling: a dev shell, the gate, the benchmark
 harness in `bench/`, the gate's checks in `tools/repo-check/`, and the reader of Nix's internal-json
@@ -22,11 +21,10 @@ page](../capabilities/README.md) gives each part's status.
 
 ## The shell
 
-The flake's default dev shell has every tool the loop needs: Cargo and rustc, rustfmt, Clippy,
-cargo-nextest, nixfmt, statix and deadnix, and on Linux perf, for profiling a build. Enter it from
-the repository root.
+The flake has a dev shell with every tool the loop needs, the ones `devShells.default` in
+`flake.nix` lists, for anyone with Nix:
 
-```fish
+```
 nix develop
 ```
 
@@ -35,20 +33,97 @@ nothing here is a pattern for how a consuming repository will use it.
 
 ## The gate
 
-The gate runs every flake check from the repository root, with build slots and cores sized from the
-machine rather than from the host's Nix settings, and the checks that declare memory admitted by
-what the machine has.
+The gate runs every flake check from the repository root. [The root
+AGENTS.md](../../AGENTS.md#gates) says how to run it, and [its list of
+checks](../../AGENTS.md#the-checks) names each one. This section says what the gate does with them.
 
-```fish
+```
 nix run .#gate
 ```
 
-[The root AGENTS.md's Gates section](../../AGENTS.md#gates) owns the gate: its checks, what each runs,
-the quick forms to run while you work, and what a new file needs before the checks can see it. Run
-those quick forms inside the shell.
+It evaluates every output with `nix flake check --no-build`, then builds the checks with
+`nix build -L --keep-going --log-format internal-json`. Each check's derivation is named as that one
+evaluation listed it, so no build evaluates the flake again.
+
+- **Cores.** Each Nix it runs gets `--max-jobs` and `--cores` set to the cores the process may use,
+  read by `available_parallelism`, which follows CPU affinity and cgroup limits. The host's Nix
+  settings don't decide them.
+- **Memory.** A check that declares `memory`, in MiB on its attribute set, builds alone in a Nix of
+  its own. It starts once the declared checks already running fit the memory available when the
+  gate started, and the memory available now covers it. Both figures come from `/proc/meminfo`,
+  bounded by the gate's cgroup. Every other check builds in one Nix from the start, with every
+  derivation a declared check needs first.
+- **Waits and refusals.** A check that waits says what it waits on. One that needs more memory than
+  the gate may use is refused by name, and the gate fails.
+- **Times.** It times each build from the logs. When the builds end it prints its wall time against
+  the last green gate's, kept in `.runtime/gate/last-green`, and names every part that grew by more
+  than 10% and more than a second.
+- **Logs.** A caller that passes `--log-format` gets Nix's lines exactly as Nix wrote them.
+  Arguments after `--` go to every Nix the gate runs, such as
+  `nix run .#gate -- --log-format internal-json`.
+
+`tools/gate` says why each size is what it is.
+
+### What it keeps
+
+`clippy`, `nextest` and the binaries the other checks run each start from a dependency build of
+their own. A dependency build is the same command over the workspace with every member stubbed,
+built once for each `Cargo.lock` and reused by every tree after, so a tree's edit compiles only the
+workspace's own crates. The gate's entry is built from the same stubbed workspace, with its own two
+crates, shikumi-parallel and every workspace crate they depend on whole.
+
+A dependency build runs with only the tools its own command needs. It never takes the check's
+environment or a tool built from the workspace, or every edit would move it.
+
+A green gate leaves its dependency builds in the store on purpose, so the next gate under the same
+`Cargo.lock` starts from them. This is the one exception to the rule that a run frees the store
+paths it added.
+
+- The gate roots each output under the main checkout's `.runtime/gate/kept/<lock>/`.
+- `.runtime/gate/kept/record` names every kept path with its size, its lock's Git blob hash and the
+  branch that kept it. The gate prints the record's total each time, and keeps nothing that would
+  take it past 2 GB.
+- Once no local branch has a lock, the gate lets that lock's set go and prints each path.
+  `nix run .#gate released` lists what's been let go, one path a line, for whatever tool frees a
+  list of store paths, in the same call as the run's own paths.
+- `nix run .#gate release` lets every kept set go and lists every path. Freeing them all is
+  `nix run .#gate release | <store-delete> -`, where `<store-delete>` is whatever tool frees a
+  list of store paths, one a line, from stdin.
+
+### What it records
+
+Each run, red or green, lists the store paths it made in a file of its own in the checkout it ran
+in, `.runtime/gate/runs/<run>`, and its last lines name that file. The list holds the gate's entry
+and its derivation, every derivation Nix built for the run, each output they name, and every
+derivation under the checks that needs one of them but wasn't built, such as a check a failed build
+stopped. No run overwrites an earlier run's list, and the gate keeps the newest 16, removing older
+ones as it writes a new one.
+
+### Running parts of it
 
 A format finding is fixed by the formatter, not by hand: `cargo fmt --all` for Rust, and `nixfmt`
 on the Nix file it names.
+
+The `nextest` check's watch over the tests' writes runs on its own inside the shell:
+
+```
+cargo run -q -p repo-check -- writes --scratch .runtime/scratch-home --watch . --watch /dev/shm \
+  --skip ./target --skip ./.runtime -- cargo nextest run
+```
+
+Outside the gate's sandbox, `/dev/shm` is the machine's, so that form also names what other
+programs wrote there while the tests ran.
+
+A conformance check built alone, such as `conformance-lix-2-95`, keeps `report-cli.txt`,
+`report-socket.txt` and `report-ssh.txt` at the path it prints, each beside the run's stderr. The
+build log prints them too. A run's stderr has a numbered line as each of its steps starts, and as
+each store operation starts and ends or is dropped. An operation left unanswered for ten minutes
+fails the run, naming its step and operation, so a run that hangs says where.
+
+The `registry-no-builds-*`, `registry-cli` and `registry-worktrees` checks keep each run's output
+and stderr at the path the build prints. Each runs on a tmpfs of its own, sized by the
+budget beside it in `nix/declarations-checks.nix`. So each needs a build sandbox that lets a build
+make a user namespace. One that outgrows its budget fails with ENOSPC and names the budget.
 
 ## The benchmark harness
 
@@ -56,17 +131,18 @@ on the Nix file it names.
 validates result records. [The benchmark harness reference](../bench/README.md) says
 what each fixture and the baseline measure.
 
-```fish
+```
 cargo run -q -p shikumi-bench -- generate rust-workspace --seed 1 --out .runtime/bench/ws
 cargo run -q -p shikumi-bench -- generate overhead --shape chain --units 100 --out .runtime/bench/chain.json
 cargo run -q -p shikumi-bench -- cargo-baseline --seed 1 --work-dir .runtime/bench/work --out .runtime/bench/records.jsonl \
-  --commit (git rev-parse HEAD) --repetition 0
+  --commit "$(git rev-parse HEAD)" --repetition 0
 cargo run -q -p shikumi-bench -- validate .runtime/bench/records.jsonl
 ```
 
 Generating prints the fixture's digest. The baseline appends one JSON line per build to its `--out`
-file. Every command that measures names the commit it measures with and which run of its campaign
-it is, `--commit` and `--repetition`, and each record it writes holds both. `--help` on any subcommand lists its options.
+file. Every command that measures names the commit it measures with and which run of its campaign it
+is, `--commit` and `--repetition`, and each record it writes holds both. `--help` on any subcommand
+lists its options.
 
 `shikumi-bench store populate`, `store gc` and `store delete` measure the store's own operations:
 they fill a store and free space in it, so they refuse to run unless `/etc/shikumi/disposable-store`
@@ -87,7 +163,7 @@ When you change a type in one of the harness's contracts or in the build trace, 
 tracked schema in the same change; a test fails until you do.
 [The Rust style guide](rust-style.md#contracts) says how contract types are written.
 
-```fish
+```
 cargo run -q -p shikumi-bench -- schema --write .
 ```
 
@@ -118,8 +194,7 @@ The Nix side takes no input beyond nixpkgs and nix-unit.
 
 The root [AGENTS.md owns the commit rules](../../AGENTS.md#commits). Stage files by name.
 
-## Scratch
+## What Git ignores
 
-Scratch lives where [the root AGENTS.md](../../AGENTS.md#where-things-live) puts it. The work that
-creates scratch removes it, apart from evidence someone asked to keep, and a probe worth keeping
-becomes a maintained test or tool before the work is done.
+`.runtime/` is ignored by Git, so nothing written there is tracked or seen by the checks. The gate
+keeps its records under `.runtime/gate/`.

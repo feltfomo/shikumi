@@ -27,10 +27,10 @@ in VMs or separate stores, never by swapping the one on the host.
 
 ## Store paths address the cache, finer than the compiler's unit
 
-Every cached output is addressed as a store path, and is in the store once something asks the store for it. Each language backend cuts its compiler's pipeline at the
-stages where an output can stand on its own, and an edit rebuilds only the units it changed. The aim
-is granularity below the compiler's coarsest unit: per crate is a starting point for Rust, not the
-end state.
+Every cached output is addressed as a store path, and is in the store once something asks the store
+for it. Each language backend cuts its compiler's pipeline at the stages where an output can stand
+on its own, and an edit rebuilds only the units it changed. The aim is granularity below the
+compiler's coarsest unit: per crate is a starting point for Rust, not the end state.
 
 Shikumi never ships a patched compiler and never reimplements the Nix evaluator. It may use a
 compiler's internals from outside, through an interface an unmodified toolchain offers, such as
@@ -47,8 +47,8 @@ millions of compile units badly, so nothing per unit goes through them.
 ## Few dependencies, all of them owned
 
 The Nix side depends on nixpkgs and nix-unit and nothing else: no flake frameworks, no effect
-libraries, no other Nix library. The Rust side may use crates under the
-[dependency rules](guides/contributing.md#dependencies). Shikumi depends on no external run queue or lease
+libraries, no other Nix library. The Rust side may use crates under the [dependency
+rules](guides/contributing.md#dependencies). Shikumi depends on no external run queue or lease
 service. If it needs a lease, the concept is its own, and a repository plugs its provider in.
 
 ## Contracts are data with a schema
@@ -73,21 +73,21 @@ composition that picks one has made that call for them.
 
 Shikumi has no vocabulary that belongs to one repository. A consuming repository fills Shikumi's
 extension slots from its own declarations: its project kinds, its docs layout, its verbs' names, its
-requirement tags, its lease provider. Repository-specific tools, such as a doc tool, a scratch policy
-or a licence-header rule, are declarations a repository makes, not things Shikumi ships.
+requirement tags, its lease provider. Repository-specific tools, such as a doc tool, a scratch
+policy or a licence-header rule, are declarations a repository makes, not things Shikumi ships.
 
-This repository is public. It never names, describes or vendors code from a private consumer, and the
-gate's `private-names` check holds the names it can match.
+This repository is public. It never names, describes or vendors code from a private consumer, and
+the gate's `private-names` check holds the names it can match.
 
 ## The cache never lies
 
-An output in a shared cache was built by a sandboxed derivation from its declared inputs, and nothing
-else. Shikumi may produce or reuse an output some faster way on a developer's machine, but such an
-output is asserted, stays local and is never shared until a sandboxed build confirms its bytes. A
-shared output is reproducible: before anything is pushed, every derivation it rests on is built twice
-and the bytes compared. A derivation whose builds give different bytes is marked, for good, and
-nothing that rests on it is shared, which holds until Shikumi's trust layer for outputs that differ
-per build can verify a dependent from the input it was built from. [The
+An output in a shared cache was built by a sandboxed derivation from its declared inputs, and
+nothing else. Shikumi may produce or reuse an output some faster way on a developer's machine, but
+such an output is asserted, stays local and is never shared until a sandboxed build confirms its
+bytes. A shared output is reproducible: before anything is pushed, every derivation it rests on is
+built twice and the bytes compared. A derivation whose builds give different bytes is marked, for
+good, and nothing that rests on it is shared, which holds until Shikumi's trust layer for outputs
+that differ per build can verify a dependent from the input it was built from. [The
 architecture](architecture/provenance.md) has the mechanism.
 
 ## Speed is measured, not claimed
@@ -101,8 +101,8 @@ numbers.
 
 Product docs say what Shikumi is, does and will do, and how to work in it. They ship in the same
 change as the code that makes them stale. Plans, roadmaps and research live outside this repository,
-and nothing in it depends on them. [Writing docs](guides/writing.md) and [maintaining docs](guides/maintaining.md)
-hold the rest.
+and nothing in it depends on them. [Writing docs](guides/writing.md) and [maintaining
+docs](guides/maintaining.md) hold the rest.
 
 ## Correctness first
 
@@ -112,5 +112,6 @@ Fix a problem in the component that owns it. A workaround placed wherever the sy
 a broken invariant, even when the test passes. An invariant that's hard to keep is still kept, and
 changing one is an explicit, reviewed change that states the old rule and the new one.
 
-Get the algorithm and data layout right before optimizing, and measure before doing anything unusual.
-Whether to take a library or write the code is [contributing's call](guides/contributing.md#dependencies).
+Get the algorithm and data layout right before optimizing, and measure before doing anything
+unusual. Whether to take a library or write the code is [contributing's
+call](guides/contributing.md#dependencies).

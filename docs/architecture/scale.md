@@ -1,13 +1,13 @@
 # Scale
 
-Shikumi is designed for repositories of 100k source files, a few thousand crates and many teams. This
-page says what each path costs at that size and how the cost grows.
+Shikumi is designed for repositories of 100k source files, a few thousand crates and many teams.
+This page says what each path costs at that size and how the cost grows.
 
 ## Edit loop
 
 O(affected units) `.drv` writes and builds, plus one batched validity query. The evaluator isn't in
-it. Each unit the edit reaches costs an index lookup and, when its output can be reused, one more round
-trip on the build's hold.
+it. Each unit the edit reaches costs an index lookup and, when its output can be reused, one more
+round trip on the build's hold.
 
 ## No-op build
 
@@ -23,16 +23,16 @@ A no-op build costs:
   generations' manifests.
 
 Synthesizing every unit's derivation for the lookup, and writing every node's file and path, grows
-with each unit's direct dependencies, since a unit names only its direct libraries and their
-[reach nodes](rust-backend.md#reach-nodes). So a no-op grows with the crates, not with crates
-times what each reaches. It's spread across the data-parallel pool as each unit's inputs are found,
-and every pass over all the units, taking what the walk found and holding it to the newest generation,
-runs there too. Target 300 ms or less.
+with each unit's direct dependencies, since a unit names only its direct libraries and their [reach
+nodes](rust-backend.md#reach-nodes). So a no-op grows with the crates, not with crates times what
+each reaches. It's spread across the data-parallel pool as each unit's inputs are found, and every
+pass over all the units, taking what the walk found and holding it to the newest generation, runs
+there too. Target 300 ms or less.
 
 ## Shell entry on a cache hit
 
-A stat per keyed Nix file, rehashing only changed ones, and a read of the kept document. Target 0.2 s
-or less.
+A stat per keyed Nix file, rehashing only changed ones, and a read of the kept document. Target 0.2
+s or less.
 
 | Projects | Tracked `.nix` files | Producing the registry document on a hit, on 16 cores |
 | --- | --- | --- |
@@ -44,30 +44,30 @@ It grows with the document, which a shell needs only part of.
 ## Closures
 
 A build keeps each path's references once, so its table is linear in the paths and references its
-units read. A unit's closure is the union of its inputs' kept closures, each made once and costing four
-bytes a path, summed over the distinct paths units read.
+units read. A unit's closure is the union of its inputs' kept closures, each made once and costing
+four bytes a path, summed over the distinct paths units read.
 
-The engine compares it in order with the closure its build slot's last run had, a comparison per path,
-and hands the slot only the difference. The slot works that out and mounts and unmounts it alone, so
-the slot's work and the kernel's serialized mount work follow what changed between a slot's runs
-rather than a unit's reach. Clearing the slot's view reads each name in it, a lookup by name each, in
-memory.
+The engine compares it in order with the closure its build slot's last run had, a comparison per
+path, and hands the slot only the difference. The slot works that out and mounts and unmounts it
+alone, so the slot's work and the kernel's serialized mount work follow what changed between a
+slot's runs rather than a unit's reach. Clearing the slot's view reads each name in it, a lookup by
+name each, in memory.
 
 After a run its process looks up each entry the run bound, and the ones it kept only when it heard a
-change to one. It holds an inotify watch for the view and each directory above it, a handful per slot
-whatever the reach, against the user's `fs.inotify.max_user_watches`. Each slot holds one instance
-against `fs.inotify.max_user_instances`.
+change to one. It holds an inotify watch for the view and each directory above it, a handful per
+slot whatever the reach, against the user's `fs.inotify.max_user_watches`. Each slot holds one
+instance against `fs.inotify.max_user_instances`.
 
 ## Views
 
-A view holds an inode and a dentry per entry, its mountpoint, about a kilobyte of kernel memory each.
-So a slot whose unit reaches 3,000 crates' outputs holds a few megabytes for them, and the machine's
-full set of slots a few tens; what programs write there beside their outputs is bounded at 64 MiB a
-view.
+A view holds an inode and a dentry per entry, its mountpoint, about a kilobyte of kernel memory
+each. So a slot whose unit reaches 3,000 crates' outputs holds a few megabytes for them, and the
+machine's full set of slots a few tens; what programs write there beside their outputs is bounded at
+64 MiB a view.
 
-Setting a view up is one tmpfs mount per slot process. Each run then costs a bind per entry added, an
-unmount and a rename per entry removed, all in memory, and a bind and an unmount for its output, under
-the kernel's mount lock as every bind is.
+Setting a view up is one tmpfs mount per slot process. Each run then costs a bind per entry added,
+an unmount and a rename per entry removed, all in memory, and a bind and an unmount for its output,
+under the kernel's mount lock as every bind is.
 
 ## Store
 
@@ -81,8 +81,8 @@ changed plus the tree's top, and one small manifest over the kept generations. A
 unchanged adds none and asks nothing beyond the build's one query.
 
 Finding which changed hashes every manifest of the tree once, linear in the live set, across the
-data-parallel pool and keeping only their addresses in memory. A hold is a temporary root per path, so
-it's linear in what it holds. A worktree registers one root, so a collection walks its kept
+data-parallel pool and keeping only their addresses in memory. A hold is a temporary root per path,
+so it's linear in what it holds. A worktree registers one root, so a collection walks its kept
 generations' union once.
 
 ## State database
@@ -97,17 +97,19 @@ generations' union once.
 
 Each is looked up or written by its indexed path, so a batch costs what it touches.
 
-Source-reads rows are a few at most per key, but keys aren't bounded: a key names every input but the
-source, so each change upstream gives every dependent a new one. Time bounds them instead. A row stays
-only while a run records it or a build reuses it within the expiry, or until a build finds its output
-gone, so the index holds the units of the commits built or reused in that window, a few sets each.
+Source-reads rows are a few at most per key, but keys aren't bounded: a key names every input but
+the source, so each change upstream gives every dependent a new one. Time bounds them instead. A row
+stays only while a run records it or a build reuses it within the expiry, or until a build finds its
+output gone, so the index holds the units of the commits built or reused in that window, a few sets
+each.
 
 A unit's build records itself in one write, and writes queued together share one commit, so the
 fsyncs a build pays grow with how far its units' finishes are spread, not with their count.
 
-Expiring the warm set costs what it removes. Refreshing its manifest reads the whole warm set and the
-whole action index, holds their outputs in one batched check and deletes what's gone by primary key.
-So it's linear in warm rows plus action rows, and runs in an eviction pass rather than on every build.
+Expiring the warm set costs what it removes. Refreshing its manifest reads the whole warm set and
+the whole action index, holds their outputs in one batched check and deletes what's gone by primary
+key. So it's linear in warm rows plus action rows, and runs in an eviction pass rather than on every
+build.
 
 ## Lock
 

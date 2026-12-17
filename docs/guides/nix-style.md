@@ -5,9 +5,9 @@ module system, layout and list order. Read it with [the writing guide](writing.m
 which owns comments.
 
 The gate's `format` check formats every `.nix` file with nixfmt, and its `nix-lint` check lints them
-with statix and deadnix, as [the root AGENTS.md](../../AGENTS.md#gates) lists. A formatter or lint
-finding is settled by the tool, not by restyling around it. This page covers what the tools can't
-check: how Nix code is designed, not how it's laid out.
+with statix and deadnix, as [the root AGENTS.md](../../AGENTS.md#the-checks) lists. A formatter or
+lint finding is settled by the tool, not by restyling around it. This page covers what the tools
+can't check: how Nix code is designed, not how it's laid out.
 
 When style and substance disagree, the order is fixed. Correctness and the owner's invariants come
 first, measured evaluation cost second and appearance last. This reference ranks below AGENTS.md
@@ -47,8 +47,8 @@ written again and again. Name a repeated shape once and reuse it.
 - **`match`** over a tagged sum replaces an `if`/`else if` chain on a tag. It checks that every
   constructor is handled when the matcher is built, so a new variant fails loudly instead of falling
   into `else`.
-- **A fold** over a tree replaces a hand-written recursive walk, with one traversal order and children
-  visited only on demand.
+- **A fold** over a tree replaces a hand-written recursive walk, with one traversal order and
+  children visited only on demand.
 - **Dispatch by registered name** replaces `if name == ...` chains. It rejects unknown names before
   lookup and checks the table for collisions.
 
@@ -90,16 +90,16 @@ consume a plan the evaluation produced.
   expression. Use explicit qualification where mixed namespaces would make a name ambiguous.
 - Use `inherit` to copy named attributes into a set.
 - Don't use `|>` until CppNix, Determinate Nix and Lix all accept it without an experimental
-  feature. Shikumi runs on all three, and an expression that needs a feature turned on fails to parse
-  wherever it's off.
+  feature. Shikumi runs on all three, and an expression that needs a feature turned on fails to
+  parse wherever it's off.
 - Build strings and lists from fragments joined once. Don't grow them inside a fold.
 
 ## Shell in Nix
 
 Every shell fragment a Nix file holds runs under pipefail: a builder phase does, and so does each
-command a NixOS test runs on a machine. So no pipe ends in a reader that stops before its input does,
-such as `grep -q`, `grep -m`, `head` or `read`. When it stops, the command writing into the pipe
-dies of SIGPIPE on its next write, and pipefail makes that the pipeline's failure, whether the
+command a NixOS test runs on a machine. So no pipe ends in a reader that stops before its input
+does, such as `grep -q`, `grep -m`, `head` or `read`. When it stops, the command writing into the
+pipe dies of SIGPIPE on its next write, and pipefail makes that the pipeline's failure, whether the
 answer was yes or not. Let the reader read a file, as `grep -qF pattern file`, or end the pipe in
 one that reads to the end, as `grep pattern > /dev/null` or `sed -n '1,20p'`. The gate's
 `lint-pipes` check holds this, and holds the same of every shell script that turns pipefail on.

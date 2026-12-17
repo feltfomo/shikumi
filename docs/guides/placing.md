@@ -12,13 +12,15 @@ docs/
   capabilities/      what Shikumi gives you: the map, README.md, and a part per responsibility
   architecture/      how it works inside: the map, README.md, and a part per responsibility
   bench/             measuring Shikumi: the harness's map, README.md, and its parts
-  guides/            how to work here: contributing, writing, placing, maintaining, the agent rules,
-                     the language style guides and the page-type guides
+  reference/         pages to look things up in: the map, README.md, an internal API's calls and
+                     the generated references
+  guides/            how to work here: contributing, writing, placing, maintaining, the language
+                     style guides and the page-type guides
   records/           what a measurement, investigation or audit found
 ```
 
-A directory is created only when it has a page to hold. A how-to or tutorial for something built gets
-`how-to/` or `tutorials/` at the top when the first one is written.
+A directory is created only when it has a page to hold. A how-to or tutorial for something built
+gets `how-to/` or `tutorials/` at the top when the first one is written.
 
 ## Which directory
 
@@ -26,10 +28,10 @@ A directory is created only when it has a page to hold. A how-to or tutorial for
 | --- | --- | --- |
 | what Shikumi provides, with each capability's status | reference | `capabilities/` |
 | a contract's fields and versions, summarizing its schema | reference | the part of `capabilities/` that owns it |
+| an internal API and which call to reach for, or a page generated from a definition | reference | `reference/` |
 | how Shikumi is put together, its owners, flows and invariants | explanation | `architecture/` |
 | what the benchmark harness provides to whoever measures | reference | `bench/` |
 | the rules for changing this repository, a style guide, or a page type's guide | guide | `guides/` |
-| how agents should behave while working here | guide | `guides/agents.md` |
 | what a benchmark run or investigation found | record | `records/` |
 | steps to run, add, debug or release something built | how-to | `how-to/` |
 | a guided first use for a newcomer | tutorial | `tutorials/` |
@@ -39,13 +41,12 @@ A directory is created only when it has a page to hold. A how-to or tutorial for
 
 `capabilities/`, `architecture/` and `bench/` each open with a map, their `README.md`, which a
 directory listing shows first. The map says what the directory covers and lists every part with a
-line on what it owns. A part holds one responsibility; when it grows past
-[the writing guide's page target](writing.md#keep-it-light), it splits by responsibility, and the map
-lists the new parts.
+line on what it owns. A part holds one responsibility; when it grows past [the writing guide's page
+target](writing.md#keep-it-light), it splits by responsibility, and the map lists the new parts.
 
 A responsibility that has both a capability and a mechanism has a part on each side under the same
-file name, such as `capabilities/memory-root.md` and `architecture/memory-root.md`. Each opens with a
-line linking its twin: "How it works:" on the capability side, "What it gives you:" on the
+file name, such as `capabilities/memory-root.md` and `architecture/memory-root.md`. Each opens with
+a line linking its twin: "How it works:" on the capability side, "What it gives you:" on the
 architecture side. A part that has no twin links whichever pages explain or use it.
 
 ## The benchmark harness
@@ -60,18 +61,24 @@ mechanism is `architecture/bench.md`.
 
 A machine contract's authority is its published schema, tracked beside the code that owns it, as
 `bench/schema/` is. A page about a contract summarizes and links that schema, and never copies its
-fields into a second authority. A generated page, such as `capabilities/declarations-reference.md`,
-lives beside the pages its reader comes from, and its generator and its gate check name that path.
+fields into a second authority.
+
+A page generated from a definition, such as `reference/declarations.md`, goes in `reference/`, and
+its generator and its gate check name that path. A contract's summary stays with the capability
+that owns the contract, since its reader comes from there: the registry document's on
+`capabilities/registry.md`, the lock's on `capabilities/lock.md`. `reference/` holds what a reader
+looks up across capabilities, such as every field a declaration may hold, or how to call an internal
+crate such as shikumi-parallel.
 
 A capability nobody has built gets its line on its capability part and nothing else: no how-to or
 tutorial for a feature that doesn't exist.
 
-## What counts as an agent rule
+## What the docs leave out
 
-A doc is an agent rule because of what it governs, not because of who reads it. `guides/agents.md`
-holds the rules for how an agent works: staying inside its assignment, reporting a conflict and
-waiting, and which shell and commands to use. Anything a human engineer needs too, such as the writing
-guide or a style guide, is a guide of its own, even when agents read it most.
+The docs say what the repository is and what it requires of a change, for anyone, with whatever
+tools they use. They don't say how someone works: no workflow, no assumed shell, editor or OS, and
+no place for scratch. A tool the repository offers, such as the flake's dev shell, is described as
+offered.
 
 ## AGENTS.md
 

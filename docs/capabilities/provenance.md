@@ -2,8 +2,8 @@
 
 Every output records how it was made, built by a sandboxed derivation or asserted by Shikumi, and
 nothing asserted reaches a shared cache until a sandboxed build confirms its bytes. Nothing a
-derivation that gives different bytes from one build to the next gave is shared either. An output can
-be marked so it's never pushed to a public cache at all.
+derivation that gives different bytes from one build to the next gave is shared either. An output
+can be marked so it's never pushed to a public cache at all.
 
 How it works: [provenance](../architecture/provenance.md).
 
@@ -58,6 +58,6 @@ them, that decide what bytes a unit's build gives.
 
 ## Non-redistributable outputs
 
-An output can be marked so it's never pushed to a public binary cache, such as a third-party jar whose
-licence forbids redistribution. The mark is current, recorded beside the output's provenance; the
-declarations that set it are targets.
+An output can be marked so it's never pushed to a public binary cache, such as a third-party jar
+whose licence forbids redistribution. The mark is current, recorded beside the output's provenance;
+the declarations that set it are targets.

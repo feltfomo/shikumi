@@ -2,35 +2,37 @@
 
 All daemon access goes through one trait, `StoreTransport` in `crates/transport/`, with two
 implementations; the trait and both are current. Every operation takes a batch and is async, so one
-runtime can drive builds, queries and adds side by side: adding `.drv` files, adding content-addressed
-sources, building outputs, querying validity and path info, and registering roots.
+runtime can drive builds, queries and adds side by side: adding `.drv` files, adding
+content-addressed sources, building outputs, querying validity and path info, and registering roots.
+Every operation but `read_nar` takes a batch because each call costs something: a process for the
+CLI and a round trip for the worker protocol. So a caller never loops over single paths.
 
 What it gives you: [the store transport](../capabilities/store-transport.md).
 
-Reading a valid path's NAR is the one per-path operation, because both the CLI and the protocol stream
-one NAR at a time. A NAR is streamed both ways, so memory holds what's in flight rather than the batch,
-and a NAR reader opens nothing until it's read, so a batch of them holds one connection at a time. A
-NAR read from the store is held to the size and hash the daemon recorded, hashed a batch at a time on
-the data-parallel pool rather than on the runtime worker that reads it.
+Reading a valid path's NAR is the one per-path operation, because both the CLI and the protocol
+stream one NAR at a time. A NAR is streamed both ways, so memory holds what's in flight rather than
+the batch, and a NAR reader opens nothing until it's read, so a batch of them holds one connection
+at a time. A NAR read from the store is held to the size and hash the daemon recorded, hashed a
+batch at a time on the data-parallel pool rather than on the runtime worker that reads it.
 
 ## Worker protocol
 
 `WorkerStore` works over the local daemon's unix socket or `ssh-ng`, which runs `nix-daemon --stdio`
-on the far side as Nix's own client does. It offers protocol 1.37 and speaks what the daemon answers:
-1.37 with CppNix and Determinate Nix, and 1.35 with Lix, which froze the protocol at the Nix 2.18
-level. It's how the core talks to the daemon.
+on the far side as Nix's own client does. It offers protocol 1.37 and speaks what the daemon
+answers: 1.37 with CppNix and Determinate Nix, and 1.35 with Lix, which froze the protocol at the
+Nix 2.18 level. It's how the core talks to the daemon.
 
 ### Batches
 
-`.drv` files and sources go in one `AddMultipleToStore` stream per batch, references first, each with
-its content address, so the daemon re-derives every path it's sent. While one source's NAR streams,
-the next ones are opened, so a batch of small re-added outputs doesn't pay a round trip each in
-series. Validity and builds are one request per batch. Path info has no batched request, so a batch's
-requests are written back to back while the replies are read.
+`.drv` files and sources go in one `AddMultipleToStore` stream per batch, references first, each
+with its content address, so the daemon re-derives every path it's sent. While one source's NAR
+streams, the next ones are opened, so a batch of small re-added outputs doesn't pay a round trip
+each in series. Validity and builds are one request per batch. Path info has no batched request, so
+a batch's requests are written back to back while the replies are read.
 
 A large batch of either is split across the connections the pool has open, and onto new ones only
-when it's large enough to win back their handshakes, which an edit's few hundred paths never are. Each
-cost grows linearly with its batch.
+when it's large enough to win back their handshakes, which an edit's few hundred paths never are.
+Each cost grows linearly with its batch.
 
 ### Connections
 
@@ -72,17 +74,17 @@ agree in number and none was unreadable; otherwise each connection says it had n
 apart. A daemon process in none of these forms is counted apart, so a reading that found none says
 the daemon's form wasn't one it reads.
 
-A connection is reused only after an operation finished cleanly. An error, or a dropped future, closes
-it, and the daemon interrupts whatever it was doing for that connection, a running build included. A
-daemon error comes back in the daemon's words with its last log lines.
+A connection is reused only after an operation finished cleanly. An error, or a dropped future,
+closes it, and the daemon interrupts whatever it was doing for that connection, a running build
+included. A daemon error comes back in the daemon's words with its last log lines.
 
 ## CLI
 
 `CliStore` always works and is the conformance oracle.
 
-- `.drv` files go through `nix derivation add` in the JSON dialect of the implementation on the PATH,
-  each starting as soon as its own inputs are added, and each implementation checks the output paths
-  it's given against its own.
+- `.drv` files go through `nix derivation add` in the JSON dialect of the implementation on the
+  PATH, each starting as soon as its own inputs are added, and each implementation checks the output
+  paths it's given against its own.
 - Sources go through a throwaway local binary cache whose `.narinfo` carries the references and the
   content address, and `nix copy --from`; no other CLI command adds a path with references.
 - Builds, validity and path info use `nix-store` with many paths per invocation, NARs come from
@@ -92,22 +94,24 @@ daemon error comes back in the daemon's words with its last log lines.
 
 Lix plans to replace the legacy protocol with Cap'n Proto RPC once that's stable. When it does, that
 becomes a third implementation of the same trait. The core owns global concurrency: a pool of
-long-lived connections and one set of build slots. It doesn't rely on the daemon's `max-jobs`, which is
-counted per connection.
+long-lived connections and one set of build slots. It doesn't rely on the daemon's `max-jobs`, which
+is counted per connection.
 
 ## Trust
 
-Shikumi works as an untrusted daemon user. Adding `.drv` files, building them, adding content-addressed
-paths with references, reading NARs, registering indirect roots and collecting garbage all work
-untrusted. The conformance checks prove each with an untrusted test user on every implementation,
-through both transports and over `ssh-ng`, where the far side's user is untrusted too.
+Shikumi works as an untrusted daemon user. Adding `.drv` files, building them, adding
+content-addressed paths with references, reading NARs, registering indirect roots and collecting
+garbage all work untrusted. The conformance checks prove each with an untrusted test user on every
+implementation, through both transports and over `ssh-ng`, where the far side's user is untrusted
+too.
 
 A path whose content address doesn't reproduce it is refused on every implementation. The daemon
-checks it for an add through the worker protocol, and `nix copy` refuses one without references before
-it reaches the daemon. Shikumi never sends a derivation whole for the daemon to build, which every
-implementation refuses for an input-addressed one from an untrusted client; it adds the `.drv` and
-builds that. [The testing capability page](../capabilities/testing.md#what-each-daemon-answers-an-untrusted-user)
-lists each implementation's answers.
+checks it for an add through the worker protocol, and `nix copy` refuses one without references
+before it reaches the daemon. Shikumi never sends a derivation whole for the daemon to build, which
+every implementation refuses for an input-addressed one from an untrusted client; it adds the `.drv`
+and builds that. [The testing capability
+page](../capabilities/testing.md#what-each-daemon-answers-an-untrusted-user) lists each
+implementation's answers.
 
 Two things will need the machine's admin, and the design has the core detect and report each
 instead of failing silently; neither is built:

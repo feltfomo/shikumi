@@ -20,9 +20,10 @@ Each unit's derivation names the content-addressed output it gave, whichever exe
 build reuses an output without running anything once a hold says the store still has it. The index
 is local; the cache side is a target.
 
-A no-op build whose plan came from its cache, and whose outputs are the worktree's newest generation,
-rooted and on disk, asks the local daemon nothing. Any other build asks the store one query before it
-runs a unit. A row whose output the store has lost goes at the warm manifest's next refresh.
+A no-op build whose plan came from its cache, and whose outputs are the worktree's newest
+generation, rooted and on disk, asks the local daemon nothing. Any other build asks the store one
+query before it runs a unit. A row whose output the store has lost goes at the warm manifest's next
+refresh.
 
 ## GC roots
 
@@ -41,15 +42,15 @@ generations under the worktree's `.shikumi/roots/`. `shikumi build` writes one g
 Nix GC has no notion of least recently used, so Shikumi keeps a warm manifest of the outputs any
 worktree used recently, with its own last-used times in the per-user state database. An output stays
 rooted until it goes unused for the expiry, then the daemon's next collection can take it. Each
-refresh also drops the action index's rows whose output the store has lost. The mechanism is current;
-the scheduler that records hits isn't built.
+refresh also drops the action index's rows whose output the store has lost. The mechanism is
+current; the scheduler that records hits isn't built.
 
 ## State
 
-Provenance records and last-used times live in one per-user state database, which concurrent commands
-in any worktree write without losing each other's writes. Within a command, writes queued together
-commit together, each rolling back alone if it fails. A newer Shikumi opens an older database by
-migrating it, and an older one refuses a newer database.
+Provenance records and last-used times live in one per-user state database, which concurrent
+commands in any worktree write without losing each other's writes. Within a command, writes queued
+together commit together, each rolling back alone if it fails. A newer Shikumi opens an older
+database by migrating it, and an older one refuses a newer database.
 
 | A commit of | After a power cut |
 | --- | --- |

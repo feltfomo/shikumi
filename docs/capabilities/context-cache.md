@@ -1,8 +1,8 @@
 # The context cache
 
-Every evaluation of a repository's declarations runs in pure mode from a copy of exactly the files it
-may read, so it can't build, run a program or read anything that ties it to the machine. What it came
-to is cached, so producing the document again reads nothing but a stat of each of those files.
+Every evaluation of a repository's declarations runs in pure mode from a copy of exactly the files
+it may read, so it can't build, run a program or read anything that ties it to the machine. What it
+came to is cached, so producing the document again reads nothing but a stat of each of those files.
 
 How it works: [the context cache](../architecture/context-cache.md).
 
@@ -66,9 +66,9 @@ cache directory, where CppNix and Determinate Nix give the store path. Text hold
 refused everywhere.
 
 On Lix a declaration whose answer is built from where the copy lies, such as its length or a hash of
-it, is a `location` finding, found by evaluating against a second copy at another location. On CppNix
-and Determinate Nix such a value is the same on every machine, since the store path depends only on
-the copy's content.
+it, is a `location` finding, found by evaluating against a second copy at another location. On
+CppNix and Determinate Nix such a value is the same on every machine, since the store path depends
+only on the copy's content.
 
 A value built only from a prefix both copies' locations share, part of the cache directory's own
 path, is the same under both and isn't refused, so on Lix it can differ between users.

@@ -8,7 +8,7 @@ How it works: [the Rust backend](../architecture/rust-backend.md).
 
 Per crate is the baseline, and [Rust below the crate](rust-incremental.md) caches finer. A workspace
 builds from `cargo metadata` and `Cargo.lock`, with Cargo's dev profile as the workspace sets it,
-incremental state for path packages on Linux, and lld as the linker there.
+incremental state for path packages, and lld as the linker.
 
 The units are the ones Cargo builds for the selection below, each with the features Cargo builds it
 with; doctests aren't built. Every Rust unit reads each library at a path named for the library's
@@ -18,8 +18,8 @@ unit's action names only its direct libraries, so making it costs what its direc
 ## Building a Cargo workspace
 
 `shikumi build` builds the workspace a `Cargo.toml` names, through the local daemon, and roots what
-it built in the workspace's next generation under `.shikumi/roots/`. It builds with the toolchain the
-`shikumi` package ships, or the one `--toolchain` names. `--trace` writes the build's trace and
+it built in the workspace's next generation under `.shikumi/roots/`. It builds with the toolchain
+the `shikumi` package ships, or the one `--toolchain` names. `--trace` writes the build's trace and
 `--rust-project` its `rust-project.json`.
 
 Shikumi builds with Rust 1.99 and 1.100. The flake makes a toolchain for each, named for its
@@ -64,21 +64,21 @@ there, so run tests through Shikumi.
 
 ### Tests that use their checkout
 
-A test that uses its checkout at run time through the manifest path baked in at compile time
-doesn't behave as it does under Cargo. That covers a test that writes beside its sources, updates
-snapshots or reads files outside its package. Its `CARGO_MANIFEST_DIR` is its package's source in the
-store, which is read-only and holds the package's files Git tracks and those its sources name. So a
-test that only reads its package's own files finds them.
+A test that uses its checkout at run time through the manifest path baked in at compile time doesn't
+behave as it does under Cargo. That covers a test that writes beside its sources, updates snapshots
+or reads files outside its package. Its `CARGO_MANIFEST_DIR` is its package's source in the store,
+which is read-only and holds the package's files Git tracks and those its sources name. So a test
+that only reads its package's own files finds them.
 
 With `--tests` or `--all-targets`, a test or bench that reads `CARGO_TARGET_TMPDIR` at compile time
-fails the build with rustc's "not defined at compile time" error. `shikumi build` without those flags
-is unaffected.
+fails the build with rustc's "not defined at compile time" error. `shikumi build` without those
+flags is unaffected.
 
 ### Lints
 
-Each unit of a workspace member takes the lint flags Cargo 1.99.0 and 1.100.0 give it for the member's
-`[lints]`, its own or the workspace's it inherits. So a crate Cargo refuses for a denied lint is
-refused, naming the lint. A package outside the workspace builds with its lints capped, as
+Each unit of a workspace member takes the lint flags Cargo 1.99.0 and 1.100.0 give it for the
+member's `[lints]`, its own or the workspace's it inherits. So a crate Cargo refuses for a denied
+lint is refused, naming the lint. A package outside the workspace builds with its lints capped, as
 `--cap-lints allow`.
 
 ### What a compiler said
@@ -100,7 +100,7 @@ A package's source, what it holds and when an edit to it rebuilds a unit are on
 
 | Capability | Status |
 | --- | --- |
-| A build script run again as Cargo runs it again, by its `rerun-if` lines | Current, Linux |
+| A build script run again as Cargo runs it again, by its `rerun-if` lines | Current |
 | A shared generic supplied by a registry crate before any path package | Current |
 | Variables projects and toolchains declare, given to a unit's build | Limited, waits on declared variables reaching builds |
 
@@ -120,8 +120,8 @@ declaring it, outside the package or untracked inside it, isn't there for it.
 ### Variables
 
 A unit's build never sees `shikumi build`'s own environment. Variables projects and toolchains
-declare under `env` don't reach a unit's build: that's limited, waiting on declared variables reaching
-builds, which [shells](environment.md#shells) owns.
+declare under `env` don't reach a unit's build: that's limited, waiting on declared variables
+reaching builds, which [shells](environment.md#shells) owns.
 
 So a build script sees none of the caller's variables. The build names each one a script declared
 that the caller has set, once, with the crate whose script declared it and never its value. When

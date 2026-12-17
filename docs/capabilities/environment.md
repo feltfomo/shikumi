@@ -30,8 +30,8 @@ rust-analyzer, and a project model for JVM IDEs.
 `rust-project.json` comes from a finished build, which `shikumi build --rust-project` writes. A
 workspace member's crates are rooted at its files on disk, and the standard library comes from the
 toolchain's sources. Each build script's `OUT_DIR` and each proc macro's library are at their
-outputs' stable names in Shikumi's cache, so writing it waits for nothing. A proc macro whose copy is
-on a filesystem that runs no programs is named at a copy of its library under
+outputs' stable names in Shikumi's cache, so writing it waits for nothing. A proc macro whose copy
+is on a filesystem that runs no programs is named at a copy of its library under
 `.shikumi/proc-macros/`.
 
 ## Steps, verbs and tasks
@@ -47,8 +47,8 @@ Status: accepted target.
   it is refused.
 - **Resource classes.** A step can be exclusive or shared within a run, and can hold named checkout
   resources as locks, taken in a fixed order. A lock is never an edge.
-- **Requirement tags.** Free-form tags such as `gpu` or `display` reach the scheduler. The vocabulary
-  belongs to the repository.
+- **Requirement tags.** Free-form tags such as `gpu` or `display` reach the scheduler. The
+  vocabulary belongs to the repository.
 - **Lease hook.** A step class can be wrapped by a lease provider the repository names. Shikumi
   doesn't ship a lease.
 - **Cached steps.** A step with fully declared inputs becomes a derivation and is skipped when
@@ -98,8 +98,8 @@ since the shell sets it from its packages.
 Status: accepted target.
 
 - **User-level services.** A project declares long-running workers that run in the checkout: started
-  by name, foreground or background, one instance per worktree, stopped with SIGTERM and then SIGKILL
-  after a timeout. A service runs without entering the shell.
+  by name, foreground or background, one instance per worktree, stopped with SIGTERM and then
+  SIGKILL after a timeout. A service runs without entering the shell.
 - **Readiness, dependencies, logs and restart policy** are part of a service declaration. Background
   services run under a per-worktree Shikumi supervisor that applies the restart policy, so restarts
   work whether or not a Shikumi command is running.

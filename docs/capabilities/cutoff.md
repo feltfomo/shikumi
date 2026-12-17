@@ -25,13 +25,13 @@ stack.
 
 ## Early cutoff
 
-A rebuilt unit whose output is byte-identical stops the rebuild there, on CppNix, Determinate Nix and
-Lix alike. Shikumi does this itself by re-adding outputs as content-addressed store paths, without
-content-addressed derivations.
+A rebuilt unit whose output is byte-identical stops the rebuild there, on CppNix, Determinate Nix
+and Lix alike. Shikumi does this itself by re-adding outputs as content-addressed store paths,
+without content-addressed derivations.
 
 Re-addressing, the part early cutoff rests on, is current. Shikumi gives each built output its
-content-addressed path and sends bytes only for a path that isn't valid yet. An output that refers to
-its own store path is refused, naming the output.
+content-addressed path and sends bytes only for a path that isn't valid yet. An output that refers
+to its own store path is refused, naming the output.
 
 The engine re-addresses every unit a derivation builds, and a unit whose rebuilt output keeps its
 bytes stops the rebuild there: its dependents' actions are the ones already built. The conformance

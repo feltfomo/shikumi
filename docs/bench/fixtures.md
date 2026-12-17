@@ -24,8 +24,9 @@ It can't be regenerated, so a record names what it measured:
 
 A round builds the commit afresh with a salt of its own: an unnamed const and a `#[used]` static of
 the crate's own test build. Every package's library and binary roots end with it, where its manifest
-puts them, or otherwise where Cargo finds them: `src/lib.rs`, `src/main.rs` and `src/bin/`. So its sources and every output built from them, binaries included, are new to the store,
-while every binary links what it would unsalted.
+puts them, or otherwise where Cargo finds them: `src/lib.rs`, `src/main.rs` and `src/bin/`. So its
+sources and every output built from them, binaries included, are new to the store, while every
+binary links what it would unsalted.
 
 A workspace member the salt doesn't reach is refused. Both candidates resolve registry crates
 offline from a Cargo home given with the checkout.
@@ -47,8 +48,8 @@ outputs are made.
 | fan-in, each unit taking the units 1, 2, 4, 8 and so on before it, so reaching every earlier one | a unit's cost against its reach |
 
 Its outputs are empty or a given size, such as a library's or a linked test's. A sized output is the
-unit's own static program copied end to end and cut there. So what an executor hashes, scans and adds
-is a binary's bytes, with the one reference to an input that the program's own path gives.
+unit's own static program copied end to end and cut there. So what an executor hashes, scans and
+adds is a binary's bytes, with the one reference to an input that the program's own path gives.
 
 ## The Cargo baseline
 
@@ -73,9 +74,9 @@ The result record is one JSON line per measured build, in a published schema at 
 
 ### What a row names
 
-Each record names the commit that measured it and which run of its campaign it came from. A candidate
-with build slots names how many, and one without them is refused. A Rust build names its target
-selection, and rows compare only within one.
+Each record names the commit that measured it and which run of its campaign it came from. A
+candidate with build slots names how many, and one without them is refused. A Rust build names its
+target selection, and rows compare only within one.
 
 ### CPU
 
@@ -83,8 +84,8 @@ A record carries its wall time and the job's CPU time, the job's own cgroup's an
 together, so a build is charged for its work wherever it ran. Beside it are Cargo's process tree and
 the whole machine's CPU over the same window, so the load it ran under shows.
 
-The daemon's cgroup is charged whole, so the figure is the build's alone only while nothing else uses
-the daemon; `cores record` gives each daemon connection a row of its own. A counter that went
+The daemon's cgroup is charged whole, so the figure is the build's alone only while nothing else
+uses the daemon; `cores record` gives each daemon connection a row of its own. A counter that went
 backwards over the window is refused. The job's figure is null where the cgroups can't be read, and
 the bar refuses to measure without it. The daemon's cgroup is given with `--daemon-cgroup`.
 
@@ -92,9 +93,9 @@ the bar refuses to measure without it. The daemon's cgroup is given with `--daem
 
 A record carries the most memory the bench's cgroup held at once over the build, from its
 `memory.peak`. It also carries the machine around the build: its available and free memory and free
-swap as it started, the least memory available while it ran, read every 100 ms since the kernel keeps
-no low mark of it across the machine, and the pages it swapped and the time its tasks stalled on
-memory and on I/O over it.
+swap as it started, the least memory available while it ran, read every 100 ms since the kernel
+keeps no low mark of it across the machine, and the pages it swapped and the time its tasks stalled
+on memory and on I/O over it.
 
 ### The outcome
 
@@ -118,10 +119,10 @@ bench nominates each derivation both builds ran with different outputs to Shikum
 check, against both builds' state databases, once the timed builds are done. The marks come from
 those records, and the two have to agree, or the row is refused.
 
-The comparison then leaves out each
-marked derivation and the derivations only one side ran because a marked input gave them other bytes.
-It holds every other action, and the record says how many it compared out of how many. A nominated
-derivation the check finds reproducible stays in the comparison, and fails it.
+The comparison then leaves out each marked derivation and the derivations only one side ran because
+a marked input gave them other bytes. It holds every other action, and the record says how many it
+compared out of how many. A nominated derivation the check finds reproducible stays in the
+comparison, and fails it.
 
 A row whose units compile incrementally says what they started from: how many were seeded, how many
 of its outputs a seeded run made, the work products their sessions hold and how many of those rustc
@@ -141,8 +142,8 @@ Beside them are the worktree's sessions as a command in the row's namespace read
 returned and once its owner was done. That's the link to them, the memory root's record of them, and
 their blocks counted at each path and at each file once.
 
-A Shikumi row that untimed builds came before says whether an owner of its worktree was at work as it
-started, as the worktree's running lock said.
+A Shikumi row that untimed builds came before says whether an owner of its worktree was at work as
+it started, as the worktree's running lock said.
 
 ### The model of an edit
 
@@ -170,5 +171,6 @@ fixture from its seed and parameters and refuses a digest that doesn't match.
 
 `--checkout` names the checkout a bar, a cold run or a comparison measures. The bench builds its
 flake's `shikumi` package and whichever of its Rust toolchain packages `--toolchain` names, and
-refuses a `--shikumi` or `--toolchain` that isn't one of them, naming what the checkout builds. It writes them, the toolchain's builder and the digest of the
-checkout's diff into every record and count.
+refuses a `--shikumi` or `--toolchain` that isn't one of them, naming what the checkout builds. It
+writes them, the toolchain's builder and the digest of the checkout's diff into every record and
+count.

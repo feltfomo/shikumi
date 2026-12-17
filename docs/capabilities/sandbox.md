@@ -1,6 +1,6 @@
 # The owned sandbox
 
-On Linux, Shikumi runs each unit's program itself, in a sandbox that shows it exactly its declared
+Shikumi runs each unit's program itself, in a sandbox that shows it exactly its declared
 inputs and what a daemon's sandbox would show its derivation. Where the sandbox can't start, every
 unit runs as a derivation, and Shikumi says why.
 
@@ -8,10 +8,11 @@ How it works: [the owned sandbox](../architecture/sandbox.md).
 
 | Capability | Status |
 | --- | --- |
-| The owned sandbox on Linux | Current |
+| The owned sandbox | Current |
 | Falling back to derivations where the sandbox can't start, saying why | Current |
 
-Shikumi runs the unit's program itself and keeps its output in Shikumi's cache, addressed by content.
+Shikumi runs the unit's program itself and keeps its output in Shikumi's cache, addressed by
+content.
 
 | It needs | |
 | --- | --- |
@@ -22,9 +23,9 @@ Shikumi runs the unit's program itself and keeps its output in Shikumi's cache, 
 ## What a unit sees
 
 A unit sees only its declared inputs and their closure, read-only. The program sees what a daemon's
-Linux sandbox would show the unit's derivation: the same arguments, environment, output path, working
-directory, user and `/etc`. The exception is the daemon's empty list of supplementary groups, which
-an unprivileged sandbox can't drop.
+Linux sandbox would show the unit's derivation: the same arguments, environment, output path,
+working directory, user and `/etc`. The exception is the daemon's empty list of supplementary
+groups, which an unprivileged sandbox can't drop.
 
 It has no network and gains no privilege, and nothing it starts outlives it, its slot or Shikumi's
 process. Nothing a run leaves, in the filesystem, the mount table, its inputs' binds, a process, an
@@ -48,5 +49,3 @@ it:
 - `kernel.unprivileged_userns_clone`;
 - `user.max_user_namespaces`;
 - a kernel without user namespaces.
-
-On macOS there's no per-unit sandbox, as [execution](execution.md#macos) says.

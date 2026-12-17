@@ -1,11 +1,11 @@
 # The declaration layer
 
 The declaration layer turns a repository's project declarations into the registry document, which
-the core reads, and into the toolchain context and shell environments. Its Nix half, `shikumi.lib` in
-`nix/declarations/`, reads and serializes; its Rust half, the checker in `crates/registry/`, judges.
-Composition, the catalog's reading of the locked nixpkgs, serialization, the checker, the module
-adapter, the registry document and the toolchain context are current. Shell environments are a
-target.
+the core reads, and into the toolchain context and shell environments. Its Nix half, `shikumi.lib`
+in `nix/declarations/`, reads and serializes; its Rust half, the checker in `crates/registry/`,
+judges. Composition, the catalog's reading of the locked nixpkgs, serialization, the checker, the
+module adapter, the registry document and the toolchain context are current. Shell environments are
+a target.
 
 ```mermaid
 graph LR
@@ -63,10 +63,10 @@ The Rust half, in the `shikumi-registry` crate:
 | `toolchain.rs` | the toolchain context's contract |
 | `view.rs` | the viewer |
 
-The `shikumi-lock` crate owns [the lock](lock.md). The `shikumi-contract` crate owns the
-machinery every contract is written with: its name and version fields, checked strings, closed sets
-of names and the canonical JSON rendering. The `shikumi` crate in `crates/cli/` only parses arguments
-and lists subcommands.
+The `shikumi-lock` crate owns [the lock](lock.md). The `shikumi-contract` crate owns the machinery
+every contract is written with: its name and version fields, checked strings, closed sets of names
+and the canonical JSON rendering. The `shikumi` crate in `crates/cli/` only parses arguments and
+lists subcommands.
 
 ## Entry point
 
@@ -79,9 +79,9 @@ both directly, with no CLI.
 
 ## One scope for everything a declaration reaches
 
-`scope.nix` owns what every user file is evaluated with: each declaration, manifest and catalog file,
-every file one of them imports, and nixpkgs. nixpkgs is in it because a user file is handed its `lib`
-and package set, and its own importers take a user's path.
+`scope.nix` owns what every user file is evaluated with: each declaration, manifest and catalog
+file, every file one of them imports, and nixpkgs. nixpkgs is in it because a user file is handed
+its `lib` and package set, and its own importers take a user's path.
 
 Its `builtins` lacks those the layer table withholds: every builtin that reaches a fetcher,
 `getFlake`, `fetchTree`, `fetchGit`, `fetchTarball`, `fetchurl`, `fetchMercurial` and
@@ -89,21 +89,22 @@ Its `builtins` lacks those the layer table withholds: every builtin that reaches
 Determinate Nix lets `getFlake` read any flake, commit or directory on the machine, and `findFile`
 with a `flake:` lookup-path entry does the same there.
 
-Its `findFile`, which nixpkgs needs for `<nix/fetchurl.nix>`, refuses a lookup-path entry that names a
-scheme, which reaches the same fetchers; `<...>` and a declaration's own `__nixPath` go through it.
-Its `import`, `scopedImport` and `builtins` keep a file they reach in the scope. The global names an
-evaluator gives a withheld builtin are shadowed, since a scope can add names but not take them away.
+Its `findFile`, which nixpkgs needs for `<nix/fetchurl.nix>`, refuses a lookup-path entry that names
+a scheme, which reaches the same fetchers; `<...>` and a declaration's own `__nixPath` go through
+it. Its `import`, `scopedImport` and `builtins` keep a file they reach in the scope. The global
+names an evaluator gives a withheld builtin are shadowed, since a scope can add names but not take
+them away.
 
 `scopedImport` evaluates a file again on every import, and nixpkgs imports many of its files more
 than once. So a file under nixpkgs or the repository's copy goes through a lazy mirror of its tree,
-one `readDir` per directory and one value per file, which keeps what the evaluator's own import cache
-would. On a nixpkgs evaluation it costs a few percent, where a scope without it costs half again as
-much time and memory.
+one `readDir` per directory and one value per file, which keeps what the evaluator's own import
+cache would. On a nixpkgs evaluation it costs a few percent, where a scope without it costs half
+again as much time and memory.
 
 ## Plain records, no module system
 
-`shikumi.project` takes a plain attribute set, a flat set of small records, and returns it marked as a
-declaration and otherwise unchanged, so the source position of every attribute survives to
+`shikumi.project` takes a plain attribute set, a flat set of small records, and returns it marked as
+a declaration and otherwise unchanged, so the source position of every attribute survives to
 serialization. There's no fixpoint, no merge order and no priority: what a user writes is what
 Shikumi reads.
 
@@ -138,18 +139,18 @@ declaration from them. Emitting an editor schema from the vocabulary is a target
 ## Positions
 
 `builtins.unsafeGetAttrPos` gives the start of the attribute path that defined each attribute, the
-same on CppNix, Determinate Nix and Lix. Serialization makes its file relative to the repository root,
-so the document stays identical across worktrees. Where the evaluator has no position inside the
-repository, as for list elements, attributes `builtins.mapAttrs` built and attributes nixpkgs'
+same on CppNix, Determinate Nix and Lix. Serialization makes its file relative to the repository
+root, so the document stays identical across worktrees. Where the evaluator has no position inside
+the repository, as for list elements, attributes `builtins.mapAttrs` built and attributes nixpkgs'
 `genAttrs` built, a finding is located at the nearest enclosing field.
 
 ## The diagnostic model
 
-A finding has a stable code, a structured path, a location the checker supplies, an optional fix, and
-related locations, such as the first declaration of a duplicated name. Findings are collected, never
-thrown, and carried in the document as JSON. They're rendered as text the way rustc renders errors:
-the code and the sentence, the file, line and column, the user's line with the field underlined, and
-the fix.
+A finding has a stable code, a structured path, a location the checker supplies, an optional fix,
+and related locations, such as the first declaration of a duplicated name. Findings are collected,
+never thrown, and carried in the document as JSON. They're rendered as text the way rustc renders
+errors: the code and the sentence, the file, line and column, the user's line with the field
+underlined, and the fix.
 
 ## The module adapter
 
@@ -219,8 +220,8 @@ projects that cost 2.4 s of CPU and 0.6 s of wall time per run.
 
 The repository's catalog is the one place its packages come from, and neither it nor any declaration
 touches a package set. The catalog names each package by its attribute path in the locked nixpkgs,
-and a project picks packages by catalog name. So a package that differs from nixpkgs' comes only from
-the catalog's overlay, where each entry carries its reason and release. A batch of declarations
+and a project picks packages by catalog name. So a package that differs from nixpkgs' comes only
+from the catalog's overlay, where each entry carries its reason and release. A batch of declarations
 evaluates no nixpkgs and costs what it does without a catalog.
 
 The catalog's directory and systems are the manifest's to say, so the system never comes from the
@@ -258,8 +259,8 @@ for the global composition, and the focused project, its toolchains and the ones
 focused one.
 
 The order is the same either way, so a rule that keeps the first of two definitions keeps the same
-one, and a focused composition reports a clash where the global one does. Since a toolchain is shared
-by every project that uses it, a clash between the two lands on the project.
+one, and a focused composition reports a clash where the global one does. Since a toolchain is
+shared by every project that uses it, a clash between the two lands on the project.
 
 On that list the checker holds each variable to one definition, with no precedence between a
 project's and a toolchain's and `PATH` reserved to the shell. It walks each system's propagation
@@ -278,9 +279,9 @@ A package nixpkgs refuses to evaluate, for its licence or a known vulnerability,
 evaluated apart from the catalog's read, so such a package can't fail the read, and it's never part
 of the registry document.
 
-[The context cache](context-cache.md) keeps it per system, keyed by the catalog's directory. It's the
-`shikumi.toolchain-context` record, version 1, unpublished while what its readers need is settled:
-compiler, linker and builder paths, base environment and flags.
+[The context cache](context-cache.md) keeps it per system, keyed by the catalog's directory. It's
+the `shikumi.toolchain-context` record, version 1, unpublished while what its readers need is
+settled: compiler, linker and builder paths, base environment and flags.
 
 ## No builds during evaluation
 
@@ -300,14 +301,15 @@ Composition and checking are linear in the size of the declarations.
   keeps one map per name space for duplicates. Each project is checked on its own on Rayon's pool,
   and the findings keep name order.
 - The rules on a shell are linear too: one lookup per package picked against the catalog's names,
-  one map entry per variable, one map entry per toolchain, and, per system, one visit to each package
-  reachable from the picks, since a package reached again is the same package.
-- Reading the catalog is one evaluation of the pinned nixpkgs per system per run, whatever the number
-  of projects or batches, and grows with the packages the catalog names and what they propagate.
+  one map entry per variable, one map entry per toolchain, and, per system, one visit to each
+  package reachable from the picks, since a package reached again is the same package.
+- Reading the catalog is one evaluation of the pinned nixpkgs per system per run, whatever the
+  number of projects or batches, and grows with the packages the catalog names and what they
+  propagate.
 - A focused composition reads only its project's closure through dependencies and imports.
 
-Isolation keeps the evaluation linear, since a batch reads its declaration files without the manifest
-and holds at most 64 projects.
+Isolation keeps the evaluation linear, since a batch reads its declaration files without the
+manifest and holds at most 64 projects.
 
 - A failure a frame places in its project costs at most one batch and two evaluator starts of about
   twenty milliseconds. A project that evaluated is evaluated at most twice, once in the batch that
@@ -319,13 +321,13 @@ Nothing per compile unit goes through Nix.
 
 ## Failure
 
-A finding is data, and the producer exits with every finding. A declaration that fails to evaluate is
-a finding too.
+A finding is data, and the producer exits with every finding. A declaration that fails to evaluate
+is a finding too.
 
 `failure.rs` reads the evaluator's error under `--show-trace`, which CppNix, Determinate Nix and Lix
-print in one shape. It names the kind from the evaluator's message, and from the frame a `throw` adds
-before reading a message the user wrote, so a thrown message can't pass for another kind. It splits
-the frames by file into the user's, Shikumi's and everyone else's, such as nixpkgs' `lib`.
+print in one shape. It names the kind from the evaluator's message, and from the frame a `throw`
+adds before reading a message the user wrote, so a thrown message can't pass for another kind. It
+splits the frames by file into the user's, Shikumi's and everyone else's, such as nixpkgs' `lib`.
 
 The finding sits at the innermost frame in the user's files, with the user's other frames as notes,
 or at the project's file where the evaluator gives no position there, and the rest are hidden. The
@@ -337,6 +339,6 @@ ran where it happened, outside every such frame or called from inside one. It's 
 Shikumi's frames for the report.
 
 Text that isn't valid UTF-8 fails only as it's written out, so its project is evaluated once more
-with each string written under a frame that names its field. A message `failure.rs` doesn't recognize
-keeps its kind unrecognized and the evaluator's words. A manifest that fails to evaluate is the one
-finding, since it says where every project is.
+with each string written under a frame that names its field. A message `failure.rs` doesn't
+recognize keeps its kind unrecognized and the evaluator's words. A manifest that fails to evaluate
+is the one finding, since it says where every project is.

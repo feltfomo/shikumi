@@ -1,19 +1,19 @@
 # The bar
 
-`shikumi-bench bar` takes `shikumi build` and Cargo with incremental on through every Rust scenario in
-the same rounds, and `shikumi-bench verdict` judges the records it wrote. Rows are judged on pairs
-built one after the other in each round, so load that slows a round slows both candidates.
+`shikumi-bench bar` takes `shikumi build` and Cargo with incremental on through every Rust scenario
+in the same rounds, and `shikumi-bench verdict` judges the records it wrote. Rows are judged on
+pairs built one after the other in each round, so load that slows a round slows both candidates.
 
 ## Rounds
 
-`bar rust-workspace` generates each round's workspace from the run's seed plus the round, and
-`bar checkout --fixture <dir>` builds a checkout fixture's commit salted with the run's salt plus the
+`bar rust-workspace` generates each round's workspace from the run's seed plus the round, and `bar
+checkout --fixture <dir>` builds a checkout fixture's commit salted with the run's salt plus the
 round.
 
-`--second-checkout`, with its own `--second-shikumi` and `--second-toolchain`, times a second Shikumi
-build in the same rounds, so two builds of Shikumi are compared under the same load. It's refused as
-the first is when its checkout doesn't build it. `--second-place` without it times the first's own
-build placed elsewhere, as [placed directories](#placed-directories-a-diagnostic) says.
+`--second-checkout`, with its own `--second-shikumi` and `--second-toolchain`, times a second
+Shikumi build in the same rounds, so two builds of Shikumi are compared under the same load. It's
+refused as the first is when its checkout doesn't build it. `--second-place` without it times the
+first's own build placed elsewhere, as [placed directories](#placed-directories-a-diagnostic) says.
 
 Either way a round is a committed Git repository for each candidate, which it builds in place, each
 edit stacked on the last as the baseline stacks them. Each Shikumi build has a state of its own, and
@@ -52,24 +52,24 @@ derivation the reference built that the state lacks refuses the row. A row the s
 earlier plan in the same copy, such as a lead build's, which the action index keeps until its output
 goes, isn't the timed build's, and is left out.
 
-Builds with the same toolchain give the same outputs for the same source. So each Shikumi build's copy
-and its reference copy end every crate root with a static of their own, which no program reads and
-which changes each output and nothing else of the work; Cargo's copy has none. A round whose Shikumi
-builds recorded an output at the same store path is refused, naming the paths, since the second would
-have built over the first's outputs.
+Builds with the same toolchain give the same outputs for the same source. So each Shikumi build's
+copy and its reference copy end every crate root with a static of their own, which no program reads
+and which changes each output and nothing else of the work; Cargo's copy has none. A round whose
+Shikumi builds recorded an output at the same store path is refused, naming the paths, since the
+second would have built over the first's outputs.
 
 ### Turns and timing
 
-The candidates take turns inside a scenario, the first turn moving on with each scenario and round so
-each goes first as often as any other. No two measured builds overlap. The disk takes every write
+The candidates take turns inside a scenario, the first turn moving on with each scenario and round
+so each goes first as often as any other. No two measured builds overlap. The disk takes every write
 before each timed build, outside its timer, so no build pays for the one before it.
 
 ### Back-to-back builds
 
-After the edits, each candidate builds back to back twice for the leaf and twice for the hub. An item
-the workspace never had goes into the edit's file, a private function for the leaf and a public one
-for the hub, and a build follows. Another item goes in at once, and the timed build follows with no
-pause, so its wall holds whatever it waits for of the first build's owner.
+After the edits, each candidate builds back to back twice for the leaf and twice for the hub. An
+item the workspace never had goes into the edit's file, a private function for the leaf and a public
+one for the hub, and a build follows. Another item goes in at once, and the timed build follows with
+no pause, so its wall holds whatever it waits for of the first build's owner.
 
 ### Rows in copies of their own
 
@@ -88,21 +88,22 @@ bar's rows: the one-function edit, the no-op, the cold build and the public-sign
 | public-signature near the reserve | public-signature once the copy's cold build and its owner are done, with the machine's memory held near the reserve; run only when `--row public-signature-near-reserve` names it |
 
 The short-memory row's filesystem is a user and mount namespace's, mounted over `/dev/shm`. It's
-sized from what the round's cold build's sessions took, so the reserve holds as its cold build starts
-and doesn't as the edit's does; the row refuses to time otherwise.
+sized from what the round's cold build's sessions took, so the reserve holds as its cold build
+starts and doesn't as the edit's does; the row refuses to time otherwise.
 
-The row near the reserve holds a load of the bench's own across its Shikumi build's timer: one memfd,
-so its pages are shared memory, as the memory root's are. Its bytes are written, not fallocated:
-shmem's fallocate gives up with ENOMEM once reclaim tries to swap the pages it hasn't finished
-making (Linux v7.3.1, mm/shmem.c, `shmem_fallocate` and `shmem_writeout`), which a load this close
-to available memory meets whenever filling it needs swap. A written page swaps like any other.
-It's sized from one reading of the machine's available memory, through the same source the engine
-reads, less the engine's `near_reserve` line for the build's slots. A reading already at that line refuses the row.
+The row near the reserve holds a load of the bench's own across its Shikumi build's timer: one
+memfd, so its pages are shared memory, as the memory root's are. Its bytes are written, not
+fallocated: shmem's fallocate gives up with ENOMEM once reclaim tries to swap the pages it hasn't
+finished making (Linux v7.3.1, mm/shmem.c, `shmem_fallocate` and `shmem_writeout`), which a load
+this close to available memory meets whenever filling it needs swap. A written page swaps like any
+other. It's sized from one reading of the machine's available memory, through the same source the
+engine reads, less the engine's `near_reserve` line for the build's slots. A reading already at that
+line refuses the row.
 
 While the load is held, the bench reads the machine every 100 ms and gives it back at the first
-reading under the reserve. The kernel frees a memfd's pages with its last descriptor, so a bench that stops any way gives
-them back too. Its record's `load` says what it held, what it was sized from, how it ended, and the
-eight programs holding the most memory as it was sized.
+reading under the reserve. The kernel frees a memfd's pages with its last descriptor, so a bench
+that stops any way gives them back too. Its record's `load` says what it held, what it was sized
+from, how it ended, and the eight programs holding the most memory as it was sized.
 
 ### What a row records
 
@@ -112,8 +113,9 @@ written only once the round is measured whole.
 
 `--session-manifests <file>` appends a manifest of each Shikumi build's sessions after the cold
 build and each edit of a timed round's sequence. Each is taken once the build's step and its owner
-are done, so its reads are in no timer. [Reading a job](readings.md#what-a-build-changed-of-its-sessions)
-says what `bar session-changes` makes of them.
+are done, so its reads are in no timer. [Reading a
+job](readings.md#what-a-build-changed-of-its-sessions) says what `bar session-changes` makes of
+them.
 
 ## The clean
 
@@ -122,17 +124,17 @@ user's memory root. What they added to the store is gathered, listed as `round-<
 the traces (or in the work directory without them), and, with every other round's, deleted in one
 `nix store delete --skip-live` call as the bar ends, however it ends, outside every timer.
 
-The sessions close first, since a path a session holds stays live until its connection closes. The bar
-then checks that every gathered path is gone and fails naming each one that isn't, since the delete
-skips a live path without a word. So a bar ends with the store and the memory root as they began, or
-says which paths it couldn't free. Each round says on stderr how many store paths it added, the bytes
-they take and where they're listed.
+The sessions close first, since a path a session holds stays live until its connection closes. The
+bar then checks that every gathered path is gone and fails naming each one that isn't, since the
+delete skips a live path without a word. So a bar ends with the store and the memory root as they
+began, or says which paths it couldn't free. Each round says on stderr how many store paths it
+added, the bytes they take and where they're listed.
 
 ### A disk stop
 
 `bar --stop-at-used <path>=<bytes>` holds a round back from that many bytes in use on the filesystem
-the path is on, counted as `df` counts them. A round would reach the stop when the bytes in use, with
-as many bytes added as the most any round before it added, reach it.
+the path is on, counted as `df` counts them. A round would reach the stop when the bytes in use,
+with as many bytes added as the most any round before it added, reach it.
 
 - Before such a round, the bar deletes what the rounds before it gathered, in one call, says what
   that freed, and goes on.
@@ -197,10 +199,10 @@ A table of the machine through each round follows, over both candidates' builds 
 | fails | that median is above zero, Shikumi's median is above the last campaign's, a Shikumi build waited for something its trace didn't say, or a poll of a Shikumi build held its worker |
 
 An unexplained wait is a step past its reasons by more than 5 ms once its worker's wait for a CPU is
-taken off, judged whole where no wait was recorded. The table names the steps, and gives per
-row the CPU wait on a line of its own and how many steps the bound alone counts. A held worker is a
-task poll that held its worker past the same bound, judged the same way, which the trace names by
-where the task was spawned and the table names with its round and how long it held. None of those has a
+taken off, judged whole where no wait was recorded. The table names the steps, and gives per row the
+CPU wait on a line of its own and how many steps the bound alone counts. A held worker is a task
+poll that held its worker past the same bound, judged the same way, which the trace names by where
+the task was spawned and the table names with its round and how long it held. None of those has a
 margin: a spread of differences is answered with more rounds.
 
 ### The floor and the critical path
@@ -256,10 +258,11 @@ round, to a directory under the place given. `--second-place` does the same for 
 Without `--second-checkout`, the second build is the first's checkout, placed so, and timed in the
 same rounds against the same Cargo builds. Two builds never place under one place.
 
-The directories are `run-directories` (with the cache's front tier) and `state`. Each moves by a link
-at Shikumi's path, made before the round's first build. Every round's end removes what it placed.
+The directories are `run-directories` (with the cache's front tier) and `state`. Each moves by a
+link at Shikumi's path, made before the round's first build. Every round's end removes what it
+placed.
 
 The bench checks the state database's write-ahead log and shared memory land in the place. Every
 record and count of a placed build names the placement, and its candidate's name ends with what it
-placed, so its traces and rows are its own. `verdict` shows its rows only as diagnostics, with what their numbers would
-give, and compares the two builds round by round. No campaign places anything.
+placed, so its traces and rows are its own. `verdict` shows its rows only as diagnostics, with what
+their numbers would give, and compares the two builds round by round. No campaign places anything.

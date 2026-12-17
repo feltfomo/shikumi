@@ -2,7 +2,7 @@
 
 Each language backend cuts its compiler pipeline where an output can be cached on its own. Rust is
 built: a Cargo workspace builds through `shikumi build`, per crate, with incremental state reused
-inside a crate on Linux. The other languages are targets, with the cut points known so far.
+inside a crate. The other languages are targets, with the cut points known so far.
 
 How it works: [language backends](../architecture/rust-backend.md#what-a-backend-owns).
 

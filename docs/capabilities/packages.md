@@ -1,9 +1,9 @@
 # Packages, overrides and toolchains
 
-Every package a shell or step uses comes from one catalog, picked by name, and a package that differs
-from nixpkgs' comes from one overlay whose every entry says why. A setting such as the JDK is owned
-by one project and imported by name everywhere else, so two versions of one tool can't meet on a
-path unnoticed.
+Every package a shell or step uses comes from one catalog, picked by name, and a package that
+differs from nixpkgs' comes from one overlay whose every entry says why. A setting such as the JDK
+is owned by one project and imported by name everywhere else, so two versions of one tool can't meet
+on a path unnoticed.
 
 How it works: [the catalog](../architecture/declarations.md#the-catalog) and
 [toolchains and shells](../architecture/declarations.md#toolchains-and-shells), in the declaration
@@ -89,8 +89,8 @@ These are refused:
   read, as an alias nixpkgs has removed does, at the entry, naming the system;
 - a system nixpkgs doesn't know, at the manifest;
 - a command line that names a store path, since it would run a package the catalog doesn't hold: a
-  command runs what its shell's packages put on the path. A catalog that fails to evaluate is its own
-finding, and nothing is checked against it, so it doesn't turn into every project's finding.
+  command runs what its shell's packages put on the path. A catalog that fails to evaluate is its
+  own finding, and nothing is checked against it, so it doesn't turn into every project's finding.
 
 ## Conflicts
 
@@ -149,8 +149,8 @@ through `project.imports`, naming the toolchain and the project that defines it.
 composition takes that project with it the way it takes a dependency.
 
 A second definition of one toolchain is refused naming both files, and so is an import of a
-toolchain its project doesn't define. A focused composition reads no declaration outside its closure,
-so it sees a second definition only there; the global composition sees every one.
+toolchain its project doesn't define. A focused composition reads no declaration outside its
+closure, so it sees a second definition only there; the global composition sees every one.
 
 ## Store paths and the toolchain context
 

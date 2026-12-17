@@ -2,8 +2,8 @@
 
 A repository lists its projects in one manifest, and each project declares itself in one file of
 plain records. Shikumi checks every declaration in one pass and reports every finding at the user's
-own code, so one mistake never hides the rest. [The declarations reference](declarations-reference.md)
-lists every field, type and finding code.
+own code, so one mistake never hides the rest. [The declarations
+reference](../reference/declarations.md) lists every field, type and finding code.
 
 How it works: [the declaration layer](../architecture/declarations.md).
 
@@ -33,9 +33,9 @@ says.
 ## The manifest and declaration files
 
 The manifest is `shikumi.nix` at the repository's root, and each project's declaration is
-`project.nix` in its directory. Nothing is discovered by scanning, so joining is a reviewed change to
-the manifest. A declaration file returns `shikumi.project` applied to a plain record, and it's called
-with whichever of `shikumi` and nixpkgs' `lib` it names.
+`project.nix` in its directory. Nothing is discovered by scanning, so joining is a reviewed change
+to the manifest. A declaration file returns `shikumi.project` applied to a plain record, and it's
+called with whichever of `shikumi` and nixpkgs' `lib` it names.
 
 ```nix
 # shikumi.nix
@@ -154,8 +154,8 @@ isn't a function, throws, fails an assertion or holds text that isn't valid UTF-
 
 The finding sits at the innermost place in the user's own files the evaluator's trace passed
 through, or at the project's file where the evaluator gives none. It lists the user's other places
-on the way as notes, and leaves out Shikumi's own frames and nixpkgs'. Text that isn't valid UTF-8 is
-located to its field.
+on the way as notes, and leaves out Shikumi's own frames and nixpkgs'. Text that isn't valid UTF-8
+is located to its field.
 
 ```text
 error[thrown]: evaluation threw an error: summary is required

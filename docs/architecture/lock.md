@@ -5,10 +5,10 @@
 
 What it gives you: [the lock](../capabilities/lock.md).
 
-- **Layout.** `lock.json` names the contract and its version. Every other file is a shard holding the
-  entries of one package of one ecosystem, `<ecosystem>/<package>.jsonl`, one JSON object per line,
-  sorted. Two changes to different packages touch different files, so they merge without a conflict,
-  and each line is one artifact a person finds with grep.
+- **Layout.** `lock.json` names the contract and its version. Every other file is a shard holding
+  the entries of one package of one ecosystem, `<ecosystem>/<package>.jsonl`, one JSON object per
+  line, sorted. Two changes to different packages touch different files, so they merge without a
+  conflict, and each line is one artifact a person finds with grep.
 - **Entries.** An entry is tagged with its ecosystem, a closed set, and has that ecosystem's shape.
   The one ecosystem is `toolchain`: nixpkgs and nix-unit, each a tarball URL and its unpacked tree's
   NAR hash. An ecosystem added later is a new tag with a shape of its own and leaves every existing

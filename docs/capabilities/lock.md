@@ -14,7 +14,7 @@ How it works: [the lock](../architecture/lock.md).
 | Third-party artifacts, such as crates and Maven artifacts, in the same lock | Accepted target |
 | Native lock data reused where it carries a usable hash | Accepted target |
 
-```fish
+```
 shikumi lock pin nixpkgs https://github.com/NixOS/nixpkgs/archive/<revision>.tar.gz
 git add shikumi.lock
 ```
@@ -55,10 +55,10 @@ it's added to Git.
 
 ## Third-party artifacts
 
-Third-party artifacts, such as crates and Maven artifacts, are a target: content-addressed, one entry
-per artifact in shards of their ecosystem, each becoming a fixed-output derivation. `Cargo.lock`
-checksums are the sha256 of the `.crate` file, which an entry reuses. Where an ecosystem gives only
-sha1 or nothing, as Gradle does, Shikumi records sha256 and the URL itself.
+Third-party artifacts, such as crates and Maven artifacts, are a target: content-addressed, one
+entry per artifact in shards of their ecosystem, each becoming a fixed-output derivation.
+`Cargo.lock` checksums are the sha256 of the `.crate` file, which an entry reuses. Where an
+ecosystem gives only sha1 or nothing, as Gradle does, Shikumi records sha256 and the URL itself.
 
 ## One lock per repository
 

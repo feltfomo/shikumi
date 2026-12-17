@@ -9,9 +9,9 @@ How it works: [Rust sources](../architecture/rust-sources.md).
 | Capability | Status |
 | --- | --- |
 | A package's source: the files Git tracks, and any file its sources name | Current |
-| A compile built again only when a file it read changes | Current, Linux |
+| A compile built again only when a file it read changes | Current |
 | A source's files hashed only when their stat changes | Current |
-| An edit sends none of its package's source unless an output names it or its own code may list it | Current, Linux |
+| An edit sends none of its package's source unless an output names it or its own code may list it | Current |
 
 ## The source
 
@@ -68,16 +68,12 @@ and includes. A unit is found again by what rustc's dep-info says it read, by wh
 opened it.
 
 Some units are built again for any change to the source, so they read the source as it is: one whose
-output names its source's store path, as a test that builds in `CARGO_MANIFEST_DIR` to read its files
-at run time does, and one whose code reads `CARGO_MANIFEST_DIR` itself through `env!`.
+output names its source's store path, as a test that builds in `CARGO_MANIFEST_DIR` to read its
+files at run time does, and one whose code reads `CARGO_MANIFEST_DIR` itself through `env!`.
 
 A library's metadata and codegen are found this way only together, so nothing ever compiles against
-one crate hash and links against another. Whatever a build runs on a unit found this way is asserted,
-local only, until it's built from the unit's own action.
-
-## macOS
-
-A compile there doesn't say what it read, so any change to its package's source builds it again.
+one crate hash and links against another. Whatever a build runs on a unit found this way is
+asserted, local only, until it's built from the unit's own action.
 
 ## Sources on disk and in the store
 
