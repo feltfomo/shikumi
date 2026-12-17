@@ -1,12 +1,9 @@
-//! the docs length check: the writing guide's targets for a page and for a block of prose, held by
-//! the gate. a page under `docs/` longer than [`PAGE_LINES`] lines, or a paragraph or list item of
+//! the docs length check, which holds the writing guide's targets for a page and for a block of
+//! prose. a page under `docs/` longer than [`PAGE_LINES`] lines, or a paragraph or list item of
 //! more than [`BLOCK_SENTENCES`] sentences, fails unless it carries a marker giving the reason it
-//! goes over, and a marker on a page or block within its target fails too, so none outlives its
-//! reason. `docs/records/` is exempt: a record isn't edited once written, as the maintaining guide
-//! says.
-//!
-//! prose is read through the Markdown parser, so fenced code, tables and headings aren't blocks, and
-//! inline code counts as one word.
+//! goes over. a marker on a page or block within its target fails too, so none outlives its
+//! reason. `docs/records/` is exempt, since a record isn't edited once written, as the maintaining
+//! guide says.
 
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
@@ -21,26 +18,18 @@ pub(crate) const BLOCK_SENTENCES: usize = 5;
 /// words that end in a full stop without ending a sentence.
 const ABBREVIATIONS: &[&str] = &["e.g.", "i.e.", "cf.", "vs."];
 
-/// an HTML comment that lets a page or a block go over its target, written as
-/// `<!-- long-page: <reason> -->` on a line of its own anywhere on the page, or as
-/// `<!-- long-block: <reason> -->` inside the paragraph or item, after its text, since a comment
-/// that starts a line would end the paragraph.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Marker {
-    Page,
-    Block,
+shikumi_closed::closed_set! {
+    /// an HTML comment that lets a page or a block go over its target, written as
+    /// `<!-- long-page: <reason> -->` on a line of its own anywhere on the page, or as
+    /// `<!-- long-block: <reason> -->` inside the paragraph or item, after its text, since a
+    /// comment that starts a line would end the paragraph.
+    enum Marker (name: &'static str) {
+        Page => { name: "long-page" },
+        Block => { name: "long-block" },
+    }
 }
 
 impl Marker {
-    const ALL: [Self; 2] = [Self::Page, Self::Block];
-
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Page => "long-page",
-            Self::Block => "long-block",
-        }
-    }
-
     /// the marker `html` is and its reason, which is empty when the marker gives none, or `None`
     /// when `html` is no marker.
     fn read(html: &str) -> Option<(Self, &str)> {
@@ -49,7 +38,7 @@ impl Marker {
             .strip_prefix("<!--")?
             .strip_suffix("-->")?
             .trim();
-        Self::ALL.into_iter().find_map(|marker| {
+        Self::ALL.iter().copied().find_map(|marker| {
             let rest = inner.strip_prefix(marker.name())?;
             match rest.strip_prefix(':') {
                 Some(reason) => Some((marker, reason.trim())),
@@ -83,7 +72,7 @@ pub(crate) fn applies(path: &str) -> bool {
         && crate::links::is_markdown(path)
 }
 
-/// one paragraph or list item being read. a list item is counted whole: the paragraphs a loose
+/// one paragraph or list item being read. a list item is counted whole. the paragraphs a loose
 /// item holds are its own text, and only a nested item is a block of its own.
 #[derive(Debug)]
 struct Block {
@@ -114,6 +103,9 @@ impl Block {
 
 /// every page or block of `path` past its target without a marker, and every marker that's out of
 /// place, gives no reason or marks nothing past its target.
+///
+/// prose is read through the Markdown parser, so fenced code, tables and headings aren't blocks,
+/// and inline code counts as one word.
 pub(crate) fn check(path: &str, contents: &[u8]) -> Vec<Finding> {
     let Ok(text) = std::str::from_utf8(contents) else {
         return vec![Finding::file(path, "isn't UTF-8")];
@@ -301,8 +293,8 @@ fn judge(path: &str, contents: &[u8], block: &Block) -> Option<Finding> {
     }
 }
 
-/// how many sentences `text` holds: each word that ends in a full stop, a question mark or an
-/// exclamation mark, past any closing bracket or quote, ends one, and text after the last such word
+/// how many sentences `text` holds. each word that ends in a full stop, a question mark or an
+/// exclamation mark, past any closing bracket or quote, ends one. text after the last such word
 /// is one more.
 fn sentences(text: &str) -> usize {
     let mut count = 0;

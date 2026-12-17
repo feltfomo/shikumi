@@ -556,6 +556,7 @@ version = "0.1.0"
 dependencies = [
  "pulldown-cmark",
  "sha2",
+ "shikumi-closed",
  "shikumi-parallel",
  "tempfile",
 ]

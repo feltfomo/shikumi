@@ -1,8 +1,8 @@
-//! the test-module check: a `#[cfg(test)]` module in a crate's source that holds tests is named
+//! the test-module check. a `#[cfg(test)]` module in a crate's source that holds tests is named
 //! `tests`, as docs/guides/rust-style.md's Tests section has unit tests live. a test-only module
 //! holding none, such as a shared fixture or a probe, is left alone.
 
-use crate::rust::{self, ident};
+use crate::rust::{self, group_end, ident, skip_space};
 use crate::{Finding, Position};
 
 /// a crate's source, where unit tests live beside the code they test.
@@ -14,30 +14,31 @@ pub(crate) fn applies(path: &str) -> bool {
 const TESTS: [&[u8]; 2] = [b"#[test]", b"#[tokio::test"];
 
 /// every `#[cfg(test)]` module of `path`'s `contents` that holds tests under a name other than
-/// `tests`, at its attribute. a file module is read through `read`, at the path Rust takes for it:
-/// its `#[path]`, or `name.rs` or `name/mod.rs` in its parent's directory.
+/// `tests`, at its attribute. a file module is read through `read`, at the path [`module_file`]
+/// gives.
 pub(crate) fn check(
     path: &str,
     contents: &[u8],
     read: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> Vec<Finding> {
-    let mut is_code = vec![false; contents.len()];
-    rust::code(contents, |at| is_code[at] = true);
+    let code = rust::masked(contents);
     let mut findings = Vec::new();
     for at in 0..contents.len() {
-        if !is_code[at] || !contents[at..].starts_with(b"#[cfg(test)]") {
+        if !code[at..].starts_with(b"#[cfg(test)]") {
             continue;
         }
-        let Some(module) = module_after(contents, at + b"#[cfg(test)]".len()) else {
+        let Some(module) = module_after(contents, &code, at + b"#[cfg(test)]".len()) else {
             continue;
         };
         if module.name == b"tests" {
             continue;
         }
         let holds = match module.body {
-            Body::Inline(from, to) => holds_tests(&contents[from..to], &is_code[from..to]),
-            Body::File(named) => read(&module_file(path, module.name, named))
-                .is_some_and(|file| file_holds_tests(&file)),
+            Body::Inline(from, to) => holds_tests(&code[from..to]),
+            Body::File(named) => module_files(path, module.name, named)
+                .iter()
+                .find_map(|file| read(file))
+                .is_some_and(|file| holds_tests(&rust::masked(&file))),
         };
         if holds {
             findings.push(Finding::at(
@@ -67,9 +68,9 @@ enum Body<'a> {
     File(Option<&'a str>),
 }
 
-/// the module declared after `from`, past any further attributes and a visibility; none where
-/// something else follows.
-fn module_after(contents: &[u8], from: usize) -> Option<Module<'_>> {
+/// the module declared after `from`, past any further attributes and a visibility, read from
+/// `contents` and its code `code`. none where something else follows.
+fn module_after<'a>(contents: &'a [u8], code: &[u8], from: usize) -> Option<Module<'a>> {
     let mut at = skip_space(contents, from);
     let mut named = None;
     while contents[at..].starts_with(b"#[") {
@@ -101,86 +102,40 @@ fn module_after(contents: &[u8], from: usize) -> Option<Module<'_>> {
     let at = skip_space(contents, after);
     let body = match contents.get(at)? {
         b';' => Body::File(named),
-        b'{' => Body::Inline(at + 1, closing(contents, at)?),
+        b'{' => Body::Inline(at + 1, group_end(code, at).checked_sub(1)?),
         _ => return None,
     };
     Some(Module { name, body })
 }
 
-/// where the brace opening at `open` closes, its strings and comments passed over.
-fn closing(contents: &[u8], open: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut found = None;
-    rust::code(&contents[open..], |at| {
-        if found.is_some() {
-            return;
-        }
-        match contents[open + at] {
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    found = Some(open + at);
-                }
-            }
-            _ => {}
-        }
-    });
-    found
-}
-
-/// whether the code of `contents`, `is_code` marking which bytes are code, holds a test.
-fn holds_tests(contents: &[u8], is_code: &[bool]) -> bool {
-    (0..contents.len())
-        .any(|at| is_code[at] && TESTS.iter().any(|test| contents[at..].starts_with(test)))
-}
-
-fn file_holds_tests(contents: &[u8]) -> bool {
-    let mut is_code = vec![false; contents.len()];
-    rust::code(contents, |at| is_code[at] = true);
-    holds_tests(contents, &is_code)
-}
-
-/// the file Rust reads for the module `name` declared in `parent`: its `#[path]`, from `parent`'s
-/// directory, or else `name.rs` beside the files of `parent`'s own directory, which is
-/// `parent`'s directory for a `lib.rs`, `main.rs` or `mod.rs` and its stem's otherwise. only the
-/// first of `name.rs` and `name/mod.rs` that the caller tracks is read, so the `.rs` form is
-/// tried and the other left to a module that uses it.
-fn module_file(parent: &str, name: &[u8], named: Option<&str>) -> String {
-    let (dir, file) = parent.rsplit_once('/').unwrap_or(("", parent));
-    let joined = match named {
-        Some(named) => format!("{dir}/{named}"),
-        None => {
-            let name = String::from_utf8_lossy(name);
-            match file {
-                "lib.rs" | "main.rs" | "mod.rs" => format!("{dir}/{name}.rs"),
-                _ => format!("{dir}/{}/{name}.rs", file.trim_end_matches(".rs")),
-            }
-        }
-    };
-    normalized(&joined)
-}
-
-/// `path` with its `.` and `..` parts taken out, as the tracked list names files.
-fn normalized(path: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            part => parts.push(part),
-        }
-    }
-    parts.join("/")
-}
-
-fn skip_space(contents: &[u8], from: usize) -> usize {
-    from + contents[from.min(contents.len())..]
+/// whether `code`, a file's code with its comments and literals blanked, holds a test.
+fn holds_tests(code: &[u8]) -> bool {
+    TESTS
         .iter()
-        .take_while(|byte| byte.is_ascii_whitespace())
-        .count()
+        .any(|test| code.windows(test.len()).any(|window| window == *test))
+}
+
+/// the files Rust reads for the module `name` declared in `parent`, the first that exists. with a
+/// `#[path]`, it's that path from `parent`'s directory. otherwise it's `name.rs` or
+/// `name/mod.rs` in the directory of `parent`'s own modules, which is `parent`'s directory for a
+/// `lib.rs`, `main.rs` or `mod.rs` and its stem's otherwise.
+fn module_files(parent: &str, name: &[u8], named: Option<&str>) -> Vec<String> {
+    let (dir, file) = parent.rsplit_once('/').unwrap_or(("", parent));
+    if let Some(named) = named {
+        return vec![crate::normalized(&format!("{dir}/{named}"))];
+    }
+    let name = String::from_utf8_lossy(name);
+    let modules = match file {
+        "lib.rs" | "main.rs" | "mod.rs" => dir.to_owned(),
+        _ => format!("{dir}/{}", file.trim_end_matches(".rs")),
+    };
+    [
+        format!("{modules}/{name}.rs"),
+        format!("{modules}/{name}/mod.rs"),
+    ]
+    .iter()
+    .map(|path| crate::normalized(path))
+    .collect()
 }
 
 #[cfg(test)]
@@ -201,7 +156,7 @@ mod tests {
     }
 
     // a test-only module holding a test under another name is refused, inline or as a file of
-    // its own, a `#[path]` one included; `tests` itself passes.
+    // its own, a `#[path]` one included. `tests` itself passes.
     #[test]
     fn a_test_module_holding_tests_under_another_name_is_refused() {
         assert_eq!(
@@ -261,5 +216,17 @@ mod tests {
             none
         );
         assert_eq!(found("#[cfg(test)]\nmod untracked;\n", &[]), none);
+    }
+
+    // a file module may live in `name/mod.rs` as well as `name.rs`, and its tests count the same.
+    #[test]
+    fn a_test_module_in_its_own_directory_is_read() {
+        assert_eq!(
+            found(
+                "#[cfg(test)]\nmod checks;\n",
+                &[("crates/a/src/checks/mod.rs", "#[test]\nfn a() {}\n")]
+            ),
+            [1]
+        );
     }
 }

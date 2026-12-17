@@ -1,28 +1,27 @@
-//! the docs history check: product docs describe the system as it is, so a page under `docs/`
+//! the docs history check. product docs describe the system as it is, so a page under `docs/`
 //! fails when its prose carries a marker of history. `docs/records/`, which keeps evidence of what
 //! happened, is exempt. the markers are the ones a page picks up when a change is appended to it
 //! rather than rewritten into it:
 //!
-//! - a plan's phase or band number, such as "phase 2.1", "Band 1a" or "phase-0.3";
 //! - a date, written as `2026-11-09` or as a month and a year;
-//! - an effort, the planning unit a page has no reason to name;
 //! - changelog phrasing, such as "as of", "previously", "no longer" or "added in", which reads as a
 //!   delta against an earlier version the reader never saw.
-//!
-//! prose is read through the Markdown parser, so a phrase broken across lines is still one phrase,
-//! and fenced code, link destinations and HTML aren't prose. inline code is, since a date or a
-//! phase label in backticks is as much history as one outside them.
 
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
 use crate::{Finding, Position};
 
-/// changelog phrasing. each says what changed rather than what is: "no longer" and "now also"
-/// against a former behavior, "as of", "added in", "introduced in", "since version" and
-/// "deprecated in" against a version or date, "previously", "formerly", "originally" and "until
-/// recently" against an earlier state, "used to be", "was renamed" and the "has been" and "was"
-/// forms of replaced and removed against a change itself. "removed in", "changed in" and "new in"
-/// stay out: "removed in the same change" states a rule in the present.
+/// changelog phrasing. each says what changed rather than what is:
+///
+/// - "no longer" and "now also" against a former behavior;
+/// - "as of", "added in", "introduced in", "since version" and "deprecated in" against a version
+///   or date;
+/// - "previously", "formerly", "originally" and "until recently" against an earlier state;
+/// - "used to be", "was renamed" and the "has been" and "was" forms of replaced and removed
+///   against a change itself.
+///
+/// "removed in", "changed in" and "new in" stay out, since "removed in the same change" states a
+/// rule in the present.
 const PHRASES: &[&str] = &[
     "as of",
     "previously",
@@ -42,11 +41,6 @@ const PHRASES: &[&str] = &[
     "has been removed",
     "was removed",
 ];
-
-/// words a plan's stage numbers follow.
-const STAGES: &[&str] = &["phase", "phases", "band", "bands"];
-
-const EFFORTS: &[&str] = &["effort", "efforts"];
 
 const MONTHS: &[&str] = &[
     "january",
@@ -71,6 +65,10 @@ pub(crate) fn applies(path: &str) -> bool {
 }
 
 /// every history marker in one page's prose.
+///
+/// prose is read through the Markdown parser, so a phrase broken across lines is still one phrase,
+/// and fenced code, link destinations and HTML aren't prose. inline code is, since a date in
+/// backticks is as much history as one outside them.
 pub(crate) fn check(path: &str, contents: &[u8]) -> Vec<Finding> {
     let Ok(text) = std::str::from_utf8(contents) else {
         return vec![Finding::file(path, "isn't UTF-8")];
@@ -150,9 +148,9 @@ fn locate(text: &str, offset: usize) -> Position {
     }
 }
 
-/// the words of `text`, each with its byte offset; a word is a run of ASCII letters and digits,
-/// with `-`, `.` and `/` kept inside it so dates, versions and branch names stay whole. they're
-/// compared ignoring ASCII case, so none is copied to lowercase it.
+/// the words of `text`, each with its byte offset. a word is a run of ASCII letters and digits,
+/// with `-`, `.` and `/` kept inside it, so a date inside a version or a path isn't read as one on
+/// its own. they're compared ignoring ASCII case, so none is copied to lowercase it.
 fn words(text: &str) -> Vec<(usize, &str)> {
     let mut words = Vec::new();
     let mut start = None;
@@ -181,12 +179,6 @@ fn one_of(word: &str, list: &[&str]) -> bool {
     list.iter().any(|item| item.eq_ignore_ascii_case(word))
 }
 
-fn strip_prefix_ignoring_case<'w>(word: &'w str, prefix: &str) -> Option<&'w str> {
-    let head = word.get(..prefix.len())?;
-    head.eq_ignore_ascii_case(prefix)
-        .then(|| &word[prefix.len()..])
-}
-
 fn is_year(word: &str) -> bool {
     word.len() == 4 && word.bytes().all(|b| b.is_ascii_digit()) && word.starts_with(['1', '2'])
 }
@@ -208,26 +200,11 @@ fn markers(text: &str) -> Vec<(usize, String)> {
     let mut found = Vec::new();
     for (index, (offset, word)) in words.iter().enumerate() {
         let next = words.get(index + 1).map(|(_, w)| *w);
-        let starts_with_digit =
-            |w: Option<&str>| w.is_some_and(|w| w.starts_with(|c: char| c.is_ascii_digit()));
-        // a marker that is one word on its own: a date, a label such as `phase-0.3`, or an effort.
-        let labelled = STAGES.iter().any(|stage| {
-            strip_prefix_ignoring_case(word, stage)
-                .and_then(|rest| rest.strip_prefix('-'))
-                .is_some_and(|rest| starts_with_digit(Some(rest)))
-        });
-        let effort = one_of(word, EFFORTS) || strip_prefix_ignoring_case(word, "effort/").is_some();
-        if is_iso_date(word) || labelled || effort {
+        if is_iso_date(word) {
             found.push((*offset, text[*offset..*offset + word.len()].to_owned()));
         } else if one_of(word, MONTHS) && next.is_some_and(is_year) {
             let end = words[index + 1].0 + 4;
             found.push((*offset, text[*offset..end].to_owned()));
-        } else if one_of(word, STAGES) && starts_with_digit(next) {
-            let (next_offset, next_word) = &words[index + 1];
-            found.push((
-                *offset,
-                text[*offset..next_offset + next_word.len()].to_owned(),
-            ));
         }
     }
     let lower = text.to_ascii_lowercase();
@@ -273,12 +250,8 @@ mod tests {
     #[test]
     fn each_kind_of_marker_is_caught() {
         for (page, marker) in [
-            ("Built in phase 2.1.\n", "phase 2.1"),
-            ("Band 1a owns it.\n", "Band 1a"),
             ("Ruled on 2026-11-09.\n", "2026-11-09"),
             ("Measured in November 2026.\n", "November 2026"),
-            ("The declarations effort adds it.\n", "effort"),
-            ("Merged from effort/declarations.\n", "effort/declarations"),
             ("As of this release it works.\n", "As of"),
             ("It previously failed.\n", "previously"),
             ("It no longer builds.\n", "no longer"),
@@ -302,7 +275,6 @@ mod tests {
 
     #[test]
     fn markers_in_inline_code_and_table_cells_are_caught() {
-        assert_eq!(markers_in("Run `phase-0.3` checks.\n"), ["phase-0.3"]);
         assert_eq!(markers_in("See `2026-11-09`.\n"), ["2026-11-09"]);
         assert_eq!(
             markers_in("| a | b |\n| - | - |\n| x | as of now |\n"),
@@ -312,14 +284,13 @@ mod tests {
 
     #[test]
     fn code_blocks_and_link_destinations_are_not_prose() {
-        let page = "```text\nphase 2.1 on 2026-11-09\n```\n\n[the plan](plans/2026-11-09.md)\n";
+        let page = "```text\nruled on 2026-11-09\n```\n\n[the notes](notes/2026-11-09.md)\n";
         assert!(found(page).is_empty(), "{:?}", found(page));
     }
 
     #[test]
     fn present_tense_prose_passes() {
-        let page = "The phase of the moon, a band of 3 colours read as phases. \
-                    Lix 2.95 and version 1.0 work, and the store holds 2026 paths. \
+        let page = "Lix 2.95 and version 1.0 work, and the store holds 2026 paths. \
                     A root longer than a path is a typo, as often happens. \
                     The old path is removed in the same change.\n";
         assert!(found(page).is_empty(), "{:?}", found(page));

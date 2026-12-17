@@ -1,4 +1,4 @@
-//! the link check: every relative link in a tracked Markdown file must reach a tracked file or a
+//! the link check. every relative link in a tracked Markdown file must reach a tracked file or a
 //! directory holding one, and a fragment pointing into a Markdown file must name one of its
 //! headings or HTML anchors. links with a scheme are someone else's to keep alive and are skipped.
 
@@ -42,7 +42,7 @@ pub(crate) fn parse(path: &str, contents: &[u8]) -> Page {
     let lines = LineIndex::new(text);
     let mut broken = Vec::new();
     let mut on_broken = |link: BrokenLink<'_>| {
-        // a full or collapsed reference with no definition is a link the author meant and lost; a
+        // a full or collapsed reference with no definition is a link the author meant and lost. a
         // shortcut `[like this]` is as often plain bracketed prose, so it isn't reported.
         if matches!(link.link_type, LinkType::Reference | LinkType::Collapsed) {
             broken.push((link.span.start, link.reference.to_string()));
@@ -184,7 +184,7 @@ fn has_scheme(destination: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
-/// joins `target` onto `base` and resolves `.` and `..`; `None` when `..` climbs above the root.
+/// joins `target` onto `base` and resolves `.` and `..`. `None` when `..` climbs above the root.
 fn normalize(base: &str, target: &str) -> Option<String> {
     let mut parts: Vec<&str> = base.split('/').filter(|p| !p.is_empty()).collect();
     for part in target.split('/') {
@@ -234,8 +234,8 @@ fn html_anchors(html: &str) -> Vec<String> {
     anchors
 }
 
-/// GitHub's heading anchors: lowercase, punctuation dropped except `-` and `_`, spaces turned into
-/// hyphens, and a repeated heading numbered from `-1`.
+/// GitHub's heading anchors. a heading is lowercased, its punctuation dropped except `-` and `_`,
+/// and its spaces turned into hyphens. a repeated heading is numbered from `-1`.
 #[derive(Debug, Default)]
 struct Slugger {
     seen: HashMap<String, usize>,

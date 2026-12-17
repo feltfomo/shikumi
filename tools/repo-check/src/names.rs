@@ -1,13 +1,8 @@
 //! the private-name check. this repository is public and must not name a private consumer or the
-//! maintainer's machines, so the check can't hold the names either: it holds a salt and the SHA-256
-//! of the salt followed by each lowercased name, and compares tokens of every tracked file against
-//! those digests. anyone with a word list can still confirm a guess; any check that runs in a public
-//! gate is that oracle. the salt only stops a lookup-table reversal.
-//!
-//! matching is exact on tokens, not a substring search. a token is a run of ASCII letters, split
-//! further where a lowercase letter meets an uppercase one and before the last capital of a capital
-//! run that starts a word, so `name.example`, `name_2`, `/srv/name/` and `fooNameBar` are all
-//! caught. a name fused into a longer token with no case change or separator is not.
+//! maintainer's machines, so the check can't hold the names either. it holds a salt and the
+//! SHA-256 of the salt followed by each lowercased name, and compares tokens of every tracked file
+//! against those digests. anyone with a word list can still confirm a guess, since any check that
+//! runs in a public gate is that oracle. the salt only stops a lookup-table reversal.
 
 use sha2::{Digest, Sha256};
 
@@ -57,6 +52,11 @@ impl Matcher {
     }
 
     /// every protected token in `bytes`, as 1-based line and byte column.
+    ///
+    /// matching is exact on tokens, not a substring search. a token is a run of ASCII letters,
+    /// split further where [`is_boundary`] says, so `name.example`, `name_2`, `/srv/name/` and
+    /// `fooNameBar` are all caught. a name fused into a longer token with no case change or
+    /// separator is not.
     pub(crate) fn scan(&self, bytes: &[u8]) -> Vec<Position> {
         let mut hits = Vec::new();
         let mut token = Vec::with_capacity(64);
@@ -107,7 +107,8 @@ fn salted_digest(salted: &Sha256, lowercase_token: &[u8]) -> [u8; 32] {
         .into()
 }
 
-/// whether a new token starts at `i`, inside a run of letters.
+/// whether a new token starts at `i`, inside a run of letters. one starts where a lowercase letter
+/// meets an uppercase one, and before the last capital of a capital run that starts a word.
 fn is_boundary(bytes: &[u8], i: usize) -> bool {
     let (prev, cur) = (bytes[i - 1], bytes[i]);
     let next_is_lower = bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase);

@@ -1,19 +1,40 @@
-//! which bytes of a Rust file are code, for the checks that read Rust source: a word in a comment
+//! which bytes of a Rust file are code, for the checks that read Rust source. a word in a comment
 //! or in a string or character literal is only text. the scan is written here rather than taken
 //! from a Rust parser such as `syn`, which would build the whole syntax tree of every file to
 //! answer what stepping over comments and literals answers.
+
+use std::ops::Range;
 
 pub(crate) fn applies(path: &str) -> bool {
     path.ends_with(".rs")
 }
 
 /// calls `visit` with the position of every byte of `contents` that's code, in order.
-pub(crate) fn code(contents: &[u8], mut visit: impl FnMut(usize)) {
+pub(crate) fn code(contents: &[u8], visit: impl FnMut(usize)) {
+    walk(contents, visit, |_| {});
+}
+
+/// every comment of `contents`, by the bytes it covers, in order. a doc comment is a comment.
+pub(crate) fn comments(contents: &[u8]) -> Vec<Range<usize>> {
+    let mut comments = Vec::new();
+    walk(contents, |_| {}, |comment| comments.push(comment));
+    comments
+}
+
+fn walk(contents: &[u8], mut visit: impl FnMut(usize), mut comment: impl FnMut(Range<usize>)) {
     let mut at = 0;
     while at < contents.len() {
         at = match contents[at] {
-            b'/' if contents.get(at + 1) == Some(&b'/') => line_end(contents, at),
-            b'/' if contents.get(at + 1) == Some(&b'*') => block_end(contents, at),
+            b'/' if contents.get(at + 1) == Some(&b'/') => {
+                let end = line_end(contents, at);
+                comment(at..end);
+                end
+            }
+            b'/' if contents.get(at + 1) == Some(&b'*') => {
+                let end = block_end(contents, at);
+                comment(at..end);
+                end
+            }
             b'"' => string_end(contents, at + 1),
             b'r' | b'b' if !ident_byte(at.checked_sub(1).map(|before| contents[before])) => {
                 literal_end(contents, at).unwrap_or_else(|| {
@@ -32,6 +53,43 @@ pub(crate) fn code(contents: &[u8], mut visit: impl FnMut(usize)) {
 
 pub(crate) fn ident_byte(byte: Option<u8>) -> bool {
     byte.is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+/// `contents` with every byte that isn't code, a comment's or a literal's, made a space, so a word
+/// in either is never read as code. newlines stay, so positions do too.
+pub(crate) fn masked(contents: &[u8]) -> Vec<u8> {
+    let mut kept: Vec<u8> = contents
+        .iter()
+        .map(|&byte| if byte == b'\n' { b'\n' } else { b' ' })
+        .collect();
+    code(contents, |at| kept[at] = contents[at]);
+    kept
+}
+
+/// past the whitespace from `from`.
+pub(crate) fn skip_space(code: &[u8], from: usize) -> usize {
+    from + code[from.min(code.len())..]
+        .iter()
+        .take_while(|byte| byte.is_ascii_whitespace())
+        .count()
+}
+
+/// past the bracket that closes the one opening at `open`, counting every kind of bracket.
+pub(crate) fn group_end(code: &[u8], open: usize) -> usize {
+    let mut depth = 0usize;
+    for (at, &byte) in code.iter().enumerate().skip(open) {
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return at + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    code.len()
 }
 
 /// the identifier starting at `from`, and where it ends.
@@ -155,7 +213,7 @@ mod tests {
         String::from_utf8(kept).unwrap()
     }
 
-    // comments, nested ones included, and every kind of string and character literal are text;
+    // comments, nested ones included, and every kind of string and character literal are text.
     // what's around them, lifetimes and identifiers that start like a literal's prefix, is code.
     #[test]
     fn comments_and_literals_are_not_code() {

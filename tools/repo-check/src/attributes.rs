@@ -1,10 +1,12 @@
-//! the lint-silencing check: no tracked Rust file carries an `allow` or `expect` attribute, outer or
-//! inner, on its own or inside `cfg_attr`, since docs/guides/rust-style.md has a finding fixed
-//! rather than silenced. a workspace lint can't hold that: Clippy's `allow_attributes` refuses
-//! `allow` alone, and a lint set to `forbid` refuses both only for that one lint, so this reads the
-//! source itself: each attribute's path, in what [`crate::rust`] says is code.
+//! the lint-silencing check. no tracked Rust file carries an `allow` or `expect` attribute, outer
+//! or inner, on its own or inside `cfg_attr`, since docs/guides/rust-style.md has a finding fixed
+//! rather than silenced.
+//!
+//! a workspace lint can't hold that. Clippy's `allow_attributes` refuses `allow` alone, and a lint
+//! set to `forbid` refuses both only for that one lint. so this reads each attribute's path from
+//! the source itself, in what [`crate::rust`] says is code.
 
-use crate::rust::{self, ident, ident_byte};
+use crate::rust::{self, ident, ident_byte, skip_space};
 use crate::{Finding, Position};
 
 /// the attributes that silence a lint.
@@ -30,8 +32,8 @@ pub(crate) fn check(path: &str, contents: &[u8]) -> Vec<Finding> {
     findings
 }
 
-/// the silencing attribute whose `#` is at `at`: `allow` or `expect` as the attribute's path, or
-/// inside a `cfg_attr`'s attributes.
+/// the silencing attribute whose `#` is at `at`. it's `allow` or `expect` as the attribute's path,
+/// or inside a `cfg_attr`'s attributes.
 fn silencing(contents: &[u8], at: usize) -> Option<&'static str> {
     let mut next = skip_space(contents, at + 1);
     if contents.get(next) == Some(&b'!') {
@@ -72,13 +74,6 @@ fn silencing(contents: &[u8], at: usize) -> Option<&'static str> {
     None
 }
 
-fn skip_space(contents: &[u8], from: usize) -> usize {
-    from + contents[from.min(contents.len())..]
-        .iter()
-        .take_while(|byte| byte.is_ascii_whitespace())
-        .count()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,8 +88,8 @@ mod tests {
             .collect()
     }
 
-    // every way to write a silencing attribute is found, at its `#`: outer and inner, spaced out,
-    // with a reason, and inside a `cfg_attr`.
+    // every way to write a silencing attribute is found at its `#`. that's outer and inner, spaced
+    // out, with a reason, and inside a `cfg_attr`.
     #[test]
     fn a_planted_silencing_attribute_is_found() {
         let source = "#[allow(dead_code)]\nfn a() {}\n\

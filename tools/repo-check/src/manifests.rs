@@ -1,12 +1,7 @@
-//! the manifest check: every tracked crate manifest takes the workspace's lints with
+//! the manifest check. every tracked crate manifest takes the workspace's lints with
 //! `[lints] workspace = true`. Cargo applies `[workspace.lints]` only to a crate that opts in, so a
 //! manifest without it builds and passes Clippy with every denial the workspace sets dropped, and
 //! nothing says so.
-//!
-//! a manifest is a crate's when it has a `[package]` table; the workspace's own manifest, with no
-//! package, has nothing to opt in. TOML isn't parsed in full here: a table header and a key are
-//! read off a line, which is how every manifest in the tree writes them, and a crate that writes
-//! the opt-in another way, such as an inline table, is reported until this reads that way too.
 
 use crate::{Finding, Position};
 
@@ -14,6 +9,12 @@ pub(crate) fn applies(path: &str) -> bool {
     path == "Cargo.toml" || path.ends_with("/Cargo.toml")
 }
 
+/// a manifest is a crate's when it has a `[package]` table. the workspace's own manifest, with no
+/// package, has nothing to opt in.
+///
+/// TOML isn't parsed in full here. a table header and a key are read off a line, which is how
+/// every manifest in the tree writes them. a crate that writes the opt-in another way, such as an
+/// inline table, is reported until this reads that way too.
 pub(crate) fn check(path: &str, contents: &[u8]) -> Vec<Finding> {
     let text = String::from_utf8_lossy(contents);
     let mut table = String::new();

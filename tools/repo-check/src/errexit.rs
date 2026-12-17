@@ -1,48 +1,34 @@
-//! the errexit check: under `set -e`, no shell function is called where bash ignores `set -e`.
-//! bash ignores it in everything a condition runs: the list after `if`, `elif`, `while` or `until`,
-//! a pipeline after `!`, and every pipeline of a `&&` or `||` list but the last. that holds through
-//! every function, subshell and group such a command runs, so a function called there goes on past
-//! its first failing command, and a step written to stop at it doesn't. the fix is to call it on
-//! its own, or as a background job (`step &`) whose `wait` is tested, since a background job keeps
-//! `set -e`; the `wait` isn't a function, so the rule passes it.
+//! the errexit checks, which keep `set -e` in force where a shell script counts on it.
 //!
-//! a call is a command whose name is a function the shell knows: one the script defines, one a
-//! tracked script it sources through a Nix path literal defines, such as
+//! under `set -e`, no shell function is called where bash ignores `set -e`. bash ignores it in
+//! everything a condition runs. that's the list after `if`, `elif`, `while` or `until`, a pipeline
+//! after `!`, and every pipeline of a `&&` or `||` list but the last. it holds through every
+//! function, subshell and group such a command runs. so a function called there goes on past its
+//! first failing command, and a step written to stop at it doesn't. the fix is to call it on its
+//! own, or as a background job (`step &`) whose `wait` is tested, since a background job keeps
+//! `set -e`. the `wait` isn't a function, so the rule passes it.
+//!
+//! a call is a command whose name is a function the shell knows. that's one the script defines,
+//! one a tracked script it sources through a Nix path literal defines, such as
 //! `source ${./tests/repository.sh}`, and, when it sources a path it doesn't name, such as
-//! `source "$helpers"`, one any library defines. a library is a tracked script some shell sources
-//! through a Nix path literal. a command whose name is built from a variable counts when its
-//! literal start begins a known function's name, as `"step_$step"` does. a command substitution
-//! is opaque to that rule: bash drops `set -e` in every one, condition or not, unless the shell
-//! runs `shopt -s inherit_errexit`. so a second rule has every script that turns `set -e` on turn
-//! that on too: a shell script, and each of a Nix file's indented strings that runs its own `set`,
-//! such as a `writeShellScript` body. a builder phase that doesn't needs nothing, since stdenv's
-//! setup turns both on (nixpkgs 26.11, `pkgs/stdenv/generic/setup.sh` line 13), and a library runs
-//! under its sourcer's options. the NixOS test driver runs each machine command after a
-//! `set -euo pipefail;` of its own and no shopt, text this check never sees, so a command
-//! substitution in a machine command still drops `set -e`.
+//! `source "$helpers"`, one any of the [`Libraries`] defines. a command whose name is built from a
+//! variable counts when its literal start begins a known function's name, as `"step_$step"` does.
 //!
-//! a `.nix` file is read whole, for the reason [`crate::shell`] gives, and so is a library, which
-//! runs under its sourcer's options; another `.sh` or `.bash` file is read once it turns `set -e`
-//! on. each of a Nix file's indented strings is shell, with the indentation Nix takes off taken
-//! off and each interpolation a word, and its functions are those any of its strings knows, since
-//! one string is often spliced into another.
-//!
-//! the shell is lexed and parsed here only as far as lists, pipelines and compound commands go;
-//! words stay opaque, quotes and expansions included. that's written here rather than taken from a
-//! crate. brush-parser 0.4.0 (MIT, the brush shell's own) parses all of bash, and brings bon,
-//! cached, insta, peg, thiserror and tracing with it. rnix 0.15.1 (MIT, the NixOS organization's,
-//! on rowan) would parse a whole Nix file to reach the indented strings, where this needs only
-//! their escapes and interpolations. either would bring a parsing framework to a lint over a
-//! handful of scripts.
+//! a command substitution is opaque to that rule. bash drops `set -e` in every one, condition or
+//! not, unless the shell runs `shopt -s inherit_errexit`. so a second rule has every script that
+//! turns `set -e` on turn that on too.
 
 use std::collections::BTreeSet;
 
+use crate::nix::NIX_PATH;
+use crate::shell::{Kind, Op, Token, lex, scripts_in};
 use crate::{Finding, Position};
+use shikumi_closed::ClosedSet;
 
 /// the tracked scripts some shell sources by a path literal, and every function they define.
 /// a library runs under the options of whatever sources it, so it's read under `set -e` whatever
-/// it says; and a script that sources a path it doesn't name may be sourcing any of them, so it
-/// knows all their functions.
+/// it says. a script that sources a path it doesn't name may be sourcing any of them, so it knows
+/// all their functions.
 #[derive(Debug, Default)]
 pub(crate) struct Libraries {
     paths: BTreeSet<String>,
@@ -75,22 +61,14 @@ impl Libraries {
     }
 }
 
-/// the shell `contents` holds as `path` says: every indented string of a Nix file, or a shell
-/// script whole.
-fn scripts_in(path: &str, contents: &[u8]) -> Vec<Script> {
-    if path.ends_with(".nix") {
-        nix_strings(path, contents)
-    } else {
-        vec![Script {
-            text: contents.to_vec(),
-            at: (0..contents.len()).collect(),
-        }]
-    }
-}
-
 /// every call of a function in `contents` where bash ignores `set -e`, at its name. `read` gives
 /// the contents of a tracked file by its path from the repository's root, for a script that's
 /// sourced, and `libraries` what [`Libraries::find`] found over every tracked file.
+///
+/// a `.nix` file is read whole, for the reason [`crate::shell`] gives, and so is a library, which
+/// runs under its sourcer's options. another `.sh` or `.bash` file is read once it turns `set -e`
+/// on. each of a Nix file's indented strings is shell, as [`crate::nix`] reads it. its functions
+/// are those any of its strings knows, since one string is often spliced into another.
 pub(crate) fn check(
     path: &str,
     contents: &[u8],
@@ -151,7 +129,14 @@ pub(crate) fn check(
 }
 
 /// every script in `contents` that turns `set -e` on without `shopt -s inherit_errexit`, at its
-/// `set`.
+/// `set`. a script is a shell script, or each of a Nix file's indented strings that runs its own
+/// `set`, such as a `writeShellScript` body.
+///
+/// a builder phase that runs no `set` needs nothing, since stdenv's setup turns both on (nixpkgs
+/// 26.11, `pkgs/stdenv/generic/setup.sh` line 13). a library runs under its sourcer's options. the
+/// NixOS test driver runs each machine command after a `set -euo pipefail;` of its own and no
+/// shopt, text this check never sees. so a command substitution in a machine command still drops
+/// `set -e`.
 pub(crate) fn inherited(path: &str, contents: &[u8]) -> Vec<Finding> {
     let mut findings = Vec::new();
     for script in &scripts_in(path, contents) {
@@ -177,7 +162,7 @@ fn errexit(contents: &[u8]) -> bool {
     errexit_at(contents).is_some()
 }
 
-/// where a script first turns `set -e` on: the start of that `set`'s line.
+/// where a script first turns `set -e` on, as the start of that `set`'s line.
 fn errexit_at(contents: &[u8]) -> Option<usize> {
     lines(contents).find_map(|(at, line)| {
         let mut words = line.split_whitespace();
@@ -223,504 +208,6 @@ fn lines(contents: &[u8]) -> impl Iterator<Item = (usize, String)> + '_ {
         })
 }
 
-/// shell text and, for each byte of it, the byte of the file it came from.
-struct Script {
-    text: Vec<u8>,
-    at: Vec<usize>,
-}
-
-/// what an interpolation of a path literal becomes in a Nix string's shell: this, then the path
-/// from the repository's root.
-const NIX_PATH: &str = "__nix_path__";
-
-/// every indented string of a Nix file as shell: each interpolation becomes one word, a path
-/// literal's naming the tracked file it is. strings in interpolations are found too.
-fn nix_strings(path: &str, contents: &[u8]) -> Vec<Script> {
-    let directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
-    let mut scripts = Vec::new();
-    nix_code(contents, 0, directory, &mut scripts, false);
-    scripts
-}
-
-/// reads Nix code from `from` until its end or, `inside` an interpolation, its closing brace, and
-/// returns where it stopped; every indented string found goes to `scripts`.
-fn nix_code(
-    bytes: &[u8],
-    from: usize,
-    directory: &str,
-    scripts: &mut Vec<Script>,
-    inside: bool,
-) -> usize {
-    let mut at = from;
-    let mut depth = 0usize;
-    while at < bytes.len() {
-        match bytes[at] {
-            b'#' => {
-                at = bytes[at..]
-                    .iter()
-                    .position(|&byte| byte == b'\n')
-                    .map_or(bytes.len(), |end| at + end);
-            }
-            b'/' if bytes.get(at + 1) == Some(&b'*') => {
-                at = bytes[at + 2..]
-                    .windows(2)
-                    .position(|pair| pair == b"*/")
-                    .map_or(bytes.len(), |end| at + 2 + end + 2);
-            }
-            b'"' => at = nix_quoted(bytes, at + 1, directory, scripts),
-            b'\'' if bytes.get(at + 1) == Some(&b'\'') => {
-                at = nix_indented(bytes, at + 2, directory, scripts);
-            }
-            b'{' => {
-                depth += 1;
-                at += 1;
-            }
-            b'}' => {
-                if inside && depth == 0 {
-                    return at + 1;
-                }
-                depth = depth.saturating_sub(1);
-                at += 1;
-            }
-            _ => at += 1,
-        }
-    }
-    at
-}
-
-/// skips a double-quoted Nix string from just inside its opening quote, reading its
-/// interpolations as code.
-fn nix_quoted(bytes: &[u8], from: usize, directory: &str, scripts: &mut Vec<Script>) -> usize {
-    let mut at = from;
-    while at < bytes.len() {
-        match bytes[at] {
-            b'\\' => at += 2,
-            b'"' => return at + 1,
-            b'$' if bytes.get(at + 1) == Some(&b'{') => {
-                at = nix_code(bytes, at + 2, directory, scripts, true);
-            }
-            _ => at += 1,
-        }
-    }
-    at
-}
-
-/// reads an indented string from just inside its opening quotes into a script, and returns where
-/// it ends.
-fn nix_indented(bytes: &[u8], from: usize, directory: &str, scripts: &mut Vec<Script>) -> usize {
-    let mut script = Script {
-        text: Vec::new(),
-        at: Vec::new(),
-    };
-    let mut at = from;
-    while at < bytes.len() {
-        if bytes[at..].starts_with(b"''") {
-            match bytes.get(at + 2) {
-                Some(b'\'') => {
-                    script.push(b"''", at);
-                    at += 3;
-                }
-                Some(b'$') => {
-                    script.push(b"$", at);
-                    at += 3;
-                }
-                Some(b'\\') => {
-                    script.push(&bytes[at + 3..(at + 4).min(bytes.len())], at);
-                    at += 4;
-                }
-                _ => {
-                    at += 2;
-                    break;
-                }
-            }
-        } else if bytes[at..].starts_with(b"${") {
-            let end = nix_code(bytes, at + 2, directory, scripts, true);
-            let inner = String::from_utf8_lossy(&bytes[at + 2..end.saturating_sub(1)]);
-            let inner = inner.trim();
-            let word = if inner.starts_with("./") || inner.starts_with("../") {
-                format!("{NIX_PATH}{}", joined(directory, inner))
-            } else {
-                "__nix__".to_owned()
-            };
-            script.push(word.as_bytes(), at);
-            at = end;
-        } else {
-            script.push(&bytes[at..=at], at);
-            at += 1;
-        }
-    }
-    scripts.push(script.dedented());
-    at
-}
-
-impl Script {
-    /// the script as Nix gives it: a first line of nothing but whitespace dropped, and the spaces
-    /// every line that holds more than whitespace starts with taken off every line.
-    fn dedented(self) -> Self {
-        let mut lines: Vec<(usize, usize)> = Vec::new();
-        let mut start = 0;
-        for (at, &byte) in self.text.iter().enumerate() {
-            if byte == b'\n' {
-                lines.push((start, at + 1));
-                start = at + 1;
-            }
-        }
-        lines.push((start, self.text.len()));
-        let blank = |&(from, to): &(usize, usize)| {
-            self.text[from..to]
-                .iter()
-                .all(|byte| byte.is_ascii_whitespace())
-        };
-        if lines
-            .first()
-            .is_some_and(|line| blank(line) && line.1 > line.0)
-        {
-            lines.remove(0);
-        }
-        let indentation = lines
-            .iter()
-            .filter(|line| !blank(line))
-            .map(|&(from, to)| {
-                self.text[from..to]
-                    .iter()
-                    .take_while(|&&b| b == b' ')
-                    .count()
-            })
-            .min()
-            .unwrap_or(0);
-        let mut dedented = Self {
-            text: Vec::with_capacity(self.text.len()),
-            at: Vec::with_capacity(self.at.len()),
-        };
-        for (from, to) in lines {
-            let spaces = self.text[from..to]
-                .iter()
-                .take(indentation)
-                .take_while(|&&b| b == b' ')
-                .count();
-            dedented
-                .text
-                .extend_from_slice(&self.text[from + spaces..to]);
-            dedented.at.extend_from_slice(&self.at[from + spaces..to]);
-        }
-        dedented
-    }
-
-    fn push(&mut self, text: &[u8], from: usize) {
-        self.text.extend_from_slice(text);
-        self.at.extend(std::iter::repeat_n(from, text.len()));
-    }
-}
-
-/// `relative`, a path literal, joined to `directory`, both from the repository's root.
-fn joined(directory: &str, relative: &str) -> String {
-    let mut parts: Vec<&str> = directory
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .collect();
-    for part in relative.split('/') {
-        match part {
-            "." | "" => {}
-            ".." => {
-                parts.pop();
-            }
-            part => parts.push(part),
-        }
-    }
-    parts.join("/")
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Kind {
-    Word(String),
-    Op(Op),
-    /// a redirection, whose target is the next word.
-    Redirect,
-}
-
-/// a control operator, a newline, which ends a command as `;` does, or a parenthesis.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Op {
-    And,
-    Or,
-    Pipe,
-    /// `|&`, a pipe that takes stderr too.
-    PipeBoth,
-    Semicolon,
-    Background,
-    Newline,
-    /// `;;`, `;&` and `;;&`, which end a `case` item.
-    CaseEnd,
-    Open,
-    Close,
-}
-
-#[derive(Debug, Clone)]
-struct Token {
-    kind: Kind,
-    at: usize,
-}
-
-/// the control operators as they're written, longest first, so each is matched whole; a newline
-/// and the parentheses are read on their own.
-const OPS: [(&str, Op); 9] = [
-    (";;&", Op::CaseEnd),
-    ("&&", Op::And),
-    ("||", Op::Or),
-    (";;", Op::CaseEnd),
-    (";&", Op::CaseEnd),
-    ("|&", Op::PipeBoth),
-    (";", Op::Semicolon),
-    ("&", Op::Background),
-    ("|", Op::Pipe),
-];
-
-/// the redirection operators, longest first.
-const REDIRECTS: [&str; 12] = [
-    "&>>", "<<<", "<<-", "&>", ">>", ">&", "<&", "<>", ">|", "<<", ">", "<",
-];
-
-/// splits shell text into words, operators and redirections. a heredoc's body and a comment are
-/// skipped, a `[[ … ]]` or `(( … ))` is one word, and a word's quotes and expansions are read
-/// whole, so nothing inside them is an operator. it never fails: text that doesn't close runs to
-/// the end.
-fn lex(text: &[u8]) -> Vec<Token> {
-    let mut tokens = Vec::new();
-    let mut heredocs: Vec<(Vec<u8>, bool)> = Vec::new();
-    let mut at = 0;
-    while at < text.len() {
-        let byte = text[at];
-        if byte == b'\\' && text.get(at + 1) == Some(&b'\n') {
-            at += 2;
-            continue;
-        }
-        if byte == b' ' || byte == b'\t' || byte == b'\r' {
-            at += 1;
-            continue;
-        }
-        if byte == b'#' {
-            at = line_end(text, at);
-            continue;
-        }
-        if byte == b'\n' {
-            tokens.push(Token {
-                kind: Kind::Op(Op::Newline),
-                at,
-            });
-            at += 1;
-            for (delimiter, tabs) in heredocs.drain(..) {
-                at = heredoc_end(text, at, &delimiter, tabs);
-            }
-            continue;
-        }
-        if text[at..].starts_with(b"((") {
-            let end = balanced(text, at, b'(', b')');
-            tokens.push(word(text, at, end));
-            at = end;
-            continue;
-        }
-        if byte == b'(' || byte == b')' {
-            tokens.push(Token {
-                kind: Kind::Op(if byte == b'(' { Op::Open } else { Op::Close }),
-                at,
-            });
-            at += 1;
-            continue;
-        }
-        if let Some(redirect) = REDIRECTS
-            .iter()
-            .find(|redirect| text[at..].starts_with(redirect.as_bytes()))
-        {
-            at += redirect.len();
-            // a heredoc's delimiter is read here, so it's no word of the command.
-            if matches!(*redirect, "<<" | "<<-") {
-                let (delimiter, end) = heredoc_word(text, at);
-                heredocs.push((delimiter, *redirect == "<<-"));
-                at = end;
-            } else {
-                tokens.push(Token {
-                    kind: Kind::Redirect,
-                    at,
-                });
-            }
-            continue;
-        }
-        if let Some((written, op)) = OPS
-            .iter()
-            .find(|(written, _)| text[at..].starts_with(written.as_bytes()))
-        {
-            tokens.push(Token {
-                kind: Kind::Op(*op),
-                at,
-            });
-            at += written.len();
-            continue;
-        }
-        // every byte that starts no operator starts a word, so a word is never empty.
-        let end = word_end(text, at).max(at + 1);
-        // a word of digits right before a redirection is its descriptor.
-        if text[at..end].iter().all(u8::is_ascii_digit)
-            && matches!(text.get(end), Some(b'<' | b'>'))
-        {
-            at = end;
-            continue;
-        }
-        if &text[at..end] == b"[[" {
-            let close = find_word(text, end, b"]]").unwrap_or(text.len());
-            tokens.push(word(text, at, close));
-            at = close;
-            continue;
-        }
-        tokens.push(word(text, at, end));
-        at = end;
-    }
-    tokens
-}
-
-fn word(text: &[u8], from: usize, to: usize) -> Token {
-    Token {
-        kind: Kind::Word(String::from_utf8_lossy(&text[from..to]).into_owned()),
-        at: from,
-    }
-}
-
-fn line_end(text: &[u8], from: usize) -> usize {
-    text[from..]
-        .iter()
-        .position(|&byte| byte == b'\n')
-        .map_or(text.len(), |end| from + end)
-}
-
-/// where the word starting at `from` ends, past its quotes and expansions.
-fn word_end(text: &[u8], from: usize) -> usize {
-    let mut at = from;
-    while at < text.len() {
-        match text[at] {
-            b' ' | b'\t' | b'\r' | b'\n' | b'|' | b'&' | b';' | b'(' | b')' | b'<' | b'>' => {
-                break;
-            }
-            b'\\' => at += 2,
-            b'\'' => {
-                at = text[at + 1..]
-                    .iter()
-                    .position(|&byte| byte == b'\'')
-                    .map_or(text.len(), |end| at + 1 + end + 1);
-            }
-            b'"' => at = quoted_end(text, at + 1),
-            b'`' => {
-                at = text[at + 1..]
-                    .iter()
-                    .position(|&byte| byte == b'`')
-                    .map_or(text.len(), |end| at + 1 + end + 1);
-            }
-            b'$' if text.get(at + 1) == Some(&b'(') => at = balanced(text, at + 1, b'(', b')'),
-            b'$' if text.get(at + 1) == Some(&b'{') => at = balanced(text, at + 1, b'{', b'}'),
-            _ => at += 1,
-        }
-    }
-    at.min(text.len())
-}
-
-/// where a double-quoted string ends, from just inside its quote.
-fn quoted_end(text: &[u8], from: usize) -> usize {
-    let mut at = from;
-    while at < text.len() {
-        match text[at] {
-            b'\\' => at += 2,
-            b'"' => return at + 1,
-            b'$' if text.get(at + 1) == Some(&b'(') => at = balanced(text, at + 1, b'(', b')'),
-            b'$' if text.get(at + 1) == Some(&b'{') => at = balanced(text, at + 1, b'{', b'}'),
-            b'`' => {
-                at = text[at + 1..]
-                    .iter()
-                    .position(|&byte| byte == b'`')
-                    .map_or(text.len(), |end| at + 1 + end + 1);
-            }
-            _ => at += 1,
-        }
-    }
-    text.len()
-}
-
-/// where the bracket opening at `from` closes, past the quotes inside it.
-fn balanced(text: &[u8], from: usize, open: u8, close: u8) -> usize {
-    let mut depth = 0usize;
-    let mut at = from;
-    while at < text.len() {
-        let byte = text[at];
-        if byte == open {
-            depth += 1;
-        } else if byte == close {
-            depth -= 1;
-            if depth == 0 {
-                return at + 1;
-            }
-        } else if byte == b'\\' {
-            at += 1;
-        } else if byte == b'\'' && open == b'(' {
-            at = text[at + 1..]
-                .iter()
-                .position(|&b| b == b'\'')
-                .map_or(text.len(), |end| at + 1 + end);
-        } else if byte == b'"' {
-            at = quoted_end(text, at + 1).saturating_sub(1);
-        }
-        at += 1;
-    }
-    text.len()
-}
-
-/// where the word `wanted` next stands alone from `from`, by its end.
-fn find_word(text: &[u8], from: usize, wanted: &[u8]) -> Option<usize> {
-    let mut at = from;
-    while at < text.len() {
-        if text[at].is_ascii_whitespace() {
-            at += 1;
-            continue;
-        }
-        let end = word_end(text, at).max(at + 1);
-        if &text[at..end] == wanted {
-            return Some(end);
-        }
-        at = end;
-    }
-    None
-}
-
-/// a heredoc's delimiter, unquoted, and where its word ends.
-fn heredoc_word(text: &[u8], from: usize) -> (Vec<u8>, usize) {
-    let mut at = from;
-    while matches!(text.get(at), Some(b' ' | b'\t')) {
-        at += 1;
-    }
-    let end = word_end(text, at);
-    let delimiter = text[at..end]
-        .iter()
-        .copied()
-        .filter(|&byte| !matches!(byte, b'\'' | b'"' | b'\\'))
-        .collect();
-    (delimiter, end)
-}
-
-/// where the heredoc whose body starts at `from` ends, past its delimiter's line.
-fn heredoc_end(text: &[u8], from: usize, delimiter: &[u8], tabs: bool) -> usize {
-    let mut at = from;
-    while at < text.len() {
-        let end = line_end(text, at);
-        let mut line = &text[at..end];
-        if tabs {
-            while let [b'\t', rest @ ..] = line {
-                line = rest;
-            }
-        }
-        at = (end + 1).min(text.len());
-        if line == delimiter {
-            break;
-        }
-    }
-    at
-}
-
 /// whether `name` can name a shell function.
 fn function_name(name: &str) -> bool {
     let mut bytes = name.bytes();
@@ -730,7 +217,7 @@ fn function_name(name: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
-/// adds every function `tokens` define: `name () { … }` or `( … )`, or `function name`.
+/// adds every function `tokens` define, as `name () { … }` or `( … )`, or `function name`.
 fn defined(tokens: &[Token], functions: &mut BTreeSet<String>) {
     for (at, token) in tokens.iter().enumerate() {
         let Kind::Word(name) = &token.kind else {
@@ -805,6 +292,12 @@ struct Call {
 
 /// reads lists, pipelines and compound commands, gathering the calls each holds, so a list that
 /// turns out to stand before `&&` or `||`, or in a condition, can mark everything in it.
+///
+/// the shell is parsed only as far as lists, pipelines and compound commands go, over the tokens
+/// [`crate::shell::lex`] gives. words stay opaque, quotes and expansions included. it's written
+/// here rather than taken from a crate. brush-parser 0.4.0 (MIT, the brush shell's own) parses all
+/// of bash, and brings bon, cached, insta, peg, thiserror and tracing with it, a parsing framework
+/// for a lint over a handful of scripts.
 struct Parser<'a> {
     tokens: &'a [Token],
     at: usize,
@@ -813,59 +306,34 @@ struct Parser<'a> {
     ignored: Vec<Call>,
 }
 
-/// a word bash reads as part of a compound command's syntax where it stands as a command.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reserved {
-    If,
-    Then,
-    Elif,
-    Else,
-    Fi,
-    While,
-    Until,
-    For,
-    Select,
-    Do,
-    Done,
-    Case,
-    In,
-    Esac,
-    Function,
-    Bang,
-    Time,
-    OpenBrace,
-    CloseBrace,
+shikumi_closed::closed_set! {
+    /// a word bash reads as part of a compound command's syntax where it stands as a command.
+    enum Reserved (written: &'static str) {
+        If => { written: "if" },
+        Then => { written: "then" },
+        Elif => { written: "elif" },
+        Else => { written: "else" },
+        Fi => { written: "fi" },
+        While => { written: "while" },
+        Until => { written: "until" },
+        For => { written: "for" },
+        Select => { written: "select" },
+        Do => { written: "do" },
+        Done => { written: "done" },
+        Case => { written: "case" },
+        In => { written: "in" },
+        Esac => { written: "esac" },
+        Function => { written: "function" },
+        Bang => { written: "!" },
+        Time => { written: "time" },
+        OpenBrace => { written: "{" },
+        CloseBrace => { written: "}" },
+    }
 }
-
-/// the reserved words as they're written.
-const RESERVED: [(&str, Reserved); 19] = [
-    ("if", Reserved::If),
-    ("then", Reserved::Then),
-    ("elif", Reserved::Elif),
-    ("else", Reserved::Else),
-    ("fi", Reserved::Fi),
-    ("while", Reserved::While),
-    ("until", Reserved::Until),
-    ("for", Reserved::For),
-    ("select", Reserved::Select),
-    ("do", Reserved::Do),
-    ("done", Reserved::Done),
-    ("case", Reserved::Case),
-    ("in", Reserved::In),
-    ("esac", Reserved::Esac),
-    ("function", Reserved::Function),
-    ("!", Reserved::Bang),
-    ("time", Reserved::Time),
-    ("{", Reserved::OpenBrace),
-    ("}", Reserved::CloseBrace),
-];
 
 impl Reserved {
     fn of(word: &str) -> Option<Self> {
-        RESERVED
-            .iter()
-            .find(|(written, _)| *written == word)
-            .map(|(_, reserved)| *reserved)
+        Self::find_by(Self::written, word)
     }
 
     /// whether it ends the list before it, standing where a command would.
@@ -920,7 +388,7 @@ impl Parser<'_> {
         }
     }
 
-    /// keeps the calls bash ignores `set -e` in; a call outside a condition says nothing.
+    /// keeps the calls bash ignores `set -e` in. a call outside a condition says nothing.
     fn report(&mut self, calls: Vec<Call>) {
         self.ignored
             .extend(calls.into_iter().filter(|call| call.ignored));
@@ -948,7 +416,7 @@ impl Parser<'_> {
         calls
     }
 
-    /// pipelines joined by `&&` and `||`: bash ignores `set -e` in all but the last.
+    /// pipelines joined by `&&` and `||`. bash ignores `set -e` in all but the last.
     fn and_or(&mut self) -> Vec<Call> {
         let mut calls = self.pipeline();
         while matches!(self.peek_op(), Some(Op::And | Op::Or)) {
@@ -1073,7 +541,7 @@ impl Parser<'_> {
         calls
     }
 
-    /// a function's body: what it calls is judged where the body stands, never where the function
+    /// a function's body. what it calls is judged where the body stands, never where the function
     /// is called, so it's reported now.
     fn definition(&mut self) {
         self.skip_newlines();
@@ -1143,7 +611,8 @@ impl Parser<'_> {
         }
     }
 
-    /// a simple command, or a function's definition: assignments, then its name and arguments.
+    /// a simple command, or a function's definition. that's assignments, then its name and
+    /// arguments.
     fn simple(&mut self) -> Vec<Call> {
         let mut calls = Vec::new();
         let mut named = false;
@@ -1177,8 +646,8 @@ impl Parser<'_> {
         calls
     }
 
-    /// whether a command named `word` runs a defined function: by its name, or, built from a
-    /// variable, by a literal start that begins one's name.
+    /// whether a command named `word` runs a defined function. it does by its name, or, built from
+    /// a variable, by a literal start that begins one's name.
     fn calls_function(&self, word: &str) -> bool {
         let unquoted: String = word.chars().filter(|&c| c != '"' && c != '\'').collect();
         match unquoted.find('$') {
@@ -1223,9 +692,9 @@ mod tests {
             .collect()
     }
 
-    // the shape that lost a check's failures: a step function called before `||`, and a subshell
-    // running steps before `||`, each found at the step's name, as is every other place bash
-    // ignores `set -e`: after `if`, `elif`, `while`, `until` and `!`, and before `&&`.
+    // the shape that lost a check's failures, a step function called before `||` and a subshell
+    // running steps before `||`, is found at the step's name. so is every other place bash
+    // ignores `set -e`, after `if`, `elif`, `while`, `until` and `!`, and before `&&`.
     #[test]
     fn a_function_where_set_e_is_ignored_is_found() {
         let script = "#!/usr/bin/env bash\n\
@@ -1255,7 +724,7 @@ mod tests {
         );
     }
 
-    // the fixed shape passes: each step a background job of a runner that's only ever started as
+    // the fixed shape passes, each step a background job of a runner that's only ever started as
     // one, with only the waits tested. so does a function called alone, after the last `||`, in a
     // pipeline, with its input redirected, in a then-branch or in a command substitution, a
     // condition made of commands that aren't functions, and a function's name inside quotes, a
@@ -1297,7 +766,7 @@ mod tests {
     }
 
     // a Nix file's indented strings are its shell, and one string's function is called in another,
-    // as one string is spliced into the next; so is a function a string sources by a path literal.
+    // as one string is spliced into the next. so is a function a string sources by a path literal.
     // what's in a double-quoted Nix string or outside every string is no shell.
     #[test]
     fn a_nix_file_s_strings_are_shell_with_their_sourced_functions() {
@@ -1349,7 +818,7 @@ mod tests {
 
     // a library, a script some shell sources by a path literal, runs under its sourcer's `set -e`
     // though it never turns it on, and a script that sources a path held in a variable may be
-    // sourcing any library, so it knows every library's functions; a Nix string that sources one
+    // sourcing any library, so it knows every library's functions. a Nix string that sources one
     // by its literal knows its functions too.
     #[test]
     fn a_library_s_functions_are_known_wherever_it_may_be_sourced() {
@@ -1400,7 +869,7 @@ mod tests {
 
     // a script that turns `set -e` on, by any spelling, without `inherit_errexit` is found at its
     // `set`, and so is each indented string of a Nix file that runs its own, such as a
-    // `writeShellScript` body; the shopt in one string doesn't cover another.
+    // `writeShellScript` body. the shopt in one string doesn't cover another.
     #[test]
     fn set_e_without_inherit_errexit_is_found() {
         assert_eq!(

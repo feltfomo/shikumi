@@ -2,19 +2,26 @@
 //! gate writes.
 
 mod attributes;
+mod closed_sets;
+mod comment_style;
+mod comments;
 mod confined;
 mod errexit;
+mod errors;
 mod history;
 mod length;
 mod links;
 mod manifests;
 mod names;
+mod nix;
 mod pipes;
 mod rust;
 mod shell;
 mod test_modules;
+mod width;
 mod writes;
 
+use shikumi_closed::ClosedSet;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read};
@@ -26,58 +33,71 @@ const MARKDOWN: pulldown_cmark::Options = pulldown_cmark::Options::ENABLE_TABLES
     .union(pulldown_cmark::Options::ENABLE_STRIKETHROUGH)
     .union(pulldown_cmark::Options::ENABLE_TASKLISTS);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Command {
-    Links,
-    Names,
-    /// history markers in the product docs.
-    History,
-    /// pages and blocks of the product docs past the writing guide's targets, unmarked.
-    Length,
-    /// attributes that silence a lint in the Rust source.
-    Attributes,
-    /// pipes into a reader that stops early, under pipefail.
-    Pipes,
-    /// shell functions called where bash ignores `set -e`, and scripts that drop it in command
-    /// substitutions.
-    Errexit,
-    /// trees removed outside shikumi-tree.
-    Removal,
-    /// commands made outside shikumi-descriptors.
-    Spawns,
-    /// blocking jobs started outside shikumi-parallel, by Tokio's spawner or `tokio::fs`.
-    Blocking,
-    /// sleeps made outside shikumi-parallel's traced ones.
-    Sleeps,
-    /// threads started outside shikumi-parallel.
-    Threads,
-    /// the machine's boot or procfs read outside the place a binary makes them.
-    Machine,
-    /// crate manifests that don't take the workspace's lints.
-    Manifests,
-    /// test-only modules holding tests under a name other than `tests`.
-    TestModules,
-    /// prints the digest line for a name to add to the private-name list.
-    Digest,
-    /// what a command, the workspace's tests, wrote outside the scratch home it's given.
-    Writes,
+shikumi_closed::closed_set! {
+    /// every command, in the order the help lists them. the help and the parsing both read this, so
+    /// a command can't be parsed without being listed.
+    enum Command (name: &'static str, input: Input) {
+        Links => { name: "links", input: Input::TrackedPaths },
+        Names => { name: "names", input: Input::TrackedPaths },
+        /// history markers in the product docs.
+        History => { name: "history", input: Input::TrackedPaths },
+        /// pages and blocks of the product docs past the writing guide's targets, unmarked.
+        Length => { name: "length", input: Input::TrackedPaths },
+        /// comment and Markdown lines past the style guides' width.
+        Width => { name: "width", input: Input::TrackedPaths },
+        /// comment sentences that start with a needless capital, and divider comments.
+        Comments => { name: "comments", input: Input::TrackedPaths },
+        /// attributes that silence a lint in the Rust source.
+        Attributes => { name: "attributes", input: Input::TrackedPaths },
+        /// error types whose `impl Error` has a body.
+        Errors => { name: "errors", input: Input::TrackedPaths },
+        /// lists of every variant of an enum written by hand.
+        ClosedSets => { name: "closed-sets", input: Input::TrackedPaths },
+        /// pipes into a reader that stops early, under pipefail.
+        Pipes => { name: "pipes", input: Input::TrackedPaths },
+        /// shell functions called where bash ignores `set -e`, and scripts that drop it in command
+        /// substitutions.
+        Errexit => { name: "errexit", input: Input::TrackedPaths },
+        /// trees removed outside shikumi-tree.
+        Removal => { name: "removal", input: Input::TrackedPaths },
+        /// commands made outside shikumi-descriptors.
+        Spawns => { name: "spawns", input: Input::TrackedPaths },
+        /// blocking jobs started outside shikumi-parallel, by Tokio's spawner or `tokio::fs`.
+        Blocking => { name: "blocking", input: Input::TrackedPaths },
+        /// sleeps made outside shikumi-parallel's traced ones.
+        Sleeps => { name: "sleeps", input: Input::TrackedPaths },
+        /// threads started outside shikumi-parallel.
+        Threads => { name: "threads", input: Input::TrackedPaths },
+        /// the machine's boot or procfs read outside the place a binary makes them.
+        Machine => { name: "machine", input: Input::TrackedPaths },
+        /// crate manifests that don't take the workspace's lints.
+        Manifests => { name: "manifests", input: Input::TrackedPaths },
+        /// test-only modules holding tests under a name other than `tests`.
+        TestModules => { name: "test-modules", input: Input::TrackedPaths },
+        /// prints each tracked source file's lines, comment lines and header lines, and each
+        /// language's totals.
+        CommentLines => { name: "comment-lines", input: Input::TrackedPaths },
+        /// prints the digest line for a name to add to the private-name list.
+        Digest => { name: "digest", input: Input::Name },
+        /// what a command, the workspace's tests, wrote outside the scratch home it's given.
+        Writes => { name: "writes", input: Input::Command },
+    }
 }
 
-/// what a command reads on stdin.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Input {
-    /// the tracked set on stdin, NUL-separated: the flake check lists its source tree, which is
-    /// exactly what Git tracks, and a developer pipes `git ls-files -z`. both run the same code
-    /// over the same kind of list.
-    TrackedPaths,
-    Name,
-    /// none on stdin: a watch and a command, as arguments.
-    Command,
+shikumi_closed::closed_set! {
+    /// what a command reads on stdin.
+    enum Input {
+        /// the tracked set on stdin, NUL-separated. the flake check lists its source tree, which is
+        /// exactly what Git tracks, and a developer pipes `git ls-files -z`. both run the same code
+        /// over the same kind of list.
+        TrackedPaths,
+        Name,
+        /// nothing on stdin. a watch and a command come as arguments.
+        Command,
+    }
 }
 
 impl Input {
-    const ALL: [Self; 3] = [Self::TrackedPaths, Self::Name, Self::Command];
-
     fn describe(self) -> String {
         match self {
             Self::TrackedPaths => "< NUL-separated tracked paths".to_owned(),
@@ -88,78 +108,11 @@ impl Input {
 }
 
 impl Command {
-    /// every command, in the order the help lists them. the help and the parsing both read this, so
-    /// a command can't be parsed without being listed, and a variant left out of it is never
-    /// constructed, which the gate's Clippy refuses.
-    const ALL: [Self; 17] = [
-        Self::Links,
-        Self::Names,
-        Self::History,
-        Self::Length,
-        Self::Attributes,
-        Self::Pipes,
-        Self::Errexit,
-        Self::Removal,
-        Self::Spawns,
-        Self::Blocking,
-        Self::Sleeps,
-        Self::Threads,
-        Self::Machine,
-        Self::Manifests,
-        Self::TestModules,
-        Self::Digest,
-        Self::Writes,
-    ];
-
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Links => "links",
-            Self::Names => "names",
-            Self::History => "history",
-            Self::Length => "length",
-            Self::Attributes => "attributes",
-            Self::Pipes => "pipes",
-            Self::Errexit => "errexit",
-            Self::Removal => "removal",
-            Self::Spawns => "spawns",
-            Self::Blocking => "blocking",
-            Self::Sleeps => "sleeps",
-            Self::Threads => "threads",
-            Self::Machine => "machine",
-            Self::Manifests => "manifests",
-            Self::TestModules => "test-modules",
-            Self::Digest => "digest",
-            Self::Writes => "writes",
-        }
-    }
-
-    const fn input(self) -> Input {
-        match self {
-            Self::Links
-            | Self::Names
-            | Self::History
-            | Self::Length
-            | Self::Attributes
-            | Self::Pipes
-            | Self::Errexit
-            | Self::Removal
-            | Self::Spawns
-            | Self::Blocking
-            | Self::Sleeps
-            | Self::Threads
-            | Self::Machine
-            | Self::Manifests
-            | Self::TestModules => Input::TrackedPaths,
-            Self::Digest => Input::Name,
-            Self::Writes => Input::Command,
-        }
-    }
-
     /// the command `args` name, and the arguments after its name, which only a command that
     /// reads its input from its arguments takes.
     fn parse(args: &[String]) -> Option<(Self, &[String])> {
         let (name, rest) = args.split_first()?;
-        let command = Self::ALL.into_iter().find(|c| c.name() == name)?;
+        let command = Self::find_by(Self::name, name)?;
         match (command.input(), rest) {
             (Input::Command, rest) => Some((command, rest)),
             (Input::TrackedPaths | Input::Name, []) => Some((command, rest)),
@@ -171,10 +124,12 @@ impl Command {
 /// one usage line per kind of input, naming every command that reads it.
 fn usage() -> String {
     let lines: Vec<String> = Input::ALL
-        .into_iter()
+        .iter()
+        .copied()
         .filter_map(|input| {
             let names: Vec<&str> = Command::ALL
-                .into_iter()
+                .iter()
+                .copied()
                 .filter(|command| command.input() == input)
                 .map(Command::name)
                 .collect();
@@ -267,6 +222,7 @@ fn main() -> ExitCode {
     let findings = match command {
         Command::Digest => return digest(),
         Command::Writes => return watched_writes(rest),
+        Command::CommentLines => return comment_lines(),
         Command::Links => tracked_paths().and_then(|paths| check_links(&paths)),
         Command::Names => tracked_paths().and_then(|paths| {
             let matcher = names::Matcher::protected();
@@ -289,9 +245,17 @@ fn main() -> ExitCode {
             }
             Ok(findings)
         }),
+        Command::Width => {
+            tracked_paths().and_then(|paths| check_each(&paths, width::applies, width::check))
+        }
+        Command::Comments => tracked_paths().and_then(|paths| check_comments(&paths)),
         Command::Attributes => {
             tracked_paths().and_then(|paths| check_each(&paths, rust::applies, attributes::check))
         }
+        Command::Errors => {
+            tracked_paths().and_then(|paths| check_each(&paths, rust::applies, errors::check))
+        }
+        Command::ClosedSets => tracked_paths().and_then(|paths| check_closed_sets(&paths)),
         Command::Removal => tracked_paths().and_then(|paths| confine(&paths, confined::REMOVAL)),
         Command::Spawns => tracked_paths().and_then(|paths| confine(&paths, confined::SPAWNS)),
         Command::Blocking => tracked_paths().and_then(|paths| confine(&paths, confined::BLOCKING)),
@@ -392,6 +356,46 @@ fn check_errexit(paths: &[String]) -> io::Result<Vec<Finding>> {
     })
 }
 
+/// every tracked path `applies` takes, read whole on every core, in the paths' order.
+fn read_each(
+    paths: &[String],
+    applies: impl Fn(&str) -> bool,
+) -> io::Result<Vec<(&String, Vec<u8>)>> {
+    let read: Vec<&String> = paths.iter().filter(|path| applies(path)).collect();
+    let contents = parallel_map(&read, |path| {
+        std::fs::read(path).map_err(|e| io::Error::new(e.kind(), format!("reading {path}: {e}")))
+    });
+    read.into_iter()
+        .zip(contents)
+        .map(|(path, contents)| Ok((path, contents?)))
+        .collect()
+}
+
+fn check_comments(paths: &[String]) -> io::Result<Vec<Finding>> {
+    // a word is a name by how the whole tree writes it, so every file is scanned before any is
+    // judged.
+    let files = read_each(paths, comments::applies)?;
+    let scans = parallel_map(&files, |(path, contents)| {
+        comment_style::scan(path, contents)
+    });
+    let names = comment_style::Names::of(&scans);
+    let indexed: Vec<usize> = (0..files.len()).collect();
+    let findings = parallel_map(&indexed, |&at| {
+        let (path, contents) = &files[at];
+        comment_style::findings(path, contents, &scans[at], &names)
+    });
+    Ok(findings.into_iter().flatten().collect())
+}
+
+fn check_closed_sets(paths: &[String]) -> io::Result<Vec<Finding>> {
+    // an enum in one file can be listed in another, so every enum is found before any list.
+    let files = read_each(paths, rust::applies)?;
+    let read = parallel_map(&files, |(path, contents)| closed_sets::read(path, contents));
+    let enums = closed_sets::Enums::of(&read);
+    let findings = parallel_map(&read, |file| closed_sets::check(file, &enums));
+    Ok(findings.into_iter().flatten().collect())
+}
+
 fn check_test_modules(paths: &[String]) -> io::Result<Vec<Finding>> {
     // a file module is followed only to a tracked file, as everything the checks read is.
     let tracked: std::collections::HashSet<&str> = paths.iter().map(String::as_str).collect();
@@ -479,6 +483,68 @@ fn watched_writes(args: &[String]) -> ExitCode {
     }
 }
 
+/// the count report. it prints a line per file, `<language> <lines> <comment lines> <header lines>
+/// <path>` tab-separated, then a `total` line per language with its files, lines and comment lines.
+fn comment_lines() -> ExitCode {
+    let paths = match tracked_paths() {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("repo-check: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let read: Vec<&String> = paths
+        .iter()
+        .filter(|path| comments::applies(path))
+        .collect();
+    let counted = parallel_map(&read, |path| {
+        let language = comments::Language::of(path).expect("only a source file is read");
+        let contents = std::fs::read(path)
+            .map_err(|e| io::Error::new(e.kind(), format!("reading {path}: {e}")))?;
+        Ok::<_, io::Error>((language, comments::count(language, path, &contents)))
+    });
+    let mut totals: std::collections::BTreeMap<comments::Language, (usize, usize, usize)> =
+        std::collections::BTreeMap::new();
+    for (path, counted) in read.iter().zip(counted) {
+        let (language, count) = match counted {
+            Ok(counted) => counted,
+            Err(error) => {
+                eprintln!("repo-check: {error}");
+                return ExitCode::from(2);
+            }
+        };
+        println!(
+            "{}\t{}\t{}\t{}\t{path}",
+            language.name(),
+            count.lines,
+            count.comment,
+            count.header
+        );
+        let total = totals.entry(language).or_default();
+        *total = (total.0 + 1, total.1 + count.lines, total.2 + count.comment);
+    }
+    for (language, (files, lines, comment)) in totals {
+        println!("total\t{}\t{files}\t{lines}\t{comment}", language.name());
+    }
+    ExitCode::SUCCESS
+}
+
+/// `path` with its `.` and `..` parts taken out and no leading slash, as the tracked list names
+/// files.
+pub(crate) fn normalized(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    parts.join("/")
+}
+
 fn flatten(per_file: Vec<io::Result<Vec<Finding>>>) -> io::Result<Vec<Finding>> {
     let mut findings = Vec::new();
     for result in per_file {
@@ -509,26 +575,11 @@ mod tests {
     }
 
     #[test]
-    fn parses_exactly_one_known_command() {
+    fn parses_no_unknown_command_and_no_stray_argument() {
         let parse = |args: &[&str]| {
             let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
             Command::parse(&args).map(|(command, rest)| (command, rest.len()))
         };
-        assert_eq!(parse(&["links"]), Some((Command::Links, 0)));
-        assert_eq!(parse(&["names"]), Some((Command::Names, 0)));
-        assert_eq!(parse(&["digest"]), Some((Command::Digest, 0)));
-        assert_eq!(parse(&["history"]), Some((Command::History, 0)));
-        assert_eq!(parse(&["length"]), Some((Command::Length, 0)));
-        assert_eq!(parse(&["attributes"]), Some((Command::Attributes, 0)));
-        assert_eq!(parse(&["errexit"]), Some((Command::Errexit, 0)));
-        assert_eq!(parse(&["removal"]), Some((Command::Removal, 0)));
-        assert_eq!(parse(&["spawns"]), Some((Command::Spawns, 0)));
-        assert_eq!(parse(&["blocking"]), Some((Command::Blocking, 0)));
-        assert_eq!(parse(&["sleeps"]), Some((Command::Sleeps, 0)));
-        assert_eq!(parse(&["threads"]), Some((Command::Threads, 0)));
-        assert_eq!(parse(&["machine"]), Some((Command::Machine, 0)));
-        assert_eq!(parse(&["manifests"]), Some((Command::Manifests, 0)));
-        assert_eq!(parse(&["test-modules"]), Some((Command::TestModules, 0)));
         assert_eq!(parse(&["link"]), None);
         assert_eq!(parse(&[]), None);
         assert_eq!(parse(&["links", "names"]), None);
@@ -539,19 +590,19 @@ mod tests {
         );
     }
 
-    // the help is generated from the same table the parsing reads; this holds it to naming every
+    // the help is generated from the same table the parsing reads. this holds it to naming every
     // command with what it reads, one line per kind of input.
     #[test]
     fn the_help_names_every_command() {
         let help = usage();
         assert_eq!(
             help,
-            "usage: repo-check <links|names|history|length|attributes|pipes|errexit|removal|spawns|blocking|sleeps|threads|machine|manifests|test-modules> \
+            "usage: repo-check <links|names|history|length|width|comments|attributes|errors|closed-sets|pipes|errexit|removal|spawns|blocking|sleeps|threads|machine|manifests|test-modules|comment-lines> \
              < NUL-separated tracked paths\n       \
              repo-check digest < name\n       \
              repo-check writes --scratch <dir> --watch <dir>... [--skip <dir>...] -- <command>..."
         );
-        for command in Command::ALL {
+        for &command in Command::ALL {
             let line = help
                 .lines()
                 .find(|line| line.ends_with(&command.input().describe()))

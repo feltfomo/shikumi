@@ -1,15 +1,16 @@
-//! `repo-check writes`: runs a command, the workspace's tests in the gate, with every XDG
-//! directory in a scratch home it makes, and names each path the command created, changed or
+//! `repo-check writes`. it runs a command, the workspace's tests in the gate, with every XDG
+//! directory in a scratch home it makes. it names each path the command created, changed or
 //! removed in the trees it's told to watch, outside that home and the paths it's told to skip. a
 //! test that reaches past the directories it's given into the machine's own state is a finding
 //! where it reached into a watched tree.
 
+use shikumi_closed::ClosedSet;
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
-/// what a watched path is, as far as a write shows: its kind, size and change time. a write
+/// what a watched path is, as far as a write shows, by its kind, size and change time. a write
 /// that leaves the size the same still moves the change time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Seen {
@@ -21,10 +22,11 @@ struct Seen {
 /// every path under the watched trees, but the skipped ones, as it was seen.
 type Snapshot = BTreeMap<PathBuf, Seen>;
 
-/// one XDG directory the command is given: its variable, its name in the scratch home, and
-/// whether it's the user's alone, as the XDG base directory specification asks of the runtime
-/// directory. HOME is left as it is, reached only where it's under a watched tree: a test that
-/// falls back to it writes outside the scratch home, and the watch names that write only then.
+/// one XDG directory the command is given. `private` marks one that's the user's alone, as the
+/// XDG base directory specification asks of the runtime directory.
+///
+/// HOME is left as it is. a test that falls back to it writes outside the scratch home, and the
+/// watch names that write only where HOME is under a watched tree.
 struct Xdg {
     variable: &'static str,
     name: &'static str,
@@ -59,38 +61,19 @@ const XDG: [Xdg; 5] = [
     },
 ];
 
-/// one of `writes`' options, each taking a directory: the one table its parser and its help read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Opt {
-    Scratch,
-    Watch,
-    Skip,
-}
-
-impl Opt {
-    const ALL: [Self; 3] = [Self::Scratch, Self::Watch, Self::Skip];
-
-    const fn flag(self) -> &'static str {
-        match self {
-            Self::Scratch => "--scratch",
-            Self::Watch => "--watch",
-            Self::Skip => "--skip",
-        }
-    }
-
-    /// how the help shows it: once, at least once, or any number of times.
-    const fn shown(self) -> &'static str {
-        match self {
-            Self::Scratch => "--scratch <dir>",
-            Self::Watch => "--watch <dir>...",
-            Self::Skip => "[--skip <dir>...]",
-        }
+shikumi_closed::closed_set! {
+    /// one of `writes`' options, each taking a directory. it's the one table its parser and its
+    /// help read. `shown` is how the help shows it, as once, at least once, or any number of times.
+    enum Opt (flag: &'static str, shown: &'static str) {
+        Scratch => { flag: "--scratch", shown: "--scratch <dir>" },
+        Watch => { flag: "--watch", shown: "--watch <dir>..." },
+        Skip => { flag: "--skip", shown: "[--skip <dir>...]" },
     }
 }
 
 /// `writes`' arguments as the help shows them.
 pub(crate) fn usage() -> String {
-    let options: Vec<&str> = Opt::ALL.map(Opt::shown).to_vec();
+    let options: Vec<&str> = Opt::ALL.iter().map(|opt| opt.shown()).collect();
     format!("{} -- <command>...", options.join(" "))
 }
 
@@ -104,8 +87,9 @@ pub(crate) struct Watch {
 }
 
 impl Watch {
-    /// the options [`usage`] shows, then `--` and the command. parsed by hand, as every repo-check
-    /// command is: the tool the gate builds first takes no argument crate for three flags.
+    /// the options [`usage`] shows, then `--` and the command. they're parsed by hand, as every
+    /// repo-check command is, since the tool the gate builds first takes no argument crate for
+    /// three flags.
     pub(crate) fn parse(args: &[String]) -> Result<Self, String> {
         let split = args
             .iter()
@@ -123,9 +107,7 @@ impl Watch {
                 .next()
                 .map(PathBuf::from)
                 .ok_or_else(|| format!("{option} takes a directory"))?;
-            let opt = Opt::ALL
-                .into_iter()
-                .find(|opt| opt.flag() == option)
+            let opt = Opt::find_by(Opt::flag, option)
                 .ok_or_else(|| format!("writes doesn't take {option}"))?;
             match opt {
                 Opt::Scratch => scratch = Some(value),
@@ -271,8 +253,8 @@ fn walk(root: &Path, skipped: &[PathBuf]) -> Result<Snapshot, String> {
 
 /// every path `after` has that `before` didn't, every one it lost, and every one that changed,
 /// so what a test wrote and removed again before the command ended isn't seen.
-/// a directory whose entries changed is named by those entries, never on its own: its change
-/// time moves with them.
+/// a directory whose entries changed is named by those entries, never on its own, since its
+/// change time moves with them.
 fn written(before: &Snapshot, after: &Snapshot) -> Vec<Written> {
     let mut found = Vec::new();
     for (path, now) in after {
@@ -324,7 +306,7 @@ mod tests {
     }
 
     // a command that writes in a watched tree is named for each path it created, changed or
-    // removed there; what it writes in its XDG directories, which are in the scratch home, and
+    // removed there. what it writes in its XDG directories, which are in the scratch home, and
     // under a skipped path, isn't.
     #[test]
     fn a_write_outside_the_scratch_home_is_named() {
@@ -376,7 +358,7 @@ mod tests {
     }
 
     // a watched tree and a skipped path given relative to where the check runs, as a developer
-    // gives `--watch . --skip ./target`, skip as they would given whole: a build's output under
+    // gives `--watch . --skip ./target`, skip as they would given whole. a build's output under
     // the skipped path isn't named, and a write beside it is.
     #[test]
     fn a_relative_watch_skips_its_relative_skip() {

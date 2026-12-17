@@ -1,6 +1,6 @@
-//! the confinement checks: a name that only its owner's files may use, each check one entry of
-//! [`Confinement`]. a name counts in a `use`, a path or a call alike, so an import can't hide a
-//! call, and a word in a comment or a string is only text.
+//! the confinement checks. each holds names that only their owners' files may use, and each is
+//! one [`Confinement`]. a name counts in a `use`, a path or a call alike, so an import can't hide
+//! a call, and a word in a comment or a string is only text.
 
 use std::ops::Range;
 
@@ -153,7 +153,7 @@ pub(crate) const SPAWNS: Confinement = Confinement {
 };
 
 /// the machine's boot and procfs are read once, where a binary starts, and handed to every reader,
-/// so none takes the machine's on its own and a test gives its own: `Machine::here` makes both,
+/// so none takes the machine's on its own and a test gives its own. `Machine::here` makes both,
 /// and `Boot::host` and `Procfs::here` are what it's made of.
 pub(crate) const MACHINE: Confinement = Confinement {
     names: &[
@@ -347,7 +347,8 @@ impl Token {
     }
 }
 
-/// the code of `contents` as tokens: a comment, a literal or whitespace separates two, and is none.
+/// the code of `contents` as tokens. a comment, a literal or whitespace separates two, and is
+/// none.
 fn tokens(contents: &[u8]) -> Vec<Token> {
     let mut tokens: Vec<Token> = Vec::new();
     rust::code(contents, |at| {
@@ -417,8 +418,8 @@ fn group_names(contents: &[u8], group: &[Token], second: &[u8]) -> bool {
 
 /// the byte ranges of the modules a cfg makes test-only, from their first outer attribute to the
 /// module's closing brace. attributes and doc comments may come between the cfg and `mod`. an
-/// attribute on anything but a module with a body marks no range: what follows it is product code,
-/// and an out-of-line module's code is in its own file.
+/// attribute on anything but a module with a body marks no range. what follows it is product
+/// code, and an out-of-line module's code is in its own file.
 fn test_modules(contents: &[u8], tokens: &[Token]) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     let mut index = 0;
@@ -470,8 +471,8 @@ fn closing(contents: &[u8], tokens: &[Token], open: &[u8], close: &[u8]) -> Opti
     None
 }
 
-/// whether `attribute` is a `cfg` that holds only under test: `test`, an `all` with one such
-/// predicate, or an `any` whose every predicate is one.
+/// whether `attribute` is a `cfg` that holds only under test. that's `test`, an `all` with one
+/// such predicate, or an `any` whose every predicate is one.
 fn cfg_is_test_only(contents: &[u8], attribute: &[Token]) -> bool {
     match attribute {
         [cfg, open, predicate @ .., close]
@@ -560,8 +561,8 @@ mod tests {
             .collect()
     }
 
-    // Tokio's spawner is found however it's reached: by its full path, imported and called bare,
-    // or as a runtime's or a set's method, in a test module as well.
+    // Tokio's spawner is found however it's reached. that's by its full path, imported and called
+    // bare, or as a runtime's or a set's method, in a test module as well.
     #[test]
     fn a_planted_spawner_is_found() {
         let source = "use tokio::task::spawn_blocking;\n\
@@ -581,8 +582,8 @@ mod tests {
         );
     }
 
-    // `tokio::fs` is found however it's reached: called by its full path, imported as a module,
-    // or named in a `use` group, in a test module as well; and its finding names the wrapper.
+    // `tokio::fs` is found however it's reached. that's called by its full path, imported as a
+    // module, or named in a `use` group, in a test module as well. its finding names the wrapper.
     #[test]
     fn a_planted_tokio_fs_is_found() {
         let source = "use tokio::fs;\n\
@@ -601,9 +602,9 @@ mod tests {
         }
     }
 
-    // `tokio::process` is found however it's reached: a command made or converted by its full
-    // path, its types named in a `use` group, or the module imported, in a test module as well;
-    // and its finding names the wrapper.
+    // `tokio::process` is found however it's reached. that's a command made or converted by its
+    // full path, its types named in a `use` group, or the module imported, in a test module as
+    // well. its finding names the wrapper.
     #[test]
     fn a_planted_tokio_process_is_found() {
         let source = "use tokio::process::{Child, Command};\n\
@@ -638,7 +639,7 @@ mod tests {
         assert_eq!(found(&BLOCKING, source), []);
     }
 
-    // the wrapper's own sources aren't read; every other Rust file is, the conformance harness,
+    // the wrapper's own sources aren't read. every other Rust file is, the conformance harness,
     // integration tests and the bench among them.
     #[test]
     fn only_the_blocking_owner_is_not_read() {
@@ -653,8 +654,8 @@ mod tests {
         assert!(!BLOCKING.applies("crates/parallel/Cargo.toml"));
     }
 
-    // std's and Tokio's remover are found however they're reached: by their full path, through a
-    // module, imported and called bare, or awaited.
+    // std's and Tokio's remover are found however they're reached. that's by their full path,
+    // through a module, imported and called bare, or awaited.
     #[test]
     fn a_planted_remover_is_found() {
         let source = "use std::fs::remove_dir_all;\n\
@@ -677,7 +678,7 @@ mod tests {
         assert_eq!(found(&REMOVAL, source), []);
     }
 
-    // only the tree crate is passed over; every other crate is read, the Rust builder's sessions
+    // only the tree crate is passed over. every other crate is read, the Rust builder's sessions
     // among them.
     #[test]
     fn only_the_tree_crate_is_not_read() {
@@ -708,8 +709,8 @@ mod tests {
         );
     }
 
-    // std's and Tokio's commands are found however they're named: by their full path, through a
-    // module, or imported and called bare.
+    // std's and Tokio's commands are found however they're named. that's by their full path,
+    // through a module, or imported and called bare.
     #[test]
     fn a_planted_command_is_found() {
         let source = "fn a() { std::process::Command::new(\"git\"); }\n\
@@ -736,7 +737,7 @@ mod tests {
         assert_eq!(found(&SPAWNS, source), []);
     }
 
-    // a test-only function marks nothing past itself: a command after it is product code.
+    // a test-only function marks nothing past itself, so a command after it is product code.
     #[test]
     fn a_command_after_a_test_only_function_is_found() {
         let source = "#[cfg(test)]\n\
@@ -756,7 +757,7 @@ mod tests {
     }
 
     // a cfg that holds only under test, however it's combined, marks its module, and so does one
-    // with other attributes or a doc comment between it and `mod`; a cfg that also holds outside
+    // with other attributes or a doc comment between it and `mod`. a cfg that also holds outside
     // test marks nothing.
     #[test]
     fn every_test_only_module_is_passed_over() {
@@ -779,7 +780,7 @@ mod tests {
     }
 
     // a reader that takes the machine's boot or procfs itself is found, whichever constructor it
-    // calls and however it's reached; a test module's isn't, nor a reader given the machine, a
+    // calls and however it's reached. a test module's isn't, nor a reader given the machine, a
     // word in text, or another type's `here`. the place a binary makes it, the harnesses and the
     // checks may.
     #[test]
@@ -804,9 +805,9 @@ mod tests {
         assert!(MACHINE.applies("crates/registry/src/produce/mod.rs"));
     }
 
-    // a bare sleep is found however it's reached: std's or Tokio's by its full path, through its
-    // module, imported alone or in a group; a test module's isn't, nor the traced helpers, a word
-    // in text, or another module's `sleep`.
+    // a bare sleep is found however it's reached. that's std's or Tokio's by its full path,
+    // through its module, or imported alone or in a group. a test module's isn't, nor the traced
+    // helpers, a word in text, or another module's `sleep`.
     #[test]
     fn a_bare_sleep_is_found() {
         let source = "use std::thread::sleep;\n\
@@ -833,7 +834,7 @@ mod tests {
         }
     }
 
-    // the helpers' crate, the harnesses and integration tests aren't read; the engine, the state
+    // the helpers' crate, the harnesses and integration tests aren't read. the engine, the state
     // crate and the Rust backend are, and the stat crate's other files.
     #[test]
     fn only_the_sleep_owners_are_not_read() {
@@ -849,7 +850,7 @@ mod tests {
         assert!(SLEEPS.applies("crates/stat/src/cache.rs"));
     }
 
-    // the owner, the allowed crates and integration tests aren't read; every other crate is.
+    // the owner, the allowed crates and integration tests aren't read. every other crate is.
     #[test]
     fn only_the_command_owners_are_not_read() {
         assert!(SPAWNS.applies("crates/rust/src/build.rs"));
