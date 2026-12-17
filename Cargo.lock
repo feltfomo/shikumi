@@ -776,6 +776,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "shikumi-closed"
+version = "0.1.0"
+
+[[package]]
 name = "shikumi-conformance"
 version = "0.1.0"
 dependencies = [
@@ -982,6 +986,10 @@ dependencies = [
  "shikumi-testing",
  "tempfile",
 ]
+
+[[package]]
+name = "shikumi-rustc-session"
+version = "0.1.0"
 
 [[package]]
 name = "shikumi-sandbox"

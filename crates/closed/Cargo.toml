@@ -1,0 +1,12 @@
+[package]
+name = "shikumi-closed"
+version = "0.1.0"
+description = "Closed sets: enums whose every variant is listed once, beside its columns"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true

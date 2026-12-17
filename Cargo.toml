@@ -28,6 +28,8 @@ members = [
     "crates/descriptors",
     "crates/fixtures",
     "crates/cleanup",
+    "crates/closed",
+    "crates/rustc-session",
 ]
 
 [workspace.package]
@@ -43,11 +45,12 @@ indexmap = "2.14"
 libc = "0.2"
 # the shikumi binary's allocator, which never takes memory from the program break. `no_thp` stops it
 # advising its mappings for huge pages (libmimalloc-sys 0.1.49, prim/unix/prim.c, `MI_NO_THP`), so a
-# fault on the heap takes the host's default rather than compacting memory for a huge page; it
+# fault on the heap takes the host's default rather than compacting memory for a huge page. it
 # touches nothing of another process's, as the `allow_thp` option's process-wide prctl would.
 mimalloc = { version = "0.1.52", default-features = false, features = ["no_thp"] }
 nixlog = { path = "tools/nixlog" }
-# the bench's reading of an ELF file's symbol table and load segments, to name a capture's user frames.
+# the bench's reading of an ELF file's symbol table and load segments, to name a capture's user
+# frames.
 object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 # the one data-parallel pool for CPU-bound batch work, owned by shikumi-parallel.
@@ -64,6 +67,7 @@ sha2 = "0.11"
 shikumi-action = { path = "crates/action" }
 shikumi-bench = { path = "bench" }
 shikumi-cleanup = { path = "crates/cleanup" }
+shikumi-closed = { path = "crates/closed" }
 shikumi-contract = { path = "crates/contract" }
 shikumi-derivation = { path = "crates/derivation" }
 shikumi-descriptors = { path = "crates/descriptors" }
@@ -75,6 +79,7 @@ shikumi-parallel = { path = "crates/parallel" }
 shikumi-push = { path = "crates/push" }
 shikumi-rust = { path = "crates/rust" }
 shikumi-rust-builder = { path = "crates/rust-builder" }
+shikumi-rustc-session = { path = "crates/rustc-session" }
 shikumi-sandbox = { path = "crates/sandbox" }
 shikumi-state = { path = "crates/state" }
 shikumi-stat = { path = "crates/stat" }
@@ -87,7 +92,7 @@ tempfile = "3.27"
 # Cargo's own manifests, configs and lock, which the Rust backend reads to key its plan.
 toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
 unicode-width = "0.2"
-# one runtime per process, as the core will run; only the parts the store transport uses.
+# one runtime per process, as the core will run. only the parts the store transport uses.
 tokio = { version = "1.54", default-features = false, features = ["fs", "io-util", "macros", "net", "process", "rt", "sync"] }
 # tests only: holds each contract's schema patterns, written in ECMA's regex with lookaround, to
 # the predicates that check the same strings.
@@ -95,15 +100,29 @@ fancy-regex = "0.14"
 # the sandbox's system calls, where it wraps them: already in the tree through tempfile.
 rustix = { version = "1.1", features = ["fs", "net", "pipe", "process"] }
 
+# every lint here fails the gate, `warn` included, since the gate's Clippy denies warnings. each
+# says why it's on.
 [workspace.lints.rust]
+# an unsafe operation needs its own block, even in an unsafe fn.
 unsafe_op_in_unsafe_fn = "deny"
+# every public type can be printed in a failure.
 missing_debug_implementations = "warn"
+# `pub` means reachable from outside the crate.
 unreachable_pub = "warn"
 
 [workspace.lints.clippy]
+# a std or parking_lot guard held across an `.await` can deadlock: another task that wants the
+# lock blocks its worker, which may be the one the holder has to run on to let it go.
+await_holding_lock = "deny"
+# a `RefCell` borrow held across an `.await` panics when another task borrows it meanwhile.
+await_holding_refcell_ref = "deny"
+# no debugging leftovers.
 dbg_macro = "deny"
+# an `unsafe` block wraps one operation.
 multiple_unsafe_ops_per_block = "deny"
+# no unfinished code paths.
 todo = "deny"
+# every `unsafe` block says why it's sound.
 undocumented_unsafe_blocks = "deny"
 
 # full debuginfo is much of what a rebuild of the tests writes to disk, as `cores read` measures
