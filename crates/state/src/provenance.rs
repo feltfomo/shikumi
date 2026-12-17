@@ -1,15 +1,15 @@
-//! provenance records: for every output Shikumi produces or reuses, whether a sandboxed
-//! derivation built it from its declared inputs or Shikumi asserted it some other way, the NAR
-//! hash it had when it was recorded, and whether it may be redistributed. the push path reads
-//! these before anything reaches a shared cache, so an output is recorded before it's registered
-//! in the store; one that's valid but unrecorded is one the push path can't vouch for.
+//! provenance records. for every output Shikumi produces or reuses, a record says whether a
+//! sandboxed derivation built it from its declared inputs or Shikumi asserted it some other way,
+//! the NAR hash it had when it was recorded, and whether it may be redistributed. the push path
+//! reads these before anything reaches a shared cache, so an output is recorded before it's
+//! registered in the store. one that's valid but unrecorded is one the push path can't vouch for.
 //!
-//! a record also names the output's one home: the store, or Shikumi's own cache, which holds what
+//! a record also names the output's one home, the store or Shikumi's own cache, which holds what
 //! the owned sandbox made without the daemon.
 //!
 //! a record only ever moves towards built and towards not redistributable. asserted becomes built
 //! when a sandboxed build in the same output family produces the same bytes, which is
-//! confirmation ([`Facts::confirmable_by`]); nothing makes a built output asserted again, and a
+//! confirmation ([`Facts::confirmable_by`]). nothing makes a built output asserted again, and a
 //! mark once set stays.
 
 use std::collections::HashMap;
@@ -30,10 +30,10 @@ pub enum Redistribution {
     Forbidden,
 }
 
-// the columns' encodings, which the schema's migrations fixed: `provenance` is 0 for built,
+// the columns' encodings, which the schema's migrations fixed. `provenance` is 0 for built, and
 // `redistributable` is 1 for allowed.
 
-/// [`Provenance`] as its column holds it; the enum is the contract crate's, so its encoding lives
+/// [`Provenance`] as its column holds it. the enum is the contract crate's, so its encoding lives
 /// here, beside the schema that fixed it.
 pub(crate) struct Column(pub(crate) Provenance);
 
@@ -75,10 +75,10 @@ impl FromSql for Redistribution {
     }
 }
 
-/// where an output's bytes are kept: what a build that finds it checks, a hold for the store and a
-/// stat for the cache. a record's home is its last writer's, since an owned run makes an output
-/// only when its old home couldn't give it, and a derivation's build or an eviction puts it in the
-/// store.
+/// where an output's bytes are kept, which decides what a build that finds it checks, a hold for
+/// the store and a stat for the cache. a record's home is its last writer's, since an owned run
+/// makes an output only when its old home couldn't give it, and a derivation's build or an
+/// eviction puts it in the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Home {
     /// the Nix store, which a derivation built it in, a substitution fetched it to, or a build
@@ -89,7 +89,7 @@ pub enum Home {
     Cache,
 }
 
-// the column's encoding, which the schema's migration fixed: `home` is 0 for the store, which a
+// the column's encoding, which the schema's migration fixed. `home` is 0 for the store, which a
 // row from before the column reads as.
 
 impl ToSql for Home {
@@ -111,7 +111,7 @@ impl FromSql for Home {
     }
 }
 
-/// an output's record: its path and what's recorded about it.
+/// an output's record, its path and what's recorded about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputRecord {
     pub path: StorePath,
@@ -124,7 +124,7 @@ pub struct Facts {
     pub provenance: Provenance,
     pub nar_hash: Sha256,
     pub redistribution: Redistribution,
-    /// the output family the output was produced in, as the action that produced it names it;
+    /// the output family the output was produced in, as the action that produced it names it.
     /// none for a path no action produced, such as a source or a manifest.
     pub family: Option<Family>,
     pub home: Home,
@@ -132,7 +132,7 @@ pub struct Facts {
 
 impl Facts {
     /// whether bytes built in `family` can vouch for this output. built bytes confirm an asserted
-    /// output only within its family: another family's flags could give the same bytes by chance
+    /// output only within its family. another family's flags could give the same bytes by chance
     /// and different ones the next time. this is the one place that rule is decided, for
     /// confirmation and for the merge of a built record into an asserted one.
     pub fn confirmable_by(&self, family: Option<&Family>) -> bool {
@@ -244,7 +244,7 @@ impl Read<'_> {
 }
 
 impl Write<'_> {
-    /// records each output, merging with what's already recorded for it: built wins over
+    /// records each output, merging with what's already recorded for it. built wins over
     /// asserted, and a forbidden mark stays. a second NAR hash for one path is refused, and with
     /// it the whole batch, since a store path's bytes never change once it's valid.
     pub fn record_outputs(&self, records: &[OutputRecord]) -> Result<(), StateError> {
@@ -258,7 +258,7 @@ impl Write<'_> {
     }
 
     /// records each `to` with the provenance, NAR hash and mark of its `from`, as re-addressing
-    /// does: a content-addressed path made from an asserted output's bytes is as asserted as they
+    /// does. a content-addressed path made from an asserted output's bytes is as asserted as they
     /// are. a `to` is made in the store, so that's its home, wherever its `from`'s is. the batch is
     /// refused when a `from` has no record, naming every one that hasn't.
     pub fn carry(&self, pairs: &[(StorePath, StorePath)]) -> Result<(), StateError> {
@@ -292,7 +292,7 @@ impl Write<'_> {
     }
 
     /// confirms each asserted output against the NAR hash a sandboxed build of it in `family`
-    /// gave, in input order. a match in the output's own family makes it built; a mismatch, or a
+    /// gave, in input order. a match in the output's own family makes it built. a mismatch, or a
     /// build in another family, leaves it asserted for the caller to act on.
     pub fn confirm(
         &self,
@@ -393,7 +393,7 @@ impl Write<'_> {
             });
         }
         // built bytes vouch for an asserted record only within its family, the rule confirmation
-        // keeps; across families the asserted record stands as it is.
+        // keeps. across families the asserted record stands as it is.
         let (provenance, family) = match (old.provenance, new.provenance) {
             (Provenance::Built, _) => (Provenance::Built, old.family),
             (Provenance::Asserted, Provenance::Built)
@@ -435,7 +435,7 @@ impl Write<'_> {
 
     /// records `record` in place of the one its path has, whose bytes the store collected before
     /// the derivation that gives the path built it again with other bytes. only that derivation's
-    /// build may: nothing holds the old bytes any more, so its record vouches for nothing. a mark
+    /// build may. nothing holds the old bytes any more, so its record vouches for nothing. a mark
     /// not to redistribute stays.
     pub fn record_rebuilt(&self, record: &OutputRecord) -> Result<(), StateError> {
         self.writing(crate::durability::Kind::Outputs, || {
@@ -461,9 +461,8 @@ impl Write<'_> {
     }
 
     /// forgets the records of `paths`, every action row naming one, which derivation gave it and
-    /// the partner row naming it as a codegen output, as
-    /// eviction does with an output the cache let go of that the store doesn't hold: nothing has
-    /// its bytes any more.
+    /// the partner row naming it as a codegen output. eviction does this with an output the cache
+    /// let go of that the store doesn't hold, since nothing has its bytes any more.
     pub fn forget_outputs(&self, paths: &[StorePath]) -> Result<(), StateError> {
         self.writing(crate::durability::Kind::Evict, || {
             let mut records = self
@@ -577,7 +576,7 @@ mod tests {
         );
     }
 
-    // a conflict is an error, so the write it's in commits nothing: the database's own test owns
+    // a conflict is an error, so the write it's in commits nothing. the database's own test owns
     // that rollback. this owns the refusal, and that the first record keeps its hash.
     #[test]
     fn a_second_nar_hash_is_refused() {
@@ -647,7 +646,7 @@ mod tests {
     }
 
     // a build in another output family never vouches for an asserted output, even with the
-    // bytes it recorded: neither by confirming it, nor by a record of the same path merging in.
+    // bytes it recorded. it doesn't by confirming it, nor by a record of the same path merging in.
     #[test]
     fn a_build_in_another_family_never_confirms() {
         let (_directory, database) = database();

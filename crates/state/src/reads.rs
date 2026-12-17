@@ -1,5 +1,5 @@
-//! the source-reads index: per key, what each run of a unit read of the source its action exposes,
-//! in the backend's words, beside the output it gave. how a build uses it is in
+//! the source-reads index, which holds per key what each run of a unit read of the source its
+//! action exposes, in the backend's words, beside the output it gave. how a build uses it is in
 //! docs/architecture/cutoff.md, under The source-reads index.
 
 use std::collections::HashMap;
@@ -20,14 +20,14 @@ pub struct SourceReads {
     pub output: StorePath,
 }
 
-/// how many sets of reads a key keeps, newest first: enough for a few branches' worth of one
+/// how many sets of reads a key keeps, newest first. it's enough for a few branches' worth of one
 /// unit's sources, since a key holds everything else the unit's action names.
 const PER_KEY: i64 = 8;
 
 /// how long a set of reads is kept after it was recorded, in milliseconds.
 const KEPT_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
-/// what share of [`KEPT_MS`] a reused set may go unrefreshed: a set reused on every build is
+/// what share of [`KEPT_MS`] a reused set may go unrefreshed. a set reused on every build is
 /// written about once per share rather than every time, and never comes near its expiry.
 const REFRESHED_PER_KEPT: i64 = 4;
 
@@ -39,7 +39,7 @@ pub struct Recorded {
 }
 
 impl Recorded {
-    /// whether a build that reuses the set at `now_ms` refreshes it: only once it's older than
+    /// whether a build that reuses the set at `now_ms` refreshes it, only once it's older than
     /// its share of the bound, so most builds that reuse it write nothing.
     pub fn due(&self, now_ms: i64) -> bool {
         now_ms.saturating_sub(self.recorded_ms) >= KEPT_MS / REFRESHED_PER_KEPT
@@ -152,7 +152,7 @@ impl Write<'_> {
         })
     }
 
-    /// marks each key's rows that name `output` recorded at `now_ms`: a build reused that output
+    /// marks each key's rows that name `output` recorded at `now_ms`. a build reused that output
     /// through them, so they're as fresh as a run that recorded them now, and a unit reused this
     /// way is never built again only because its run was long ago.
     pub fn refresh_source_reads(
@@ -283,7 +283,7 @@ mod tests {
     }
 
     // a set a build reused is as fresh as one recorded then, so a unit reused through its reads
-    // every day isn't built again once its run is older than the bound; a set nobody reused goes.
+    // every day isn't built again once its run is older than the bound. a set nobody reused goes.
     #[test]
     fn a_reused_set_outlives_the_bound_its_run_alone_would_have() {
         let (_directory, database) = database();
@@ -336,7 +336,7 @@ mod tests {
         assert_eq!(sets(&found[&kept]), vec![record("file\tb", "kept")]);
     }
 
-    // a set reused on every build is written once per share of the bound, not on every build: it
+    // a set reused on every build is written once per share of the bound, not on every build. it
     // isn't due until it's that old, and a refresh makes it new again.
     #[test]
     fn a_reused_set_is_due_for_a_refresh_only_once_its_share_of_the_bound_has_passed() {

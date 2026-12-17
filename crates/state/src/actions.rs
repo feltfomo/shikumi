@@ -1,7 +1,7 @@
 //! the action index: which content-addressed output each unit's derivation gave, whichever
 //! executor ran it, and for a pair, which metadata output each codegen output's compile released.
 //! how a build uses it is docs/architecture/roots-and-state.md, "Action index", and
-//! docs/architecture/cutoff.md, "Pairs are reused whole"; what lookups and the refresh cost is in
+//! docs/architecture/cutoff.md, "Pairs are reused whole". what lookups and the refresh cost is in
 //! docs/architecture/scale.md.
 
 use std::collections::HashMap;
@@ -77,8 +77,8 @@ impl Read<'_> {
         Ok(found)
     }
 
-    /// the metadata output each of `codegens`' compile released, for those recorded; one indexed
-    /// read per codegen output.
+    /// the metadata output each of `codegens`' compile released, for those recorded. it costs one
+    /// indexed read per codegen output.
     pub fn partners<'p>(
         &self,
         codegens: impl IntoIterator<Item = &'p StorePath>,
@@ -134,16 +134,17 @@ impl Read<'_> {
 }
 
 impl Write<'_> {
-    /// records the output each derivation gave, replacing what an earlier build recorded: a unit
-    /// whose output wasn't reproducible has the address its latest build gave. the one exception
-    /// keeps the index on bytes a sandbox built: an output recorded as asserted, such as a seeded
-    /// run's, never replaces one recorded as built. an output with no record yet replaces as any
-    /// other does, since a derivation records its own address in the same transaction after this.
+    /// records the output each derivation gave, replacing what an earlier build recorded. so a
+    /// unit whose output wasn't reproducible has the address its latest build gave. the one
+    /// exception keeps the index on bytes a sandbox built. an output recorded as asserted, such as
+    /// a seeded run's, never replaces one recorded as built. an output with no record yet replaces
+    /// as any other does, since a derivation records its own address in the same transaction
+    /// after this.
     ///
     /// a derivation whose built output meets another output that isn't asserted is marked
-    /// irreproducible: two of its builds gave different bytes. an asserted output differing from
-    /// a built one says nothing of the derivation, since a seeded run differs from a cold build by
-    /// design.
+    /// irreproducible, since two of its builds gave different bytes. an asserted output differing
+    /// from a built one says nothing of the derivation, since a seeded run differs from a cold
+    /// build by design.
     pub fn record_actions(&self, entries: &[(StorePath, StorePath)]) -> Result<(), StateError> {
         self.writing(crate::durability::Kind::Actions, || {
             let mut rebuilt = self
@@ -235,7 +236,7 @@ impl Write<'_> {
     }
 
     /// drops each entry, unless a build has since recorded a different output for its
-    /// derivation: that one is newer than whatever found this entry stale.
+    /// derivation. that one is newer than whatever found this entry stale.
     pub fn forget_actions(&self, entries: &[(StorePath, StorePath)]) -> Result<(), StateError> {
         self.writing(crate::durability::Kind::ForgetActions, || {
             let mut statement = self
@@ -263,7 +264,7 @@ mod tests {
     }
 
     // an asserted output, such as a seeded run's, never takes a built output's place in the
-    // index; it replaces an asserted one, as the latest build's does.
+    // index. it replaces an asserted one, as the latest build's does.
     #[test]
     fn an_asserted_output_never_replaces_a_built_one_in_the_index() {
         use crate::{Facts, OutputRecord, Provenance, Redistribution};
@@ -312,9 +313,9 @@ mod tests {
 
     // a derivation whose built output meets another built output in the index gave two builds
     // different bytes, and is marked, the new output recorded with no record yet as a derivation's
-    // build does; a later build that gives the first bytes again leaves the mark. an asserted
+    // build does. a later build that gives the first bytes again leaves the mark. an asserted
     // output meeting a built one, as a seeded run's does and as a confirmation that found other
-    // bytes then replaces, marks nothing: a seeded run differs from a cold build by design.
+    // bytes then replaces, marks nothing. a seeded run differs from a cold build by design.
     #[test]
     fn two_built_outputs_of_one_derivation_mark_it_and_an_asserted_one_never_does() {
         use crate::{Evidence, Facts, OutputRecord, Provenance, Redistribution, Reproducibility};

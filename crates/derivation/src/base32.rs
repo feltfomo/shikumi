@@ -1,6 +1,6 @@
 //! nix's base-32 encoding, which store path hash parts and printed hashes use.
 //!
-//! it isn't RFC 4648: the alphabet drops `e`, `o`, `u` and `t`, and the digits are read from the
+//! it isn't RFC 4648. the alphabet drops `e`, `o`, `u` and `t`, and the digits are read from the
 //! last bit of the input backwards. both follow `printHash32` in CppNix 2.35.3
 //! `src/libutil/hash.cc`, and Lix 2.95.4 encodes the same way.
 
@@ -17,7 +17,8 @@ pub(crate) fn encode(bytes: &[u8]) -> String {
         let bit = n * 5;
         let i = bit / 8;
         let j = bit % 8;
-        // the digit's five bits can straddle two bytes; u16 keeps the shift of the next byte in range.
+        // the digit's five bits can straddle two bytes. u16 keeps the shift of the next byte in
+        // range.
         let low = u16::from(bytes[i]) >> j;
         let high = bytes.get(i + 1).map_or(0, |&b| u16::from(b) << (8 - j));
         out.push(char::from(ALPHABET[usize::from((low | high) & 0x1f)]));

@@ -1,18 +1,11 @@
 //! counts the filesystem, mount and connection calls a piece of work makes, every thread and
-//! process it starts included, so a measurement can say how many syncs, creates or mounts a build
-//! cost beside how long it took. a seccomp filter on the work's thread hands each counted call to
-//! a listener, which counts it and lets it go on unchanged (`SECCOMP_USER_NOTIF_FLAG_CONTINUE`,
-//! Linux 5.5 `include/uapi/linux/seccomp.h`), so the work runs as it would, only slower by a round
-//! trip to the listener per counted call: a counted run is never a timed one.
+//! process it starts included. so a measurement can say how many syncs, creates or mounts a build
+//! cost beside how long it took.
 //!
-//! the filter outlives nothing it was given to: it stays on the work's thread and whatever that
-//! starts, threads and processes alike, and the count ends once the last of them has gone, which
-//! the listener hears as a hang-up (Linux 5.8). so whatever the work leaves running, such as a
-//! process it started in a session of its own, is counted until it ends, and [`count`] waits for
-//! it.
-//!
-//! it needs `no_new_privs` on the work's thread, which its children inherit, so the work can't
-//! gain privileges through a set-user-ID program; the owned sandbox needs none.
+//! a seccomp filter on the work's thread hands each counted call to a listener. the listener
+//! counts it and lets it go on unchanged (`SECCOMP_USER_NOTIF_FLAG_CONTINUE`, Linux 5.5
+//! `include/uapi/linux/seccomp.h`). so the work runs as it would, only slower by a round trip to
+//! the listener per counted call, and a counted run is never a timed one.
 
 use std::io;
 
@@ -71,7 +64,7 @@ impl Counts {
         &self.total
     }
 
-    /// each program's calls, by the name of the file it ran; `unknown` for a caller that had
+    /// each program's calls, by the name of the file it ran. it's `unknown` for a caller that had
     /// ended, or whose file couldn't be read, by the time its call was counted.
     pub fn programs(&self) -> impl Iterator<Item = (&str, &Tally)> {
         self.programs
@@ -100,16 +93,21 @@ pub struct Followed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Call {
     pub operation: Operation,
-    /// the absolute paths it named as the process resolved them, every link followed; a call on
+    /// the absolute paths it named as the process resolved them, every link followed. a call on
     /// a descriptor names what the descriptor's link says.
     pub paths: Vec<String>,
     /// when the listener heard it, from the trace's start.
     pub at: std::time::Duration,
 }
 
-/// runs `work` on a thread of its own and counts the calls it, and everything it starts, makes,
-/// returning once the last of them has ended. where seccomp's listener isn't available, as on
-/// any system but Linux 5.8 or later, it fails before running `work`.
+/// runs `work` on a thread of its own and counts the calls it, and everything it starts, makes.
+/// where seccomp's listener isn't available, as on any system but Linux 5.8 or later, it fails
+/// before running `work`.
+///
+/// the filter stays on the work's thread and whatever that starts, threads and processes alike.
+/// the count ends once the last of them has gone, which the listener hears as a hang-up (Linux
+/// 5.8). so whatever the work leaves running, such as a process it started in a session of its
+/// own, is counted until it ends, and this returns only then.
 pub fn count<T: Send>(work: impl FnOnce() -> T + Send) -> io::Result<(T, Counts)> {
     trace(work, |_| false).map(|(done, counts, _)| (done, counts))
 }
@@ -265,8 +263,8 @@ mod linux {
         }
     }
 
-    /// the filter: a call of another architecture goes on, and each rule hands its calls to the
-    /// listener. every rule loads the call's number again, so each is a block of its own.
+    /// a call of another architecture goes on, and each rule hands its calls to the listener.
+    /// every rule loads the call's number again, so each is a block of its own.
     fn program() -> Vec<libc::sock_filter> {
         let (notify, allow) = (libc::SECCOMP_RET_USER_NOTIF, libc::SECCOMP_RET_ALLOW);
         let mut program = vec![
@@ -325,7 +323,9 @@ mod linux {
         })
     }
 
-    /// installs the filter on this thread and gives its listener.
+    /// installs the filter on this thread and gives its listener. the filter needs `no_new_privs`,
+    /// which the thread's children inherit, so the work can't gain privileges through a
+    /// set-user-ID program. the owned sandbox needs none.
     fn install() -> io::Result<OwnedFd> {
         let mut filter = program();
         let program = libc::sock_fprog {
@@ -554,9 +554,9 @@ mod linux {
         named.into_iter().flatten().collect()
     }
 
-    /// what a followed process's next call is recorded under: the group, once it's known whether
-    /// `follow` picks it. a thread that execs keeps its id and changes its arguments, so the
-    /// arguments are read again on each call.
+    /// the record of the thread group `tid` belongs to, where its next call goes, or `None` when
+    /// `follow` doesn't pick that group. a thread that execs keeps its id and changes its
+    /// arguments, so the arguments are read again on each call.
     fn followed<'a>(
         tid: u32,
         follow: &dyn Fn(&[String]) -> bool,
@@ -622,8 +622,8 @@ mod linux {
                 )
             };
             if received != 0 {
-                // the caller was killed, or its call interrupted, between the two: nothing to
-                // answer or count.
+                // the caller was killed, or its call interrupted, between the two. there's
+                // nothing to answer or count.
                 let error = io::Error::last_os_error();
                 match error.raw_os_error() {
                     Some(libc::ENOENT | libc::EINTR) => continue,

@@ -1,10 +1,8 @@
-//! the per-user state database: the one file where every Shikumi command on a machine keeps the
-//! state they share, and the only code that opens it. provenance records, the action index and the
-//! source-reads index, the warm manifest's last-used times, the records of kept warm sessions, the
-//! index of Shikumi's own cache and the worktrees it keeps outputs for live here. it isn't a
-//! contract, since no other program reads it, but its schema is versioned with migrations so a
-//! newer Shikumi opens an older database. how its transactions and its committer work is in
-//! docs/architecture/roots-and-state.md.
+//! the per-user state database, the one file where every Shikumi command on a machine keeps the
+//! state they share, and the only code that opens it. it isn't a contract, since no other program
+//! reads it, but its schema is versioned with migrations so a newer Shikumi opens an older
+//! database. docs/architecture/roots-and-state.md says what it holds and how its transactions and
+//! its committer work.
 
 mod actions;
 mod cache;
@@ -52,7 +50,7 @@ impl StateDir {
     }
 
     /// the directory `XDG_STATE_HOME` and `HOME` give. a relative `XDG_STATE_HOME` is ignored,
-    /// as the XDG base directory specification 0.8 says of every relative path it names: the
+    /// as the XDG base directory specification 0.8 says of every relative path it names. the
     /// engine's sandbox resolves its root from another working directory, where a relative one
     /// names nothing.
     fn from_environment(
@@ -96,9 +94,9 @@ impl StateDir {
         self.0.join("roots").join("warm")
     }
 
-    /// where a build moves what it hands the cache's owner to land: beside the engine's run
+    /// where a build moves what it hands the cache's owner to land. it's beside the engine's run
     /// directories, on their filesystem, so an output moves here by a rename. this is the front
-    /// tier on disk; the memory root has one of its own.
+    /// tier on disk. the memory root has one of its own.
     pub fn handed(&self) -> PathBuf {
         self.0.join("handed")
     }
@@ -110,8 +108,8 @@ impl StateDir {
     }
 }
 
-/// `path` with `suffix` after its last component, beside it: how the state's locks, records and
-/// moves name the file or directory that goes with another.
+/// `path` with `suffix` after its last component, beside it. it's how the state's locks, records
+/// and moves name the file or directory that goes with another.
 pub fn beside(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);

@@ -1,12 +1,10 @@
 //! the generation a build names for its worktree's ingest owner to write, in a file beside the
-//! generations, `pending`; who writes it, and when, is in docs/architecture/execution.md,
-//! under The generation. every write of it is whole, and none is synced: the records it names are
-//! the state database's, which keeps its own commits, and a file an unclean end of the system
-//! leaves torn is read as a build that never said what it roots.
+//! generations, `pending`. docs/architecture/execution.md, under The generation, says who writes
+//! it and when.
 //!
-//! the file says the keep count the build was given, then, once the build has said what it roots,
-//! `outputs` and `local`, each followed by a listing as the generations' local listings are. a
-//! file from before the cache has no `local` listing, and nothing in it was local.
+//! every write of the file is whole, and none is synced. the records it names are the state
+//! database's, which keeps its own commits. a file an unclean end of the system leaves torn reads
+//! as a build that never said what it roots.
 
 use std::io;
 use std::num::NonZeroUsize;
@@ -15,13 +13,14 @@ use crate::roots::{Generations, Rooted, list, listed, replace};
 
 /// the file's name in the generations directory.
 const PENDING: &str = "pending";
-/// the line that starts the file, then the keep count.
+/// the line that starts the file, then the keep count the build was given.
 const KEEP: &str = "keep ";
-/// the lines that start the outputs' and the local paths' listings.
+/// the lines that start the outputs' and the local paths' listings, once the build has said what
+/// it roots. each is followed by a listing as the generations' local listings are.
 const OUTPUTS: &str = "outputs";
 const LOCAL: &str = "local";
 /// the line an older version started a listing of its warm state's snapshots with, between the
-/// two: no generation roots a snapshot any more, so that listing reads as nothing.
+/// two. no generation roots a snapshot, so that listing reads as nothing.
 const RETIRED_SNAPSHOTS: &str = "snapshots";
 
 /// what a worktree's generations directory says is on its way.
@@ -29,8 +28,8 @@ const RETIRED_SNAPSHOTS: &str = "snapshots";
 pub struct PendingGeneration {
     /// how many generations the worktree keeps, as the build that named this one was told.
     pub keep: NonZeroUsize,
-    /// what the next generation roots once every pending path has landed; none where a build
-    /// began recording paths and died before it said, whose paths are added and no generation
+    /// what the next generation roots once every pending path has landed. it's none where a build
+    /// began recording paths and died before it said. its paths are added, and no generation is
     /// written for them.
     pub rooted: Option<Rooted>,
 }
@@ -117,6 +116,8 @@ fn parse(bytes: &[u8]) -> Option<PendingGeneration> {
         [OUTPUTS, rest @ ..] => {
             let (listing, local) = match rest.iter().position(|line| *line == LOCAL) {
                 Some(at) => (&rest[..at], &rest[at + 1..]),
+                // a file from before the cache has no `local` listing, and nothing in it was
+                // local.
                 None => (rest, &[][..]),
             };
             let outputs = match listing.iter().position(|line| *line == RETIRED_SNAPSHOTS) {
@@ -145,9 +146,9 @@ mod tests {
         StorePath::from_base_name(&format!("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-{name}")).unwrap()
     }
 
-    // a directory says nothing is coming until a build begins recording paths pending, then that
-    // something is, with its keep count and no set, then what the build roots, until the owner
-    // clears it; a set read back is the set written, outputs and local paths apart.
+    // a directory says nothing is coming until a build begins recording paths pending. then it
+    // says something is, with its keep count and no set, then what the build roots, until the
+    // owner clears it. a set read back is the set written, outputs and local paths apart.
     #[test]
     fn a_pending_generation_reads_back_as_each_step_left_it() {
         let directory = tempfile::tempdir().unwrap();

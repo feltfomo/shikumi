@@ -2,9 +2,8 @@
 //! the trees a large set splits into, and [`Generations`], a directory's bounded set of rooted
 //! manifests. a manifest is a content-addressed store path whose references are the live outputs,
 //! so one indirect root on it keeps their whole closure, and removing the link releases them to the
-//! next collection. how the tree is split, why a directory registers one root, how writers keep it
-//! whole and what a deleted worktree leaves behind are in
-//! docs/architecture/roots-and-state.md.
+//! next collection. docs/architecture/roots-and-state.md says how the tree splits and how a
+//! directory of generations stays whole.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -258,15 +257,16 @@ fn render(dir: &StoreDir, named: Vec<&StorePath>) -> (SourceAddress, Vec<u8>) {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Rooted {
     outputs: BTreeSet<StorePath>,
-    /// those of its outputs whose home is Shikumi's own cache: listed beside the generation,
-    /// where eviction finds them and the guards stat them, and never held, added or rooted in the
-    /// store. always within [`Rooted::outputs`], which every way of making or changing a set keeps.
+    /// those of its outputs whose home is Shikumi's own cache. they're listed beside the
+    /// generation, where eviction finds them and the guards stat them, and never held, added or
+    /// rooted in the store. always within [`Rooted::outputs`], which every way of making or
+    /// changing a set keeps.
     local: BTreeSet<StorePath>,
 }
 
 impl Rooted {
-    /// what a build roots whose units made `outputs`, each one `in_cache` says is the cache's
-    /// local.
+    /// what a build roots whose units made `outputs`. `in_cache` says which of them are local in
+    /// the cache.
     pub fn new(outputs: BTreeSet<StorePath>, in_cache: impl Fn(&StorePath) -> bool) -> Self {
         let local = outputs
             .iter()
@@ -364,8 +364,8 @@ impl WrittenBy {
     }
 }
 
-/// a generation written: it, the manifests the write added to the store, none unless the store
-/// was asked, and how it was written.
+/// a generation written, with the manifests the write added to the store and how it was written.
+/// `added` is empty unless the store was asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Written {
     pub generation: Generation,
@@ -382,7 +382,8 @@ struct Linking {
 }
 
 impl Linking {
-    /// drops the older generations and lets the lock go: the write is `by`, and added `added`.
+    /// drops the older generations and lets the lock go, for a write that was `by` and added
+    /// `added`.
     async fn finish(self, added: Vec<StorePath>, by: WrittenBy) -> Result<Written, TransportError> {
         let Self {
             generation,
@@ -411,10 +412,10 @@ pub struct Generation {
 }
 
 /// a directory of numbered root generations, of which the newest `keep` stay. the directory
-/// registers one root, on a manifest naming the kept generations' tops: the collector walks each
+/// registers one root, on a manifest naming the kept generations' tops. the collector walks each
 /// root's closure on its own, without the paths other roots already reached (`markAlive` in CppNix
-/// 2.35.3 and Lix 2.96.0 `src/libstore/gc.cc`), so a root per generation would walk every output
-/// the generations share once per generation, where one walks their union once.
+/// 2.35.3 and Lix 2.96.0 `src/libstore/gc.cc`). so a root per generation would walk every output
+/// the generations share once per generation, where one root walks their union once.
 #[derive(Debug, Clone)]
 pub struct Generations {
     dir: PathBuf,
@@ -447,13 +448,15 @@ const PREFIX: &str = "generation-";
 const LOCK: &str = "lock";
 const ROOT: &str = "root";
 /// what an older version listed each generation's warm-state snapshots in, by its number. no
-/// generation roots a snapshot any more, so nothing reads one, and a scan takes it as stale.
+/// generation roots a snapshot, so nothing reads one, and a scan takes it as stale.
 const RETIRED_SNAPSHOTS: &str = "snapshots-";
-/// a generation's identity and local paths, by its number: the base name of the manifest path its
-/// whole set gives, store paths and local outputs alike, then a line for each of the set's paths
-/// whose home is the cache, written whole under the lock before its link, so a link names a
-/// generation whose list is there. a generation without one is from before the cache, whose whole
-/// set was in the store, so its identity is its link's top and it has no local paths.
+/// a generation's identity and local paths, by its number. the first line is the base name of the
+/// manifest path its whole set gives, store paths and local outputs alike. a line follows for each
+/// of the set's paths whose home is the cache. it's written whole under the lock before its link,
+/// so a link names a generation whose list is there.
+///
+/// a generation without one is from before the cache, when its whole set was in the store. its
+/// identity is its link's top, and it has no local paths.
 const LOCAL: &str = "local-";
 /// the links that root what a build printed for the person, a link per build, until the
 /// directory's next generation is written.
@@ -524,7 +527,7 @@ impl PrintedRoot {
 impl Generations {
     /// a root over `printed`, which has to be valid and held by the caller, at a link named
     /// `name` among the directory's printed links, ready for its steps. nothing else writes the
-    /// link, so builds that do this at once never touch each other's;
+    /// link, so builds that do this at once never touch each other's.
     /// [`Generations::clear_printed`] removes it.
     pub async fn printed(
         &self,
@@ -638,8 +641,7 @@ impl Generations {
     }
 
     /// the newest generation's identity, and the paths of its set whose home is the cache, read
-    /// without the lock: what the no-op guards compare and stat. a generation from before the
-    /// cache, with no list, is identified by its top and has no local paths.
+    /// without the lock. they're what the no-op guards compare and stat.
     pub fn newest_identity(&self, dir: &StoreDir) -> Option<(StorePath, BTreeSet<StorePath>)> {
         let newest = self.scan().ok()?.generations.pop()?;
         self.identity_of(dir, &newest)
@@ -663,7 +665,7 @@ impl Generations {
     }
 
     /// every local path a kept generation lists, or the set a build named for its owner does,
-    /// which eviction leaves alone: a build's just-made outputs are named before the owner writes
+    /// which eviction leaves alone. a build's just-made outputs are named before the owner writes
     /// them. a list that can't be read keeps nothing from eviction, and costs its outputs a
     /// rebuild at most.
     pub fn kept_local(&self) -> BTreeSet<StorePath> {
@@ -685,9 +687,9 @@ impl Generations {
             .collect()
     }
 
-    /// generation `number`'s identity and local paths as its list has them, none for a
-    /// generation from before the cache, which has no list; an error where the list doesn't read
-    /// as one [`local_list`] wrote.
+    /// generation `number`'s identity and local paths as its list has them. it's none for a
+    /// generation from before the cache, which has no list, and an error where the list doesn't
+    /// read as one [`local_list`] wrote.
     fn local_list(&self, number: u64) -> Result<Option<(StorePath, BTreeSet<StorePath>)>, ()> {
         let text = match std::fs::read_to_string(self.dir.join(format!("{LOCAL}{number}"))) {
             Ok(text) => text,
@@ -716,7 +718,8 @@ impl Generations {
     }
 
     /// writes `rooted` as the directory's next generation, by files alone where its store part
-    /// stays, and through the store otherwise where `asking` lets it; none where it doesn't.
+    /// stays, and through the store otherwise where `asking` lets it. it's none where `asking`
+    /// doesn't.
     /// `on_wait` is called if another writer holds the directory's lock when this one asks for
     /// it, as [`shikumi_state::lock::take`] calls it.
     pub async fn write_rooted<T: StoreTransport, H: shikumi_state::lock::Held>(
@@ -763,9 +766,9 @@ impl Generations {
         let (_, kept) = self.split(&held.generations);
         let mut tops = named(kept, top.path());
         // a kept generation's manifest is held by the root being replaced, unless it's from a
-        // writer that died before rooting it. the hold covers that one: if it's valid it stays so
-        // until the new root names it, and if it isn't it roots nothing and goes with the next
-        // older ones.
+        // writer that died before rooting it. the hold covers that one. if it's valid it stays so
+        // until the new root names it. if it isn't, it roots nothing and goes with the next older
+        // ones.
         let asked: Vec<StorePath> = tops.iter().cloned().collect();
         let valid = held_valid(store, hold, asked, valid).await?;
         tops.retain(|named| valid.contains(named));
@@ -785,9 +788,9 @@ impl Generations {
     }
 
     /// the root the directory registers, when a generation whose store tree's top is `top`
-    /// leaves it as it is: the newest generation's top is `top`, and the root over the tops that
-    /// would stay is the one the link names. a root is made from a set of tops, so generations
-    /// whose store tops are one path give one root, whatever else differs between them.
+    /// leaves it as it is. that's when the newest generation's top is `top`, and the root over
+    /// the tops that would stay is the one the link names. a root is made from a set of tops, so
+    /// generations whose store tops are one path give one root, whatever else differs between them.
     async fn root_stays(&self, dir: &StoreDir, held: &Held, top: &StorePath) -> Option<StorePath> {
         let (newest, root) = (held.generations.last()?, held.root.as_ref()?);
         if newest.top.as_ref() != Some(top) {
@@ -890,8 +893,8 @@ impl Generations {
     }
 
     /// the newest generation, when its identity is `identity` and its top `top`, the directory
-    /// has none to drop and `root` names exactly the kept generations' tops: what's on disk is
-    /// what a write of the same set would leave there.
+    /// has none to drop and `root` names exactly the kept generations' tops. what's on disk is
+    /// then what a write of the same set would leave there.
     async fn newest(
         &self,
         dir: &StoreDir,
@@ -1070,10 +1073,10 @@ pub(crate) fn listed<'a>(
         .collect()
 }
 
-/// writes `bytes` at `path` whole: to a temporary beside it, named for this process, renamed over
-/// it, so a writer that dies leaves the old file or the new one, and a temporary it left is found
-/// by its name. nothing is synced: what's written here is rebuilt, or read as nothing, when an
-/// unclean end of the system leaves it torn, as each reader says.
+/// writes `bytes` at `path` whole, to a temporary beside it named for this process and renamed
+/// over it. a writer that dies leaves the old file or the new one, and a temporary it left is
+/// found by its name. nothing is synced. what's written here is rebuilt, or read as nothing, when
+/// an unclean end of the system leaves it torn, as each reader says.
 pub(crate) fn replace(path: &Path, bytes: &[u8]) -> Result<(), TransportError> {
     let dir = path.parent().expect("a listing is in its directory");
     let name = path.file_name().expect("a listing has a name");
@@ -1281,8 +1284,8 @@ mod tests {
     }
 
     // a set whose store part is the newest generation's, whatever its local outputs, is written by
-    // files alone: a new generation with no store call, identified by the whole set; the same set
-    // again adds nothing; and a set whose store part grew is refused there, left to a write
+    // files alone, as a new generation with no store call, identified by the whole set. the same
+    // set again adds nothing. a set whose store part grew is refused there, and left to a write
     // through the store.
     #[test]
     fn a_set_whose_store_part_stays_is_written_by_files_alone() {
@@ -1461,7 +1464,7 @@ mod tests {
 
     // the interleaving that loses a generation without the lock: the first writer has chosen
     // its number and not yet made its link when the second looks. with the lock, the second
-    // waits, says so, and takes the next number; without it, both would take 1 and one link
+    // waits, says so, and takes the next number. without it, both would take 1 and one link
     // would replace the other. every link left must name a whole, rooted manifest.
     #[test]
     fn a_concurrent_writer_waits_and_neither_generation_is_lost_or_torn() {

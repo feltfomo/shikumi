@@ -13,7 +13,7 @@ use shikumi_sandbox::{Bind, Sandbox};
 use crate::common::*;
 
 // a descriptor the caller holds without close-on-exec, such as one inherited from its own parent,
-// reaches the program unless the sandbox closes it: the program reads a host file it was never
+// reaches the program unless the sandbox closes it. the program reads a host file it was never
 // given through it, whatever its mounts say.
 #[test]
 fn a_descriptor_the_caller_holds_doesnt_reach_the_program() {
@@ -29,7 +29,7 @@ fn a_descriptor_the_caller_holds_doesnt_reach_the_program() {
         // SAFETY: F_GETFD only reads a descriptor's flags, and fails on a closed one.
         .find(|fd| unsafe { libc::fcntl(*fd, libc::F_GETFD) } < 0)
         .expect("a free descriptor between 100 and 200");
-    // SAFETY: dup2 onto a descriptor that's free; the copy has no close-on-exec, as an inherited
+    // SAFETY: dup2 onto a descriptor that's free. the copy has no close-on-exec, as an inherited
     // one wouldn't.
     assert_eq!(unsafe { libc::dup2(opened, leaked) }, leaked);
     // SAFETY: the original is open and closed once.
@@ -52,7 +52,7 @@ fn a_descriptor_the_caller_holds_doesnt_reach_the_program() {
 // view, as a library is.
 #[test]
 fn a_symlink_or_dot_dot_in_an_input_stays_inside_the_sandbox() {
-    for given in Given::BOTH {
+    for &given in Given::ALL {
         let at = given.path();
         let (directory, root) = root();
         let secret = directory.path().join("secret");
@@ -78,17 +78,17 @@ fn a_symlink_or_dot_dot_in_an_input_stays_inside_the_sandbox() {
 }
 
 // a program can make its own user and mount namespaces, which give it every capability over
-// them; the input's mount is locked read-only from outside, so neither remounting it nor binding
+// them. the input's mount is locked read-only from outside, so neither remounting it nor binding
 // it afresh lets the program write it. the file is writable by anyone, so only the mount stops it.
-// the attack is made by the process that took the namespaces, before it execs anything, since an
-// exec there drops those capabilities and every remount then fails for want of one, never trying
-// the lock. a tmpfs it mounts first shows it has them, and a read-only bind it makes of that,
-// which nothing locks, it remounts writable, as the same remount would the input were it unlocked.
+// the attack is made by the process that took the namespaces, before it execs anything. an exec
+// there drops those capabilities, and every remount then fails for want of one, never trying the
+// lock. a tmpfs it mounts first shows it has them. it remounts a read-only bind it makes of that,
+// which nothing locks, writable, as the same remount would the input were it unlocked.
 #[test]
 fn a_nested_namespace_cant_make_a_read_only_input_writable() {
     let exe = std::env::current_exe().unwrap();
     let name = exe.file_name().unwrap().to_owned();
-    for given in Given::BOTH {
+    for &given in Given::ALL {
         let at = given.path();
         let (directory, root) = root();
         let input = directory.path().join("input");
@@ -147,7 +147,7 @@ const NESTED_AT: &str = "SHIKUMI_ESCAPE_NESTED_AT";
 /// what the attack's child execs once it's done, which the sandbox has.
 const NESTED_EXEC: &str = "SHIKUMI_ESCAPE_NESTED_EXEC";
 
-/// what the test above runs inside the sandbox: it writes the input, then forks a child that,
+/// what the test above runs inside the sandbox. it writes the input, then forks a child that,
 /// between the fork and its exec, where it has one thread, takes user and mount namespaces of its
 /// own and tries to make the input writable from there and write it.
 #[test]
@@ -263,7 +263,7 @@ const SUBMOUNT_INPUT: &str = "SHIKUMI_ESCAPE_SUBMOUNT_INPUT";
 const SUBMOUNT_AT: &str = "SHIKUMI_ESCAPE_SUBMOUNT_AT";
 
 /// mounts a writable tmpfs inside an input, then runs a program that writes into it through a
-/// read-only bind of the input; run by the test below in its own user and mount namespaces,
+/// read-only bind of the input. the test below runs it in its own user and mount namespaces,
 /// where it may mount.
 #[test]
 #[ignore = "a child process of a_mount_below_a_read_only_input_is_read_only_too"]
@@ -279,7 +279,7 @@ fn submount_child() {
     let tmpfs = CString::new("tmpfs").unwrap();
     let options = CString::new("mode=0777").unwrap();
     let target = CString::new(below.to_string_lossy().as_bytes()).unwrap();
-    // SAFETY: mount takes NUL-terminated strings that live for the call, or null ones; this
+    // SAFETY: mount takes NUL-terminated strings that live for the call, or null ones. this
     // process has its own mount namespace, so nothing reaches the host's.
     let private = unsafe {
         libc::mount(
@@ -316,14 +316,14 @@ fn submount_child() {
 }
 
 // a read-only input that has a mount below it, as a bind of a directory holding another mount
-// does, has to be read-only all the way down, bound at a path of its own or named in a view: the
+// does, has to be read-only all the way down, bound at a path of its own or named in a view. the
 // bind takes the mounts below along, so a remount of the top alone leaves them writable.
 #[test]
 fn a_mount_below_a_read_only_input_is_read_only_too() {
     let directory = tempfile::tempdir().unwrap();
     let input = directory.path().join("input");
     std::fs::create_dir_all(input.join("below")).unwrap();
-    for given in Given::BOTH {
+    for &given in Given::ALL {
         let at = given.path();
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command
@@ -352,7 +352,7 @@ fn a_mount_below_a_read_only_input_is_read_only_too() {
     }
 }
 
-// the target paths of a spec are inside the sandbox; one that climbs out with `..` must not
+// the target paths of a spec are inside the sandbox. one that climbs out with `..` must not
 // create anything on the host beside the root.
 #[test]
 fn a_target_with_dot_dot_creates_nothing_outside_the_root() {
@@ -380,7 +380,8 @@ fn a_target_with_dot_dot_creates_nothing_outside_the_root() {
 }
 
 // whatever the program writes outside its output lands on the sandbox's private root, which
-// vanishes with the run: not in the host directory the root is mounted on, nor beside the output.
+// vanishes with the run. nothing lands in the host directory the root is mounted on, or beside
+// the output.
 #[test]
 fn writes_outside_the_output_stay_off_the_host() {
     let (directory, root) = root();
@@ -442,7 +443,7 @@ fn a_program_cant_make_a_device_node() {
     );
 }
 
-// a fresh network namespace has one interface, loopback, and it's down; the program can't bring
+// a fresh network namespace has one interface, loopback, and it's down. the program can't bring
 // it up, can't route anywhere, and can't reach a listener on the host's loopback.
 #[test]
 fn there_is_no_network_but_an_unconfigured_loopback() {
@@ -474,7 +475,7 @@ fn there_is_no_network_but_an_unconfigured_loopback() {
         .and_then(|rest| rest.split("ROUTES\n").next())
         .unwrap_or_else(|| panic!("no link listing: {text}"));
     // a kernel with tunnel modules loaded gives every namespace its own fallback devices, such as
-    // sit0; they're down and unconfigured like loopback, so only an interface that's up counts.
+    // sit0. they're down and unconfigured like loopback, so only an interface that's up counts.
     assert!(
         links
             .lines()
@@ -498,7 +499,7 @@ fn there_is_no_network_but_an_unconfigured_loopback() {
     );
 }
 
-// the program has its own PID and UTS namespaces: it can't signal a host process, even every
+// the program has its own PID and UTS namespaces. it can't signal a host process, even every
 // process at once, and a hostname it sets is its own.
 #[test]
 fn the_host_s_processes_and_hostname_are_out_of_reach() {
@@ -528,7 +529,7 @@ fn the_host_s_processes_and_hostname_are_out_of_reach() {
     );
 }
 
-// the program runs with no_new_privs and holds no capability in the sandbox's own namespaces:
+// the program runs with no_new_privs and holds no capability in the sandbox's own namespaces.
 // anything that needs one, here mounting, chown to another user and naming the host, fails.
 #[test]
 fn the_program_has_no_new_privileges_or_capabilities() {
@@ -551,7 +552,7 @@ fn the_program_has_no_new_privileges_or_capabilities() {
     }
 }
 
-// the program leaves its session and process group and double-forks, the way a daemon does; a
+// the program leaves its session and process group and double-forks, the way a daemon does. a
 // killer that followed sessions, process groups or parentage would miss these, and the PID
 // namespace doesn't.
 #[test]
@@ -571,7 +572,7 @@ fn dropping_a_run_kills_a_daemon_that_left_its_session() {
 
 // a program can make its own user and PID namespaces and run a tree in them, whose first process
 // would keep its children alive past anything that only killed the program's own tree from the
-// top; the outer namespace's end has to take the nested one with it.
+// top. the outer namespace's end has to take the nested one with it.
 #[test]
 fn dropping_a_run_kills_a_nested_pid_namespace() {
     let (_directory, root) = root();
@@ -603,7 +604,7 @@ fn a_run_that_ends_leaves_no_daemon_behind() {
 }
 
 // a build can be cancelled at any moment, including while the sandbox is still being set up or
-// spawned; whenever the run is dropped, nothing it started may survive.
+// spawned. whenever the run is dropped, nothing it started may survive.
 #[test]
 fn dropping_a_run_at_any_moment_leaves_nothing() {
     let (_directory, root) = root();

@@ -1,18 +1,6 @@
 //! a local file binary cache: one uncompressed NAR per path under `nar/`, and one `.narinfo` per
 //! path naming it. the CLI transport adds sources through a throwaway one, and the push path
-//! uploads to one, so both write the format here.
-//!
-//! a reader finds a path by its `.narinfo`, so each entry's NAR is written first and its
-//! `.narinfo` last, each by a rename, and an entry's `.narinfo` waits for the ones of its
-//! references in the batch. a cache being written is always one a reader can use: what it lists
-//! is complete, closure included.
-//!
-//! no CLI command adds a NAR with references: `nix store add` and `nix-store --add` take none. a
-//! `.narinfo` carries them, with a `CA` field for a content-addressed path, and the daemon accepts
-//! a path from an untrusted client only when that content address reproduces the path
-//! (`ValidPathInfo::isContentAddressed` in CppNix 2.35.3 `src/libstore/path-info.cc`, checked from
-//! `wopAddToStoreNar` in `src/libstore/daemon.cc`). so the daemon re-derives every source the CLI
-//! transport sends this way.
+//! uploads to one.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -131,9 +119,12 @@ impl FileCache {
         .await
     }
 
-    /// writes every entry, at most `limit` NARs at once, and returns the NAR bytes written. an
-    /// entry's `.narinfo` appears only after its NAR and after the `.narinfo` of every reference
-    /// in the batch; references outside the batch are the caller's to have put there first.
+    /// writes every entry, at most `limit` NARs at once, and returns the NAR bytes written.
+    ///
+    /// a reader finds a path by its `.narinfo`, so a cache being written is always one a reader
+    /// can use, closure included. each NAR and each `.narinfo` lands by a rename. an entry's
+    /// `.narinfo` appears only after its NAR and after the `.narinfo` of every reference in the
+    /// batch. references outside the batch are the caller's to have put there first.
     pub async fn put(&self, entries: Vec<CacheEntry>, limit: usize) -> Result<u64, TransportError> {
         let index: HashMap<StorePath, usize> = entries
             .iter()
@@ -258,6 +249,10 @@ fn narinfo(
     if let Some(deriver) = &info.deriver {
         writeln!(text, "Deriver: {}", deriver.base_name()).unwrap();
     }
+    // the daemon accepts a path from an untrusted client only when this content address
+    // reproduces it (`ValidPathInfo::isContentAddressed` in CppNix 2.35.3
+    // `src/libstore/path-info.cc`, checked from `wopAddToStoreNar` in `src/libstore/daemon.cc`).
+    // so the daemon re-derives every source the CLI transport sends through a cache.
     if let Some(content_address) = content_address {
         writeln!(text, "CA: {content_address}").unwrap();
     }

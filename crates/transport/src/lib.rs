@@ -1,17 +1,10 @@
-//! the store transport: the one interface every daemon operation Shikumi makes goes through, with
-//! two implementations. [`WorkerStore`] speaks the daemon's worker protocol over a unix socket or
-//! `ssh-ng`, which is what the core uses. [`CliStore`] drives the Nix CLI of whichever
-//! implementation is on the PATH, and is the conformance oracle the other is checked against.
+//! the store transport: the one interface every daemon operation Shikumi makes goes through.
+//! [`WorkerStore`] speaks the daemon's worker protocol over a unix socket or `ssh-ng`, and the core
+//! uses it. [`CliStore`] drives the Nix CLI on the PATH and is the conformance oracle.
+//! docs/architecture/store-transport.md says why operations are batched and async.
 //!
-//! every operation but [`StoreTransport::read_nar`] takes a batch, because the CLI pays a process
-//! per call and the worker protocol pays a round trip; a caller never loops over single paths. a
-//! NAR is a stream, and both the CLI and the protocol send one path's at a time. operations are
-//! async so one Tokio runtime per process can drive builds, queries and adds side by side. the
-//! transport never computes a store path: paths come from `shikumi-derivation`, and what the
+//! the transport never computes a store path. paths come from `shikumi-derivation`, and what the
 //! daemon reports comes back unchanged for the caller to compare.
-//!
-//! [`binary_cache`] writes local file binary caches, the format both the CLI transport's adds and
-//! the push path's uploads use.
 
 pub mod binary_cache;
 mod cli;
@@ -69,9 +62,9 @@ pub struct PathInfo {
 pub type NarReader = Box<dyn AsyncRead + Send + Unpin>;
 
 /// a content-addressed source to add, with a reader of the NAR bytes its address was computed
-/// from. the NAR is streamed, never required whole in memory: a re-added build output can be as
-/// large as anything a build produces, and the worker protocol sends it to the daemon as it reads
-/// it. the daemon needs the size before the bytes, and the reader must yield exactly that many.
+/// from. the NAR is streamed, never held whole, since a re-added build output can be as large as
+/// anything a build produces. the daemon needs the size before the bytes, and the reader must
+/// yield exactly `nar_size` bytes.
 pub struct SourceNar {
     pub address: SourceAddress,
     pub nar_size: u64,
@@ -97,16 +90,15 @@ pub struct GcRoot {
 }
 
 pub trait StoreTransport {
-    /// paths kept from garbage collection for as long as this lives, whoever collects meanwhile: a
-    /// daemon's temporary roots on a connection kept open for them, or a transport's own roots. a
-    /// path a hold found valid stays valid until it's dropped, so whatever a caller decided from
-    /// that answer, reusing the path or naming it in something it adds or roots, still holds when
-    /// it acts.
+    /// paths kept from garbage collection for as long as this lives, whoever collects meanwhile.
+    /// it's a daemon's temporary roots on a connection kept open for them, or a transport's own
+    /// roots. a path a hold found valid stays valid until it's dropped. so a caller that reused the
+    /// path, or named it in something it adds or roots, can still rely on it when it acts.
     ///
     /// a hold starts empty and grows with every [`StoreTransport::hold`] call made on it, from any
-    /// number of tasks at once: what it keeps is opened on the first call and reused after, so a
-    /// build that checks paths at many points pays for one hold, not one per check. it's the
-    /// transport's own type, so only the transport that opened a hold can grow it.
+    /// number of tasks at once. what it keeps is opened on the first call and reused after, so a
+    /// build that checks paths at many points pays for one hold, not one per check. only the
+    /// transport that opened a hold can grow it.
     type Hold: Default + fmt::Debug + Send + Sync;
 
     fn trust(&self) -> impl Future<Output = Result<Trust, TransportError>> + Send;
@@ -117,21 +109,21 @@ pub trait StoreTransport {
     fn open(&self) -> impl Future<Output = Result<(), TransportError>> + Send;
 
     /// the client's Nix configuration, which every build this store's daemon runs on this
-    /// machine is told; see [`ClientOptions`]. read each time it's asked for, so a caller that
-    /// needs it more than once keeps it.
+    /// machine is told (see [`ClientOptions`]). it's read each time it's asked for, so a caller
+    /// that needs it more than once keeps it.
     fn options(&self) -> impl Future<Output = Result<ClientOptions, TransportError>> + Send;
 
     /// whether the daemon builds on this machine, whose cores are then the ones a build told its
     /// cores runs on. a daemon reached over `ssh-ng` builds on a machine of its own.
     fn local(&self) -> bool;
 
-    /// how many operations the store runs at once, none when it runs any number: a caller whose
+    /// how many operations the store runs at once, none when it runs any number. a caller whose
     /// operations hold a place for long, as builds that download do, takes only part of them so
     /// the rest stay free for everything else.
     fn operations(&self) -> Option<NonZeroUsize>;
 
     /// the store's paths and its indirect roots' registrations as this machine's files, when
-    /// they're there to read without asking the daemon; see [`LocalRoots`].
+    /// they're there to read without asking the daemon (see [`LocalRoots`]).
     fn local_roots(&self) -> Option<LocalRoots>;
 
     /// writes each `.drv` and returns the path the daemon registered for it, in input order. a
@@ -151,9 +143,11 @@ pub trait StoreTransport {
     ) -> impl Future<Output = Result<(), TransportError>> + Send;
 
     /// builds the outputs and returns each target's output paths as the daemon reports them, in
-    /// input order. told, every target builds at once, each told the cores it may use in its
-    /// `NIX_BUILD_CORES`, which the daemon sets and the derivation never names, so the caller, not
-    /// the daemon's own `cores` and `max-jobs`, bounds what its builds use together; every other
+    /// input order.
+    ///
+    /// told, every target builds at once, each told the cores it may use in its `NIX_BUILD_CORES`.
+    /// the daemon sets that variable and the derivation never names it. so the caller, not the
+    /// daemon's own `cores` and `max-jobs`, bounds what its builds use together. every other
     /// setting the daemon is told is the client configuration's, as [`ClientOptions`] says.
     /// untold, the daemon's own settings decide, whatever an earlier build was told.
     fn build(
@@ -162,17 +156,17 @@ pub trait StoreTransport {
         told: Option<Told>,
     ) -> impl Future<Output = Result<Vec<BTreeMap<OutputName, StorePath>>, TransportError>> + Send;
 
-    /// builds each target, whose outputs are all valid, again, and says whether its bytes are the
-    /// ones its valid outputs hold, in input order: the daemon's check mode, which keeps the valid
-    /// outputs whatever the rebuild gives. a target that fails to build fails the call, as
+    /// builds each target, whose outputs are all valid, again, and says in input order whether its
+    /// bytes are the ones its valid outputs hold. this is the daemon's check mode, which keeps the
+    /// valid outputs whatever the rebuild gives. a target that fails to build fails the call, as
     /// [`StoreTransport::build`] does.
     fn check(
         &self,
         targets: &[BuildTarget],
     ) -> impl Future<Output = Result<Vec<bool>, TransportError>> + Send;
 
-    /// adds `paths` to `hold`, then says which of them are valid. the order is what makes the
-    /// answer safe to act on: a collection already running sees the hold before the check, so a
+    /// adds `paths` to `hold`, then says which of them are valid. the order makes the answer safe
+    /// to act on. a collection already running sees the hold before the check, so a
     /// path found valid stays valid until the hold is dropped. a path that isn't valid yet is held
     /// once it's added. use this, not [`StoreTransport::query_valid`], wherever the answer decides
     /// what's reused, named or rooted.
@@ -182,8 +176,8 @@ pub trait StoreTransport {
         paths: &[StorePath],
     ) -> impl Future<Output = Result<BTreeSet<StorePath>, TransportError>> + Send;
 
-    /// the subset of `paths` that's valid. nothing keeps them valid after the answer; see
-    /// [`StoreTransport::hold`].
+    /// the subset of `paths` that's valid. nothing keeps them valid after the answer (see
+    /// [`StoreTransport::hold`]).
     fn query_valid(
         &self,
         paths: &[StorePath],

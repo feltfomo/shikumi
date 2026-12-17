@@ -3,10 +3,10 @@
 //! private root and `pivot_root`.
 //!
 //! a slot's process, its namespaces and what a run sees, outlives and ends with are in
-//! docs/architecture/sandbox.md. the run namespace is pivoted into the slot's
-//! root, a tmpfs the control namespace mounted at the root directory and shares with it, so every
-//! mount the control namespace makes under the root reaches the run namespace too, and the host's
-//! tree is nowhere in it. [`slot`] works out what a run changes there.
+//! docs/architecture/sandbox.md. the run namespace is pivoted into the slot's root, a tmpfs the
+//! control namespace mounted at the root directory and shares with it. so every mount the control
+//! namespace makes under the root reaches the run namespace too, and the host's tree is nowhere in
+//! it. [`slot`] works out what a run changes there.
 //!
 //! a run is the slot's process taking a command, changing the root, and starting the run's first
 //! process into the run namespace, in namespaces of the run's own, where it's PID 1. that process
@@ -20,8 +20,8 @@
 //!
 //! the slot's setup is built when it starts, each run's when the run is sent, and both stay alive
 //! until the slot's process has ended. they report back through a pipe with fixed-size messages
-//! written in one call each. no signal handler of Shikumi's runs in them: every signal stays
-//! blocked and every handled one is reset before the first can arrive.
+//! written in one call each. no signal handler of Shikumi's runs in them. every signal stays
+//! blocked, and every handled one is reset before the first can arrive.
 //!
 //! it needs Linux 5.12 or later, for `mount_setattr` and `close_range`'s close-on-exec flag.
 
@@ -65,12 +65,13 @@ enum Message {
     /// the run's first process ended: its wait status.
     Exited(libc::c_int),
     /// a bind a program could reach isn't the one the slot made any more, so the slot's state is
-    /// unknown; sent before the run's [`Message::Exited`].
+    /// unknown. sent before the run's [`Message::Exited`].
     Changed,
-    /// the run's output directory isn't the one the slot bound any more: the program removed or
-    /// moved it, so what it wrote there isn't on disk; sent before the run's [`Message::Exited`].
+    /// the run's output directory isn't the one the slot bound any more. the program removed or
+    /// moved it, so what it wrote there isn't in its run directory. sent before the run's
+    /// [`Message::Exited`].
     OutputMoved,
-    /// the slot's process ran into an inotify limit, so it looked every bind up after the run;
+    /// the slot's process ran into an inotify limit, so it looked every bind up after the run.
     /// sent before the run's [`Message::Exited`].
     Unwatched(WatchLimit),
 }
@@ -100,7 +101,7 @@ impl Message {
     }
 
     /// the message as the pipe carries it, in a buffer of its own, since the slot's processes may
-    /// not allocate: the buffer and how much of it is the message.
+    /// not allocate. it gives the buffer and how much of it is the message.
     fn encode(self) -> ([u8; LONGEST], usize) {
         let mut bytes = [0u8; LONGEST];
         let tag = match self {
@@ -171,7 +172,7 @@ impl Stacks {
         Self(Vec::with_capacity(2 * STACK))
     }
 
-    /// the top of the stack at `offset`: stacks grow down, from an address the ABI wants aligned
+    /// the top of the stack at `offset`. stacks grow down, from an address the ABI wants aligned
     /// to 16 bytes.
     fn top(&self, offset: usize) -> *mut libc::c_void {
         ((self.0.as_ptr() as usize + offset) & !15) as *mut libc::c_void
@@ -208,9 +209,9 @@ struct Unmount {
     reuse: Option<CString>,
 }
 
-/// a bind a program could reach the mountpoint of, through a writable bind above it: its target
-/// below the slot's root, shared with the slot's record of the bind, and the device and inode of
-/// its source, which looking the target up there finds while the bind is the slot's.
+/// a bind whose mountpoint a program could reach through a writable bind above it. `target` is
+/// below the slot's root, shared with the slot's record of the bind. `identity` is the device and
+/// inode of its source, which looking the target up there finds while the bind is the slot's.
 #[derive(Debug, Clone)]
 struct Check {
     target: std::sync::Arc<CStr>,
@@ -233,9 +234,9 @@ struct Reach {
     /// the names on the way to the view, from the root, which a change to is one on the way to
     /// every entry.
     way: Vec<Box<[u8]>>,
-    /// every directory above one of the binds, as the control namespace has it under the root:
-    /// first the `watched` ones, which the slot's process has watched since an earlier run and
-    /// which no bind made since has changed, then the ones this run has it start watching.
+    /// every directory above one of the binds, as the control namespace has it under the root.
+    /// the first `watched` are those the slot's process has watched since an earlier run and that
+    /// no bind made since has changed. the rest are those this run has it start watching.
     dirs: Vec<std::sync::Arc<CStr>>,
     watched: usize,
     /// whether a directory the slot's process watches isn't among `watched` any more, so it lets
@@ -301,7 +302,7 @@ struct Strings {
 // SAFETY: the pointers point into `_owned`'s heap buffers, which move with it and are never
 // written, so the whole is as sendable and shareable as the strings themselves.
 unsafe impl Send for Strings {}
-// SAFETY: as for Send; nothing writes through the pointers.
+// SAFETY: as for Send. nothing writes through the pointers.
 unsafe impl Sync for Strings {}
 
 impl Strings {
@@ -318,9 +319,9 @@ impl Strings {
     }
 }
 
-/// what a test changes about a slot: the defences it leaves out, each so an escape test can show
-/// it catches the leak that defence stops, and a refusal it's made to meet. only tests make a slot
-/// with any.
+/// what a test changes about a slot. most fields leave a defence out, so an escape test can show
+/// it catches the leak that defence stops. the rest make the slot meet a refusal. only tests make
+/// a slot with any.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct Leaks {
     /// the run namespace's root stays writable.
@@ -349,10 +350,10 @@ pub(crate) struct Leaks {
     /// the slot doesn't hear a mount leave its control namespace.
     pub(crate) unheard_mounts: bool,
     /// the slot's process is refused its inotify instance, as at the user's instance limit. it
-    /// leaves no defence out: the slot then looks every bind up, and says which limit it met.
+    /// leaves no defence out. the slot then looks every bind up, and says which limit it met.
     pub(crate) refused_watches: bool,
     /// the slot's process is in its caller's PID namespace, so a run's processes outlive it. a test
-    /// that leaves this out drops its slot only once the run's program has exec'd: without the
+    /// that leaves this out drops its slot only once the run's program has exec'd. without the
     /// namespace, nothing keeps a starting first process from outliving the memory it runs on.
     pub(crate) shared_slot_pid: bool,
     /// the slot's process has no death signal, so it outlives the process holding it.
@@ -372,10 +373,10 @@ impl Leaks {
     }
 
     /// the namespaces a run's first process is cloned into. the network namespace is the slot's,
-    /// made once with it: a run has no capability over it, since the slot's user namespace owns it
-    /// and the run's is a child, so its loopback stays down and what a run can leave there is a
-    /// socket, which goes with the run's processes. making and tearing down one per run was most
-    /// of a run's clone.
+    /// made once with it, since making and tearing down one per run was most of a run's clone. a
+    /// run has no capability over it, since the slot's user namespace owns it and the run's is a
+    /// child. so its loopback stays down, and what a run can leave there is a socket, which goes
+    /// with the run's processes.
     fn run_namespaces(self) -> libc::c_int {
         let mut namespaces = libc::CLONE_NEWUTS;
         if self.own_user_namespace() {
@@ -390,8 +391,8 @@ impl Leaks {
         namespaces
     }
 
-    /// whether a run mounts its scratch directories fresh: every run does, but in a slot that
-    /// keeps them, where only its first does.
+    /// whether a run mounts its scratch directories fresh. every run does, but in a slot that
+    /// keeps them only its first does.
     fn fresh_scratch(self, first_run: bool) -> bool {
         !self.shared_scratch || first_run
     }
@@ -483,7 +484,7 @@ struct Run {
     /// the limit on open descriptors the program starts with, when Shikumi raised its own.
     descriptor_limit: Option<libc::rlimit>,
     /// when each of [`crate::SETUP_STEPS`] ended, written by the slot's process, which shares
-    /// this memory, with a store each: no allocation and no lock.
+    /// this memory, with a store each, so with no allocation and no lock.
     stamps: [std::sync::atomic::AtomicU64; crate::SETUP_STEPS.len()],
     /// the slot's process's CPU time across its unmounts, written as `stamps` are.
     unmounts_cpu_ns: std::sync::atomic::AtomicU64,
@@ -505,7 +506,7 @@ struct Output {
 }
 
 impl Run {
-    /// execs the program with its arguments and environment; it returns only if that failed.
+    /// execs the program with its arguments and environment. it returns only if that failed.
     fn exec(&self) {
         // SAFETY: the program is NUL-terminated, and both arrays are [`Strings`]: null-terminated
         // arrays of pointers to NUL-terminated strings, alive as long as the run is.
@@ -624,13 +625,13 @@ struct Held {
 ///   fs/proc_namespace.c, `mounts_poll`). a mountpoint removed from any namespace takes its
 ///   mounts out of every one that way (`__detach_mounts`). the poll compares the low 32 bits of
 ///   a counter every mount change on the machine moves, so alone it could be wound back to
-///   where it stood; a program can only take a kept bind's mount away by removing its
+///   where it stood. a program can only take a kept bind's mount away by removing its
 ///   mountpoint's name, which `names` hears.
 ///
 /// neither says what changed, only that the binds have to be looked up again. it lives on the
 /// slot's process's stack, the one memory that process may write. a failure of its calls only
-/// decides what's looked up, so no setup step reports it, and they go through rustix, whose raw
-/// system calls report failure in their return and leave errno alone, which that process shares
+/// decides what's looked up, so no setup step reports it. they go through rustix, whose raw
+/// system calls report failure in their return and leave errno alone. that process shares errno
 /// with the thread it was cloned from.
 struct Changes {
     /// none before the first run, and while no instance could be made.
@@ -731,7 +732,7 @@ impl Changes {
 
     /// whether a change to `reach`'s entries was heard since the run's directories were taken
     /// up, or could have gone unheard. what the program does to its own files in the view, such
-    /// as writing its output there, is heard too, and isn't one: only an event naming an entry or
+    /// as writing its output there, is heard too, and isn't one. only an event naming an entry or
     /// a name on the way to the view counts, or one that says a watch or events were lost. it
     /// stops reading at the first that counts, and leaves the rest for the next run to forget.
     fn heard(&self, reach: &Reach, leaks: Leaks) -> bool {
@@ -760,7 +761,7 @@ impl Changes {
     }
 
     /// watches a run's directories again, after a run that changed something there and left
-    /// every bind where it was: a directory the program put in another's place isn't watched
+    /// every bind where it was. a directory the program put in another's place isn't watched
     /// yet. every bind was just looked up without following a link, so each path names the
     /// directory a lookup goes through.
     fn renew(&mut self, reach: &Reach) {
@@ -798,12 +799,12 @@ fn counts(flags: inotify::ReadFlags, name: &[u8], reach: &Reach) -> bool {
         || reach.way.iter().any(|on| **on == *name)
 }
 
-/// room for one read of the watch's events: one event with the longest name is well under it
+/// room for one read of the watch's events. one event with the longest name is well under it
 /// (`struct inotify_event`, 16 bytes, then a name of up to `NAME_MAX` and its NUL, in Linux 5.12
 /// and 7.3 include/uapi/linux/inotify.h).
 const EVENTS: usize = 4096;
 
-/// the slot's process, from its start in [`spawn_and_wait`] to its own end: it maps its user
+/// the slot's process, from its start in [`spawn_and_wait`] to its own end. it maps its user
 /// namespace, makes the slot's mount namespaces and root, then runs each command it's sent until
 /// the command socket closes. it runs only system calls on what was prepared, and never returns or
 /// execs.
@@ -824,11 +825,11 @@ fn enter(p: &Prepared) -> ! {
     if !sys::mount(None, SLASH, None, libc::MS_REC | libc::MS_PRIVATE, None) {
         fail(p, Setup::PrivateMounts);
     }
-    // the root holds the binds and nothing else: no `/proc`, since the program needs none to
-    // compile, and mounting one is refused under container runtimes that mask parts of the host's,
-    // which would make the sandbox unavailable there for nothing. it's the one mount the two
-    // namespaces share, so a mount the control namespace makes in it reaches the run namespace,
-    // and nothing else does.
+    // the root holds the binds and nothing else. it has no `/proc`, since the program needs none
+    // to compile, and mounting one is refused under container runtimes that mask parts of the
+    // host's, which would make the sandbox unavailable there for nothing. it's the one mount the
+    // two namespaces share, so a mount the control namespace makes in it reaches the run
+    // namespace, and nothing else does.
     let tmpfs_flags = libc::MS_NOSUID | libc::MS_NODEV;
     if !sys::mount(
         Some(TMPFS),
@@ -856,13 +857,13 @@ fn enter(p: &Prepared) -> ! {
         fail(p, Setup::Pivot);
     }
     // the host's tree, now stacked on the root, is detached. every mount in it is private, made
-    // so with the control namespace's before the copy, so its unmount reaches no other namespace;
+    // so with the control namespace's before the copy, so its unmount reaches no other namespace.
     // the one shared mount was the root, which the pivot took out of it.
     if !sys::umount2(DOT, libc::MNT_DETACH) {
         fail(p, Setup::Pivot);
     }
     // read-only in the run namespace alone, where nothing but the control namespace's mounts
-    // change it: a program that could write the root could leave a file for the next run.
+    // change it. a program that could write the root could leave a file for the next run.
     if !p.leaks.writable_root && !sys::mount_setattr(libc::AT_FDCWD, DOT, 0, &READ_ONLY) {
         fail(p, Setup::ReadOnlyRoot);
     }
@@ -888,10 +889,10 @@ fn enter(p: &Prepared) -> ! {
 }
 
 /// mounts the slot's view, in the control namespace, under the root both namespaces share, so it
-/// reaches the run namespace as every bind does, and hands Shikumi a descriptor of a detached copy
-/// of it on the command socket: the same tmpfs, without the binds the slot makes in it, so Shikumi
-/// sees its entries' mountpoints as the empty directories and files they are, as it saw them in a
-/// view on the host's disk. the copy keeps the tmpfs alive until Shikumi lets go of it.
+/// reaches the run namespace as every bind does. it hands Shikumi a descriptor of a detached copy
+/// of it on the command socket. the copy is the same tmpfs without the binds the slot makes in it,
+/// so Shikumi sees its entries' mountpoints as the empty directories and files they are. the copy
+/// keeps the tmpfs alive until Shikumi lets go of it.
 fn view(p: &Prepared) -> RawFd {
     make_dirs(p, &p.view_dirs);
     if !sys::mkdir(&p.view, 0o755) && sys::errno() != libc::EEXIST {
@@ -1013,7 +1014,7 @@ fn receive(p: &Prepared) -> (usize, RawFd) {
         fail(p, Setup::Descriptors);
     }
     // SAFETY: the header isn't null, so it's the first one in the control buffer recvmsg filled,
-    // which is a live local; it's read whole without assuming the buffer's alignment.
+    // which is a live local. it's read whole without assuming the buffer's alignment.
     let header_read = unsafe { std::ptr::read_unaligned(header) };
     let (level, kind) = (header_read.cmsg_level, header_read.cmsg_type);
     if level != libc::SOL_SOCKET || kind != libc::SCM_RIGHTS {
@@ -1036,7 +1037,7 @@ fn make_dirs(p: &Prepared, dirs: &[CString]) {
 }
 
 /// makes one bind, in the control namespace, under the root both namespaces share. a read-only
-/// bind is made read-only as a detached copy, before it's attached: a mount's flags are its own,
+/// bind is made read-only as a detached copy, before it's attached. a mount's flags are its own,
 /// so ones set once it's attached would never reach the copy the run namespace gets.
 fn bind(p: &Prepared, mount: &Mount) {
     make_dirs(p, &mount.ancestors);
@@ -1068,7 +1069,7 @@ fn bind(p: &Prepared, mount: &Mount) {
     if tree < 0 {
         fail(p, Setup::Bind);
     }
-    // read-only through every mount below too; a remount would reach only the top one. adding a
+    // read-only through every mount below too. a remount would reach only the top one. adding a
     // restriction needs none of the flags the host's mounts are locked with.
     let whole_tree = libc::AT_EMPTY_PATH | AT_RECURSIVE;
     if !sys::mount_setattr(tree, EMPTY, whole_tree, &READ_ONLY) {
@@ -1080,9 +1081,10 @@ fn bind(p: &Prepared, mount: &Mount) {
     sys::close(tree);
 }
 
-/// one run, in the slot's process: the root changed to the run's, its first process started in
-/// the run namespace, waited for, the binds a program could reach checked and its scratch taken
-/// down, then its end reported. a step that fails ends the slot, whose state is then unknown.
+/// one run, in the slot's process. it changes the root to the run's, starts the run's first
+/// process in the run namespace and waits for it. then it checks the binds a program could reach,
+/// takes the scratch down and reports the run's end. a step that fails ends the slot, whose state
+/// is then unknown.
 fn apply(p: &Prepared, run: &Run, held: &Held, changes: &mut Changes, log: RawFd) {
     let start = now_ns();
     let stamp =
@@ -1195,14 +1197,14 @@ fn apply(p: &Prepared, run: &Run, held: &Held, changes: &mut Changes, log: RawFd
         log,
         start,
     };
-    // the first process starts in the run namespace, whose root it then has; the slot's process
+    // the first process starts in the run namespace, whose root it then has. the slot's process
     // goes back to the control namespace, where every host path still resolves.
     if !sys::setns(held.run, libc::CLONE_NEWNS) {
         fail(p, Setup::Switch);
     }
     // CLONE_VFORK holds this process until the first one has exec'd or ended, so nothing writes
     // the memory they share meanwhile but the first process, on its own stack. killed meanwhile,
-    // this process can't be reaped before the first one has ended: it's the init of the PID
+    // this process can't be reaped before the first one has ended. it's the init of the PID
     // namespace the first one is in, and the kernel reaps an init only once every process in its
     // namespace is gone (Linux 5.12 kernel/pid_namespace.c, `zap_pid_ns_processes`).
     let flags = libc::CLONE_VM | libc::CLONE_VFORK | p.leaks.run_namespaces() | libc::SIGCHLD;
@@ -1268,7 +1270,7 @@ fn apply(p: &Prepared, run: &Run, held: &Held, changes: &mut Changes, log: RawFd
 /// both come before a run's scratch goes. a view in a scratch is a copy `open_tree` made of the
 /// view, and the copy keeps the view's peer group (Linux 7.3 fs/namespace.c, `clone_mnt` given
 /// neither `CL_SLAVE` nor `CL_PRIVATE` by `__do_loopback`), so its bind of the output is a peer of
-/// the slot's own; taking the scratch down takes the slot's bind with the copy's (fs/pnode.c,
+/// the slot's own. taking the scratch down takes the slot's bind with the copy's (fs/pnode.c,
 /// `gather_candidates`), and the check would find the bind gone. the view's own `out` directory is
 /// left for the next run's emptying of the view.
 fn take_down(p: &Prepared, held: &Held, output: &Output) {
@@ -1291,7 +1293,7 @@ fn take_down(p: &Prepared, held: &Held, output: &Output) {
     }
 }
 
-/// whether the target of a bind is still the slot's bind of its source: looked up from the slot's
+/// whether the target of a bind is still the slot's bind of its source. looked up from the slot's
 /// root without following a link anywhere on the way, it's the source's own directory or file. a
 /// link a program put on the way makes the lookup fail, where following it in the control
 /// namespace, where host paths resolve, could find the source somewhere else. no two live inodes on
@@ -1324,7 +1326,7 @@ extern "C" fn first_process(arg: *mut libc::c_void) -> libc::c_int {
     // is held until this one execs or ends.
     let first = unsafe { &*(arg as *const First<'_>) };
     let (p, run) = (first.p, first.run);
-    // the run's own user namespace, which owns its other namespaces: a run's keyrings and
+    // the run's own user namespace, which owns its other namespaces. a run's keyrings and
     // everything else a user namespace keeps start empty, and the program runs as the same ids it
     // would in the slot's, with no capability over the slot's mounts.
     if p.leaks.own_user_namespace() {
@@ -1338,7 +1340,7 @@ extern "C" fn first_process(arg: *mut libc::c_void) -> libc::c_int {
             fail(p, Setup::GroupMap);
         }
     }
-    // a session keyring of the run's own: the one it would inherit is the slot's, which every run
+    // a session keyring of the run's own. the one it would inherit is the slot's, which every run
     // in it would share. a kernel built without keys has none to share.
     if p.leaks.own_session_keyring()
         && sys::join_session_keyring() < 0
@@ -1382,15 +1384,15 @@ extern "C" fn first_process(arg: *mut libc::c_void) -> libc::c_int {
     sys::exit(127)
 }
 
-/// what the slot's process is started with: its PID as its caller sees it, which the kernel
-/// writes before the process runs, since in its own PID namespace it's 1.
+/// what the slot's process is started with. `outer` is its PID as its caller sees it, which the
+/// kernel writes before the process runs, since in its own PID namespace it's 1.
 struct Start<'a> {
     p: &'a Prepared,
     life: &'a Life,
     outer: AtomicI32,
 }
 
-/// the slot's process from its first instruction: it ties its life to the thread holding it,
+/// the slot's process from its first instruction. it ties its life to the thread holding it,
 /// publishes its PID, unless the slot was dropped before it started, takes its standard streams,
 /// resets every signal handler, and enters the slot.
 extern "C" fn slot_process(arg: *mut libc::c_void) -> libc::c_int {
@@ -1410,13 +1412,13 @@ extern "C" fn slot_process(arg: *mut libc::c_void) -> libc::c_int {
     {
         sys::exit(127);
     }
-    // the slot's own standard streams hold nothing of Shikumi's; each run's first process points
+    // the slot's own standard streams hold nothing of Shikumi's. each run's first process points
     // its output at the run's log.
     if !sys::dup2(p.stdin, 0) || !sys::dup2(p.stdin, 1) || !sys::dup2(p.stdin, 2) {
         fail(p, Setup::Descriptors);
     }
     // this process shares Shikumi's memory, so none of Shikumi's handlers may ever run in it or in
-    // a first process: every signal stays blocked here, and every handled one goes back to its
+    // a first process. every signal stays blocked here, and every handled one goes back to its
     // default, as `posix_spawn` does for the same reason. SIGPIPE, which Rust ignores, goes back
     // too, so the program starts with it as any spawned process does.
     sys::reset_signal_handlers();
@@ -1458,10 +1460,11 @@ impl State {
 }
 
 /// the life of a slot's process, which the slot, the thread that started it and the process itself
-/// share: [`NOT_STARTED`], then the process's PID, and in the end [`ENDED`], or [`CANCELLED`] or
-/// [`KILLED`] when the slot was dropped. the process may be killed at any moment it runs, a run's
-/// first process's start included: the kernel ends that one, which shares Shikumi's memory until
-/// it execs, before the slot's process can be reaped and its thread can free that memory.
+/// share. it holds [`NOT_STARTED`], then the process's PID, and in the end [`ENDED`], or
+/// [`CANCELLED`] or [`KILLED`] when the slot was dropped. the process may be killed at any moment
+/// it runs, a run's first process's start included. the kernel ends that one, which shares
+/// Shikumi's memory until it execs, before the slot's process can be reaped and its thread can
+/// free that memory.
 #[derive(Debug, Default)]
 struct Life {
     state: AtomicI32,
@@ -1498,7 +1501,7 @@ impl Life {
             match self.mark(raw, to) {
                 Ok(()) => {
                     if let State::Running(pid) = State::of(raw) {
-                        // SAFETY: kill takes plain values; the process isn't reaped while the lock
+                        // SAFETY: kill takes plain values. the process isn't reaped while the lock
                         // is held, so the PID is still its.
                         unsafe { libc::kill(pid, libc::SIGKILL) };
                     }
@@ -1520,8 +1523,8 @@ impl Life {
 /// `posix_spawn` child does, so no copy of Shikumi's page tables is made or torn down for it, and
 /// nothing Shikumi writes while a program runs faults on a page it shares. CLONE_VFORK holds this
 /// thread until the process lets go of its memory as it exits, which leaves it the only writer of
-/// this thread's state meanwhile; a starting first process can still run on that memory after,
-/// until the kernel has ended it, so nothing the processes read is freed before the slot's process
+/// this thread's state meanwhile. a starting first process can still run on that memory after,
+/// until the kernel has ended it. so nothing the processes read is freed before the slot's process
 /// has been waited for. a clone the kernel refuses is reported as the slot's first step failing,
 /// which is where a restriction on user namespaces shows.
 fn spawn_and_wait(p: &Prepared, life: &Life) -> io::Result<()> {
@@ -1538,7 +1541,7 @@ fn spawn_and_wait(p: &Prepared, life: &Life) -> io::Result<()> {
         | libc::SIGCHLD;
     // SAFETY: the slot's process runs `slot_process` on the lower of the prepared stacks, which
     // nothing else uses, with `start`, a live local that outlives it, since CLONE_VFORK holds this
-    // thread until the process ends; the kernel writes the process's PID into `start.outer` before
+    // thread until the process ends. the kernel writes the process's PID into `start.outer` before
     // the process runs.
     let pid = unsafe {
         libc::clone(
@@ -1558,7 +1561,7 @@ fn spawn_and_wait(p: &Prepared, life: &Life) -> io::Result<()> {
         );
         return Err(cloned);
     }
-    // the process has ended once a wait says so; it's marked so, under the lock a kill takes,
+    // the process has ended once a wait says so. it's marked so, under the lock a kill takes,
     // before it's reaped.
     let waited = exited(pid, || {});
     life.end();
@@ -1574,9 +1577,10 @@ fn spawn_and_wait(p: &Prepared, life: &Life) -> io::Result<()> {
 
 /// waits until the slot's process `pid` has ended, leaving it to be reaped. a starting first
 /// process that hasn't ended yet runs on this thread's thread-local storage, errno included, and
-/// can leave there what its own calls failed with; so why a wait failed is read from the call's
+/// can leave there what its own calls failed with. so why a wait failed is read from the call's
 /// own return, which rustix gives without errno, never from errno. `failed` runs after each wait
-/// that fails, before why is looked at: where a test has another clone sharing errno write it.
+/// that fails, before why is looked at. it's where a test has another clone sharing errno write
+/// it.
 fn exited(pid: libc::pid_t, mut failed: impl FnMut()) -> io::Result<()> {
     use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
     let pid = Pid::from_raw(pid).expect("a cloned process has a PID");
@@ -1655,7 +1659,7 @@ fn send(commands: &OwnedFd, pointer: usize, log: &OwnedFd) -> io::Result<()> {
     Ok(())
 }
 
-/// finds a watched line in a program's output as it arrives in pieces: a line can be split across
+/// finds a watched line in a program's output as it arrives in pieces. a line can be split across
 /// reads, and only a whole line equal to the watched one counts.
 #[derive(Debug)]
 struct LineMatch {
@@ -1822,12 +1826,12 @@ mod tests {
         }
     }
 
-    /// the signal the test below interrupts a wait with: its handler does nothing, and doesn't ask
+    /// the signal the test below interrupts a wait with. its handler does nothing, and doesn't ask
     /// for the call to be restarted, so the wait fails with EINTR.
     extern "C" fn interrupted(_: libc::c_int) {}
 
-    /// what the clone in the test below runs, sharing its thread's memory and errno: a call that
-    /// fails with EBADF, over and over, each one counted once it's made.
+    /// what the clone in the test below runs, sharing its thread's memory and errno. it makes a
+    /// call that fails with EBADF, over and over, and counts each one once it's made.
     extern "C" fn clobber(made: *mut libc::c_void) -> libc::c_int {
         // SAFETY: `made` is the counter the thread passed, alive until it has killed this clone.
         let made = unsafe { &*(made as *const AtomicU64) };
@@ -1839,7 +1843,7 @@ mod tests {
     }
 
     // a starting first process shares the slot's thread's errno, and can write it between the
-    // thread's wait failing and the thread looking at why, as can any clone of that thread: the
+    // thread's wait failing and the thread looking at why, as can any clone of that thread. the
     // wait still ends only once the slot's process has. here the wait is interrupted by a signal,
     // and a clone sharing the thread's errno has written it again before the wait looks at it.
     #[test]
@@ -1891,7 +1895,7 @@ mod tests {
                 });
                 let after_its_end = ended.load(Ordering::SeqCst);
                 if clone > 0 {
-                    // SAFETY: kill and waitpid take plain values and a live local; the clone is
+                    // SAFETY: kill and waitpid take plain values and a live local. the clone is
                     // this thread's own child.
                     unsafe { libc::kill(clone, libc::SIGKILL) };
                     let mut status = 0;
@@ -1912,7 +1916,7 @@ mod tests {
             && !waiter.is_finished()
             && interrupting.elapsed() < std::time::Duration::from_secs(30)
         {
-            // SAFETY: tgkill takes plain values; the thread is this test's own.
+            // SAFETY: tgkill takes plain values. the thread is this test's own.
             unsafe {
                 libc::syscall(
                     libc::SYS_tgkill,

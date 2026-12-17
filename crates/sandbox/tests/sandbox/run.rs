@@ -8,8 +8,8 @@ use shikumi_sandbox::{Availability, Bind, Cause, Exit, Sandbox, SandboxError};
 
 use crate::common::*;
 
-// the sandbox's invariant: a program sees only what it's given. a file it wasn't given can't
-// be read, at the host path it has outside; given read-only, the same file reads, so the
+// the sandbox's invariant is that a program sees only what it's given. a file it wasn't given
+// can't be read at the host path it has outside. given read-only, the same file reads, so the
 // failure is the sandbox's and not the program's.
 #[test]
 fn a_program_can_read_only_what_it_was_given() {
@@ -117,11 +117,7 @@ fn a_read_only_input_cant_be_written_and_the_output_can() {
     assert!(output.join("x").exists());
 }
 
-// the program is exec'd from arguments and an environment the sandbox prepares itself, after
-// its processes have blocked every signal: it has to start as any spawned process does, with
-// what it was given, nothing blocked and SIGPIPE at its default though Rust ignores it. the
-// shells that kill themselves aren't PID 1, which ignores signals it has no handler for.
-// read-only binds can cover one another: a bind laid over the directories made for an earlier one
+// read-only binds can cover one another. a bind laid over the directories made for an earlier one
 // hides them, and a later target below it lands inside it, at a directory its source has, showing
 // its own source.
 #[test]
@@ -152,6 +148,10 @@ fn a_target_below_a_bind_that_hid_its_directories_still_lands() {
     assert_eq!(ran.log, b"overbelow");
 }
 
+// the program is exec'd from arguments and an environment the sandbox prepares itself, after
+// its processes have blocked every signal. it has to start as any spawned process does, with
+// what it was given, nothing blocked and SIGPIPE at its default though Rust ignores it. the
+// shells that kill themselves aren't PID 1, which ignores signals it has no handler for.
 #[test]
 fn a_program_starts_with_its_arguments_environment_and_default_signals() {
     let (_directory, root) = root();
@@ -163,7 +163,7 @@ fn a_program_starts_with_its_arguments_environment_and_default_signals() {
     spec.env.push(("X".into(), "x".into()));
     let ran = ran(&root, spec);
     assert_eq!(ran.exit, Exit::Code(0), "{}", log(&ran));
-    // the shell may say how its child ended; the statuses are what's checked.
+    // the shell may say how its child ended. the statuses are what's checked.
     let log = log(&ran);
     let lines: Vec<&str> = log.lines().filter(|line| *line != "Terminated").collect();
     assert_eq!(lines, ["zero one x", "141", "143"], "{log}");
@@ -184,9 +184,9 @@ fn a_program_that_isnt_there_fails_the_run_with_the_exec_s_error() {
 }
 
 // a run's processes must not copy the caller's memory. a fork would, and while its copy lived
-// every page the caller wrote would fault and be copied: with a few runs alive at once, most of
-// what a small unit costs. here the caller rewrites memory it already wrote while a run is
-// alive, which costs no fault unless the run's processes copied it.
+// every page the caller wrote would fault and be copied. with a few runs alive at once, that would
+// be most of what a small unit costs. here the caller rewrites memory it already wrote while a run
+// is alive, which costs no fault unless the run's processes copied it.
 #[test]
 fn a_run_copies_none_of_the_caller_s_memory() {
     const PAGES: usize = 16 * 1024;
@@ -265,7 +265,7 @@ fn probe_and_print() {
 }
 
 // the kernel refuses a user namespace to a process whose own user has no mapping in the
-// namespace it's in, which is how this test makes the sandbox unavailable for real: it runs
+// namespace it's in, which is how this test makes the sandbox unavailable for real. it runs
 // the probe in a process that entered a new user namespace and mapped nobody. the probe has to
 // say it's unavailable, at which step and why, not fail or claim it works.
 #[test]

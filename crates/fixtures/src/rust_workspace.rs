@@ -17,7 +17,7 @@ use shikumi_contract::ContractError;
 use crate::rng::SplitMix64;
 use crate::tree::Tree;
 
-/// the shape of a generated workspace. the types hold each count above zero; [`Self::validate`]
+/// the shape of a generated workspace. the types hold each count above zero. [`Self::validate`]
 /// holds the rules between counts, and a record checks them when it's read.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -34,7 +34,7 @@ pub struct RustWorkspaceParams {
     pub functions_per_module: NonZeroU32,
     /// the share of functions that are generic, so their code is generated in the calling crate.
     pub generic_percent: Percent,
-    /// one crate much larger than the rest, for work below the crate; null for none.
+    /// one crate much larger than the rest, for work below the crate. null for none.
     #[serde(deserialize_with = "Option::deserialize")]
     pub large_crate: Option<LargeCrateParams>,
 }
@@ -44,7 +44,7 @@ pub struct RustWorkspaceParams {
 pub struct LargeCrateParams {
     pub modules: NonZeroU32,
     pub functions_per_module: NonZeroU32,
-    /// how many of the other crates it depends on directly; at most `crates`.
+    /// how many of the other crates it depends on directly, at most `crates`.
     pub dependencies: NonZeroU32,
 }
 
@@ -121,21 +121,21 @@ shikumi_contract::closed_set! {
     /// a record call it. each edit rewrites exactly one file, and the same edit always produces
     /// the same bytes.
     Edit {
-        /// in a generated workspace, the body of a private function in a leaf: the large crate
-        /// when there is one, otherwise the last crate of the top layer.
+        /// in a generated workspace, the body of a private function in a leaf. the leaf is the
+        /// large crate when there is one, otherwise the last crate of the top layer.
         OneFunction = "one-function": "a private function's body in a leaf crate",
         /// in a generated workspace, the hub's public `api` made generic over `Into<u64>`. every
         /// caller still compiles, but the hub's interface changes, so everything that depends on
         /// it has to be checked again.
         PublicSignature = "public-signature": "a public signature in the crate most depend on",
         /// in a generated workspace, a public function added to the hub. the hub's interface
-        /// changes, so everything that depends on it has to be checked again, but nothing it
-        /// already had changes: not one generic is instantiated differently, so which upstream
-        /// crate supplies a shared generic can't turn on this edit as it can on the one above.
+        /// changes, so everything that depends on it has to be checked again. nothing it already
+        /// had changes, and not one generic is instantiated differently. so which upstream crate
+        /// supplies a shared generic can't turn on this edit as it can on the one above.
         PublicItem = "public-item": "a public function added to the crate most depend on",
         /// in a generated workspace, the notes file in the hub's crate directory, which rustc never
         /// reads, so no unit that reads its package's source for what rustc read rebuilds. it's the
-        /// only edit that can't change an rlib from an empty start: rustc 1.99.0 and 1.100.0 write
+        /// only edit that can't change an rlib from an empty start. rustc 1.99.0 and 1.100.0 write
         /// a content hash of each source file the crate's spans name into its metadata, so changing
         /// a read file, even a comment of the same length, changes it.
         IdenticalOutput = "identical-output": "a file in a crate's directory rustc never reads",
@@ -145,31 +145,18 @@ shikumi_contract::closed_set! {
 /// the edits applied to a workspace so far. a set, so applying one twice or in another order can't
 /// produce a different tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Edits {
-    one_function: bool,
-    public_signature: bool,
-    public_item: bool,
-    identical_output: bool,
-}
+pub struct Edits(u32);
+
+// each edit is one bit of the set, at its place in `Edit::ALL`.
+const _: () = assert!(Edit::ALL.len() <= u32::BITS as usize);
 
 impl Edits {
-    pub fn with(mut self, edit: Edit) -> Self {
-        match edit {
-            Edit::OneFunction => self.one_function = true,
-            Edit::PublicSignature => self.public_signature = true,
-            Edit::PublicItem => self.public_item = true,
-            Edit::IdenticalOutput => self.identical_output = true,
-        }
-        self
+    pub fn with(self, edit: Edit) -> Self {
+        Self(self.0 | 1 << edit.index())
     }
 
     pub fn contains(self, edit: Edit) -> bool {
-        match edit {
-            Edit::OneFunction => self.one_function,
-            Edit::PublicSignature => self.public_signature,
-            Edit::PublicItem => self.public_item,
-            Edit::IdenticalOutput => self.identical_output,
-        }
+        self.0 & 1 << edit.index() != 0
     }
 }
 
@@ -232,8 +219,8 @@ impl RustWorkspace {
         let count = params.crates.get() as usize;
         let depth = params.depth.get() as usize;
         let layer_start = |layer: usize| -> usize {
-            // crate i >= 1 sits in layer 1 + (i - 1) * depth / (count - 1); invert that to find the
-            // first crate of each layer.
+            // crate i >= 1 sits in layer 1 + (i - 1) * depth / (count - 1). this inverts that to
+            // find the first crate of each layer.
             if layer == 0 {
                 0
             } else {
@@ -359,7 +346,7 @@ impl RustWorkspace {
 
     /// how many crates a build after `edit` must compile, whoever builds them. Cargo 1.99.0 and
     /// 1.100.0 rebuild a crate when a file rustc read for it is newer than its last build, or when
-    /// a crate it depends on rebuilt at all (`check_filesystem`, src/compiler/fingerprint/mod.rs);
+    /// a crate it depends on rebuilt at all (`check_filesystem`, src/compiler/fingerprint/mod.rs).
     /// Shikumi's executors rebuild it when such a crate's output bytes changed. neither rebuilds
     /// for a file rustc didn't read, and in these edits every crate that rebuilds changes its
     /// bytes, so the counts agree.
@@ -397,7 +384,7 @@ impl RustWorkspace {
     }
 
     /// each crate's name with the indices of the crates it depends on directly, in dependency
-    /// order: every crate comes after its dependencies.
+    /// order, so every crate comes after its dependencies.
     pub fn crate_graph(&self) -> Vec<(&str, &[usize])> {
         self.crates
             .iter()
@@ -436,7 +423,7 @@ impl RustWorkspace {
         for module in 0..krate.modules.len() {
             writeln!(out, "pub mod m{module:04};").unwrap();
         }
-        // the edited kernel differs only in its constant: the body changes, nothing else does.
+        // the edited kernel differs only in its constant, so the body changes and nothing else.
         let kernel = krate.kernel_multiplier ^ (u64::from(edit_kernel) << 1);
         writeln!(
             out,
@@ -692,8 +679,8 @@ mod tests {
             assert_ne!(base.get(&patch.path), Some(patch.contents.as_str()));
         }
         assert!(sig.contents.contains("pub fn api<T: Into<u64>>(x: T)"));
-        // stacking: the signature patch with the other edit applied doesn't undo it, because the
-        // two edits never share a file.
+        // the signature patch with the other edit applied doesn't undo it, because the two edits
+        // never share a file.
         let stacked = ws.patch(
             Edit::PublicSignature,
             Edits::default().with(Edit::OneFunction),

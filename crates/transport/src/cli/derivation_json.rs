@@ -1,10 +1,10 @@
 //! a synthesized derivation as the JSON `nix derivation add` reads, in each dialect.
 //!
-//! output paths and output variables are always written out, and every implementation checks
-//! them against its own computation (`checkInvariants`), so a Shikumi path that drifted fails the
-//! add. CppNix 2.35.3 checks before it writes the `.drv` (`parseJsonAndValidate`); Lix 2.95.4 and
-//! 2.96.0 write it first and check after (`lix/nix/derivation-add.cc`), so there a drifted `.drv`
-//! is left valid in the store although the add fails.
+//! output paths and output variables are always written out. every implementation checks them
+//! against its own computation (`checkInvariants`), so a Shikumi path that drifted fails the add.
+//! CppNix 2.35.3 checks before it writes the `.drv` (`parseJsonAndValidate`). Lix 2.95.4 and
+//! 2.96.0 write it first and check after (`lix/nix/derivation-add.cc`). so on Lix a drifted
+//! `.drv` is left valid in the store although the add fails.
 
 use serde_json::{Map, Value, json};
 use shikumi_derivation::{Ingestion, StoreDerivation, StoreDir, StorePath};

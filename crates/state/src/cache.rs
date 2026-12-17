@@ -197,10 +197,9 @@ impl FromSql for CopyStats {
     }
 }
 
-/// a unit's output the cache is home to, the tree its program left, as its row has it: the hash
-/// it's addressed with, its bytes, its references, the stats its copy was recorded with, and
-/// where its copy is in the front tier until the owner lands it in the disk tier at its stable
-/// name. the row's `kind` column is always 0, an output's, since the cache holds nothing else.
+/// a unit's output the cache is home to, the tree its program left, as its row has it. its copy
+/// is in the front tier until the owner lands it in the disk tier at its stable name. the row's
+/// `kind` column is always 0, an output's, since the cache holds nothing else.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cached {
     pub path: StorePath,
@@ -209,10 +208,10 @@ pub struct Cached {
     /// the bytes its copy takes, which the disk tier's bound counts.
     pub bytes: u64,
     pub references: Vec<StorePath>,
-    /// the stats its current copy was recorded with: a copy whose files don't stat as these say
+    /// the stats its current copy was recorded with. a copy whose files don't stat as these say
     /// is one something changed, and isn't read.
     pub stats: CopyStats,
-    /// its copy in the front tier, until the owner lands it; none once it's at its stable name.
+    /// its copy in the front tier, until the owner lands it. none once it's at its stable name.
     pub front: Option<PathBuf>,
 }
 
@@ -223,8 +222,8 @@ impl Cached {
     }
 }
 
-/// where a path's copy is and what it takes: what landing and eviction read of a row, without
-/// its references or its stats.
+/// where a path's copy is and what it takes. it's what landing and eviction read of a row,
+/// without its references or its stats.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedCopy {
     pub path: StorePath,
@@ -247,9 +246,9 @@ fn copy_of(cache: &CacheDir, path: &StorePath, front: Option<&PathBuf>) -> PathB
 /// where a path's bytes are, its record and its row read together.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Homed {
-    /// the store, which holds or lost its bytes; whatever row a build before left isn't read.
+    /// the store, which holds or lost its bytes. whatever row a build before left isn't read.
     Store,
-    /// Shikumi's own cache, with its row where it has one: a record saying the cache with no
+    /// Shikumi's own cache, with its row where it has one. a record saying the cache with no
     /// row is a path whose copy was let go.
     Cache(Option<Cached>),
 }
@@ -282,9 +281,9 @@ impl Read<'_> {
         Ok(found)
     }
 
-    /// each of `paths`' home, the one rule every reader of a location goes by: a record names one
-    /// home, and a path with no record, such as a node, is the cache's where it has a row
-    /// and the store's otherwise.
+    /// each of `paths`' home, by the one rule every reader of a location goes by. a record names
+    /// one home. a path with no record, such as a node, is the cache's where it has a row and the
+    /// store's otherwise.
     pub fn homes(&self, paths: &[StorePath]) -> Result<HashMap<StorePath, Homed>, StateError> {
         let records = self.outputs(paths)?;
         let mut rows = self.cached(paths)?;
@@ -303,16 +302,16 @@ impl Read<'_> {
             .collect())
     }
 
-    /// every path whose copy has landed in the disk tier, with its bytes, by path: what the disk
-    /// tier's eviction counts and chooses from. a copy still in the front tier is memory's, not
-    /// the disk tier's, and isn't the disk tier's to let go.
+    /// every path whose copy has landed in the disk tier, with its bytes, by path. it's what the
+    /// disk tier's eviction counts and chooses from. a copy still in the front tier is memory's,
+    /// not the disk tier's, and isn't the disk tier's to let go.
     pub fn landed_copies(&self) -> Result<Vec<CachedCopy>, StateError> {
         self.copies("SELECT path, bytes, front FROM cached WHERE front IS NULL ORDER BY path")
     }
 
     /// every output whose copy is still in the front tier, by path, found through the index on
-    /// fronts, so its cost grows with what's waiting to land rather than with the cache: what the
-    /// owner lands, and what it keeps of the front tier.
+    /// fronts, so its cost grows with what's waiting to land rather than with the cache. it's what
+    /// the owner lands, and what it keeps of the front tier.
     pub fn cached_in_front(&self) -> Result<Vec<CachedCopy>, StateError> {
         self.copies(
             "SELECT path, bytes, front FROM cached INDEXED BY cached_in_front
@@ -419,7 +418,7 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
 }
 
 impl Write<'_> {
-    /// records each of `cached` as the cache's, replacing what was recorded for its path: a later
+    /// records each of `cached` as the cache's, replacing what was recorded for its path. a later
     /// build's copy of one path is as good as an earlier one's, and only one is named.
     pub fn record_cached(&self, cached: &[Cached]) -> Result<(), StateError> {
         self.writing(crate::durability::Kind::Cached, || {
@@ -455,7 +454,7 @@ impl Write<'_> {
     }
 
     /// records `path` landed at its stable name with the stats `stats` of its copy there, if its
-    /// row still names the front-tier copy `front` the owner copied: a row a later build replaced
+    /// row still names the front-tier copy `front` the owner copied. a row a later build replaced
     /// names that build's copy, which this landing says nothing of. returns whether it landed.
     pub fn land_cached(
         &self,
@@ -563,7 +562,7 @@ mod tests {
         }
     }
 
-    // a landing names the copy it landed: a later build that recorded its own front-tier copy of
+    // a landing names the copy it landed. a later build that recorded its own front-tier copy of
     // the path meanwhile keeps its row, since the owner's copy says nothing of the later bytes.
     #[test]
     fn a_landing_applies_only_to_the_copy_it_copied() {

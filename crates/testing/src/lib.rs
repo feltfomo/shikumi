@@ -1,9 +1,15 @@
-//! what Shikumi's tests share, and only its tests: the static program that sandboxed units run, a
-//! runtime to drive async code with, a way to tell that every process a test started is gone,
-//! bounded waits, a test binary run again as one of its own ignored tests and what it printed, a
-//! command run with a memory filesystem of its own size, the process's peak memory, a process's or
-//! thread's scheduler state and the futex word it sleeps on, a file's mtime set by hand, and the
-//! line a call was made from in a test's own source.
+//! what Shikumi's tests share, and only its tests:
+//!
+//! - the static program that sandboxed units run;
+//! - a runtime to drive async code with;
+//! - a way to tell that every process a test started is gone;
+//! - bounded waits;
+//! - a test binary run again as one of its own ignored tests, and what it printed;
+//! - a command run with a memory filesystem of its own size;
+//! - the process's peak memory;
+//! - a process's or thread's scheduler state and the futex word it sleeps on;
+//! - a file's mtime set by hand;
+//! - the line a call was made from in a test's own source.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -14,7 +20,7 @@ pub const MARKER: &str = "SHIKUMI_TEST_MARKER";
 
 /// a static busybox, whose whole closure is its own store path, so binding that one path is
 /// everything a program run from it needs. the dev shell and the gate's nextest check name it in
-/// `SHIKUMI_TEST_BUSYBOX`; a test that needs it fails without it rather than skipping.
+/// `SHIKUMI_TEST_BUSYBOX`. a test that needs it fails without it rather than skipping.
 pub fn busybox() -> PathBuf {
     PathBuf::from(std::env::var_os("SHIKUMI_TEST_BUSYBOX").expect(
         "SHIKUMI_TEST_BUSYBOX names a static busybox; the dev shell and the gate's nextest check set it",
@@ -57,7 +63,7 @@ pub fn running(marker: &str) -> Vec<u32> {
 }
 
 /// whether a process's environment, as `/proc/<pid>/environ` holds it, carries `marker` as the
-/// whole value of [`MARKER`]: one marker can be a prefix of another run's.
+/// whole value of [`MARKER`], since one marker can be a prefix of another run's.
 fn carries(environ: &[u8], marker: &str) -> bool {
     let entry = format!("{MARKER}={marker}");
     environ
@@ -95,7 +101,7 @@ pub fn within(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
     })
 }
 
-/// drives `run` until `done` holds, looking every 20 ms, and fails if `run` ends first: a test
+/// drives `run` until `done` holds, looking every 20 ms, and fails if `run` ends first. a test
 /// that acts on a run while it's under way waits for it this way.
 pub async fn while_running<F>(mut run: std::pin::Pin<&mut F>, mut done: impl FnMut() -> bool)
 where
@@ -122,11 +128,11 @@ pub fn assert_all_gone(marker: &str) {
 }
 
 /// whether a process carrying `marker` is still there after `limit`, as one that outlives what
-/// should have ended it is; any still there are killed, and must then go.
+/// should have ended it is. any still there are killed, and must then go.
 pub fn outlived(marker: &str, limit: Duration) -> bool {
     let gone = within(limit, || running(marker).is_empty());
     for pid in running(marker) {
-        // SAFETY: kill takes plain values; the pid carries the test's own marker.
+        // SAFETY: kill takes plain values. the pid carries the test's own marker.
         unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
     }
     assert_all_gone(marker);
@@ -134,8 +140,8 @@ pub fn outlived(marker: &str, limit: Duration) -> bool {
 }
 
 /// the arguments that make a libtest binary run only its ignored test `name`, alone on one thread
-/// and printing what it prints: how a test runs part of itself in a process of its own, or as a
-/// sandboxed program.
+/// and printing what it prints. it's how a test runs part of itself in a process of its own, or
+/// as a sandboxed program.
 pub fn only_ignored(name: &str) -> [&str; 5] {
     [
         "--exact",
@@ -147,7 +153,7 @@ pub fn only_ignored(name: &str) -> [&str; 5] {
 }
 
 /// the part of a child test's `stdout` from `prefix` on, in the first line that holds it. a child
-/// test's line can follow its own test header on one line: libtest writes the header before a
+/// test's line can follow its own test header on one line. libtest writes the header before a
 /// test's output when it runs one test thread, as on one CPU.
 pub fn line_from<'a>(stdout: &'a str, prefix: &str) -> Option<&'a str> {
     stdout
@@ -170,7 +176,7 @@ pub use shikumi_state::memory::MOUNT as MEMORY;
 /// has `command` run in a user and mount namespace of its own, where the user is root and a
 /// memory filesystem of `bytes` is mounted over [`MEMORY`], so a test gives Shikumi's memory root
 /// a size of its choosing without touching the machine's. root there is the user outside it, so
-/// what the user owns stays theirs, and root can [`resize_memory`] later; a non-root uid would
+/// what the user owns stays theirs, and root can [`resize_memory`] later. a non-root uid would
 /// lose the namespace's capabilities at its exec, and with them the mount.
 pub fn with_memory(command: &mut std::process::Command, bytes: u64) {
     in_namespace(command, Some(bytes));
@@ -178,7 +184,7 @@ pub fn with_memory(command: &mut std::process::Command, bytes: u64) {
 
 /// has `command` run in a user and mount namespace of its own, where the user is root, as
 /// [`with_memory`] says, with a memory filesystem of `memory` bytes mounted over [`MEMORY`] if
-/// it's given: the namespace a test that mounts or unshares as root starts from.
+/// it's given. it's the namespace a test that mounts or unshares as root starts from.
 pub fn in_namespace(command: &mut std::process::Command, memory: Option<u64>) {
     use rustix::mount::{MountFlags, MountPropagationFlags};
     use std::os::unix::process::CommandExt;
@@ -223,9 +229,9 @@ pub fn in_namespace(command: &mut std::process::Command, memory: Option<u64>) {
 }
 
 /// in a test [`rerun_with_memory`] runs, mounts a memory filesystem of `bytes` at `at`, an
-/// empty directory, beside the one over [`MEMORY`]: for a test that hands Shikumi a memory root
-/// other than the one at [`MEMORY`], and checks nothing reaches that one. the mount goes with the
-/// namespace.
+/// empty directory, beside the one over [`MEMORY`]. it's for a test that hands Shikumi a memory
+/// root other than the one at [`MEMORY`], and checks nothing reaches that one. the mount goes with
+/// the namespace.
 pub fn mount_memory(at: &std::path::Path, bytes: u64) -> std::io::Result<()> {
     let size =
         std::ffi::CString::new(format!("size={bytes},mode=0700")).expect("a size holds no NUL");
@@ -253,7 +259,7 @@ pub fn rerun_with_memory(name: &str, bytes: u64) -> std::process::Command {
 }
 
 /// stops the test that calls it, saying why, unless it runs where [`rerun_with_memory`] runs it,
-/// with [`MEMORY`] the memory filesystem of its own it was given: run any other way, as
+/// with [`MEMORY`] the memory filesystem of its own it was given. run any other way, as
 /// `--run-ignored all` runs every ignored test, [`MEMORY`] is the machine's, which the test would
 /// write. the size is checked as well as the variable, since a memory filesystem the size of the
 /// one asked for is the namespace's own, and the variable alone could reach a test from a shell.
@@ -327,7 +333,7 @@ pub fn set_descriptor_limit(soft: Option<u64>, hard: Option<u64>) {
 }
 
 /// mounts the memory filesystem [`with_memory`] made again at `bytes`, from inside its namespace,
-/// as a machine whose memory ran short would have it; it can't go below what's in it.
+/// as a machine whose memory ran short would have it. it can't go below what's in it.
 pub fn resize_memory(bytes: u64) -> std::io::Result<()> {
     rustix::mount::mount_remount(
         MEMORY,
@@ -349,7 +355,7 @@ fn write_proc(path: &std::ffi::CStr, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// set in a test binary's environment once it has execed itself; see [`exec_again`].
+/// set in a test binary's environment once it has execed itself, as [`exec_again`] says.
 const EXECED: &str = "SHIKUMI_TEST_EXECED_AGAIN";
 
 /// execs `exe`, this test binary, again with the arguments it was run with, once, and returns in
@@ -369,7 +375,7 @@ pub fn exec_again(exe: &std::ffi::OsStr) {
 }
 
 /// the most memory this process has held at once, in bytes. it says something about one test only
-/// where each test is a process of its own, as under nextest; tests sharing a process share it.
+/// where each test is a process of its own, as under nextest. tests sharing a process share it.
 pub fn peak_rss() -> u64 {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     // SAFETY: getrusage fills the rusage it's given, which is zeroed and as large as it needs.
@@ -387,8 +393,8 @@ pub fn peak_rss() -> u64 {
 }
 
 /// the scheduler state of the process or thread whose /proc directory is `dir`, such as
-/// `/proc/<pid>` or `/proc/self/task/<tid>`: proc(5)'s third field in its `stat`. `S` is asleep in
-/// a blocking call, `T` stopped.
+/// `/proc/<pid>` or `/proc/self/task/<tid>`, as proc(5)'s third field in its `stat`. `S` is asleep
+/// in a blocking call, `T` stopped.
 pub fn scheduler_state(dir: impl AsRef<Path>) -> char {
     let path = dir.as_ref().join("stat");
     let stat =
@@ -405,9 +411,9 @@ pub fn scheduler_state(dir: impl AsRef<Path>) -> char {
         })
 }
 
-/// the futex word the thread whose /proc directory is `dir` sleeps on, when it's in a futex wait:
-/// proc(5)'s `syscall`, whose first field is the call's number and whose second its first
-/// argument, the word's address. none for a thread in any other call, or running.
+/// the futex word the thread whose /proc directory is `dir` sleeps on, when it's in a futex wait.
+/// it's read from proc(5)'s `syscall`, whose first field is the call's number and whose second
+/// its first argument, the word's address. none for a thread in any other call, or running.
 pub fn futex_word(dir: impl AsRef<Path>) -> Option<usize> {
     let syscall = std::fs::read_to_string(dir.as_ref().join("syscall")).ok()?;
     let mut fields = syscall.split_whitespace();
@@ -418,14 +424,23 @@ pub fn futex_word(dir: impl AsRef<Path>) -> Option<usize> {
         .flatten()
 }
 
-/// the line of `source` that starts with `text`, past its indent: where a call a test looks for
-/// in a trace was made, read from the source the test was compiled with.
+/// the one line of `source` that starts with `text`, past its indent. it's where a call a test
+/// looks for in a trace was made, read from the source the test was compiled with. `text` that
+/// starts more than one line is refused, since which of them the test meant would turn on their
+/// order.
 pub fn line_of(source: &str, text: &str) -> u32 {
-    let at = source
+    let mut starting = source
         .lines()
-        .position(|line| line.trim_start().starts_with(text))
+        .enumerate()
+        .filter(|(_, line)| line.trim_start().starts_with(text))
+        .map(|(at, _)| at + 1);
+    let at = starting
+        .next()
         .unwrap_or_else(|| panic!("no line starts with {text:?}"));
-    u32::try_from(at + 1).expect("a source file has fewer lines than u32 holds")
+    if let Some(also) = starting.next() {
+        panic!("lines {at} and {also} both start with {text:?}; name one by more of its text");
+    }
+    u32::try_from(at).expect("a source file has fewer lines than u32 holds")
 }
 
 /// [`line_of`] for a call that has to run off the runtime's thread, refused unless the line starts
@@ -434,11 +449,16 @@ pub fn line_of(source: &str, text: &str) -> u32 {
 /// leaves none, so a test reads the routing here and holds the trace to at most one job a call.
 pub fn job_line_of(source: &str, text: &str) -> u32 {
     let line = line_of(source, text);
+    // each call that starts one job under its own call's site. `start_blocking_from` starts its
+    // job under a site it's given, so the line it's on isn't the job's.
     let starts = source.lines().nth(line as usize - 1).is_some_and(|code| {
         [
             "shikumi_parallel::run(",
+            "shikumi_parallel::free(",
             "shikumi_parallel::blocking(",
+            "shikumi_parallel::start_blocking(",
             "shikumi_parallel::process::spawn(",
+            "shikumi_parallel::process::spawn_after(",
             "shikumi_parallel::process::output(",
             "shikumi_parallel::process::status(",
         ]
@@ -462,7 +482,7 @@ pub fn set_mtime(path: &Path, at: std::time::SystemTime) {
 }
 
 /// returns once a file written now in `directory` would take a time after both of `path`'s, its
-/// mtime and its ctime: a file system stamps from a clock that ticks coarsely, so a write right
+/// mtime and its ctime. a file system stamps from a clock that ticks coarsely, so a write right
 /// after another can take the same time, and a test that needs a later run to begin strictly
 /// after a change waits for the clock instead of hoping it moved.
 pub fn after(path: &Path, directory: &Path) {
@@ -493,7 +513,7 @@ mod tests {
     use super::*;
 
     // a thread parked in a blocking call reads as asleep however its name reads, one holding a
-    // space and a `)` included: a parse that took the first `)` would read the name's tail.
+    // space and a `)` included. a parse that took the first `)` would read the name's tail.
     #[test]
     fn a_scheduler_state_is_read_after_the_name_whatever_the_name_holds() {
         let (release, released) = std::sync::mpsc::channel::<()>();
@@ -520,7 +540,7 @@ mod tests {
         thread.join().unwrap();
     }
 
-    // markers end in the test process's PID, and test runs share a machine: one whose PID is 123
+    // markers end in the test process's PID, and test runs share a machine. one whose PID is 123
     // must not find a process that carries 1234's marker, or a run reports processes that outlived
     // their owner when they belong to another run.
     #[test]
@@ -534,7 +554,7 @@ mod tests {
         assert!(!carries(b"OTHER=owned-123\0", "owned-123"));
     }
 
-    // a call is read as a job only where its line starts one on shikumi-parallel's pools: a call
+    // a call is read as a job only where its line starts one on shikumi-parallel's pools. a call
     // moved back onto the runtime's thread fails its test by name.
     #[test]
     fn a_job_line_is_one_that_starts_a_pool_job() {
@@ -546,5 +566,25 @@ mod tests {
             inline.is_err(),
             "a call that starts no pool job was read as one"
         );
+    }
+
+    // text that starts two lines names neither, whichever comes first.
+    #[test]
+    fn text_that_starts_two_lines_is_refused() {
+        let source = "let a = shikumi_parallel::run(|| 1);\nlet a = 2;\n";
+        let refused = std::panic::catch_unwind(|| line_of(source, "let a ="));
+        assert!(refused.is_err(), "the first of two lines was taken");
+        assert_eq!(line_of(source, "let a = 2"), 2);
+    }
+
+    // every call that starts one job under its own site is read as one.
+    #[test]
+    fn each_call_that_starts_one_job_is_a_job_line() {
+        let source = "let a = shikumi_parallel::free(value);\n\
+                      let b = shikumi_parallel::start_blocking(|| 1);\n\
+                      let c = shikumi_parallel::process::spawn_after(command, kill, || ());\n";
+        for (text, line) in [("let a =", 1), ("let b =", 2), ("let c =", 3)] {
+            assert_eq!(job_line_of(source, text), line, "{text}");
+        }
     }
 }

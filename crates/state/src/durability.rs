@@ -2,85 +2,61 @@
 //! for the disk. why a lost provenance record isn't safe, and what a lost miss costs, is in
 //! docs/architecture/roots-and-state.md, under Durability.
 
-/// the kinds of write the state database takes, each with what losing it to a power cut costs:
-/// the one list below, from which the enum, [`Kind::ALL`] and [`Kind::durability`] are made, so
-/// nothing restates it.
-macro_rules! kinds {
-    ($($(#[doc = $doc:literal])* $kind:ident => $durability:ident,)*) => {
-        /// a kind of write the state database takes. every write method runs as one, through
-        /// [`crate::Write::writing`], so a transaction's durability follows from what it did.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub(crate) enum Kind {
-            $($(#[doc = $doc])* $kind,)*
-        }
-
-        impl Kind {
-            /// every kind, in the list's order.
-            #[cfg(test)]
-            pub(crate) const ALL: &[Kind] = &[$(Kind::$kind,)*];
-
-            /// what losing a write of this kind costs, as each kind declares it;
-            /// docs/architecture/roots-and-state.md says why each is what it is.
-            pub(crate) const fn durability(self) -> Durability {
-                match self {
-                    $(Self::$kind => Durability::$durability,)*
-                }
-            }
-        }
-    };
-}
-
-kinds! {
-    /// an output's provenance record.
-    Outputs => Synchronous,
-    /// a record carried to an output's content-addressed path.
-    Carry => Synchronous,
-    /// an asserted record a built output confirmed or refused.
-    Confirm => Synchronous,
-    /// the action index's entries.
-    Actions => Lossy,
-    /// a derivation's reproducibility: lost, a mark would let what it gave reach a shared cache,
-    /// so it waits for the disk.
-    Reproducibility => Synchronous,
-    /// action index entries whose output the store lost.
-    ForgetActions => Lossy,
-    /// which metadata output each codegen output's compile released: lost, the pair runs once
-    /// more and records it again.
-    Partners => Lossy,
-    /// partner rows forgotten: lost, a pair whose row came back runs as it would have.
-    ForgetPartners => Lossy,
-    /// a run's source reads.
-    SourceReads => Lossy,
-    /// a reused run's source reads made fresh again.
-    RefreshSourceReads => Lossy,
-    /// source reads whose output the store lost.
-    ForgetSourceReads => Lossy,
-    /// a slot's kept session, or its use: lost, the slot's session doesn't hold to the record
-    /// before it, and is a miss.
-    Session => Lossy,
-    /// a kept session gone from its slot.
-    ForgetSession => Lossy,
-    /// when warm paths were last used.
-    TouchWarm => Lossy,
-    /// warm paths unused past their bound.
-    ExpireWarm => Lossy,
-    /// warm paths the store lost.
-    ForgetWarm => Lossy,
-    /// an output's records forgotten, or its home changed to the store, by eviction: it changes
-    /// provenance records, so it waits for the disk.
-    Evict => Synchronous,
-    /// where the cache holds a path, and its landing: lost, a record would name the cache as a
-    /// home whose copy no row says where to find, or a front-tier copy the owner already removed,
-    /// so it waits for the disk.
-    Cached => Synchronous,
-    /// the worktrees eviction reads: lost, a worktree registers again at its next build.
-    Worktrees => Lossy,
+shikumi_closed::closed_set! {
+    /// a kind of write the state database takes. every write method runs as one, through
+    /// [`crate::Write::writing`], so a transaction's durability follows from what it did.
+    pub(crate) enum Kind (durability: Durability) {
+        /// an output's provenance record.
+        Outputs => { durability: Durability::Synchronous },
+        /// a record carried to an output's content-addressed path.
+        Carry => { durability: Durability::Synchronous },
+        /// an asserted record a built output confirmed or refused.
+        Confirm => { durability: Durability::Synchronous },
+        /// the action index's entries.
+        Actions => { durability: Durability::Lossy },
+        /// a derivation's reproducibility. a lost mark would let what it gave reach a shared cache,
+        /// so it waits for the disk.
+        Reproducibility => { durability: Durability::Synchronous },
+        /// action index entries whose output the store lost.
+        ForgetActions => { durability: Durability::Lossy },
+        /// which metadata output each codegen output's compile released. lost, the pair runs once
+        /// more and records it again.
+        Partners => { durability: Durability::Lossy },
+        /// partner rows forgotten. lost, a pair whose row came back runs as it would have.
+        ForgetPartners => { durability: Durability::Lossy },
+        /// a run's source reads.
+        SourceReads => { durability: Durability::Lossy },
+        /// a reused run's source reads made fresh again.
+        RefreshSourceReads => { durability: Durability::Lossy },
+        /// source reads whose output the store lost.
+        ForgetSourceReads => { durability: Durability::Lossy },
+        /// a slot's kept session, or its use. lost, the slot's session doesn't hold to the record
+        /// before it, and is a miss.
+        Session => { durability: Durability::Lossy },
+        /// a kept session gone from its slot.
+        ForgetSession => { durability: Durability::Lossy },
+        /// when warm paths were last used.
+        TouchWarm => { durability: Durability::Lossy },
+        /// warm paths unused past their bound.
+        ExpireWarm => { durability: Durability::Lossy },
+        /// warm paths the store lost.
+        ForgetWarm => { durability: Durability::Lossy },
+        /// an output's records forgotten, or its home changed to the store, by eviction. it changes
+        /// provenance records, so it waits for the disk.
+        Evict => { durability: Durability::Synchronous },
+        /// where the cache holds a path, and its landing. lost, a record would name the cache as
+        /// a home whose copy no row says where to find, or a front-tier copy the owner already
+        /// removed, so it waits for the disk.
+        Cached => { durability: Durability::Synchronous },
+        /// the worktrees eviction reads. lost, a worktree registers again at its next build.
+        Worktrees => { durability: Durability::Lossy },
+    }
 }
 
 /// whether a commit waits for the disk before its writers hear it committed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Durability {
-    /// a power cut may lose the commit; the database stays whole, and the loss costs a miss.
+    /// a power cut may lose the commit. the database stays whole, and the loss costs a miss.
     Lossy,
     /// the commit is on the disk before anyone hears it committed.
     Synchronous,
@@ -195,7 +171,7 @@ mod tests {
     }
 
     // a commit that changed a provenance record has waited for the disk, whichever kind of write
-    // made the change: the provenance table, not the list of kinds, says which writes carry one,
+    // made the change. the provenance table, not the list of kinds, says which writes carry one,
     // so a kind called lossy that writes a record fails here. a commit of lossy writes alone
     // doesn't wait, and one mixing both waits.
     #[test]
@@ -244,7 +220,7 @@ mod tests {
         assert_eq!(*durabilities, [Durability::Synchronous]);
     }
 
-    // a durable write whose WAL sync is held for 50 ms: the sync is timed apart from the commit,
+    // a durable write whose WAL sync is held for 50 ms. the sync is timed apart from the commit,
     // so a slow disk shows as the sync and the commit stays SQLite's own. the held sleep is in the
     // sync's part, which starts once the commit's has ended, so none of it is the commit's.
     #[test]
@@ -267,13 +243,15 @@ mod tests {
     }
 
     /// commits from `database` until its WAL is past SQLite's own checkpoint threshold, each
-    /// growing it, then the pages it reached, or what showed a commit checkpointing: the database
-    /// file at `file` grown past its size before them. a committer with SQLite's checkpoint on
-    /// copies the WAL into the file at the commit that crosses the threshold.
+    /// growing it, then gives the pages it reached. it fails with what showed a commit
+    /// checkpointing, the database file at `file` grown past its size before them, or a commit
+    /// that didn't grow the WAL. a committer with SQLite's checkpoint on copies the WAL into the
+    /// file at the commit that crosses the threshold.
     fn past_the_threshold(database: &Database, file: &std::path::Path) -> Result<u32, String> {
         let size = || std::fs::metadata(file).unwrap().len();
-        // the WAL's frames from its file: a 32-byte header, then each frame a 24-byte header and
-        // a page (sqlite.org/fileformat.html, "WAL File Format"), the pages SQLite's default 4096.
+        // the WAL's frames from its file. it's a 32-byte header, then each frame a 24-byte header
+        // and a page (sqlite.org/fileformat.html, "WAL File Format"), the pages SQLite's default
+        // 4096.
         let frames = || {
             let mut wal = file.as_os_str().to_owned();
             wal.push("-wal");
@@ -291,7 +269,7 @@ mod tests {
             let (_, times) = database
                 .write_timed(move |write| write.record_outputs(&outputs))
                 .unwrap();
-            // the committer's watching hook says the WAL's size; one that SQLite's own hook
+            // the committer's watching hook says the WAL's size. one that SQLite's own hook
             // replaced says nothing, and the file does.
             let now = times.wal_pages.unwrap_or_else(frames);
             if now <= pages {
@@ -310,7 +288,7 @@ mod tests {
         Ok(pages)
     }
 
-    // a checkpoint held open keeps no commit waiting, and the commit checkpoints nothing itself:
+    // a checkpoint held open keeps no commit waiting, and the commit checkpoints nothing itself.
     // commits made while the checkpointer's checkpoint is held, past SQLite's own threshold,
     // return with the checkpoint still held and the database file as it was. the hold lasts until
     // the commits have returned, so the order is forced, whatever their own time.
@@ -358,7 +336,7 @@ mod tests {
         assert!(error.contains("grew the database file"), "{error}");
     }
 
-    // commits never checkpoint, however far the WAL grows: past SQLite's own threshold they leave
+    // commits never checkpoint, however far the WAL grows. past SQLite's own threshold they leave
     // the database file as it was, each growing the WAL, and the checkpointer's passive
     // checkpoint, with no reader holding a snapshot, then copies every frame into the file.
     #[test]
@@ -381,7 +359,7 @@ mod tests {
         );
     }
 
-    // the last connection to close leaves the WAL as it was: a build drops its database as it
+    // the last connection to close leaves the WAL as it was. a build drops its database as it
     // ends, and a close that checkpointed would copy the whole WAL into the file inside that drop,
     // which the build awaits. the file keeps its size and the WAL its frames, for the owner's
     // checkpointer.
@@ -412,7 +390,7 @@ mod tests {
     }
 
     // a write that changes rows without declaring its kind, as a new write method that forgets to
-    // would, costs its commit a wait for the disk: lossy is what a write declares, never what it
+    // would, costs its commit a wait for the disk. lossy is what a write declares, never what it
     // gets by saying nothing.
     #[test]
     fn a_write_that_declares_no_kind_waits_for_the_disk() {

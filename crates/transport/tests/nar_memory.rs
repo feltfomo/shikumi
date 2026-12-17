@@ -1,4 +1,4 @@
-//! what reading a NAR holds in memory: however large the NAR, a reader verifying it keeps a
+//! what reading a NAR holds in memory. however large the NAR, a reader verifying it keeps a
 //! bounded amount, never the whole NAR again beside what its source holds. it's a binary of its
 //! own because it counts every allocation the process makes.
 
@@ -22,7 +22,7 @@ fn grew(by: isize) {
     PEAK.fetch_max(live, Ordering::Relaxed);
 }
 
-// SAFETY: every call goes straight to the system allocator with the caller's own arguments; the
+// SAFETY: every call goes straight to the system allocator with the caller's own arguments. the
 // counts are atomics, which never allocate.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {

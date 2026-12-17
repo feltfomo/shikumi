@@ -1,15 +1,16 @@
 //! the CLI transport's holds. the CLI keeps no daemon connection between commands, so a hold keeps
-//! one process of its own instead: `nix-store --serve --write`, the store server Nix's legacy
-//! `ssh://` stores run, speaking the serve protocol over its stdin and stdout. asked which of a set
-//! of paths are valid with `lock` set, it takes a temporary root on every one of them first, valid
-//! or not yet, and keeps those roots until it exits (`opServe` in CppNix 2.35.3 and Determinate
-//! Nix 3.24.2 `src/nix/nix-store/nix-store.cc`, and in Lix 2.95.4 and 2.96.0
-//! `lix/legacy/nix-store.cc`). so a path held before it's added or built stays held through every
-//! process that adds, builds or reads it.
+//! one process of its own instead. it's `nix-store --serve --write`, the store server Nix's legacy
+//! `ssh://` stores run, speaking the serve protocol over its stdin and stdout.
 //!
-//! the process ends when the hold is dropped, and also when its holder dies however it dies: the
-//! kernel closes the holder's end of the pipe, the server reads the end of its input and exits,
-//! and its daemon connection's temporary roots go with it.
+//! asked which of a set of paths are valid with `lock` set, the server takes a temporary root on
+//! every one of them first, valid or not yet. it keeps those roots until it exits (`opServe` in
+//! CppNix 2.35.3 and Determinate Nix 3.24.2 `src/nix/nix-store/nix-store.cc`, and in Lix 2.95.4
+//! and 2.96.0 `lix/legacy/nix-store.cc`). so a path held before it's added or built stays held
+//! through every process that adds, builds or reads it.
+//!
+//! the process ends when the hold is dropped, and also when its holder dies however it dies. the
+//! kernel closes the holder's end of the pipe, and the server reads the end of its input and
+//! exits. its daemon connection's temporary roots go with it.
 
 use std::collections::BTreeSet;
 use std::process::Stdio;
@@ -28,7 +29,7 @@ use crate::worker::wire::{Decoder, Encoder};
 /// `lix/libstore/serve-protocol.hh`).
 const MAGIC_CLIENT: u64 = 0x390c_9deb;
 const MAGIC_SERVER: u64 = 0x5452_eecb;
-/// 2.5: every implementation's server speaks it or later (CppNix 2.8, Lix 2.7), and a query of
+/// 2.5. every implementation's server speaks it or later (CppNix 2.8, Lix 2.7), and a query of
 /// valid paths has the same layout at every 2.x version.
 const VERSION: u64 = 2 << 8 | 5;
 const QUERY_VALID_PATHS: u64 = 1;
@@ -57,7 +58,8 @@ struct Server {
 
 impl CliHold {
     /// adds `paths` to the hold and returns which are valid, starting the hold's server if this
-    /// is its first call. calls made at once take turns: the server answers one query at a time.
+    /// is its first call. calls made at once take turns, since the server answers one query at a
+    /// time.
     pub(super) async fn grow(
         &self,
         dir: &StoreDir,
@@ -71,7 +73,7 @@ impl CliHold {
         let answer = running.query(dir, paths).await;
         if answer.is_err() {
             // whatever was left on its stream can't be read past, and the roots it took go with
-            // it; the next call starts a fresh server.
+            // it. the next call starts a fresh server.
             *server = None;
         }
         answer

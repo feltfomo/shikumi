@@ -1,12 +1,6 @@
-//! the repository's lock, `shikumi.lock/`: every input Shikumi fetches, pinned by hash, as JSON
-//! lines. a repository has one, at its root beside the manifest.
-//!
-//! the lock is a directory of shards. `lock.json` names the contract and its version, and every
-//! other file holds the entries of one package of one ecosystem, `<ecosystem>/<package>.jsonl`,
-//! one entry per line, sorted. two changes to different packages touch different files, so they
-//! merge without a conflict, and each line is one artifact a person can find with grep. every line
-//! has to be written exactly as Shikumi writes it, its `\n` included, so a lock has one spelling
-//! and a review sees only real changes.
+//! the repository's lock, `shikumi.lock/`: every input Shikumi fetches, pinned by hash, as sharded
+//! JSON lines. a repository has one, at its root beside the manifest. docs/architecture/lock.md
+//! says how it's laid out and why.
 
 pub mod cli;
 
@@ -27,7 +21,6 @@ pub const DIRECTORY: &str = "shikumi.lock";
 /// the file inside the lock that names its contract and version.
 pub const HEADER: &str = "lock.json";
 
-/// the extension every shard has.
 const SHARD_EXTENSION: &str = "jsonl";
 
 /// the store name an unpacked toolchain source has, which is also the name a flake input's source
@@ -35,9 +28,9 @@ const SHARD_EXTENSION: &str = "jsonl";
 pub const SOURCE_NAME: &str = "source";
 
 closed_set! {
-    /// a kind of artifact the lock pins: one shard directory and one entry shape each, each entry
-    /// an object tagged with its ecosystem's name, so an ecosystem added later is a new tag with a
-    /// shape of its own, which leaves every existing line as it is.
+    /// a kind of artifact the lock pins, with one shard directory and one entry shape each. an
+    /// entry is an object tagged with its ecosystem's name, so an ecosystem added later is a new
+    /// tag with a shape of its own and leaves every existing line as it is.
     Ecosystem {
         Toolchain = "toolchain": "a source tree Shikumi's own Nix runs on: an unpacked tarball, by the NAR hash of its tree",
     }
@@ -79,7 +72,7 @@ impl ToolchainSource {
     }
 }
 
-/// where a pinned artifact is fetched from: an `https`, `http` or `file` URL.
+/// where a pinned artifact is fetched from, a URL with one of `URL_SCHEMES`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Url(String);
@@ -131,7 +124,9 @@ impl JsonSchema for Url {
     }
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        schemars::json_schema!({ "type": "string", "pattern": "^(https?|file)://\\S+$" })
+        // no scheme holds a character a regex reads as an operator.
+        let pattern = format!("^({})\\S+$", URL_SCHEMES.join("|"));
+        schemars::json_schema!({ "type": "string", "pattern": pattern })
     }
 }
 
@@ -281,12 +276,7 @@ pub fn header() -> String {
 
 contract_name!(LockName, "shikumi.lock");
 
-contract_version!(
-    /// the lock's version.
-    LockVersion,
-    1,
-    0
-);
+contract_version!(LockVersion, 1, 0);
 
 /// `lock.json`: the contract's name and version.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -346,8 +336,7 @@ pub struct Lock {
 
 impl Lock {
     /// reads the lock from `files`, the tracked files under `DIRECTORY`, relative to `root`. an
-    /// untracked file isn't part of the repository, so it isn't part of the lock either. it's one
-    /// pass over the tracked lock files, linear in the entries.
+    /// untracked file isn't part of the repository, so it isn't part of the lock either.
     pub fn read<'a>(
         root: &Path,
         files: impl IntoIterator<Item = &'a str>,

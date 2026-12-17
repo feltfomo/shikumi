@@ -1,10 +1,10 @@
-//! the derivation model, its ATerm serialization and the paths that follow from it: the hash
-//! modulo, the output paths and the `.drv` file's own text-addressed path.
+//! the derivation model, its ATerm serialization and the paths that follow from it. those are the
+//! hash modulo, the output paths and the `.drv` file's own text-addressed path.
 //!
 //! the rules follow `Derivation::unparse`, `hashDerivationModulo` and `writeDerivation` in CppNix
 //! 2.35.3 `src/libstore/derivations.cc`, which Lix 2.95.4 and 2.96.0 match in
-//! `lix/libstore/derivations.cc`. only input-addressed and fixed-output derivations exist here; the
-//! dynamic, floating content-addressed and impure kinds aren't shared by every implementation.
+//! `lix/libstore/derivations.cc`. only input-addressed and fixed-output derivations exist here.
+//! the dynamic, floating content-addressed and impure kinds aren't shared by every implementation.
 
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,7 +37,7 @@ impl OutputName {
 
     /// the string a derivation names this output's path with before it's known, which the
     /// daemon replaces with the real path in the builder's arguments and environment as the build
-    /// starts: what `builtins.placeholder` gives. it's `/` and the base-32 sha256 of
+    /// starts. it's what `builtins.placeholder` gives, `/` and the base-32 sha256 of
     /// `nix-output:<name>` (`hashPlaceholder` in CppNix 2.35.3 `src/libstore/derivations.cc`,
     /// and in Lix 2.95.4 and 2.96.0 `lix/libstore/derivations.cc`).
     pub fn placeholder(&self) -> String {
@@ -72,7 +72,7 @@ struct InputDerivation {
     outputs: BTreeSet<OutputName>,
     /// what the input contributes to this derivation's hashes in place of its path. for a fixed
     /// output that's a hash of its content and path alone, so how it's fetched never reaches
-    /// dependents; its output set is always `out`, the only output it has.
+    /// dependents. its output set is always `out`, the only output it has.
     modulo: Sha256,
 }
 
@@ -187,7 +187,7 @@ impl Derivation {
                 return Err(DerivationError::OutputVariable(key.clone()));
             }
             // CppNix 2.35.3 reserves `__json` for structured attributes and refuses it in a plain
-            // environment (`StructuredAttrs::checkKeyNotInUse`); Lix accepts it, so it's refused
+            // environment (`StructuredAttrs::checkKeyNotInUse`). Lix accepts it, so it's refused
             // to keep one meaning everywhere.
             if key == "__json" {
                 return Err(DerivationError::StructuredAttrs);
@@ -343,12 +343,12 @@ impl StoreDir {
                         .expect("every output variable was inserted above")
                         .push_str(path);
                 }
-                // dependents see this derivation through its unmasked hash: the masked text with
-                // its output paths filled in, its own inputs still standing in as their hashes.
-                // a store path needs no escaping, so filling the slots gives exactly the text a
-                // write would, at the cost of a copy. with no input derivation that's the `.drv`
-                // itself, so a unit's derivation, which lists every path it declares, is written
-                // once.
+                // dependents see this derivation through its unmasked hash. that's the hash of
+                // the masked text with its output paths filled in, its own inputs still standing
+                // in as their hashes. a store path needs no escaping, so filling the slots gives
+                // exactly the text a write would. with no input derivation that text is the
+                // `.drv` itself, so a unit's derivation, which lists every path it declares, is
+                // written once.
                 let filled = fill(&buf, &slots, &paths);
                 if drv.input_drvs.is_empty() {
                     written = Some(filled);
@@ -404,7 +404,7 @@ enum Inputs<'a> {
 
 /// whether [`write_aterm`] writes the masked form, and where it says the output paths go.
 enum Masked<'a> {
-    /// output paths are written empty; together with the blank output variables `synthesize`
+    /// output paths are written empty. together with the blank output variables `synthesize`
     /// sets, that's the masked form. each place an output's path would go is pushed as its byte
     /// offset into the text, with the output's place among the derivation's outputs, in text
     /// order.
@@ -619,14 +619,7 @@ impl fmt::Display for DerivationError {
     }
 }
 
-impl std::error::Error for DerivationError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Name(source) | Self::OutputName { source, .. } => Some(source),
-            _ => None,
-        }
-    }
-}
+impl std::error::Error for DerivationError {}
 
 #[cfg(test)]
 mod tests {
@@ -678,9 +671,9 @@ mod tests {
         );
     }
 
-    // `fetched` is pinned from `nix derivation add --dry-run` on Lix 2.95.4. `top`, with two outputs
-    // and inputs, and `above`, whose input has inputs of its own, can't be dry-run without their
-    // inputs in the store; their values are this code's, and the conformance cases of the same
+    // `fetched` is pinned from `nix derivation add --dry-run` on Lix 2.95.4. `top`, with two
+    // outputs and inputs, and `above`, whose input has inputs of its own, can't be dry-run without
+    // their inputs in the store. their values are this code's. the conformance cases of the same
     // shapes check the mechanism against every implementation. a change means input rewriting or
     // fixed-output hashing moved.
     #[test]
@@ -745,8 +738,8 @@ mod tests {
     }
 
     // a derivation's dependents hash it through its text with its input derivations as their own
-    // hashes: its own text where it has none, which `above`'s pinned path in
-    // `derivations_with_inputs_keep_their_paths` rests on, and another text where it has one.
+    // hashes. with no input derivation that's its own text, which `above`'s pinned path in
+    // `derivations_with_inputs_keep_their_paths` rests on. with one it's another text.
     #[test]
     fn a_derivation_without_input_derivations_stands_in_as_its_own_text() {
         let dir = StoreDir::default();
@@ -764,7 +757,7 @@ mod tests {
     }
 
     // the `.drv` and the text dependents hash are the masked text with output paths filled in,
-    // not written again: each has to be what writing it whole gives, with several outputs, every
+    // not written again. each has to be what writing it whole gives, with several outputs, every
     // escape and an environment that sorts outputs between other variables.
     #[test]
     fn filling_the_masked_text_gives_what_writing_it_whole_does() {

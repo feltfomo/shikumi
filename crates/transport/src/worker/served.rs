@@ -1,6 +1,6 @@
 //! when each of a store's connections was opened, the process's connections still open to daemons
-//! here, and which daemon process served each of a store's, found once, from procfs, as a process
-//! that keeps a trace ends, never on the path of the operations they served.
+//! here, and which daemon process served each of a store's, read from procfs.
+//! docs/architecture/store-transport.md says when that's read and how processes are matched.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -10,8 +10,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use shikumi_contract::{ProcRead, SchedClass};
 use shikumi_parallel::sched::{StartClock, StartClockError};
 
-/// when a connection was opened, on the monotonic clock: as its open began, once its socket or ssh
-/// process was connected, and once the daemon answered its greeting; and whether it's still open.
+/// when a connection was opened, on the monotonic clock, and whether it's still open. the times
+/// are as its open began, once its socket or ssh process was connected, and once the daemon
+/// answered its greeting.
 #[derive(Debug)]
 pub(crate) struct Opening {
     /// unique in the process, so [`Local`] can name it.
@@ -64,9 +65,7 @@ impl Drop for Opened {
 
 /// every connection this process has open to a daemon on this machine, whichever of its stores
 /// holds it. a daemon serves the process with a process of its own for each such connection, so
-/// it's against all of these that a store's read pairs the processes it finds: a process may hold
-/// more than one store, as the conformance harness's memory child holds its own beside each
-/// build's.
+/// a store's read pairs the processes it finds against all of these.
 #[derive(Debug, Default)]
 pub(crate) struct Local(Mutex<HashMap<u64, Arc<Opening>>>);
 
@@ -112,9 +111,9 @@ pub(crate) struct Openings(Mutex<Kept>);
 #[derive(Debug, Default)]
 struct Kept {
     openings: Vec<Arc<Opening>>,
-    /// how many openings the next sweep for closed ones waits for: [`KEPT`], or twice what the
-    /// last sweep left, so a sweep runs only once as many openings have come since the one
-    /// before as it found still open, and each keep's share of the sweeps stays constant.
+    /// how many openings the next sweep for closed ones waits for, [`KEPT`] or twice what the
+    /// last sweep left. a sweep then runs only once as many openings have come since the one
+    /// before as it found still open, so each keep's share of the sweeps stays constant.
     sweep_at: usize,
     /// how many sweeps have run, for a test to count.
     #[cfg(test)]
@@ -157,28 +156,31 @@ pub struct OpenedConnection {
     pub served: Option<Served>,
 }
 
-/// a daemon process as it was read: its id, the clock tick it started in as a stretch of the
-/// monotonic clock, its threads' time on a CPU and waiting for one over its life so far, and its
-/// scheduling class.
+/// a daemon process as it was read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Served {
     pub pid: u32,
+    /// the clock tick it started in, as the stretch of the monotonic clock that tick covers.
     pub started_ns: (u64, u64),
+    /// its threads' time on a CPU over its life so far.
     pub on_cpu_ns: u64,
+    /// its threads' time waiting for a CPU over its life so far.
     pub run_delay_ns: u64,
     pub class: SchedClass,
 }
 
-/// a store's connections since they were last read, with this process's own class beside them,
-/// and what the match of open connections to processes had to go on: how many connections the
-/// process had open to daemons here, any of its stores', or over `ssh-ng` the store's own still
-/// open, and how many processes serving this one were found, read whole or not, so a match that
-/// didn't happen says which side differed. the processes are none over `ssh-ng`.
+/// a store's connections since they were last read, and what the match of open connections to
+/// processes had to go on. a match that didn't happen says which side differed. the processes are
+/// none over `ssh-ng`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Connections {
+    /// this process's own scheduling class.
     pub class: Option<SchedClass>,
     pub opened: Vec<OpenedConnection>,
+    /// how many connections the process had open to daemons here, any of its stores'. over
+    /// `ssh-ng` it's the store's own still open.
     pub open: u32,
+    /// how many processes serving this one were found, read whole or not.
     pub found: u32,
     pub unread: Vec<UnreadProcess>,
     /// the daemon processes in none of the forms a pinned implementation gives a connection's
@@ -186,8 +188,8 @@ pub struct Connections {
     pub other_form: u32,
 }
 
-/// a process found serving this one that couldn't be read whole: the read that failed, and what
-/// failed it.
+/// a process found serving this one that couldn't be read whole, with the read that failed and
+/// what failed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnreadProcess {
     pub pid: u32,
@@ -199,9 +201,8 @@ pub use shikumi_parallel::sched::Procfs;
 
 /// `openings`, read once, each still open given the process here that served it when the
 /// connections are to a daemon here, kept in `local`. the processes serving `client` are told
-/// apart from each other only by the order they started in, which is the order their connections
-/// were accepted, whichever store opened them; when as many are found as `local` holds, and every
-/// one was read whole, the two orders are matched, and otherwise none is, rather than any guessed.
+/// apart only by the order they started in, which is the order their connections were accepted,
+/// whichever store opened them. no match is guessed where the two orders can't be matched whole.
 /// over `ssh-ng` no process here serves them, and what's open is the store's own.
 pub(crate) fn read(
     procfs: &Procfs,
@@ -320,8 +321,8 @@ fn serving(procfs: &Procfs, client: u32) -> Serving {
 }
 
 /// whether `cmdline` is a daemon's process in none of the forms the pinned implementations give a
-/// connection's process or their listening daemon: a program named for the daemon, such as a
-/// later CppNix's `nix-daemon.worker-<pid> --stdio`, whose arguments aren't `--for` and a pid, a
+/// connection's process or their listening daemon. that's a program named for the daemon, such as
+/// a later CppNix's `nix-daemon.worker-<pid> --stdio`, whose arguments aren't `--for` and a pid, a
 /// bare pid, `--daemon`, `--for-socket-activation` or none.
 fn in_other_form(cmdline: &[u8]) -> bool {
     let mut arguments = cmdline.split(|byte| *byte == 0);
@@ -414,7 +415,7 @@ fn stat(dir: &Path) -> Result<Stat, Failed> {
     parsed().ok_or_else(|| failed(format!("unparsed: {}", String::from_utf8_lossy(&text))))
 }
 
-/// a process's threads' time on a CPU and waiting for one, summed over the threads it has now: a
+/// a process's threads' time on a CPU and waiting for one, summed over the threads it has now. a
 /// thread that already ended took its counts with it.
 fn counters(dir: &Path) -> Result<(u64, u64), Failed> {
     let tasks = dir.join("task");
@@ -440,9 +441,9 @@ pub(super) mod tests {
 
     const CLIENT: u32 = 4242;
 
-    // a store nothing reads keeps every opening still open: twice the bound of openings that stay
+    // a store nothing reads keeps every opening still open. twice the bound of openings that stay
     // open sweep for closed ones once or twice, not on every keep past the bound, so each keep's
-    // share of the sweeps stays constant; and a sweep past the bound drops the closed ones.
+    // share of the sweeps stays constant. a sweep past the bound drops the closed ones.
     #[test]
     fn openings_that_stay_open_sweep_in_proportion_to_what_they_can_free() {
         let opening = |open: bool| {
@@ -510,7 +511,7 @@ pub(super) mod tests {
     }
 
     /// a connection a store kept in `openings` opened, connected at `connected_ns`, to a daemon
-    /// here when `local` is given; open until it's dropped.
+    /// here when `local` is given. it's open until it's dropped.
     fn connect(openings: &Openings, local: Option<&Arc<Local>>, connected_ns: u64) -> Opened {
         let opened = Opened::new(
             Opening::new(connected_ns - 1, connected_ns, connected_ns + 1),
@@ -521,7 +522,7 @@ pub(super) mod tests {
     }
 
     // each pinned implementation's process for a connection, in the forms `serves` lists, is
-    // found by the client's pid; the listening daemon and another client's process aren't.
+    // found by the client's pid. the listening daemon and another client's process aren't.
     #[test]
     fn each_pinned_daemon_s_process_for_this_client_is_found() {
         const CLIENT: u32 = 41;
@@ -556,7 +557,7 @@ pub(super) mod tests {
 
     // a daemon process in none of the pinned forms, such as a later CppNix's
     // `nix-daemon.worker-<pid> --stdio`, is counted apart, so a reading that found none says the
-    // daemon's form wasn't one it reads rather than that none served; the pinned forms, the
+    // daemon's form wasn't one it reads rather than that none served. the pinned forms, the
     // listening daemon and other programs aren't counted.
     #[test]
     fn a_daemon_process_of_a_form_not_read_is_counted_apart() {
@@ -641,9 +642,9 @@ pub(super) mod tests {
     }
 
     // a process holding two stores to one daemon, as the conformance memory child holds its own
-    // beside each build's: the daemon serves the client with a process for every connection of
-    // both, and one store's read still gives each of its own connections the process that started
-    // in its place among all of them.
+    // beside each build's. the daemon serves the client with a process for every connection of
+    // both. one store's read still gives each of its own connections the process that started in
+    // its place among all of them.
     #[test]
     fn a_store_s_connections_are_paired_whatever_else_in_the_process_holds_the_daemon() {
         let client = CLIENT.to_string();
@@ -677,9 +678,9 @@ pub(super) mod tests {
     }
 
     // what another store in the process opens or closes between two reads of this one is met by
-    // the second read as it then stands: a connection closed with its process gone and another
-    // opened leave this store's new connection its own process, and one closed whose process
-    // hasn't yet ended gives it none, with both counts, rather than a neighbour's.
+    // the second read as it then stands. a connection closed with its process gone and another
+    // opened leave this store's new connection its own process. one closed whose process hasn't
+    // yet ended gives it none, with both counts, rather than a neighbour's.
     #[test]
     fn another_store_s_connections_changing_between_reads_give_none_a_wrong_process() {
         let client = CLIENT.to_string();
@@ -735,9 +736,9 @@ pub(super) mod tests {
     }
 
     // a process serving this one that can't be read whole is unread, saying which read failed and
-    // what failed it: here one with no stat, one whose thread has no schedstat, and one whose start
-    // tick, 0, is before the clock's boot offset. with any unread no connection is matched, even
-    // where the counts read whole and open would agree.
+    // what failed it. here that's one with no stat, one whose thread has no schedstat, and one
+    // whose start tick, 0, is before the clock's boot offset. with any unread no connection is
+    // matched, even where the counts read whole and open would agree.
     #[test]
     fn a_serving_process_that_cant_be_read_whole_says_which_read_failed_and_matches_none() {
         let client = CLIENT.to_string();

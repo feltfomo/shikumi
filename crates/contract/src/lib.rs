@@ -10,7 +10,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
-/// a validated string: the predicate decides what it accepts, the message says why it refused,
+/// a validated string. the predicate decides what it accepts, the message says why it refused,
 /// and the schema states the same rule for other readers.
 #[macro_export]
 macro_rules! checked_string {
@@ -68,7 +68,7 @@ macro_rules! checked_string {
 }
 
 /// a contract's name, such as `shikumi.registry`, as a unit type that writes exactly that string
-/// and refuses any other: a document under another name is another contract.
+/// and refuses any other, since a document under another name is another contract.
 #[macro_export]
 macro_rules! contract_name {
     ($name:ident, $value:expr) => {
@@ -112,12 +112,12 @@ macro_rules! contract_name {
 }
 
 /// a contract's version, written `{"major": M, "minor": m}`, and the one way any contract writes
-/// one. a change that makes a validator refuse a document it accepted before is a major step; a
+/// one. a change that makes a validator refuse a document it accepted before is a major step. a
 /// field earlier documents may omit, and every reader treats as optional, is a minor step. a reader
 /// takes exactly the version it was built for, refusing a newer minor rather than skip fields it
 /// can't name. `reads_minors_from = o` widens that to every minor of its major from `o` up to its
-/// own, for a reader that still takes what each of those minors wrote; it writes its own minor
-/// all the same.
+/// own, for a reader that still takes what each of those minors wrote. it still writes its own
+/// minor.
 #[macro_export]
 macro_rules! contract_version {
     ($(#[$doc:meta])* $name:ident, $major:expr, $minor:expr, reads_minors_from = $oldest:expr) => {
@@ -201,81 +201,7 @@ macro_rules! contract_version {
     };
 }
 
-/// a closed set of names, such as the finding codes: each variant's written name, and what it
-/// means where the set has a reference page, are given once, beside the variant, and the enum, its
-/// serde names, `ALL`, `index`, `as_str` and `meaning` all come from that one list, so a variant
-/// can't be left out of any of them. a set without meanings documents each variant on it instead.
-#[macro_export]
-macro_rules! closed_set {
-    (
-        $(#[$doc:meta])*
-        $name:ident {
-            $($(#[$variant_doc:meta])* $variant:ident = $text:literal: $meaning:expr,)*
-        }
-    ) => {
-        $crate::closed_set! {
-            $(#[$doc])*
-            $name {
-                $($(#[$variant_doc])* $variant = $text,)*
-            }
-        }
-
-        impl $name {
-            /// what the name stands for, for the reference page.
-            pub fn meaning(self) -> &'static str {
-                match self {
-                    $(Self::$variant => $meaning,)*
-                }
-            }
-        }
-    };
-    (
-        $(#[$doc:meta])*
-        $name:ident {
-            $($(#[$variant_doc:meta])* $variant:ident = $text:literal,)*
-        }
-    ) => {
-        $(#[$doc])*
-        #[derive(
-            Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash,
-            serde::Serialize, serde::Deserialize, schemars::JsonSchema,
-        )]
-        pub enum $name {
-            $($(#[$variant_doc])* #[serde(rename = $text)] $variant,)*
-        }
-
-        impl $name {
-            /// every name, in the list's order.
-            pub const ALL: &'static [Self] = &[$(Self::$variant),*];
-
-            /// the name's place in the list, which is also its place in `ALL`.
-            pub const fn index(self) -> usize {
-                self as usize
-            }
-
-            /// the name as documents write it.
-            pub const fn as_str(self) -> &'static str {
-                match self {
-                    $(Self::$variant => $text,)*
-                }
-            }
-
-            /// the name `text` is as documents write it, if it's one of the list's.
-            pub fn named(text: &str) -> Option<Self> {
-                match text {
-                    $($text => Some(Self::$variant),)*
-                    _ => None,
-                }
-            }
-        }
-
-        impl std::fmt::Display for $name {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str(self.as_str())
-            }
-        }
-    };
-}
+pub use shikumi_closed::{ClosedSet, closed_set};
 
 /// a contract's version as JSON writes it, for `contract_version!`.
 #[doc(hidden)]
@@ -367,8 +293,8 @@ pub fn read_version<'de, D: Deserializer<'de>>(
     })
 }
 
-/// a schema or document in its one written form: pretty JSON with keys in the types' order, then a
-/// newline, so tracked files and what a command prints agree byte for byte.
+/// a schema or document in its one written form, pretty JSON with keys in the types' order and a
+/// closing newline. tracked files and what a command prints then agree byte for byte.
 pub fn render_json(value: &impl Serialize) -> String {
     let mut json = serde_json::to_string_pretty(value).expect("a contract value always serializes");
     json.push('\n');
@@ -416,7 +342,7 @@ closed_set! {
     }
 }
 
-/// whether the daemon treats a client as trusted. Shikumi is built to work untrusted; a trusted
+/// whether the daemon treats a client as trusted. Shikumi is built to work untrusted. a trusted
 /// client may override settings per connection, so a record says which kind it was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
@@ -428,7 +354,7 @@ pub enum Trust {
 }
 
 /// one reading of a thread's scheduler counters, as the kernel's schedstat for it gives them, with
-/// the thread it was read on: what shikumi-parallel reads and the build trace writes.
+/// the thread it was read on. shikumi-parallel reads it and the build trace writes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = require_all_properties)]
@@ -444,8 +370,8 @@ pub struct Schedstat {
     pub thread: Option<u32>,
 }
 
-/// a process's scheduling policy, numbered as `sched_setscheduler` numbers it, and its nice value:
-/// what the store transport reads of a daemon process and the build trace writes.
+/// a process's scheduling policy, numbered as `sched_setscheduler` numbers it, and its nice value.
+/// the store transport reads it of a daemon process and the build trace writes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = require_all_properties)]
@@ -454,10 +380,10 @@ pub struct SchedClass {
     pub nice: i32,
 }
 
-/// a step's work spread over a pool's threads, each part summed over the items it was done for:
-/// reading them, computing over what was read, and the threads' time on a CPU and waiting on a run
-/// queue for one over each item, null where they weren't read for every item. the stat cache
-/// counts its hashing in it and the build trace writes it.
+/// a step's work spread over a pool's threads, each part summed over the items it was done for.
+/// the parts are reading the items, computing over what was read, and the threads' time on a CPU
+/// and waiting on a run queue for one. the last two are null unless they were read for every
+/// item. the stat cache counts its hashing in it and the build trace writes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = require_all_properties)]
@@ -473,8 +399,8 @@ pub struct Spread {
 }
 
 impl Spread {
-    /// nothing spread yet, its counters read: what a sum over items starts from, which an item
-    /// whose counters weren't read leaves without them.
+    /// nothing spread yet, with its counters read. a sum over items starts from it, and an item
+    /// whose counters weren't read leaves the sum without them.
     pub const ZERO: Self = Self {
         items: 0,
         bytes: 0,
@@ -498,9 +424,9 @@ impl std::ops::AddAssign for Spread {
     }
 }
 
-/// the output family an output belongs to: the flags, incremental mode among them, that decide
-/// which bytes a unit's program writes. a build in one family never confirms an output asserted
-/// in another. a backend names it; it's a lowercase name of letters, digits, `.` and `-`.
+/// the output family an output belongs to. it stands for the flags, incremental mode among them,
+/// that decide which bytes a unit's program writes. a build in one family never confirms an
+/// output asserted in another. a backend names it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Family(String);
 
@@ -567,7 +493,7 @@ checked_string!(
 );
 
 checked_string!(
-    /// text that says something; an empty or blank string is a sentinel, not a value.
+    /// text that says something. an empty or blank string is a sentinel, not a value.
     Text,
     is_text,
     format!("is not {TEXT_ACCEPTS}"),
@@ -578,19 +504,18 @@ checked_string!(
     }
 );
 
-/// a SHA-256 digest as 64 lowercase hex digits.
+/// a SHA-256 digest as a contract writes it, 64 lowercase hex digits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
-pub struct Sha256([u8; 32]);
+pub struct Sha256(shikumi_derivation::Sha256);
 
 impl Sha256 {
     pub fn of(bytes: &[u8]) -> Self {
-        use sha2::Digest;
-        Self(sha2::Sha256::digest(bytes).into())
+        Self(shikumi_derivation::Sha256::digest(bytes))
     }
 
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
+        Self(shikumi_derivation::Sha256::from_bytes(bytes))
     }
 }
 
@@ -598,21 +523,9 @@ impl TryFrom<String> for Sha256 {
     type Error = ContractError;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        let invalid = || ContractError::new(format!("{value:?} is not 64 lowercase hex digits"));
-        let hex = value.as_bytes();
-        if hex.len() != 64 {
-            return Err(invalid());
-        }
-        let digit = |b: u8| match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            _ => None,
-        };
-        let mut out = [0u8; 32];
-        for (byte, &[high, low]) in out.iter_mut().zip(hex.as_chunks::<2>().0) {
-            *byte = (digit(high).ok_or_else(invalid)? << 4) | digit(low).ok_or_else(invalid)?;
-        }
-        Ok(Self(out))
+        shikumi_derivation::Sha256::parse_hex(&value)
+            .map(Self)
+            .map_err(|_| ContractError::new(format!("{value:?} is not 64 lowercase hex digits")))
     }
 }
 
@@ -624,7 +537,7 @@ impl From<Sha256> for String {
 
 impl fmt::Display for Sha256 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+        f.write_str(&self.0.to_hex())
     }
 }
 
@@ -643,13 +556,15 @@ impl JsonSchema for Sha256 {
 }
 
 /// marks every property of an object schema required. schemars leaves `Option` fields out of
-/// `required`, but the contracts write a field that doesn't apply as an explicit `null`, and serde
-/// rejects its absence through `deserialize_with = "Option::deserialize"`; the schema has to agree.
-/// the exception is a property with a `default`: one added to a contract at a minor step, which
-/// documents written before it don't carry. so a contract's writer never leaves a field out:
-/// schemars drops the `default` of a field whose `skip_serializing_if` skips that default
-/// (schemars_derive 1.2.3 src/schema_exprs.rs:788-799), which this would then require of
-/// documents that omit it.
+/// `required`. the contracts write a field that doesn't apply as an explicit `null`, and serde
+/// rejects its absence through `deserialize_with = "Option::deserialize"`, so the schema has to
+/// agree.
+///
+/// a property with a `default` stays optional. it's one added to a contract at a minor step,
+/// which documents written before it don't carry. a contract's writer still never leaves a field
+/// out. schemars drops the `default` of a field whose `skip_serializing_if` skips that default
+/// (schemars_derive 1.2.3 src/schema_exprs.rs:788-799), so this would require it of documents
+/// that omit it.
 pub fn require_all_properties(schema: &mut Schema) {
     let Some(object) = schema.as_object_mut() else {
         return;
@@ -788,7 +703,7 @@ mod tests {
     }
 
     // the schema is what other readers check a document against, so its `minor` has to say the
-    // same range the reader takes; a change here changes every widened contract's schema.
+    // same range the reader takes. a change here changes every widened contract's schema.
     #[test]
     fn a_widened_version_s_schema_states_the_minors_it_reads() {
         assert_eq!(

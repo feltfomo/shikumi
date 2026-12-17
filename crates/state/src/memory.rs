@@ -1,4 +1,4 @@
-//! the user's memory root: the one place that decides whether a build's run directories and the
+//! the user's memory root, the one place that decides whether a build's run directories and the
 //! copies it hands the cache's front tier are in memory or on the user's disk, and makes them
 //! there. what the root is, what it may hold, and how it's placed in and swept is in
 //! docs/architecture/memory-root.md.
@@ -24,7 +24,7 @@ use crate::{StateDir, beside};
 /// the memory filesystem every Linux distribution mounts for POSIX shared memory.
 pub const MOUNT: &str = "/dev/shm";
 /// what the memory filesystem has to have free, and the machine available, for a build to work
-/// in memory: room for the compilers' own memory beside what the root holds.
+/// in memory. it's room for the compilers' own memory beside what the root holds.
 pub const RESERVE: u64 = 2 << 30;
 
 /// in the root, the file whose lock covers making a directory with its record, changing a record,
@@ -42,7 +42,7 @@ const RECORD: &str = ".for";
 const NEW: &str = ".new";
 /// the name of a directory under the root that's no one's and on its way out starts with this.
 pub const GOING: &str = ".going-";
-/// a record's first line, which a record of another shape doesn't start with: a directory whose
+/// a record's first line, which a record of another shape doesn't start with. a directory whose
 /// record starts otherwise is no record's, and the sweep takes it.
 const RECORD_FORMAT: &str = "shikumi-memory 3";
 
@@ -53,7 +53,7 @@ pub struct Root {
     machine: Machine,
 }
 
-/// where the machine's memory is read from: the one input `MemAvailable` and `MemTotal` reach
+/// where the machine's memory is read from, the one input `MemAvailable` and `MemTotal` reach
 /// Shikumi through, so a test can name a file of its own rather than the machine's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Machine {
@@ -73,8 +73,8 @@ impl Machine {
         }
     }
 
-    /// `MemAvailable` in bytes, none where the source can't be read: what a build in memory reads
-    /// while its runs write there, against [`RESERVE`].
+    /// `MemAvailable` in bytes, none where the source can't be read. a build in memory reads it
+    /// against [`RESERVE`] while its runs write there.
     pub fn available(&self) -> Option<u64> {
         self.memory().map(|(available, _)| available)
     }
@@ -107,18 +107,20 @@ pub struct Room {
 impl Room {
     /// whether both the memory filesystem and the machine have [`RESERVE`] left. both are read,
     /// since a tmpfs page sits on the anon LRU, which `MemAvailable` doesn't count (Linux 6.18,
-    /// mm/show_mem.c `si_mem_available` and include/linux/mm_inline.h `folio_is_file_lru`): what
-    /// the memory filesystem holds takes the machine's memory as well as the filesystem's room.
+    /// mm/show_mem.c `si_mem_available` and include/linux/mm_inline.h `folio_is_file_lru`). so
+    /// what the memory filesystem holds takes the machine's memory as well as the filesystem's
+    /// room.
     pub fn holds_reserve(&self) -> bool {
         self.available >= RESERVE && self.free >= RESERVE
     }
 }
 
-/// a build's two work directories: the engine's, for its run directories, and the one it moves
-/// what it hands the cache's owner into, the front tier's copies.
+/// a build's two work directories.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dirs {
+    /// the engine's, for its run directories.
     pub engine: PathBuf,
+    /// the one it moves what it hands the cache's owner into, the front tier's copies.
     pub handed: PathBuf,
 }
 
@@ -130,7 +132,7 @@ pub enum Work {
     /// on disk, since the reserve didn't hold as the build started.
     Short(Dirs),
     /// on disk, since the memory filesystem's room or the machine's available memory couldn't be
-    /// read as the build started: a build that can't read them can't keep the reserve.
+    /// read as the build started. a build that can't read them can't keep the reserve.
     Unread(Dirs),
     /// in memory, with the same pair on disk, where the build's runs go on once the memory
     /// filesystem is full.
@@ -155,16 +157,16 @@ impl Work {
     }
 }
 
-/// a build's place: where it works, and the user's build lock, held shared until it's dropped.
+/// a build's place, where it works, and the user's build lock, held shared until it's dropped.
 #[derive(Debug)]
 pub struct Placed {
     pub work: Work,
     _building: Building,
 }
 
-/// where the user's build lock and upkeep lock are: under the memory root where there is one, at
-/// the path the user's uid fixes, so every build and owner of the user's finds the same ones, and
-/// otherwise in Shikumi's cache, whose landing is all an upkeep does then.
+/// where the user's build lock and upkeep lock are. they're under the memory root where there is
+/// one, at the path the user's uid fixes, so every build and owner of the user's finds the same
+/// ones. otherwise they're in Shikumi's cache, whose landing is all an upkeep does then.
 #[derive(Debug, Clone, Copy)]
 pub enum Locks<'a> {
     Root(&'a Root),
@@ -201,8 +203,8 @@ impl Locks<'_> {
         Turns::at(&dir.join(BUILDING))
     }
 
-    /// the user's build lock, shared, past the upkeep's step that holds it, if one does: what a
-    /// build takes before it's placed. it blocks.
+    /// the user's build lock, shared, past the upkeep's step that holds it, if one does. a build
+    /// takes it before it's placed. it blocks.
     pub fn building(&self) -> io::Result<Building> {
         self.dir()?;
         self.building_turns()
@@ -210,7 +212,7 @@ impl Locks<'_> {
             .map(|shared| Building { _shared: shared })
     }
 
-    /// the user's upkeep lock, if no other upkeep holds it now: an owner that finds it held
+    /// the user's upkeep lock, if no other upkeep holds it now. an owner that finds it held
     /// leaves the work to the one that holds it, so one user's owners never land at once.
     pub fn upkeep(&self) -> io::Result<Option<Upkeeping>> {
         crate::lock::try_take(&self.dir()?.join(UPKEEP))
@@ -225,7 +227,7 @@ pub struct Building {
     _shared: Shared,
 }
 
-/// the root's upkeep lock, held until it's dropped: what every upkeep holds throughout, so a step
+/// the root's upkeep lock, held until it's dropped. every upkeep holds it throughout, so a step
 /// that takes it is never beside another upkeep part way.
 #[derive(Debug)]
 pub struct Upkeeping {
@@ -240,10 +242,10 @@ impl Root {
     }
 
     /// the user's memory root on the filesystem at `mount`, made if it isn't there, its room read
-    /// from `machine`: the one place the root's mount and machine come from, so a test can name
-    /// ones that aren't the machine's. none where `mount` isn't a memory filesystem, or where the
-    /// root's name is someone else's or a link, since the memory filesystem is writable by every
-    /// user.
+    /// from `machine`. it's the one place the root's mount and machine come from, so a test can
+    /// name ones that aren't the machine's. none where `mount` isn't a memory filesystem, or where
+    /// the root's name is someone else's or a link, since the memory filesystem is writable by
+    /// every user.
     pub fn find_at(mount: &Path, machine: Machine) -> Option<Self> {
         if !filesystem(mount)?.memory {
             return None;
@@ -300,10 +302,10 @@ impl Root {
     }
 
     /// takes every directory under the root that serves nothing any more out of use, and returns
-    /// every directory on its way out for the caller to remove: one whose directory on disk is
-    /// gone, as a deleted state directory's run directories are, one whose record is of another
-    /// format, and one an earlier sweep took out and didn't live to remove. nothing else frees
-    /// memory a build left before the machine restarts.
+    /// every directory on its way out for the caller to remove. those are one whose directory on
+    /// disk is gone, as a deleted state directory's run directories are, one whose record is of
+    /// another format, and one an earlier sweep took out and didn't live to remove. nothing else
+    /// frees memory a build left before the machine restarts.
     pub fn orphans(&self, _upkeep: &Upkeeping) -> io::Result<Vec<PathBuf>> {
         let _lock = self.lock(|_| {})?;
         let mut going = Vec::new();
@@ -319,7 +321,7 @@ impl Root {
                 continue;
             };
             let dir = self.dir.join(OsStr::from_bytes(dir_name));
-            // a record of another shape, or torn: what it's for can't be known, so the directory
+            // a record of another shape, or torn, can't say what it's for, so the directory
             // goes with it.
             let serves =
                 read_record(&entry.path())?.is_some_and(|recorded| recorded.on_disk().is_dir());
@@ -424,7 +426,7 @@ fn in_root(root: &Root, state: &StateDir) -> Dirs {
     }
 }
 
-/// the work directories a state directory's builds may work in: on disk, and in the user's
+/// the work directories a state directory's builds may work in, on disk and in the user's
 /// memory root `root` when there is one, whether or not any build made them yet.
 pub fn every_work(root: Option<&Root>, state: &StateDir) -> Vec<Dirs> {
     let on_disk = Dirs {
@@ -437,7 +439,7 @@ pub fn every_work(root: Option<&Root>, state: &StateDir) -> Vec<Dirs> {
 }
 
 /// the directory on disk a directory under the root serves, by the word its record is written
-/// with: one definition for writing and reading it.
+/// with, the one definition for writing and reading it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Recorded {
     /// run directories or handed copies that work beside the state directory at this path.
@@ -465,8 +467,9 @@ impl Recorded {
     }
 }
 
-/// the record's lines: [`RECORD_FORMAT`], what it's for, and last the path, which may hold
-/// anything but a newline isn't needed to end it, so it's the rest of the file.
+/// writes the record at `at`, replacing it whole. its lines are [`RECORD_FORMAT`], what it's for,
+/// and last the path. the path may hold anything, so no newline ends it, and it's the rest of the
+/// file.
 fn write_record(at: &Path, recorded: &Recorded) -> io::Result<()> {
     let mut text = format!("{RECORD_FORMAT}\n{}\n", recorded.word()).into_bytes();
     text.extend_from_slice(recorded.on_disk().as_os_str().as_bytes());
@@ -493,8 +496,8 @@ fn read_record(at: &Path) -> io::Result<Option<Recorded>> {
 }
 
 /// removes the pending directories [`StateDir::retired_pending`] names, beside the state
-/// directory and in `root`: nothing reads them, and the copy in memory would hold its bytes until a
-/// reboot. what isn't there is nothing to remove.
+/// directory and in `root`. nothing reads them, and the copy in memory would hold its bytes until
+/// a reboot. what isn't there is nothing to remove.
 pub fn remove_retired(root: Option<&Root>, state: &StateDir) -> io::Result<()> {
     let on_disk = state.retired_pending();
     let in_memory = root.map(|root| root.dir.join(name(&on_disk)));
@@ -506,7 +509,7 @@ pub fn remove_retired(root: Option<&Root>, state: &StateDir) -> io::Result<()> {
     Ok(())
 }
 
-/// a directory's name under the root: its path's hash, so two state directories or worktrees
+/// a directory's name under the root, its path's hash, so two state directories or worktrees
 /// never share one, and what it's called, for whoever lists the root.
 fn name(disk: &Path) -> String {
     let hash = Sha256::digest(disk.as_os_str().as_bytes()).to_hex();
@@ -517,8 +520,8 @@ fn name(disk: &Path) -> String {
     format!("{}-{called}", &hash[..32])
 }
 
-/// makes the directory `target`, closed to everyone else, if it isn't there: every directory
-/// under the root, since what a build works on is the user's alone.
+/// makes the directory `target`, closed to everyone else, if it isn't there. every directory
+/// under the root is made so, since what a build works on is the user's alone.
 pub fn make(target: &Path) -> io::Result<()> {
     match std::fs::DirBuilder::new().mode(0o700).create(target) {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
@@ -566,8 +569,8 @@ pub struct Space {
     pub free: u64,
 }
 
-/// the size of the filesystem `path` is on and what's free there, none where it can't be read:
-/// the one read of a filesystem's room, which the memory root and the cache's bound share.
+/// the size of the filesystem `path` is on and what's free there, none where it can't be read.
+/// it's the one read of a filesystem's room, which the memory root and the cache's bound share.
 /// `statvfs` counts blocks in its fragment size, which `statfs`'s block size needn't be.
 pub fn space_at(path: &Path) -> Option<Space> {
     let stat = rustix::fs::statvfs(path).ok()?;
@@ -577,7 +580,7 @@ pub fn space_at(path: &Path) -> Option<Space> {
     })
 }
 
-/// what the filesystem `path` is on and `machine` have free, as a root reads its own; none where
+/// what the filesystem `path` is on and `machine` have free, as a root reads its own. none where
 /// either can't be read.
 pub fn room_at(path: &Path, machine: &Machine) -> Option<Room> {
     let fs = filesystem(path)?;
@@ -595,7 +598,7 @@ pub fn in_memory_at(path: &Path) -> Option<bool> {
     rustix::fs::statfs(path).ok().map(|stat| in_memory(&stat))
 }
 
-/// whether a program can run from the filesystem `path` is on, none where it can't be read: a
+/// whether a program can run from the filesystem `path` is on, none where it can't be read. a
 /// link to an executable in the front tier runs only where it can, and elsewhere the executable is
 /// placed by copy.
 pub fn executes_on(path: &Path) -> Option<bool> {
@@ -609,8 +612,8 @@ fn executes(flags: rustix::fs::StatVfsMountFlags) -> bool {
     !flags.contains(rustix::fs::StatVfsMountFlags::NOEXEC)
 }
 
-/// bytes free on the filesystem `path` is on, none where it can't be read: what a build checks a
-/// memory filesystem against before a unit's run directory goes there.
+/// bytes free on the filesystem `path` is on, none where it can't be read. a build checks a
+/// memory filesystem against it before a unit's run directory goes there.
 pub fn free_on(path: &Path) -> Option<u64> {
     filesystem(path).map(|fs| fs.free)
 }
@@ -625,7 +628,7 @@ mod tests {
     const NOEXEC: &str = "SHIKUMI_STATE_NOEXEC";
 
     // a room's machine half comes from the machine it's handed, never from the one the test runs
-    // on: a planted meminfo gives its own numbers, and one that can't be read gives no room.
+    // on. a planted meminfo gives its own numbers, and one that can't be read gives no room.
     #[test]
     fn a_room_reads_the_machine_it_is_handed() {
         let directory = tempfile::tempdir().unwrap();
@@ -641,7 +644,7 @@ mod tests {
         assert_eq!(room_at(directory.path(), &missing), None);
     }
 
-    // the flag alone decides: a mount that forbids execution places executables by copy, and
+    // the flag alone decides. a mount that forbids execution places executables by copy, and
     // one that doesn't by a link, whatever else it says.
     #[test]
     fn a_mount_flagged_noexec_runs_nothing_and_any_other_runs_programs() {
@@ -652,7 +655,7 @@ mod tests {
         assert!(executes(Flags::NOSUID | Flags::NODEV | Flags::RDONLY));
     }
 
-    // the read is of the mount the path is on: a tmpfs mounted `MS_NOEXEC`, in a user and mount
+    // the read is of the mount the path is on. a tmpfs mounted `MS_NOEXEC`, in a user and mount
     // namespace this test's child gets before it execs this binary again, reads as running
     // nothing, and the directory it's mounted over, before the mount, as running programs.
     #[test]
@@ -777,7 +780,7 @@ mod tests {
         assert!(!machine_short.holds_reserve());
     }
 
-    // a build with room works in memory: its run directories in the root are made, each with a
+    // a build with room works in memory. its run directories in the root are made, each with a
     // record naming the state directory it serves.
     #[test]
     fn a_build_with_room_works_in_memory() {
@@ -805,7 +808,7 @@ mod tests {
         assert_eq!(placed.work, Work::Short(on_disk(&state)));
     }
 
-    // a room that can't be read can't keep the reserve: the build works on disk and says the
+    // a room that can't be read can't keep the reserve. the build works on disk and says the
     // room was unread, not that a reading fell short.
     #[test]
     fn a_build_whose_room_cant_be_read_works_on_disk_and_says_so() {
@@ -815,7 +818,7 @@ mod tests {
         assert_eq!(placed.work, Work::Unread(on_disk(&state)));
     }
 
-    // the sweep takes out what serves nothing: a deleted state directory's run directories, and a
+    // the sweep takes out what serves nothing, a deleted state directory's run directories and a
     // directory whose record an older version wrote, such as the sessions directories it kept in
     // memory. what a state directory still there uses stays.
     #[test]

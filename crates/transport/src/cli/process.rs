@@ -1,4 +1,4 @@
-//! running CLI invocations: one process each, killed if its caller is dropped, with arguments
+//! running CLI invocations, one process each, killed if its caller is dropped, with arguments
 //! split into batches that fit one command line.
 
 use std::io;

@@ -100,8 +100,8 @@ impl Sha256 {
         format!("sha256-{}", base64(&self.0))
     }
 
-    /// reads the `sha256-<base64>` form `to_sri` writes, and only that form: 43 digits whose last
-    /// carries no bits past the hash, then one `=`.
+    /// reads the `sha256-<base64>` form `to_sri` writes, and only that form. it's 43 digits whose
+    /// last carries no bits past the hash, then one `=`.
     pub fn parse_sri(text: &str) -> Result<Self, HashParseError> {
         let refuse = || HashParseError(text.to_owned());
         let digits = text
@@ -125,7 +125,7 @@ impl Sha256 {
             }
             held &= (1 << bits) - 1;
         }
-        // 43 digits are 258 bits: the two past the hash have to be zero, or the text isn't the
+        // 43 digits are 258 bits. the two past the hash have to be zero, or the text isn't the
         // one form this hash writes.
         if held != 0 {
             return Err(refuse());
@@ -195,7 +195,7 @@ fn base64(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
 
-    // a field is hashed as the line it always was, so every key recorded before still matches;
+    // a field is hashed as the line it always was, so every key recorded before still matches.
     // the lengths cross each count of decimal digits.
     #[test]
     fn a_field_hashes_as_its_labelled_line() {

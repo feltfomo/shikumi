@@ -142,14 +142,4 @@ impl fmt::Display for TransportError {
     }
 }
 
-impl std::error::Error for TransportError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Spawn { source, .. }
-            | Self::Io { source, .. }
-            | Self::Connection { source, .. }
-            | Self::Nar { source, .. } => Some(source),
-            _ => None,
-        }
-    }
-}
+impl std::error::Error for TransportError {}

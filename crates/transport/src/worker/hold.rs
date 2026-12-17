@@ -1,9 +1,8 @@
-//! a worker hold: the daemon's temporary roots on connections of the hold's own, its lanes. every
-//! task that grows a lane queues its paths, and whichever finds the lane's connection free takes
+//! a worker hold: the daemon's temporary roots on connections of the hold's own, its lanes.
+//!
+//! every task that grows a lane queues its paths. whichever finds the lane's connection free takes
 //! it, sends what every queued task asked for as one request, and hands each task its part of the
-//! answer, so no lock is held while the daemon answers. a daemon answers one connection's requests
-//! one after another, so a grow worth several connections spreads over as many lanes, each a
-//! daemon process of its own, and every lane's roots last as long as the hold.
+//! answer. so no lock is held while the daemon answers.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -17,10 +16,10 @@ use super::wire::op;
 use crate::TransportError;
 
 /// a [`crate::WorkerStore`]'s hold. a lane's connection opens on the first call that grows it,
-/// and the daemon drops its temporary roots when the hold is dropped and the connection closes:
-/// each connection is a daemon process of its own, whose temporary roots file goes with its store
-/// (`LocalStore::~LocalStore` in CppNix 2.35.3 `src/libstore/local-store.cc`, and in Lix 2.95.4
-/// and 2.96.0 `lix/libstore/local-store.cc`).
+/// and every lane's roots last as long as the hold. the daemon drops them when the hold is
+/// dropped and the connection closes. each connection is a daemon process of its own, whose
+/// temporary roots file goes with its store (`LocalStore::~LocalStore` in CppNix 2.35.3
+/// `src/libstore/local-store.cc`, and in Lix 2.95.4 and 2.96.0 `lix/libstore/local-store.cc`).
 #[derive(Default)]
 pub struct WorkerHold {
     lanes: Mutex<Vec<Arc<OnceCell<Held>>>>,
@@ -60,9 +59,9 @@ struct Asked {
 
 impl WorkerHold {
     /// a duplicate of each of the hold's connections, for a process that takes its temporary
-    /// roots over: each connection is a daemon process of its own, which keeps them while any
-    /// process has the connection open. none where a connection isn't a local daemon's socket, as
-    /// over `ssh-ng`, or is in use by a call, since then the hold can't be handed over whole.
+    /// roots over. each connection's daemon process keeps them while any process has the
+    /// connection open. none where a connection isn't a local daemon's socket, as over `ssh-ng`,
+    /// or is in use by a call, since then the hold can't be handed over whole.
     pub fn sockets(&self) -> Option<std::io::Result<Vec<std::os::fd::OwnedFd>>> {
         let lanes = self.lanes.lock().expect("no panic holds a hold's lanes");
         let mut sockets = Vec::new();
@@ -75,8 +74,9 @@ impl WorkerHold {
     }
 
     /// adds `paths` to the hold, spread over `lanes` of its connections, and returns which are
-    /// valid, opening a lane's connection with `open` on its first call. a grow on one lane goes
-    /// to the first, which every small grow shares.
+    /// valid, opening a lane's connection with `open` on its first call. a daemon answers one
+    /// connection's requests one after another, so a grow worth several connections spreads over
+    /// as many lanes. a grow on one lane goes to the first, which every small grow shares.
     pub(super) async fn grow<F>(
         &self,
         dir: &StoreDir,
@@ -214,7 +214,7 @@ impl Sending<'_> {
                     for asked in batch {
                         let _ = asked.answer.send(Err(message.clone()));
                     }
-                    // what's left of the reply is still on the stream; drop marks it broken.
+                    // what's left of the reply is still on the stream. drop marks it broken.
                     return;
                 }
             }

@@ -12,6 +12,7 @@ repository.workspace = true
 # the WAL's hook, which records the WAL's size in pages as each commit wrote it.
 rusqlite = { workspace = true, features = ["hooks"] }
 rustix.workspace = true
+shikumi-closed.workspace = true
 shikumi-contract.workspace = true
 shikumi-derivation.workspace = true
 shikumi-parallel.workspace = true

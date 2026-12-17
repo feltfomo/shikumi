@@ -1,11 +1,11 @@
-//! what a build tells the daemon beside its cores. the worker protocol's `SetOptions` carries twelve
-//! fixed fields that every implementation applies on every call, trusted or not (CppNix 2.35.3
-//! `ClientSettings::apply` in `src/libstore/daemon.cc`, Lix 2.95.4 and 2.96.0
-//! `lix/libstore/daemon.cc`), and nothing reads the daemon's own values back. so a client that
-//! tells a build its cores sets every field, and Shikumi sets each one to what the client's Nix
-//! configuration says, read through the host's `nix`, as Nix's own client does (CppNix
-//! `RemoteStore::setOptions`, `src/libstore/remote-store.cc`). [`SetOptions`] is the one definition
-//! of the fields, which the wire encoding and the tests read.
+//! what a build tells the daemon beside its cores.
+//!
+//! the worker protocol's `SetOptions` carries twelve fixed fields that every implementation
+//! applies on every call, trusted or not (CppNix 2.35.3 `ClientSettings::apply` in
+//! `src/libstore/daemon.cc`, Lix 2.95.4 and 2.96.0 `lix/libstore/daemon.cc`). nothing reads the
+//! daemon's own values back. so a client that tells a build its cores sets every field. Shikumi
+//! sets each one to what the client's Nix configuration says, read through the host's `nix`, as
+//! Nix's own client does (CppNix `RemoteStore::setOptions`, `src/libstore/remote-store.cc`).
 
 use std::num::NonZeroU32;
 
@@ -83,12 +83,13 @@ pub struct Told {
     pub options: ClientOptions,
 }
 
-/// `lvlError`: plain log lines stay off the wire. a build's own output comes as activity results,
-/// which no verbosity filters, and as `verboseBuild` it says a build's output is wanted. neither
-/// is configuration: Nix's client sends its invocation's log level.
+/// `lvlError`, so plain log lines stay off the wire. a build's own output comes as activity
+/// results, which no verbosity filters. as `verboseBuild` it says a build's output is wanted.
+/// neither is configuration, since Nix's client sends its invocation's log level.
 const ERROR: u64 = 0;
 
-/// the `SetOptions` request, field by field in the order every implementation reads them.
+/// the `SetOptions` request, field by field in the order every implementation reads them. it's
+/// the one definition of the fields, which the wire encoding and the tests read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SetOptions {
     pub(crate) keep_failed: bool,
@@ -97,7 +98,7 @@ pub(crate) struct SetOptions {
     pub(crate) verbosity: u64,
     pub(crate) max_build_jobs: u64,
     pub(crate) max_silent_time: u64,
-    /// obsolete; every implementation reads and ignores it, and Nix's client sends true.
+    /// obsolete. every implementation reads and ignores it, and Nix's client sends true.
     pub(crate) use_build_hook: bool,
     pub(crate) verbose_build: u64,
     /// obsolete, sent as 0.
@@ -135,7 +136,7 @@ impl SetOptions {
         }
     }
 
-    /// the fields as the wire carries them, in order, followed by an empty overrides map: every
+    /// the fields as the wire carries them, in order, followed by an empty overrides map. every
     /// setting the map could carry stays the daemon's.
     pub(crate) fn words(&self) -> [u64; 13] {
         let Self {
@@ -174,7 +175,7 @@ impl SetOptions {
 mod tests {
     use super::*;
 
-    // each implementation prints every setting as an object with its value; one that's missing
+    // each implementation prints every setting as an object with its value. one that's missing
     // or of another type is the reader's error, never a default.
     #[test]
     fn options_come_from_the_configuration_or_not_at_all() {

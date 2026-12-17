@@ -1,15 +1,14 @@
-//! the warm manifest's last-used times: one row per output a command recently hit, shared by every
-//! worktree, so an output one worktree used stays rooted for another until it goes unused for long
+//! the warm manifest's last-used times, one row per output a command recently hit, shared by every
+//! worktree. so an output one worktree used stays rooted for another until it goes unused for long
 //! enough. Shikumi keeps these because Nix's collector has no notion of recent use. expiring is a
-//! range delete on the time index; what each operation costs is in
-//! docs/architecture/scale.md.
+//! range delete on the time index. what each operation costs is in docs/architecture/scale.md.
 
 use shikumi_derivation::StorePath;
 
 use crate::StateError;
 use crate::database::{Read, Write};
 
-/// how near a recorded use stands for a later one: the cache's eviction ranks outputs by their
+/// how near a recorded use stands for a later one. the cache's eviction ranks outputs by their
 /// last use, and two used within a day of each other rank alike, so a build that reuses outputs
 /// used in the last day writes nothing for them.
 const USE_GRAIN_MS: i64 = 24 * 60 * 60 * 1000;
@@ -77,8 +76,8 @@ impl Read<'_> {
             .collect()
     }
 
-    /// which of `paths` have no use recorded within [`USE_GRAIN_MS`] of `now_ms`: the ones a build
-    /// that reused them records a use for.
+    /// which of `paths` have no use recorded within [`USE_GRAIN_MS`] of `now_ms`. a build that
+    /// reused them records a use for these.
     pub fn stale_uses(
         &self,
         paths: &[StorePath],

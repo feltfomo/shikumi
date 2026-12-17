@@ -1,10 +1,11 @@
-//! reproducibility records: for a derivation, whether its builds give the same bytes. a derivation
-//! is marked irreproducible once two of its sandboxed builds gave different outputs, whether a
-//! later build met an earlier one in the action index or the build-twice check found it, and the
-//! push path never shares what a marked derivation gave or anything built on it. the mark only
-//! ever goes one way: nothing clears it, a later build that matches included, since one matching
-//! pair of builds says nothing about the next. a derivation the check found reproducible is
-//! recorded too, so it isn't built a third time; a mark later found for it replaces that record.
+//! reproducibility records, which say of a derivation whether its builds give the same bytes. a
+//! derivation is marked irreproducible once two of its sandboxed builds gave different outputs,
+//! whether a later build met an earlier one in the action index or the build-twice check found
+//! it. the push path never shares what a marked derivation gave or anything built on it. the mark
+//! only ever goes one way. nothing clears it, a later build that matches included, since one
+//! matching pair of builds says nothing about the next. a derivation the check found reproducible
+//! is recorded too, so it isn't built a third time. a mark later found for it replaces that
+//! record.
 
 use std::collections::HashMap;
 
@@ -145,7 +146,7 @@ mod tests {
         StorePath::from_base_name(&format!("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-{name}")).unwrap()
     }
 
-    // the mark goes one way: a derivation the check later finds reproducible stays marked, a second
+    // the mark goes one way. a derivation the check later finds reproducible stays marked, a second
     // mark keeps the first evidence, and a mark replaces a reproducible record.
     #[test]
     fn a_mark_is_never_cleared_and_replaces_a_reproducible_record() {

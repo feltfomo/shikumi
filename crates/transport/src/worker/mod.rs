@@ -1,6 +1,6 @@
 //! the store transport over the daemon's worker protocol, the one programmatic interface CppNix,
 //! Determinate Nix and Lix share, over a unix socket or `ssh-ng`. it owns the two connection pools
-//! and how each batch maps onto requests; both are described in
+//! and how each batch maps onto requests. both are described in
 //! docs/architecture/store-transport.md.
 
 mod connection;
@@ -41,14 +41,14 @@ const CHUNK: usize = 256;
 /// Lix a fresh daemon process, which is far more than the daemon spends answering an edit's few
 /// hundred paths, so a batch spreads over new connections only when it's this large.
 const FRESH: usize = 4096;
-/// how much of a NAR goes into one frame. an add is bound by the daemon hashing the NAR, and 16 to
-/// 256 KiB frames add at the same speed, which 64 KiB sits inside (docs/records/frame-size.md).
+/// how much of a NAR goes into one frame. an add is bound by the daemon hashing the NAR, and
+/// docs/records/frame-size.md measured which frame sizes add at the same speed.
 const FRAME: usize = 64 * 1024;
 
 #[derive(Debug)]
 pub struct WorkerStore {
     operations: Arc<Pool>,
-    /// NAR reads have a pool of their own: an add whose sources are NARs read from this store holds
+    /// NAR reads have a pool of their own. an add whose sources are NARs read from this store holds
     /// one connection of each, and with one pool a batch of such adds could hold every connection
     /// while each waits for another.
     nars: Arc<Pool>,
@@ -60,12 +60,12 @@ pub struct WorkerStore {
     filling: OnceLock<Filling>,
     /// which await each add in flight is at, for [`WorkerStore::watching`].
     stages: Arc<AddStages>,
-    /// how much of a NAR goes into one frame: [`FRAME`] unless [`WorkerStore::with_frame`] set it.
+    /// how much of a NAR goes into one frame, [`FRAME`] unless [`WorkerStore::with_frame`] set it.
     frame: usize,
     /// when each connection either pool opened was opened, for [`WorkerStore::connections`].
     openings: Arc<served::Openings>,
     /// the process's connections to daemons here, which [`WorkerStore::connections`] pairs the
-    /// daemon's processes against; none over `ssh-ng`.
+    /// daemon's processes against. none over `ssh-ng`.
     local: Option<Arc<served::Local>>,
     /// where [`WorkerStore::connections`] reads the daemon's processes.
     procfs: Arc<served::Procfs>,
@@ -82,14 +82,16 @@ impl Drop for Filling {
     }
 }
 
-/// how many of a store's adds are at each await: waiting for an operations slot, sending their
-/// stream, and waiting on the daemon's reply, which starts as the stream does. it exists so a run
-/// that hangs can say which await an add sits in; it reports and decides nothing, and an add pays
-/// a relaxed atomic add and subtract per stage.
+/// how many of a store's adds are at each await, so a run that hangs can say which await an add
+/// sits in. it reports and decides nothing. an add pays a relaxed atomic add and subtract per
+/// stage.
 #[derive(Debug, Default)]
 struct AddStages {
+    /// waiting for an operations slot.
     acquiring: std::sync::atomic::AtomicUsize,
+    /// sending their stream.
     sending: std::sync::atomic::AtomicUsize,
+    /// waiting on the daemon's reply, which starts as the stream does.
     reading: std::sync::atomic::AtomicUsize,
     /// inside sending: waiting on a source's NAR for bytes, its opening included.
     source: std::sync::atomic::AtomicUsize,
@@ -159,10 +161,9 @@ impl Watching {
 impl WorkerStore {
     /// a store that opens nothing until [`StoreTransport::open`] or its first operation, so a
     /// command that finds it needs no daemon never starts one. at most `connections` operations
-    /// and `connections` NAR reads run at once; more wait for a slot. `store_dir` must be the
-    /// daemon's store, since every path is computed against it.
-    /// it reads no process of this machine's until [`WorkerStore::with_procfs`] gives it the
-    /// procfs its binary made.
+    /// and `connections` NAR reads run at once, and more wait for a slot. `store_dir` must be the
+    /// daemon's store, since every path is computed against it. it reads no process of this
+    /// machine's until [`WorkerStore::with_procfs`] gives it the procfs its binary made.
     pub fn new(endpoint: Endpoint, store_dir: StoreDir, connections: NonZeroUsize) -> Self {
         Self::among(
             endpoint,
@@ -212,8 +213,7 @@ impl WorkerStore {
     /// the connections the store opened since this was last asked, with the daemon process that
     /// served each one still open where it could be told apart, and this process's scheduling
     /// class. it lists every process in procfs, so a build or an owner asks it only for a trace
-    /// it keeps, as the last step before its build line, timed as a step of its own; over
-    /// `ssh-ng` no process here served them.
+    /// it keeps. over `ssh-ng` no process here served them.
     pub async fn connections(&self) -> served::Connections {
         let (openings, local, procfs) = (
             self.openings.clone(),
@@ -227,7 +227,7 @@ impl WorkerStore {
     }
 
     /// this store with `bytes` of a NAR in each frame its adds send, for a measurement that sets
-    /// the size; every other caller keeps [`FRAME`].
+    /// the size. every other caller keeps [`FRAME`].
     pub fn with_frame(mut self, bytes: NonZeroUsize) -> Self {
         self.frame = bytes.get();
         self
@@ -288,10 +288,9 @@ impl WorkerStore {
 
     /// every valid path in the store, from one request the daemon answers with one database
     /// query. `nix path-info --all` follows the same query with a path-info round trip per path to
-    /// sort its output, which at a few hundred thousand paths takes tens of seconds. it isn't on
-    /// [`StoreTransport`] because nothing the core does needs the whole store; measurements do.
-    /// the list comes in the daemon's order, unsorted, since at millions of paths a caller that
-    /// only counts them shouldn't pay for a set.
+    /// sort its output. it isn't on [`StoreTransport`] because nothing the core does needs the
+    /// whole store, and only measurements do. the list comes in the daemon's order, unsorted,
+    /// since at millions of paths a caller that only counts them shouldn't pay for a set.
     pub async fn query_all_valid(&self) -> Result<Vec<StorePath>, TransportError> {
         let dir = self.dir();
         let mut connection = self.operations.acquire().await?;
@@ -310,10 +309,9 @@ impl WorkerStore {
     /// all inside one framed stream, in an order where references come first.
     ///
     /// a source's NAR opens only when it's first read, which for a NAR read from a daemon is a
-    /// round trip. so while one NAR streams, the next ones are opened and their first bytes read,
-    /// and a batch of small changed outputs doesn't pay a round trip each in series. the stream
-    /// never waits for that: whatever is still opening when the current NAR ends carries on when
-    /// its turn comes, since a reader keeps its own progress.
+    /// round trip. so while one NAR streams, the next ones are opened and their first bytes read.
+    /// the stream never waits for that. whatever is still opening when the current NAR ends
+    /// carries on when its turn comes, since a reader keeps its own progress.
     async fn add_paths(&self, items: Vec<Added<'_>>) -> Result<(), TransportError> {
         if items.is_empty() {
             return Ok(());
@@ -337,7 +335,7 @@ impl WorkerStore {
             .writer
             .message
             .u64(op::ADD_MULTIPLE_TO_STORE)
-            // no repair, and signatures checked: an untrusted client gets both anyway.
+            // no repair, and signatures checked. an untrusted client gets both anyway.
             .u64(0)
             .u64(0);
         connection.writer.send().await?;
@@ -495,8 +493,8 @@ impl WorkerStore {
 }
 
 /// a build's mode as the worker protocol sends it. a check builds outputs that are already valid
-/// again and compares the bytes; the conformance checks hold every implementation to that. the
-/// mode between them, a repair, is one Shikumi never asks for.
+/// again and compares the bytes, and the conformance checks hold every implementation to that.
+/// the mode between them, a repair, is one Shikumi never asks for.
 #[derive(Debug, Clone, Copy)]
 enum Mode {
     Normal = 0,
@@ -513,12 +511,8 @@ impl StoreTransport for WorkerStore {
 
     /// opens the connections a build takes first, side by side: two for operations, one of which
     /// its hold keeps for good (see [`StoreTransport::hold`]), and one for NAR reads. it returns
-    /// once they're open, and the rest of the operations pool, a connection for each slot, opens
-    /// side by side in a task the store owns. a connection opened only when first needed puts a
-    /// handshake, and on a socket-activated daemon a process's start, on the path of whatever
-    /// needed it, so the pool is open before the units a build issues together ask for it; and
-    /// greeting the whole pool before returning put every one of those handshakes on the build's
-    /// path instead.
+    /// once they're open, and the rest of the operations pool opens in a task the store owns.
+    /// docs/architecture/store-transport.md says why the pool opens this way.
     async fn open(&self) -> Result<(), TransportError> {
         self.opened
             .get_or_try_init(|| async {
@@ -549,7 +543,7 @@ impl StoreTransport for WorkerStore {
         }
     }
 
-    /// one for each operations slot: each operation holds a pooled connection to its end.
+    /// one for each operations slot, since each operation holds a pooled connection to its end.
     fn operations(&self) -> Option<NonZeroUsize> {
         NonZeroUsize::new(self.operations.limit())
     }
@@ -567,7 +561,7 @@ impl StoreTransport for WorkerStore {
         &self,
         derivations: &[&StoreDerivation],
     ) -> Result<Vec<StorePath>, TransportError> {
-        // a `.drv` is a text file addressed by its contents and references; the daemon checks the
+        // a `.drv` is a text file addressed by its contents and references. the daemon checks the
         // address, and on registering it checks the output paths inside against its own
         // computation (`registerValidPath` in CppNix 2.35.3 `src/libstore/local-store.cc`).
         self.add_paths(
@@ -601,7 +595,7 @@ impl StoreTransport for WorkerStore {
         if targets.is_empty() {
             return Ok(Vec::new());
         }
-        // each target is a request of its own: in one request, a daemon gives up on the targets
+        // each target is a request of its own. in one request, a daemon gives up on the targets
         // left once one is found not to reproduce, and reports them as failures with no message,
         // as Lix 2.95.4 did in the conformance checks.
         let checks = targets
@@ -636,9 +630,9 @@ impl StoreTransport for WorkerStore {
     /// same connection. the daemon drops a connection's temporary roots when it closes, which is
     /// when the hold is dropped.
     ///
-    /// the connection is opened by the hold's first call and kept for every later one; calls made
+    /// the connection is opened by the hold's first call and kept for every later one. calls made
     /// at once go to the daemon together, as one request. a call that stops part way, by an error
-    /// or by being dropped, leaves half a reply on it, so the hold refuses further calls; what it
+    /// or by being dropped, leaves half a reply on it, so the hold refuses further calls. what it
     /// already holds stays held.
     async fn hold(
         &self,
@@ -674,7 +668,7 @@ impl StoreTransport for WorkerStore {
                     .message
                     .u64(op::QUERY_VALID_PATHS)
                     .paths(dir, chunk.iter())
-                    // don't substitute: validity here means in this store now.
+                    // don't substitute, since validity here means in this store now.
                     .u64(0);
                 connection.writer.flush().await?;
                 connection.reader.finish_work("query validity").await?;
@@ -792,7 +786,7 @@ impl StoreTransport for WorkerStore {
     }
 }
 
-/// writes a request while reading its replies, so neither side blocks on a full pipe: the daemon
+/// writes a request while reading its replies, so neither side blocks on a full pipe. the daemon
 /// logs while it reads, and pipelined replies arrive while requests still go out. the first error
 /// from either side ends both.
 async fn exchange<T>(
@@ -839,7 +833,7 @@ fn reference_order(items: &[Added<'_>]) -> Result<Vec<usize>, TransportError> {
     Ok(shikumi_parallel::batch::Graph::new(&waits_for).order()?)
 }
 
-/// one path an `AddMultipleToStore` stream carries. a source's NAR comes from its reader; a
+/// one path an `AddMultipleToStore` stream carries. a source's NAR comes from its reader. a
 /// `.drv`'s is rendered from its text only when the stream reaches it, so a batch of them holds one
 /// NAR at a time.
 enum Added<'a> {
@@ -1018,7 +1012,7 @@ fn result_line(key: &str, result: &BuildResult) -> String {
 }
 
 /// the NAR `NarFromPath` sends after its reply, read straight off the connection. the connection
-/// goes back to the pool once the last byte is read; dropped before then, it's closed, since the
+/// goes back to the pool once the last byte is read. dropped before then, it's closed, since the
 /// rest of the NAR would still be on it.
 struct ConnectionNar {
     connection: Option<Pooled>,
@@ -1114,8 +1108,8 @@ mod tests {
         u64::from_le_bytes(word)
     }
 
-    /// how many connections a store of one slot opens as it connects: one for its operations slot,
-    /// one for a hold, one for NARs.
+    /// how many connections a store of one slot opens as it connects. that's one for its
+    /// operations slot, one for a hold and one for NARs.
     const CONNECTED: usize = 3;
 
     /// accepts and greets the connections a store opens as it connects, and returns the one the
@@ -1132,8 +1126,8 @@ mod tests {
     }
 
     /// the stream of `streams` the next operation comes on, with that operation, and the rest.
-    /// each is read until one gives an operation; nothing is ever sent on the others meanwhile, so
-    /// the reads dropped with them lost no bytes. readiness alone can't tell: a stream whose
+    /// each is read until one gives an operation. nothing is ever sent on the others meanwhile, so
+    /// the reads dropped with them lost no bytes. readiness alone can't tell, since a stream whose
     /// greeting was just read can still report readable.
     async fn next_operation(mut streams: Vec<UnixStream>) -> (UnixStream, u64, Vec<UnixStream>) {
         let (index, op) = {
@@ -1204,7 +1198,7 @@ mod tests {
     }
 
     // a store given a frame size sends no NAR frame larger, and fills every frame but a NAR's
-    // last: a 20 KiB source at 4 KiB goes as full frames of 4 KiB.
+    // last. a 20 KiB source at 4 KiB goes as full frames of 4 KiB.
     #[test]
     fn the_frame_size_a_store_is_given_bounds_every_frame() {
         let directory = tempfile::tempdir().unwrap();
@@ -1264,7 +1258,7 @@ mod tests {
 
     // a source's NAR opens on its first read, which for a NAR read from a daemon is a round trip.
     // here the first source can't open until the second has started opening, so the add finishes
-    // only if later sources open while an earlier one streams; opened one after another, it hangs.
+    // only if later sources open while an earlier one streams. opened one after another, it hangs.
     #[test]
     fn a_later_source_opens_while_an_earlier_one_streams() {
         let directory = tempfile::tempdir().unwrap();
@@ -1320,9 +1314,9 @@ mod tests {
     }
 
     // an add moves through its stages as its awaits pass, and the store's view of it says which
-    // one it's at: a second add waits for the one operations slot while the first's source won't
-    // open, the first then sends and waits for a reply the daemon holds back, and once the daemon
-    // answers both finish and count nowhere.
+    // one it's at. a second add waits for the one operations slot while the first's source won't
+    // open. the first then sends and waits for a reply the daemon holds back. once the daemon
+    // answers, both finish and count nowhere.
     #[test]
     fn the_store_says_which_await_each_add_is_at() {
         let directory = tempfile::tempdir().unwrap();
@@ -1499,7 +1493,7 @@ mod tests {
             .collect()
     }
 
-    // a build's daemon connections are its pools' and its hold's, whatever its unit count: every
+    // a build's daemon connections are its pools' and its hold's, whatever its unit count. every
     // unit's queries, all at once, go over connections the pools keep, so a build of a thousand
     // units opens no more than one of a few hundred.
     #[test]
@@ -1569,9 +1563,9 @@ mod tests {
         });
     }
 
-    // a command that finds it needs no daemon opens no connection: a store opens none until it's
-    // opened or used, and opening it makes the three a build's first operations take, which a
-    // hold and the queries after it reuse.
+    // a command that finds it needs no daemon opens no connection. a store opens none until it's
+    // opened or used. opening it makes the three a build's first operations take, which a hold
+    // and the queries after it reuse.
     #[test]
     fn a_store_opens_no_connection_until_it_s_opened_and_then_its_pools() {
         let slots = NonZeroUsize::new(4).unwrap();
@@ -1585,8 +1579,8 @@ mod tests {
             assert_eq!(seen.lock().unwrap().len(), 0, "a new store connected");
             store.open().await.unwrap();
             store.open().await.unwrap();
-            // a connection for each operations slot, one for the build's hold, one for NARs: the
-            // first three as `open` returns, the rest from the store's fill after it.
+            // a connection for each operations slot, one for the build's hold and one for NARs.
+            // the first three open as `open` returns, the rest from the store's fill after it.
             let pools = slots.get() + 2;
             tokio::time::timeout(HANG, async {
                 while seen.lock().unwrap().len() < pools {
@@ -1631,12 +1625,12 @@ mod tests {
         (streams, accepting)
     }
 
-    /// how long a test waits for something the code under test has to do before calling it hung:
-    /// far past what any load makes it take, so the wait fails only when it would never come.
+    /// how long a test waits for something the code under test has to do before calling it hung.
+    /// it's far past what any load makes it take, so the wait fails only when it would never come.
     const HANG: Duration = Duration::from_secs(30);
 
-    /// whether `stream`'s other end hung up within [`HANG`]: its reads reach the end. what's still
-    /// unread, such as an unanswered greet's hello, is read past.
+    /// whether `stream`'s other end hung up within [`HANG`], so its reads reach the end. what's
+    /// still unread, such as an unanswered greet's hello, is read past.
     async fn hung_up(stream: &mut UnixStream) -> bool {
         let mut buffer = [0; 64];
         let to_end = async {
@@ -1652,7 +1646,7 @@ mod tests {
 
     // a build opens its store from its start, beside its planning, and waits for it only where it
     // first needs the store. the three connections its first steps take, the hold's, one for
-    // operations and the NAR one, are all it waits for: the rest of a 16-slot pool answers while
+    // operations and the NAR one, are all it waits for. the rest of a 16-slot pool answers while
     // the build plans and walks, off its path.
     #[test]
     fn opening_returns_once_its_first_three_connections_answer() {
@@ -1671,7 +1665,7 @@ mod tests {
         });
     }
 
-    // the store owns the rest of its pool's opening: dropped with greets still unanswered, it ends
+    // the store owns the rest of its pool's opening. dropped with greets still unanswered, it ends
     // them, and every connection it opened, idle or still greeting, is closed.
     #[test]
     fn dropping_a_store_ends_its_fill_and_closes_every_connection() {
@@ -1686,7 +1680,7 @@ mod tests {
                 .await
                 .expect("the store opened")
                 .unwrap();
-            // the pool's slots, one for the hold and one for NARs: the fill's three still greeting.
+            // the pool's slots, one for the hold and one for NARs. the fill's three still greet.
             let mut accepted = Vec::new();
             while accepted.len() < slots.get() + 2 {
                 let stream = tokio::time::timeout(HANG, streams.recv())
@@ -1706,7 +1700,7 @@ mod tests {
     }
 
     // every connection the store's pools open is read back once, with when it began, connected
-    // and was greeted in that order, and none given a process here: the fake daemon serves from
+    // and was greeted in that order, and none given a process here. the fake daemon serves from
     // this process, and no `nix-daemon --for` this test's pid runs.
     #[test]
     fn a_store_says_when_each_connection_it_opened_was_opened() {
@@ -1742,7 +1736,7 @@ mod tests {
     }
 
     // a store reads the daemon's processes from the procfs its binary gave it, never this
-    // machine's: one given a procfs with a `nix-daemon --for` this pid finds it, and one given none
+    // machine's. one given a procfs with a `nix-daemon --for` this pid finds it, and one given none
     // finds nothing and reads nothing.
     #[test]
     fn a_store_reads_the_daemon_s_processes_only_from_the_procfs_it_is_given() {
@@ -1774,7 +1768,7 @@ mod tests {
         });
     }
 
-    // a process that opens and drops stores for weeks holds only what's open: each store's
+    // a process that opens and drops stores for weeks holds only what's open. each store's
     // connections join the process's local ones as they're greeted and leave them as the store
     // drops, read or not, while a store kept throughout keeps its own there.
     #[test]
@@ -1813,7 +1807,7 @@ mod tests {
     }
 
     // a fill dropped before its greets first ran, as a store dropped straight after `open` drops
-    // its fill, still ends every greet it counted: one left pending would keep each later caller
+    // its fill, still ends every greet it counted. one left pending would keep each later caller
     // with no idle connection waiting for it for good.
     #[test]
     fn a_fill_dropped_before_its_greets_run_leaves_none_pending() {
@@ -1943,7 +1937,7 @@ mod tests {
     }
 
     /// how many connections a store of `slots` has opened once its whole pool is open, a connection
-    /// for each slot, one for the hold and one for NARs: its fill opens the rest after `open`
+    /// for each slot, one for the hold and one for NARs. its fill opens the rest after `open`
     /// returns, so a test counting what a later step opens starts from there.
     async fn filled(seen: &Seen, slots: usize) -> usize {
         let pool = slots + 2;
@@ -2019,7 +2013,7 @@ mod tests {
 
     // a build's units become ready together and their first operations run at once, as many as
     // the pool has slots, on the runtime thread that issues them. a connection opened for one of
-    // them puts a connect and a handshake there, ahead of every unit asked after it: the store
+    // them puts a connect and a handshake there, ahead of every unit asked after it. the store
     // has one open for each slot once the build's hold has taken its own.
     #[test]
     fn operations_that_run_at_once_after_a_hold_find_their_connections_open() {
@@ -2053,7 +2047,7 @@ mod tests {
     }
 
     // a build's units grow its one hold as each finds an index hit. taken in turn, each would wait
-    // for every earlier one's round trip on the hold's connection; calls made at once go to the
+    // for every earlier one's round trip on the hold's connection. calls made at once go to the
     // daemon together instead.
     #[test]
     fn holds_grown_at_once_go_to_the_daemon_together() {
@@ -2215,7 +2209,7 @@ mod tests {
     }
 
     /// tells a fake daemon's connection how a build was told, if it was, and returns the operations
-    /// it read with their fields: a SetOptions's thirteen words, then the build's code. the daemon
+    /// it read with their fields, a SetOptions's thirteen words, then the build's code. the daemon
     /// hangs up once it has the build, so the build fails at once.
     fn told_to_daemon(told: Option<Told>) -> Vec<(u64, Vec<u64>)> {
         let directory = tempfile::tempdir().unwrap();
@@ -2253,7 +2247,7 @@ mod tests {
     }
 
     // a told build sets every field SetOptions carries, so each one but its cores and jobs has to
-    // be what the client's configuration says, never a constant of Shikumi's: a daemon's
+    // be what the client's configuration says, never a constant of Shikumi's. a daemon's
     // max-silent-time watchdog or `substitute = false` would otherwise be switched off.
     #[test]
     fn a_told_build_tells_the_daemon_the_client_configuration() {
@@ -2288,7 +2282,7 @@ mod tests {
 
     // a daemon keeps what a connection told it for as long as the connection lasts, so a build
     // told nothing that ran on a told connection would build under the told settings, not the
-    // daemon's own: an untold build has to close a told connection rather than use it.
+    // daemon's own. an untold build has to close a told connection rather than use it.
     #[test]
     fn an_untold_build_never_runs_on_a_told_connection() {
         let directory = tempfile::tempdir().unwrap();
@@ -2348,7 +2342,7 @@ mod tests {
     }
 
     // a build whose future is dropped, as a cancelled command's would be, must hang up on the
-    // daemon: that hangup is what makes the daemon stop the build.
+    // daemon. that hangup is what makes the daemon stop the build.
     #[test]
     fn a_dropped_build_closes_its_connection() {
         let directory = tempfile::tempdir().unwrap();
@@ -2357,7 +2351,7 @@ mod tests {
             let listener = UnixListener::bind(&socket).unwrap();
             let daemon = tokio::spawn(async move {
                 let (mut stream, op, _others) = first_operation(&listener).await;
-                // the build never finishes; this returns once the client hangs up.
+                // the build never finishes. this returns once the client hangs up.
                 let mut rest = Vec::new();
                 stream.read_to_end(&mut rest).await.unwrap();
                 op
@@ -2381,7 +2375,7 @@ mod tests {
         });
     }
 
-    // the daemon's own words, and what it logged first, reach the caller; the connection that
+    // the daemon's own words, and what it logged first, reach the caller. the connection that
     // carried the error isn't used again.
     #[test]
     fn a_daemon_error_reaches_the_caller_and_retires_its_connection() {

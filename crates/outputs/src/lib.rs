@@ -1,8 +1,10 @@
-//! what the core does with a unit's outputs once they're built, over either store transport:
-//! re-addressing them as content-addressed sources, which early cutoff rests on; rooting the live
-//! ones in a worktree's root generations so the daemon's garbage collector keeps them, and naming
-//! the next one while its paths are on their way to the store; and keeping recently used ones
-//! rooted for every worktree through the warm manifest, which is eviction.
+//! what the core does with a unit's outputs once they're built, over either store transport.
+//!
+//! - re-addressing them as content-addressed sources, which early cutoff rests on.
+//! - rooting the live ones in a worktree's root generations, so the daemon's garbage collector
+//!   keeps them, and naming the next generation while its paths are on their way to the store.
+//! - keeping recently used ones rooted for every worktree through the warm manifest, which is
+//!   eviction.
 
 mod guards;
 mod pending;

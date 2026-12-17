@@ -1,23 +1,18 @@
 //! a lock many holders share and one worker takes whole, a chunk at a time, that keeps no sharer
 //! waiting past the chunk in progress.
 //!
-//! a bare `flock` won't do it: a worker that lets its lock go and takes it again at once is
-//! usually running when the kernel wakes the sharers waiting for it, so it gets the lock again
+//! a bare `flock` won't do it. a worker that lets its lock go and takes it again at once is
+//! usually running when the kernel wakes the sharers waiting for it. so it gets the lock again
 //! first, chunk after chunk, and a sharer waits for all of them. so a sharer holds a second lock,
-//! the queue, shared from before it asks for the first until it has it, and a worker that has the
-//! first whole checks the queue before its chunk: a sharer waiting there gets the first back, and
+//! the queue, shared from before it asks for the first until it has it. a worker that has the
+//! first whole checks the queue before its chunk. a sharer waiting there gets the first back, and
 //! the worker waits until every such sharer is in before it asks again. the worker never holds
 //! the queue while it waits for the first, so a sharer that comes later waits only for the chunk
 //! in progress, never for the other sharers.
 //!
-//! a chunk's one call can stall in the kernel for as long as the filesystem takes, so a sharer
-//! that may not wait that long asks with a patience: past it, it goes on holding only the queue,
-//! which keeps the worker from starting another chunk until it lets go, while the stalled call
-//! finishes beside it. a worker that can stop between the steps of its chunk asks [`Whole::wanted`]
-//! before each. a worker that may not wait for sharers to leave a gap asks for the lock whole
-//! with a patience of its own, and goes without it past that. a worker whose steps may not run
-//! beside sharers at all holds no lock: it looks, with [`Look::idle`], before each step, and
-//! stops at the first look that finds a sharer.
+//! a worker that can stop between the steps of its chunk asks [`Whole::wanted`] before each. a
+//! worker whose steps may not run beside sharers at all holds no lock. it looks, with
+//! [`Look::idle`], before each step, and stops at the first look that finds a sharer.
 
 use std::fs::File;
 use std::io;
@@ -33,8 +28,8 @@ pub struct Turns {
     queue: PathBuf,
 }
 
-/// a sharer's hold until it's dropped: the lock shared, or, for one whose patience ran out, the
-/// queue shared in its place.
+/// a sharer's hold until it's dropped. it's the lock shared, or, for one whose patience ran out,
+/// the queue shared in its place.
 #[derive(Debug)]
 pub struct Shared {
     _held: Held,
@@ -95,9 +90,12 @@ impl Turns {
         })
     }
 
-    /// the lock shared, as [`Turns::share`] has it, if it comes within `patience`; past that, the
-    /// queue held shared in its place, so the chunk in progress finishes beside the sharer and no
-    /// other starts until it's dropped. it blocks for `patience` at most.
+    /// the lock shared, as [`Turns::share`] has it, if it comes within `patience`. past that it
+    /// gives the queue held shared in its place, so the chunk in progress finishes beside the
+    /// sharer and no other starts until it's dropped. it blocks for `patience` at most.
+    ///
+    /// it's for a sharer that may not wait as long as a chunk's one call can stall in the kernel,
+    /// which is as long as the filesystem takes.
     pub fn share_within(&self, patience: Duration) -> io::Result<Shared> {
         let queue = open(&self.queue)?;
         queue.lock_shared()?;
@@ -133,7 +131,7 @@ impl Turns {
                     return Ok(Whole { _held: lock, queue });
                 }
                 Err(std::fs::TryLockError::WouldBlock) => {
-                    // a sharer waits: it gets the lock, and this waits until it's in.
+                    // a sharer waits. it gets the lock, and this waits until it's in.
                     lock.unlock()?;
                     queue.lock()?;
                     queue.unlock()?;
@@ -144,8 +142,9 @@ impl Turns {
     }
 
     /// the lock whole, as [`Turns::whole`] has it, if no sharer holds it or waits for it at some
-    /// look within `patience`; none past that. sharers that hold it back to back leave a blocking
-    /// worker no gap, since the kernel gives a waiting whole lock no turn before new shared ones.
+    /// look within `patience`, and none past that. it's for a worker that may not wait for
+    /// sharers to leave a gap. sharers that hold it back to back leave a blocking worker no gap,
+    /// since the kernel gives a waiting whole lock no turn before new shared ones.
     pub fn whole_within(&self, patience: Duration) -> io::Result<Option<Whole>> {
         let (lock, queue) = (open(&self.lock)?, open(&self.queue)?);
         let until = Instant::now() + patience;
@@ -156,7 +155,7 @@ impl Turns {
                         queue.unlock()?;
                         return Ok(Some(Whole { _held: lock, queue }));
                     }
-                    // a sharer waits: it gets the lock first.
+                    // a sharer waits, and it gets the lock first.
                     Err(std::fs::TryLockError::WouldBlock) => lock.unlock()?,
                     Err(std::fs::TryLockError::Error(error)) => return Err(error),
                 },
@@ -181,7 +180,7 @@ impl Turns {
 
 impl Look {
     /// whether no sharer holds the lock or waits for it now, a sharer that went on past its
-    /// patience among them. it never waits: it takes the lock whole for as long as two tries take
+    /// patience among them. it never waits. it takes the lock whole for as long as two tries take
     /// and lets it go, so a sharer that asks meanwhile waits for no more than that.
     pub fn idle(&self) -> io::Result<bool> {
         match self.lock.try_lock() {
@@ -232,8 +231,8 @@ mod tests {
     /// how long a step of another process or thread may take before the test fails naming it.
     const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-    // run by the test below as a process of its own: shares the lock, says so, and holds it until
-    // its stdin closes.
+    // run by the test below as a process of its own. it shares the lock, says so, and holds it
+    // until its stdin closes.
     #[test]
     #[ignore = "run by a_worker_lets_a_waiting_sharer_in_before_it_takes_the_lock_again"]
     fn a_sharer_in_a_process_of_its_own() {
@@ -245,7 +244,7 @@ mod tests {
     }
 
     /// whether a lock request on the file with inode `inode` is waiting, as `/proc/locks` lists
-    /// it: a blocked request's line has `->` before its type.
+    /// it. a blocked request's line has `->` before its type.
     fn waiting_on(inode: u64) -> bool {
         let locks = std::fs::read_to_string("/proc/locks").unwrap();
         locks.lines().any(|line| {
@@ -258,7 +257,7 @@ mod tests {
 
     // the kernel lets a worker that gives its lock up and asks again at once get it back before
     // a sharer it woke, so a bare lock can keep a sharer waiting chunk after chunk. here the
-    // sharer is a process the test stops while it waits, which forces that order: a worker that
+    // sharer is a process the test stops while it waits, which forces that order. a worker that
     // doesn't check the queue takes the lock again first, every time, and one that does waits for
     // the sharer.
     #[test]
@@ -289,7 +288,7 @@ mod tests {
         let pid = rustix::process::Pid::from_raw(raw).expect("a child's pid isn't zero");
         rustix::process::kill_process(pid, rustix::process::Signal::STOP).unwrap();
         // stopped, its wait for the lock is given up until it's let go on, so nothing the kernel
-        // does at the release can hand it the lock first: it holds only the queue.
+        // does at the release can hand it the lock first. it holds only the queue.
         assert!(
             shikumi_testing::within(WAIT, || {
                 shikumi_testing::scheduler_state(format!("/proc/{raw}")) == 'T'
@@ -357,7 +356,7 @@ mod tests {
     }
 
     // a sharer whose patience runs out while a worker holds the lock goes on holding the queue,
-    // and keeps the worker from taking the lock again until it lets go; with the lock free it
+    // and keeps the worker from taking the lock again until it lets go. with the lock free it
     // simply shares it.
     #[test]
     fn a_sharer_past_its_patience_goes_on_and_holds_the_worker_off() {
@@ -393,7 +392,7 @@ mod tests {
     }
 
     // a look finds the lock idle only with no sharer in it or queued for it, a sharer that went
-    // on past its patience included, and holds nothing after: a sharer that comes next gets in.
+    // on past its patience included, and holds nothing after. a sharer that comes next gets in.
     #[test]
     fn a_look_is_idle_only_without_a_sharer_and_holds_nothing() {
         let directory = tempfile::tempdir().unwrap();

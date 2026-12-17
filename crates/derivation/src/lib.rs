@@ -1,6 +1,6 @@
 //! store paths, NAR serialization and derivation synthesis, computed bit for bit as CppNix,
 //! Determinate Nix and Lix compute them. this crate is the one place Shikumi computes a store
-//! path; the store transport and the conformance harness take paths from it and never re-derive
+//! path. the store transport and the conformance harness take paths from it and never re-derive
 //! one.
 
 mod address;

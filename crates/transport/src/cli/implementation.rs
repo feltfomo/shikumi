@@ -23,7 +23,8 @@ impl fmt::Display for Family {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Implementation {
     pub family: Family,
-    /// the product's own version: for Determinate Nix its release, not the CppNix it's based on.
+    /// the product's own version. for Determinate Nix it's its release, not the CppNix it's
+    /// based on.
     pub version: String,
     /// the first line of `nix --version`, as printed.
     pub banner: String,
@@ -38,8 +39,8 @@ pub(crate) enum Dialect {
     /// beside its method and algorithm (`lix/libstore/derivations.cc`, Lix 2.95.4).
     Legacy,
     /// CppNix 2.33 and later: `version: 4`, store path base names, `inputs.srcs` and
-    /// `inputs.drvs`, and a fixed output as a method and an SRI hash (`src/libstore/
-    /// derivations.cc`, CppNix 2.35.3; format change in `rl-2.33.md`).
+    /// `inputs.drvs`, and a fixed output as a method and an SRI hash
+    /// (`src/libstore/derivations.cc`, CppNix 2.35.3). the format changed in `rl-2.33.md`.
     V4,
 }
 
@@ -76,11 +77,11 @@ impl Implementation {
         let (major, minor) = self.release;
         match self.family {
             Family::Lix => Some(Dialect::Legacy),
-            // CppNix 2.32 wrote base names in format 3 and older versions absolute paths without
-            // a version; neither is something this transport writes.
+            // CppNix 2.32 wrote base names in format 3, and older versions absolute paths without
+            // a version. this transport writes neither.
             Family::CppNix => ((major, minor) >= (2, 33)).then_some(Dialect::V4),
             // Determinate Nix's banner doesn't name the CppNix it's built on. 3.24 is CppNix
-            // 2.35.3 underneath (`.version` in its v3.24.2 tag); earlier releases aren't checked,
+            // 2.35.3 underneath (`.version` in its v3.24.2 tag). earlier releases aren't checked,
             // so they're refused rather than guessed at.
             Family::Determinate => ((major, minor) >= (3, 24)).then_some(Dialect::V4),
         }

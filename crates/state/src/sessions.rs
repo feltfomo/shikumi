@@ -1,6 +1,6 @@
-//! the records of warm sessions: per worktree's slot of a key, the record its keep took of the
+//! the records of warm sessions. each worktree's slot of a key has the record its keep took of the
 //! session there, so a check of the slot and a seed of another worktree find it. what a record
-//! holds, and the rule that trusts a slot by it, is shikumi-stat's; where slots are and how a
+//! holds, and the rule that trusts a slot by it, is shikumi-stat's. where slots are and how a
 //! worktree seeds from another's is in docs/architecture/rust-incremental.md, under Lifecycle.
 
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use shikumi_derivation::Sha256;
 use crate::StateError;
 use crate::database::{Read, Write};
 
-/// a slot's kept session: the slot is its worktree's sessions directory joined with the key's
+/// a slot's kept session. the slot is its worktree's sessions directory joined with the key's
 /// hex.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeptSession {
@@ -136,7 +136,7 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
 }
 
 impl Write<'_> {
-    /// records `kept` as its slot's session, replacing what was recorded there; a keep is a use.
+    /// records `kept` as its slot's session, replacing what was recorded there. a keep is a use.
     pub fn keep_session(&self, kept: &KeptSession) -> Result<(), StateError> {
         self.writing(crate::durability::Kind::Session, || {
             self.connection
@@ -213,7 +213,7 @@ mod tests {
         }
     }
 
-    // a key's slots are found newest kept first, whichever worktree holds them; a slot's record
+    // a key's slots are found newest kept first, whichever worktree holds them. a slot's record
     // is replaced by its next keep and gone once forgotten, and a use moves only its use.
     #[test]
     fn a_key_finds_its_slots_newest_first_in_every_worktree() {

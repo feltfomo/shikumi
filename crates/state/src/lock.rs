@@ -1,8 +1,8 @@
-//! a lock file's lock, the one way Shikumi serializes across processes: the generations, a
+//! a lock file's lock, the one way Shikumi serializes across processes. the generations, a
 //! worktree's ingest owner and the paths it adds, a slot's keep, the memory root's records and
-//! upkeep, and the two locks [`crate::turns`] holds. the lock is the open file's, so it goes when
-//! that file closes, a holder that dies included, and a second open of the same file in one
-//! process conflicts with the first as another process's would.
+//! upkeep, and the two locks [`crate::turns`] holds all take one. the lock is the open file's, so
+//! it goes when that file closes, a holder that dies included. a second open of the same file in
+//! one process conflicts with the first as another process's would.
 
 use std::fs::File;
 use std::io;
@@ -38,9 +38,9 @@ pub fn try_take(path: &Path) -> io::Result<Option<File>> {
     }
 }
 
-/// what a taker does once it holds a lock: nothing, or what its `on_wait` returned to call, such
-/// as a trace's record of the take. what that call returns is kept with the lock and dropped just
-/// after the lock goes, so a trace's record of the hold ends at the release.
+/// what a taker does once it holds a lock. it's nothing, or what its `on_wait` returned to call,
+/// such as a trace's record of the take. what that call returns is kept with the lock and dropped
+/// just after the lock goes, so a trace's record of the hold ends at the release.
 pub trait Held {
     type Holding: Send + Sync + 'static;
     fn held(self) -> Self::Holding;
@@ -58,10 +58,10 @@ impl<F: FnOnce() -> R, R: Send + Sync + 'static> Held for F {
     }
 }
 
-/// a held lock: the open file it's on, and what its taker keeps beside it until it lets it go.
+/// a held lock, the open file it's on, and what its taker keeps beside it until it lets it go.
 #[derive(Debug)]
 pub struct Lock {
-    // fields drop in their order: the file closes, which lets the lock go, before what the taker
+    // fields drop in their order. the file closes, which lets the lock go, before what the taker
     // kept is dropped.
     file: File,
     _holding: Box<dyn std::any::Any + Send + Sync>,
@@ -77,9 +77,9 @@ impl Lock {
 }
 
 /// the lock at `path`, waiting for whoever holds it. `on_wait` is called with `path` as the take
-/// starts, and what it returns once the lock is held, whether anyone held it or not: a take no one
-/// contends still costs its open and its lock, so a taker with a trace records every take, which
-/// lock and how long. it blocks, so async code calls it off the runtime's workers.
+/// starts, and what it returns once the lock is held, whether anyone held it or not. a take no
+/// one contends still costs its open and its lock, so a taker with a trace records every take,
+/// which lock and how long. it blocks, so async code calls it off the runtime's workers.
 pub fn take<H: Held>(path: &Path, on_wait: impl FnOnce(&Path) -> H) -> io::Result<Lock> {
     let waiting = on_wait(path);
     let file = open(path)?;

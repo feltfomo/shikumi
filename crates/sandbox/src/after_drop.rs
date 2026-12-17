@@ -1,5 +1,5 @@
-//! blocking work a drop leaves, such as removing a run's scratch or waiting for a slot's processes
-//! to end, where nothing is left to await it.
+//! runs the blocking work a drop leaves, such as removing a run's scratch or waiting for a slot's
+//! processes to end, where nothing is left to await it.
 
 use std::cell::Cell;
 
@@ -9,13 +9,14 @@ thread_local! {
     static HERE: Cell<bool> = const { Cell::new(false) };
 }
 
-/// runs `work` on the runtime's blocking pool, off its workers, or here with no runtime, as at
-/// exit, or inside work this module already runs, such as a slot's end. a runtime that's shutting
-/// down drops blocking work it hasn't started rather than run it (tokio 1.54.1
-/// runtime/blocking/pool.rs, `spawn_blocking` after shutdown), so the work runs from a guard,
-/// wherever that's dropped: unstarted, it runs on the thread dropping it. a runtime that's dropped
-/// waits for its blocking pool, so the work ends with it either way. the job is named by the call
-/// that left it, not by this one.
+/// runs `work` on the runtime's blocking pool, off its workers. with no runtime, as at exit, or
+/// inside work this module already runs, such as a slot's end, it runs here.
+///
+/// a runtime that's shutting down drops blocking work it hasn't started rather than run it (tokio
+/// 1.54.1 runtime/blocking/pool.rs, `spawn_blocking` after shutdown). so the work runs from a
+/// guard, and a guard dropped unstarted runs it on the thread dropping it. a runtime that's
+/// dropped waits for its blocking pool, so the work ends with it either way. the job is named by
+/// the call that left it, not by this one.
 #[track_caller]
 pub fn after_drop(work: impl FnOnce() + Send + 'static) {
     struct Guard<F: FnOnce()>(Option<F>);
@@ -35,9 +36,9 @@ pub fn after_drop(work: impl FnOnce() + Send + 'static) {
     }
 }
 
-/// runs `work` on this thread with every [`after_drop`] inside it done here too: `work` is
-/// already off the runtime's workers, and one job each for what its drops leave would only queue
-/// thread starts under the blocking pool's lock behind it.
+/// runs `work` on this thread, with every [`after_drop`] inside it done here too. `work` is
+/// already off the runtime's workers. a job for each thing its drops leave would only queue thread
+/// starts behind it under the blocking pool's lock.
 pub(crate) fn here<R>(work: impl FnOnce() -> R) -> R {
     struct Restore(bool);
     impl Drop for Restore {
@@ -55,9 +56,9 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    // a runtime that's shutting down drops the tasks it still holds, a build's among them, and
-    // blocking work a drop then hands it is dropped unstarted; the work still runs, so a slot's
-    // view or a build's run directories don't stay behind because their runtime ended first.
+    // a runtime that's shutting down drops the tasks it still holds, a build's among them. it
+    // drops blocking work a drop then hands it unstarted. the work still runs, so a slot's view or
+    // a build's run directories don't stay behind because their runtime ended first.
     #[test]
     fn work_a_drop_left_runs_even_when_its_runtime_is_shutting_down() {
         let runtime = tokio::runtime::Builder::new_current_thread()

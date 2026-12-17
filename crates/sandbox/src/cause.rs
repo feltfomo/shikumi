@@ -5,85 +5,60 @@
 
 use std::fmt;
 
-/// declares [`Setup`] once: the enum, the code a sandbox's process reports a step by, and what
-/// each step is called for a user all come from the one list below.
-macro_rules! setup {
-    ($($(#[doc = $doc:literal])* $step:ident => $describe:literal,)*) => {
-        /// a step of a sandbox's setup, in the order a run takes them.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        #[repr(u8)]
-        pub enum Setup {
-            $($(#[doc = $doc])* $step,)*
-        }
-
-        impl Setup {
-            pub(crate) const ALL: &'static [Setup] = &[$(Setup::$step,)*];
-
-            /// the code a sandbox's process reports the step by. it's the discriminant, so a process
-            /// that may only make system calls reports it without a lookup that could fail.
-            pub(crate) const fn code(self) -> u8 {
-                self as u8
-            }
-
-            /// the step a reported code names.
-            pub(crate) fn from_code(code: u8) -> Option<Self> {
-                Self::ALL.get(usize::from(code)).copied()
-            }
-
-            fn describe(self) -> &'static str {
-                match self {
-                    $(Self::$step => $describe,)*
-                }
-            }
-        }
-    };
+shikumi_closed::closed_set! {
+    /// a step of a sandbox's setup, in the order a run takes them, with what it's called for a
+    /// user.
+    #[repr(u8)]
+    pub enum Setup (describe: &'static str) {
+        /// creating the slot's user, PID, network and mount namespaces.
+        Unshare => { describe: "creating its namespaces" },
+        /// creating a run's own user, PID, IPC and UTS namespaces, nested in the slot's.
+        RunNamespaces => { describe: "creating a run's namespaces" },
+        /// moving between the slot's control and run mount namespaces.
+        Switch => { describe: "switching between its mount namespaces" },
+        /// denying `setgroups`, which an unprivileged group map requires first.
+        Groups => { describe: "denying setgroups in its user namespace" },
+        UserMap => { describe: "mapping its user" },
+        GroupMap => { describe: "mapping its group" },
+        Hostname => { describe: "setting its host name" },
+        Keyring => { describe: "giving a run its own keyring" },
+        /// making every mount private, so nothing the run mounts reaches the host.
+        PrivateMounts => { describe: "making its mounts private" },
+        Root => { describe: "mounting its root" },
+        /// mounting the slot's view, a tmpfs of its own, and handing Shikumi a descriptor of it.
+        View => { describe: "mounting its view in memory" },
+        Directory => { describe: "making a directory in its root" },
+        File => { describe: "writing a file in its root" },
+        Bind => { describe: "binding an input into its root" },
+        Remount => { describe: "making an input read-only" },
+        Unmount => { describe: "taking down an input the run no longer has" },
+        Link => { describe: "making an input that's a link" },
+        /// mounting a run's own empty directory, such as `/build`, and taking it down after.
+        Scratch => { describe: "mounting a run's scratch directory" },
+        /// making the root read-only, so a run can't leave anything in it for the next.
+        ReadOnlyRoot => { describe: "making its root read-only" },
+        FirstProcess => { describe: "starting its first process" },
+        DeathSignal => { describe: "tying its process to Shikumi's" },
+        /// switching to the private root and detaching the host's.
+        Pivot => { describe: "switching to its root" },
+        WorkingDirectory => { describe: "entering its working directory" },
+        NoNewPrivileges => { describe: "dropping the right to gain privileges" },
+        Descriptors => { describe: "keeping inherited descriptors from the program" },
+        DescriptorLimit => { describe: "giving the program the descriptor limit Shikumi was started with" },
+    }
 }
 
-setup! {
-    /// creating the slot's user, PID, network and mount namespaces.
-    Unshare => "creating its namespaces",
-    /// creating a run's own user, PID, IPC and UTS namespaces, nested in the slot's.
-    RunNamespaces => "creating a run's namespaces",
-    /// moving between the slot's control and run mount namespaces.
-    Switch => "switching between its mount namespaces",
-    /// denying `setgroups`, which an unprivileged group map requires first.
-    Groups => "denying setgroups in its user namespace",
-    UserMap => "mapping its user",
-    GroupMap => "mapping its group",
-    Hostname => "setting its host name",
-    /// giving a run a session keyring of its own.
-    Keyring => "giving a run its own keyring",
-    /// making every mount private, so nothing the run mounts reaches the host.
-    PrivateMounts => "making its mounts private",
-    /// mounting the private root.
-    Root => "mounting its root",
-    /// mounting the slot's view, a tmpfs of its own, and handing Shikumi a descriptor of it.
-    View => "mounting its view in memory",
-    Directory => "making a directory in its root",
-    File => "writing a file in its root",
-    Bind => "binding an input into its root",
-    /// making a bind read-only.
-    Remount => "making an input read-only",
-    /// taking down a bind the slot's previous run had and this one doesn't.
-    Unmount => "taking down an input the run no longer has",
-    /// making the link an input is when it's a link itself.
-    Link => "making an input that's a link",
-    /// mounting a run's own empty directory, such as `/build`, and taking it down after.
-    Scratch => "mounting a run's scratch directory",
-    /// making the root read-only, so a run can't leave anything in it for the next.
-    ReadOnlyRoot => "making its root read-only",
-    /// starting the run's first process in its PID namespace.
-    FirstProcess => "starting its first process",
-    /// tying the slot's process's life to Shikumi's.
-    DeathSignal => "tying its process to Shikumi's",
-    /// switching to the private root and detaching the host's.
-    Pivot => "switching to its root",
-    WorkingDirectory => "entering its working directory",
-    NoNewPrivileges => "dropping the right to gain privileges",
-    /// keeping every descriptor the program would inherit from reaching it.
-    Descriptors => "keeping inherited descriptors from the program",
-    /// giving the program the limit on open descriptors Shikumi was started with.
-    DescriptorLimit => "giving the program the descriptor limit Shikumi was started with",
+impl Setup {
+    /// the code a sandbox's process reports the step by. it's the discriminant, so a process that
+    /// may only make system calls reports it without a lookup that could fail.
+    pub(crate) const fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// the step a reported code names.
+    pub(crate) fn from_code(code: u8) -> Option<Self> {
+        Self::ALL.get(usize::from(code)).copied()
+    }
 }
 
 /// a kernel setting that restricts user namespaces, by its sysctl name. each one's effect is as
@@ -117,7 +92,7 @@ impl Setting {
         }
     }
 
-    /// the setting's value from `/proc/sys`, where a sysctl's dots are directories; `None` where
+    /// the setting's value from `/proc/sys`, where a sysctl's dots are directories. `None` where
     /// this kernel has no such setting.
     fn read(self) -> Option<u64> {
         let path = format!("/proc/sys/{}", self.name().replace('.', "/"));
@@ -145,12 +120,12 @@ pub enum Cause {
     NoUserNamespaces,
     /// a step failed for a reason none of the known restrictions explains.
     Refused { step: Setup, errno: i32 },
-    /// the sandbox's process couldn't be prepared or started, so no setup step ran: no namespace
-    /// was tried. what failed is in the message.
+    /// the sandbox's process couldn't be prepared or started, so no setup step ran and no
+    /// namespace was tried. what failed is in the message.
     Failed(String),
 }
 
-/// the kernel settings that restrict user namespaces, as read; `None` where the setting doesn't
+/// the kernel settings that restrict user namespaces, as read. `None` where the setting doesn't
 /// exist on this kernel.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Restrictions {
@@ -174,7 +149,7 @@ impl Cause {
     pub(crate) fn diagnose(step: Setup, errno: i32, restrictions: Restrictions) -> Self {
         let denied = errno == libc::EPERM || errno == libc::EACCES;
         // a step that makes a user namespace fails in its own ways, which the settings below
-        // explain; every other step fails only as any step can.
+        // explain. every other step fails only as any step can.
         let making = matches!(step, Setup::Unshare | Setup::RunNamespaces).then_some(errno);
         match making {
             Some(libc::EINVAL) => Self::NoUserNamespaces,
@@ -276,7 +251,7 @@ mod tests {
     }
 
     // each restriction fails a different step in a different way, and the diagnosis has to name
-    // the one in force: AppArmor lets the namespace be made and stops what needs a capability.
+    // the one in force. AppArmor lets the namespace be made and stops what needs a capability.
     #[test]
     fn each_restriction_is_named_from_the_step_it_stops_and_the_setting_in_force() {
         let cases = [

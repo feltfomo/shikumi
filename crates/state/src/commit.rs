@@ -1,4 +1,4 @@
-//! the committer: the one thread that runs this process's writes, taking everything its bounded
+//! the committer, the one thread that runs this process's writes. it takes everything its bounded
 //! queue holds into one transaction, each write under a savepoint of its own. when it answers,
 //! why writes are grouped, what a failure takes with it, what a lost commit costs, how long the
 //! thread lives and why it never checkpoints are in docs/architecture/roots-and-state.md.
@@ -26,20 +26,25 @@ const GROUP: usize = 256;
 /// ran.
 type Answer<T> = (std::thread::Result<Result<T, StateError>>, WriteTimes);
 
-/// when a write's parts ran, from and to on the monotonic clock, one after another: waiting in the
-/// committer's queue until its group's transaction began, that transaction's wait for SQLite's
-/// write lock, the writes of its group run before it, its own run, the group's writes after it,
-/// SQLite's commit, and the WAL's sync where the group asked for one, empty where it didn't; and
-/// the WAL's size in pages at the commit's hook, none where the commit called no hook.
+/// when a write's parts ran, each from and to on the monotonic clock, one after another in the
+/// order of the fields.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WriteTimes {
+    /// waiting in the committer's queue until its group's transaction began.
     pub queue: (u64, u64),
+    /// that transaction's wait for SQLite's write lock.
     pub lock: (u64, u64),
+    /// the writes of its group that ran before it.
     pub before: (u64, u64),
+    /// its own run.
     pub rows: (u64, u64),
+    /// the writes of its group that ran after it.
     pub after: (u64, u64),
+    /// SQLite's commit.
     pub commit: (u64, u64),
+    /// the WAL's sync where the group asked for one, empty where it didn't.
     pub sync: (u64, u64),
+    /// the WAL's size in pages at the commit's hook, none where the commit called no hook.
     pub wal_pages: Option<u32>,
 }
 
@@ -61,7 +66,7 @@ struct Hooked {
 
 /// the hook SQLite calls inside each commit of `connection` once the commit's frames are in the
 /// WAL. it takes the place of SQLite's own, `sqlite3WalDefaultHook` (sqlite3.c 3.54.1), which
-/// would checkpoint inside the commit once the WAL reached its threshold; this one checkpoints
+/// would checkpoint inside the commit once the WAL reached its threshold. this one checkpoints
 /// nothing, so a commit never pays for the WAL's size, and only keeps what it saw for the
 /// commit's times. the database's checkpointer copies the WAL.
 fn watch_wal(
@@ -109,7 +114,7 @@ where
     fn run(&mut self, write: &Write<'_>) -> bool {
         let run = self.run.take().expect("a queued write runs once");
         let from = shikumi_parallel::monotonic_ns();
-        // a panic stays with the write that raised it: its savepoint rolls back, the rest of the
+        // a panic stays with the write that raised it. its savepoint rolls back, the rest of the
         // group commits, and the caller's thread carries on with it.
         let value = std::panic::catch_unwind(AssertUnwindSafe(|| run(write)));
         self.rows = Some((from, shikumi_parallel::monotonic_ns()));
@@ -163,20 +168,21 @@ fn shared(failure: &StateError, path: &Path) -> StateError {
     }
 }
 
-/// what a test reads about how writes were grouped: write transactions committed, and writes
-/// asked for that haven't started running yet.
+/// what a test reads about how writes were grouped.
 #[cfg(test)]
 #[derive(Debug, Default)]
 pub(crate) struct Probe {
+    /// write transactions committed.
     pub(crate) commits: std::sync::atomic::AtomicUsize,
+    /// writes asked for that haven't started running yet.
     pub(crate) waiting: std::sync::atomic::AtomicUsize,
     /// each commit's durability, in commit order.
     pub(crate) durabilities: std::sync::Mutex<Vec<Durability>>,
     /// nanoseconds a durable commit's WAL sync is held for, so a test can plant a slow disk.
     pub(crate) sync_delay_ns: std::sync::atomic::AtomicU64,
     /// a checkpoint held open until the test lets it go, so a test orders a commit against it
-    /// rather than timing one: armed, whether the checkpoint has begun its hold, and whether
-    /// it's let go.
+    /// rather than timing one. it holds whether it's armed, whether the checkpoint has begun its
+    /// hold, and whether it's let go.
     pub(crate) checkpoint_hold: std::sync::Mutex<CheckpointHold>,
     pub(crate) checkpoint_held: std::sync::Condvar,
     /// [`CHECKPOINTS_BACK`] as the committer started.
@@ -248,8 +254,8 @@ pub(crate) struct Committer {
 
 impl Committer {
     /// starts the committer on `connection`, which it keeps for its whole life, once SQLite's own
-    /// checkpoint is off on it: the committer never checkpoints, so a commit costs its rows and
-    /// nothing that grows with the WAL, and a connection that can't promise that isn't started.
+    /// checkpoint is off on it. the committer never checkpoints, so a commit costs its rows and
+    /// nothing that grows with the WAL. a connection that can't promise that isn't started.
     pub(crate) fn start(connection: Connection, path: &Path) -> Result<Self, StateError> {
         checkpoints_off(&connection).map_err(|source| StateError::Database {
             path: path.to_owned(),
@@ -366,14 +372,14 @@ impl Drop for Committer {
         // closing the queue ends the committer's loop once it has answered what's queued, so the
         // join that follows, on the thread's drop, ends whether or not it's waited for. a write
         // still queued here is one whose caller stopped waiting for its answer, and nothing waits
-        // on it: a hand-over's rows and records are one write its build waits on.
+        // on it. a hand-over's rows and records are one write its build waits on.
         drop(self.queue.take());
         drop(self.thread.take());
     }
 }
 
-/// turns SQLite's automatic checkpoint off on `connection`, or the error SQLite gave; a test
-/// makes it refuse on its thread.
+/// turns SQLite's automatic checkpoint off on `connection`, or gives the error SQLite gave. a
+/// test makes it refuse on its thread.
 fn checkpoints_off(connection: &Connection) -> rusqlite::Result<()> {
     #[cfg(test)]
     if REFUSE_CHECKPOINTS_OFF.with(std::cell::Cell::get) {
@@ -398,7 +404,8 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
-/// the committer's loop: a group of everything waiting, up to [`GROUP`], per transaction.
+/// the committer's loop, which takes a group of everything waiting, up to [`GROUP`], per
+/// transaction.
 fn commit(
     mut connection: Connection,
     path: &Path,
@@ -408,10 +415,10 @@ fn commit(
     let mut group: Vec<Box<dyn Job>> = Vec::with_capacity(GROUP);
     let mut wal = Wal::new(path);
     // `start` turned SQLite's automatic checkpoint off, which also takes its hook away (sqlite3.c
-    // 3.54.1, `sqlite3_wal_autocheckpoint`), so a connection that then refuses the watching hook
-    // still checkpoints nothing; all that's lost is the commits' split.
+    // 3.54.1, `sqlite3_wal_autocheckpoint`). so a connection that then refuses the watching hook
+    // still checkpoints nothing, and all that's lost is the commits' split.
     let hooked = watch_wal(&mut connection, path).ok();
-    // a test's committer that checkpoints, as one that lost both the setting and the hook would:
+    // a test's committer that checkpoints, as one that lost both the setting and the hook would.
     // the pragma puts SQLite's own hook back in place of the watching one.
     #[cfg(test)]
     if probe
@@ -533,7 +540,7 @@ fn run_group(
     Ok(durability)
 }
 
-/// the database's WAL, which a durable commit syncs before its writers hear it committed: the
+/// the database's WAL, which a durable commit syncs before its writers hear it committed. the
 /// commit's frames, and every earlier commit's, are then on the disk. it's opened on the first
 /// sync, since the file exists once a write has committed, and kept for the committer's life.
 struct Wal {

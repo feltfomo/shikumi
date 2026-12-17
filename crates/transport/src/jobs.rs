@@ -1,6 +1,6 @@
-//! bounded concurrent jobs owned by the call that starts them, shared by both transports: CLI
-//! invocations and daemon connections alike run on shikumi-parallel's batches, so neither keeps
-//! its own scheduler.
+//! bounded concurrent jobs owned by the call that starts them, shared by both transports. CLI
+//! invocations and daemon connections alike run on shikumi-parallel's batches, so neither
+//! transport keeps its own scheduler.
 
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -32,7 +32,7 @@ where
 
 /// polls every future in the calling task until all have finished, and returns their results in
 /// input order, or the first error at once. nothing is spawned, so the futures may borrow from the
-/// caller; each wake polls every unfinished one, which is cheap for the handful a caller splits a
+/// caller. each wake polls every unfinished one, which is cheap for the handful a caller splits a
 /// batch into.
 pub(crate) async fn join_all<T, F>(futures: Vec<F>) -> Result<Vec<T>, TransportError>
 where

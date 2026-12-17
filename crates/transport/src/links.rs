@@ -46,7 +46,7 @@ fn make_link(link: &Path, target: &str) -> Result<PathBuf, TransportError> {
 }
 
 /// a name beside `link`, or any file being replaced by a rename, that no other call uses, in
-/// this process or another: the process id separates processes, and a counter separates the calls
+/// this process or another. the process id separates processes, and a counter separates the calls
 /// of one. [`is_temporary`] recognizes it.
 pub(crate) fn temporary(link: &Path) -> PathBuf {
     static CALLS: AtomicU64 = AtomicU64::new(0);

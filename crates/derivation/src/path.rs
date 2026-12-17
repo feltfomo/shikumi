@@ -101,8 +101,8 @@ pub struct StoreName(String);
 
 impl StoreName {
     /// accepts what both CppNix 2.35.3's `checkName` (`src/libstore/path.cc`) and Lix 2.95.4's
-    /// (`lix/libstore/path.cc`) accept; the two agree today, and a name either refused would be a
-    /// path Shikumi computes that a daemon won't register.
+    /// (`lix/libstore/path.cc`) accept. the two agree at those versions. a name either refused
+    /// would be a path Shikumi computes that a daemon won't register.
     pub fn new(name: impl Into<String>) -> Result<Self, PathError> {
         let name = name.into();
         check_name(&name)?;
@@ -122,7 +122,7 @@ impl fmt::Display for StoreName {
 
 /// a store path without its store directory: `<hash part>-<name>`.
 ///
-/// ordering compares the base name as bytes, which is how CppNix and Lix order a `StorePathSet`;
+/// ordering compares the base name as bytes, which is how CppNix and Lix order a `StorePathSet`.
 /// within one store directory that's also the order of the absolute paths.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StorePath(String);
@@ -156,7 +156,8 @@ impl StorePath {
         &self.0[HASH_PART_LEN + 1..]
     }
 
-    /// the name as a [`StoreName`], which it already is: a path is only built from a valid one.
+    /// the name as a [`StoreName`], which it already is, since a path is only built from a valid
+    /// one.
     pub fn store_name(&self) -> StoreName {
         StoreName(self.name().to_owned())
     }
@@ -265,7 +266,7 @@ mod tests {
     }
 
     // a named path under the store directory, a path in another store and a short hash part
-    // aren't store paths the text names; a hash part at the text's very end is.
+    // aren't store paths the text names. a hash part at the text's very end is.
     #[test]
     fn a_text_names_the_hash_parts_after_the_store_directory() {
         let dir = StoreDir::default();

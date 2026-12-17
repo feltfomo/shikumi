@@ -1,20 +1,6 @@
-//! the push path: the one component every upload to a shared binary cache goes through, and the
-//! one that refuses what a shared cache must never hold. an asserted output is never shared
-//! until a sandboxed build confirms its bytes, so a push is refused when anything it would make
-//! available rests on one:
-//!
-//! - a path it pushes with no provenance record, which Shikumi can't vouch for;
-//! - an asserted path anywhere in the runtime closure, such as a content-addressed input that
-//!   re-addresses an asserted output's bytes, since re-addressing carries the record over;
-//! - an asserted path among the inputs of the derivation that built a path in the closure, so a
-//!   built output whose producer recorded it built from an asserted input is caught as well;
-//! - for a public cache, a path marked not redistributable.
-//!
-//! a path in the closure without a record is one Shikumi didn't produce, such as a toolchain, and
-//! passes. every refusal is reported together, and nothing is uploaded when there's one. a pushed
-//! path that rests on a derivation whose builds give different bytes, or on one never built twice
-//! that the store has lost, is left out with its closure, and named, while the rest uploads. what
-//! makes an output asserted or a derivation marked is in docs/architecture/provenance.md.
+//! the push path, the one component every upload to a shared binary cache goes through, and the
+//! one that refuses what a shared cache must never hold. docs/architecture/provenance.md, "The
+//! push path", says what it refuses, what it leaves out and why.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -38,7 +24,8 @@ pub enum Audience {
 pub enum Refusal {
     /// a path asked for has no provenance record.
     Unrecorded { path: StorePath },
-    /// `path`, reached from the pushed `root`, is asserted.
+    /// `path`, reached from the pushed `root`, is asserted. it's in the runtime closure, or among
+    /// the inputs of the derivation that built a path in it.
     Asserted { path: StorePath, root: StorePath },
     /// `path`, reached from the pushed `root`, may not go to a public cache.
     NotRedistributable { path: StorePath, root: StorePath },
@@ -95,15 +82,7 @@ impl fmt::Display for PushError {
     }
 }
 
-impl std::error::Error for PushError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Refused(_) | Self::Gone(_) => None,
-            Self::State(error) => Some(error),
-            Self::Transport(error) => Some(error),
-        }
-    }
-}
+impl std::error::Error for PushError {}
 
 impl From<StateError> for PushError {
     fn from(error: StateError) -> Self {
@@ -130,7 +109,7 @@ pub struct Pushed {
     pub skipped: Vec<Skipped>,
 }
 
-/// a pushed path the push left out, and its closure with it unless another pushed path needs it:
+/// a pushed path the push left out, and its closure with it unless another pushed path needs it.
 /// it rests on what `derivation` gave, which nothing vouches for as reproducible.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skipped {
@@ -169,11 +148,11 @@ impl fmt::Display for Skipped {
 }
 
 /// pushes `paths` and their closure to `cache`, a local file binary cache, at most `limit` NARs at
-/// once, or refuses. the walk costs one path-info query per level of the closure, plus one for the
-/// derivations that built it, and one indexed lookup per path in the state database; the upload
-/// sends only the paths the cache doesn't list. the closure is held from the walk's end until the
-/// upload's, so a collection meanwhile can't take a NAR the push is about to read, and one that took
-/// a path before the hold fails the push before anything is uploaded.
+/// once, or refuses. docs/architecture/provenance.md, under The push path, says what its walks
+/// cost. the upload sends only the paths the cache doesn't list. the closure is held from the
+/// walk's end until the upload's, so a collection meanwhile can't take a NAR the push is about to
+/// read. a collection that took a path before the hold fails the push before anything is
+/// uploaded.
 pub async fn push<T: StoreTransport>(
     store: &T,
     database: &Database,
@@ -341,10 +320,10 @@ pub async fn push<T: StoreTransport>(
     })
 }
 
-/// the derivations in the action index that what's pushed rests on: each one that gave a path the
-/// push reached, then each one that gave an input of those, and so on, each with the index of the
-/// first pushed path that reached it. a derivation the store no longer has ends its branch, since
-/// its inputs can't be read.
+/// the derivations in the action index that what's pushed rests on. that's each one that gave a
+/// path the push reached, then each one that gave an input of those, and so on, each with the
+/// index of the first pushed path that reached it. a derivation the store no longer has ends its
+/// branch, since its inputs can't be read.
 struct Cone {
     derivations: Vec<(StorePath, usize)>,
     /// those of them the store still has.
@@ -352,10 +331,7 @@ struct Cone {
 }
 
 impl Cone {
-    /// walks level by level: one action-index lookup per path reached, then one validity query
-    /// and one path-info query per level of derivations. a path the index doesn't hold, such as a
-    /// toolchain, ends its branch, so the walk grows with the derivations Shikumi recorded under
-    /// what's pushed, not with the toolchains' own build graphs.
+    /// walks level by level. a path the index doesn't hold, such as a toolchain, ends its branch.
     async fn walk<T: StoreTransport>(
         store: &T,
         database: &Database,
@@ -403,13 +379,6 @@ impl Cone {
     }
 }
 
-/// the build-twice check, for each derivation in `cone` the database has no reproducibility for,
-/// whose `.drv` the store still has. it's built again: when its output was gone that build is its
-/// second, compared with the output its action recorded; when the output was still there, the
-/// daemon's check builds it again and compares. its result is recorded either way, so it runs at
-/// most once per derivation per state database, never on a build a user waits for, and costs one
-/// or two builds of each derivation the push reaches for the first time: linear in what's pushed
-/// that no earlier push checked.
 /// the build-twice check of `derivations` alone, as a push runs it over what it rests on, with
 /// nothing walked and nothing uploaded, recording what it finds in `database`. returns the outputs
 /// its builds gave, which its caller names as added when they weren't there before.
@@ -426,6 +395,9 @@ pub async fn check_reproducibility<T: StoreTransport>(
     check(store, database, &cone).await
 }
 
+/// the build-twice check, for each derivation in `cone` the database has no reproducibility for,
+/// whose `.drv` the store still has. docs/architecture/provenance.md, "Reproducibility", says how
+/// it builds each again and what it costs.
 async fn check<T: StoreTransport>(
     store: &T,
     database: &Database,
@@ -763,7 +735,7 @@ mod tests {
 
     // a push of a unit resting on a derivation whose two builds gave different bytes, beside one
     // that doesn't, uploads the other and leaves the first out, naming the derivation and why,
-    // and succeeds: a marked unit costs a shared cache only what rests on it.
+    // and succeeds. a marked unit costs a shared cache only what rests on it.
     #[test]
     fn a_push_leaves_out_only_what_rests_on_a_derivation_that_rebuilt_differently() {
         let world = World::new();
@@ -791,9 +763,9 @@ mod tests {
         );
     }
 
-    // the push builds each derivation it rests on twice, once: one whose second build differs is
-    // marked and what rests on it is left out, and a push after builds nothing again and still
-    // leaves it out.
+    // the push builds each derivation it rests on twice, once. one whose second build differs is
+    // marked and what rests on it is left out. a push after builds nothing again and still leaves
+    // it out.
     #[test]
     fn the_check_marks_a_derivation_that_builds_differently_once_and_for_good() {
         let world = World::new();
@@ -845,7 +817,7 @@ mod tests {
     }
 
     // a seeded unit's asserted output, which a confirmation found other bytes than its cold build
-    // gives, and that cold build's output after it, mark nothing: a seeded run differs by design.
+    // gives, and that cold build's output after it, mark nothing. a seeded run differs by design.
     // the cold build's output is pushed.
     #[test]
     fn a_seeded_unit_confirmed_with_other_bytes_is_not_marked() {
@@ -961,7 +933,7 @@ mod tests {
     }
 
     // a built output whose derivation read an asserted input, recorded built against the rule,
-    // is still refused: the derivation's inputs are checked as well as the runtime closure.
+    // is still refused. the derivation's inputs are checked as well as the runtime closure.
     #[test]
     fn a_built_output_of_a_derivation_with_an_asserted_input_is_refused() {
         let world = World::new();

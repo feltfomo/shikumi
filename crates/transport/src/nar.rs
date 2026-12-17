@@ -1,8 +1,5 @@
-//! NAR readers: of a valid path's NAR, shared by both transports, one that opens its source on the
-//! first read and one that holds the source to the size and hash the daemon recorded; and, for a
-//! NAR serialized as it's sent, one that reads what a producer writes on the blocking pool, which
-//! starts on the first read, with no more producers producing at once than the process has cores
-//! for its CPU-bound work.
+//! the NAR readers both transports share: [`Lazy`] and [`Verified`] for a valid path's NAR, and
+//! [`produced`] for a NAR serialized as it's sent.
 
 use std::future::Future;
 use std::io;
@@ -73,7 +70,7 @@ const BATCH: usize = 1 << 20;
 
 /// the hash of a NAR so far, carried from one batch to the next, with the batch's buffer coming
 /// back to be filled again. hashing is sequential, so the batches of one NAR hash one after
-/// another; different NARs hash side by side.
+/// another, while different NARs hash side by side.
 type Hashing = Pin<Box<dyn Future<Output = (sha2::Sha256, Vec<u8>)> + Send>>;
 
 /// passes a NAR through, failing at the end unless it was exactly the recorded size and hash. a
@@ -81,14 +78,16 @@ type Hashing = Pin<Box<dyn Future<Output = (sha2::Sha256, Vec<u8>)> + Send>>;
 /// daemon then refuses with a less useful message, or worse, a reader that trusts it.
 ///
 /// the bytes go to the consumer as they arrive. the thread that polls this is one of the
-/// runtime's, so how they're hashed depends on the recorded size. a NAR below
-/// [`shikumi_parallel::POOL_FROM`], as most store paths are, is hashed as it's read, each poll
-/// hashing only what that poll read: less than the pool's wake would cost, and never more than a
-/// read's buffer at once. a larger one has a copy of its bytes hashed on the data-parallel pool, a
-/// batch at a time, so a long hash never holds the runtime's thread from every other task. a
-/// reader whose hashing falls a whole batch behind waits for it, so memory stays bounded however
-/// fast the source is. the two batches' buffers trade places for the whole read, since a fresh one
-/// per batch costs a page fault per page and a copy each time it grows.
+/// runtime's, so how they're hashed depends on the recorded size.
+///
+/// - a NAR below [`shikumi_parallel::POOL_FROM`], as most store paths are, is hashed as it's
+///   read. each poll hashes only what it read, which costs less than the pool's wake would.
+/// - a larger one has a copy of its bytes hashed on the data-parallel pool, a batch at a time, so
+///   a long hash never holds the runtime's thread from every other task. a reader whose hashing
+///   falls a whole batch behind waits for it, so memory stays bounded however fast the source is.
+///
+/// the two batches' buffers trade places for the whole read. a fresh one per batch would cost a
+/// page fault per page and a copy each time it grows.
 pub(crate) struct Verified<R> {
     inner: R,
     path: String,
@@ -115,7 +114,7 @@ enum Hash {
 enum Phase {
     /// passing bytes through as the source gives them.
     Reading,
-    /// the source ended at the recorded size; what's left is the last batch and the comparison.
+    /// the source ended at the recorded size. what's left is the last batch and the comparison.
     Draining,
     /// the end, or a failure, has been returned.
     Done,
@@ -163,7 +162,7 @@ impl<R> Verified<R> {
         }
     }
 
-    /// takes the hash back from a finished batch; pending while one is still being hashed.
+    /// takes the hash back from a finished batch. it's pending while one is still being hashed.
     fn poll_hashed(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         if let Hash::Busy(hashing) = &mut self.hash {
             let (hasher, mut batch) = ready!(hashing.as_mut().poll(cx));
@@ -267,11 +266,12 @@ const CHUNK: usize = 64 << 10;
 /// what writes a produced NAR.
 type Produce = Box<dyn FnOnce(&mut dyn io::Write) -> io::Result<()> + Send>;
 
-/// the producers that may run at once, across the process: as many as its data-parallel pool
-/// has threads, since each one reads files and serializes, which is work for a core. a producer
-/// holds its place only while it produces: one waiting for its reader to take a chunk gives its
-/// place back, or a reader read next could wait for ever behind producers nobody reads, as an
-/// add's sources primed ahead of the one it sends are.
+/// the producers that may run at once across the process. there are as many as its data-parallel
+/// pool has threads, since each one reads files and serializes, which is work for a core.
+///
+/// a producer holds its place only while it produces. one waiting for its reader to take a chunk
+/// gives its place back. otherwise a reader read next could wait for ever behind producers nobody
+/// reads, as an add's sources primed ahead of the one it sends are.
 fn producers() -> &'static Arc<Semaphore> {
     static PRODUCERS: OnceLock<Arc<Semaphore>> = OnceLock::new();
     PRODUCERS.get_or_init(|| Arc::new(Semaphore::new(shikumi_parallel::threads())))
@@ -282,10 +282,10 @@ static WAITING: AtomicUsize = AtomicUsize::new(0);
 /// producers waiting for their readers to take a chunk, each channel full.
 static BLOCKED: AtomicUsize = AtomicUsize::new(0);
 
-/// how the process's [`produced`] NARs stand, for a report of a stream that stopped: whether a
-/// reader waits for a producer while every producer waits for a reader nobody reads. it reports
-/// and decides nothing; a reader pays a relaxed atomic add and subtract when it waits for a
-/// producer, and a producer the same only when its channel is full.
+/// how the process's [`produced`] NARs stand, for a report of a stream that stopped. it shows
+/// whether a reader waits for a producer while every producer waits for a reader nobody reads.
+/// it reports and decides nothing. a reader pays a relaxed atomic add and subtract when it waits
+/// for a producer, and a producer the same only when its channel is full.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProducersNow {
     /// how many producers may run at once.
@@ -308,15 +308,18 @@ pub fn producers_now() -> ProducersNow {
     }
 }
 
-/// a NAR read as `produce` writes it, on Tokio's blocking pool, so a NAR serialized from disk
-/// streams to the daemon without ever being whole in memory: at most a few chunks wait between
-/// the two. nothing starts until the first read, as for every NAR reader, and then only once one
-/// of the process's [`producers`] is free, so a batch of thousands holds no file open and no
-/// thread until its turn, in whatever order its readers are read. the bound counts producers
-/// producing: one waiting for its reader to take a chunk holds its thread but not its place, and
-/// takes a place again before it produces more. an error `produce` returns
-/// reaches the reader in the NAR's place. once the reader is dropped, the producer's next write
-/// fails and it ends there, so it never outlives its reader by more than one chunk's work.
+/// a NAR read as `produce` writes it, on Tokio's blocking pool. a NAR serialized from disk then
+/// streams to the daemon without ever being whole in memory, with at most [`CHUNKS`] chunks
+/// waiting between the two.
+///
+/// nothing starts until the first read, and then only once one of the process's [`producers`] is
+/// free. so a batch of thousands holds no file open and no thread until its turn, in whatever
+/// order its readers are read. a producer waiting for its reader to take a chunk holds its thread
+/// but not its place, and takes a place again before it produces more.
+///
+/// an error `produce` returns reaches the reader in the NAR's place. once the reader is dropped,
+/// the producer's next write fails and it ends there, so it never outlives its reader by more
+/// than one chunk's work.
 pub fn produced(
     produce: impl FnOnce(&mut dyn io::Write) -> io::Result<()> + Send + 'static,
 ) -> NarReader {
@@ -341,7 +344,7 @@ struct Chunks {
 }
 
 impl Chunks {
-    /// sends the chunk gathered so far; with `more`, the producer goes on producing after it.
+    /// sends the chunk gathered so far. with `more`, the producer goes on producing after it.
     fn send(&mut self, more: bool) -> io::Result<()> {
         if self.chunk.is_empty() {
             return Ok(());
@@ -352,9 +355,8 @@ impl Chunks {
             Ok(()) => Ok(()),
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Err(gone()),
             Err(tokio::sync::mpsc::error::TrySendError::Full(chunk)) => {
-                // waiting for the reader isn't producing, so the place goes back meanwhile: every
-                // place is then held by a producer that's producing, which needs no reader to
-                // finish its chunk, so a reader waiting for a place always gets one.
+                // waiting for the reader isn't producing, so the place goes back meanwhile. every
+                // place is then held by a producer that needs no reader to finish its chunk.
                 drop(self.place.take());
                 BLOCKED.fetch_add(1, Ordering::Relaxed);
                 let sent = self.sender.blocking_send(chunk);
@@ -562,7 +564,7 @@ mod tests {
 
     // the thread that polls a NAR reader is one of the runtime's, and hashing there holds it from
     // every other task for as long as the hash takes. reading has to cost that thread less than
-    // hashing the same bytes would; a reader that hashes as it's polled always costs more.
+    // hashing the same bytes would. a reader that hashes as it's polled always costs more.
     #[test]
     fn verifying_a_nar_leaves_the_hashing_off_the_reading_thread() {
         let bytes: Vec<u8> = (0..(8 * BATCH) as u32).map(|i| (i % 251) as u8).collect();
@@ -621,7 +623,7 @@ mod tests {
         }
     }
 
-    /// polls `reader` to its end with a waker that does nothing; false if it ever has to wait.
+    /// polls `reader` to its end with a waker that does nothing. it's false if it ever has to wait.
     fn reads_without_waiting(reader: &mut (impl AsyncRead + Unpin)) -> bool {
         let mut cx = Context::from_waker(std::task::Waker::noop());
         let mut buffer = vec![0; 64 * 1024];
@@ -637,7 +639,7 @@ mod tests {
     }
 
     // a NAR below the cutoff costs less to hash where it's read than the pool's wake would, so
-    // it never waits on the pool; from the cutoff up the hash goes to the pool, off the thread
+    // it never waits on the pool. from the cutoff up the hash goes to the pool, off the thread
     // that reads. with every pool thread held, the first has to finish and the second can't.
     #[test]
     fn a_small_nar_hashes_where_it_s_read_and_a_large_one_on_the_pool() {
@@ -714,9 +716,9 @@ mod tests {
 
     // a batch of produced NARs far larger than the process's producers runs no producer before
     // it's read, and never has more producing at once than the bound, however its readers are
-    // read: here all of them side by side, each producer writing more than its channel holds, so
-    // a producer waits for its reader part way. what each makes before a write is its producing;
-    // a write that waits for the reader isn't.
+    // read. here all of them are read side by side. each producer writes more than its channel
+    // holds, so it waits for its reader part way. what each makes before a write is its
+    // producing, and a write that waits for the reader isn't.
     #[test]
     fn producers_start_when_read_and_no_more_than_the_bound_run_at_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -792,8 +794,8 @@ mod tests {
         producers_now()
     }
 
-    // the counts say what a stream that stopped would need said: a reader read while every place
-    // is held by a producer still producing waits, and is counted until it gets one or goes; a
+    // the counts say what a stream that stopped would need said. a reader read while every place
+    // is held by a producer still producing waits, and is counted until it gets one or goes. a
     // producer whose reader takes nothing is counted blocked, its place given back.
     #[test]
     fn producers_and_readers_are_counted_where_they_wait() {

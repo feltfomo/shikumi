@@ -1,21 +1,7 @@
 //! the action record: what a unit runs, the same whichever executor runs it. a backend makes one
-//! per unit once the unit's inputs are known: the program and its arguments and environment, its
-//! declared inputs as store paths, the output family its flags put it in, and the [`Work`] its
-//! program does. it writes to one output, [`OUTPUT`].
-//!
-//! an action defines its own derivation, and that derivation's path is the action's identity: two
-//! actions with the same derivation are the same action, which is what the action index keys on.
-//! the derivation is also how the second executor runs it. the owned sandbox runs the same program
-//! with the same arguments, environment, user, working directory and output path a daemon's Linux
-//! sandbox gives the derivation's builder ([`builder`]), so the program can't tell which one ran
-//! it and a backend never has to.
-//!
-//! an action can name some of its inputs, so its program sees each at a path in the store
-//! directory that says what the input is, not which bytes: a tool that hashes where it read an
-//! input from then sees the same path after an edit that rebuilt the input. the owned sandbox binds
-//! a named input there. a daemon's sandbox can't bind, so a program run as a derivation makes the
-//! path a link to its input itself, as its backend tells it to: the store directory a daemon's
-//! Linux sandbox gives a builder is writable by its group, and new for each build.
+//! per unit once the unit's inputs are known. its derivation's path is its identity.
+//! docs/architecture/execution.md, "Executors", says what it holds and how each executor runs it,
+//! and [`builder`] holds what a daemon's Linux sandbox gives the program.
 
 pub mod builder;
 
@@ -23,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::LazyLock;
 
+use shikumi_contract::ClosedSet;
 use shikumi_derivation::{
     Derivation, DerivationError, Labelled, OutputName, Outputs, PathError, Sha256, StoreDerivation,
     StoreDir, StoreName, StorePath,
@@ -66,10 +53,9 @@ pub fn output() -> &'static OutputName {
 }
 
 /// what an action's program writes at its output path. a daemon's builder starts with nothing
-/// there and makes either. the owned sandbox makes a directory output itself, on disk, before the
-/// program starts, so a program that writes one finds it there, empty, where a daemon's builder
-/// would make it; a file output it doesn't run, and builds as a derivation. the action's
-/// derivation doesn't record which, since a daemon doesn't need it.
+/// there and makes either. the owned sandbox makes a directory output itself, empty, before the
+/// program starts. it doesn't run an action with a file output, which builds as a derivation.
+/// the action's derivation doesn't record which, since a daemon doesn't need it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Writes {
     Directory,
@@ -96,7 +82,7 @@ impl Work {
 
     /// the work whose program a span of `step` times: what a trace's reader knows a unit did by.
     pub fn of_step(step: Step) -> Option<Self> {
-        Self::ALL.iter().copied().find(|work| work.step() == step)
+        Self::find_by(Self::step, step)
     }
 }
 
@@ -154,7 +140,6 @@ pub struct Program {
 }
 
 impl Program {
-    /// the program's absolute path.
     pub fn absolute(&self, dir: &StoreDir) -> String {
         format!("{}/{}", dir.display(&self.package), self.path)
     }
@@ -242,7 +227,10 @@ impl Action {
     }
 
     /// declares an input the program also sees at [`named_path`] for `name`, which
-    /// [`input_name`] has to accept.
+    /// [`input_name`] has to accept. that path says what the input is, not which bytes, so a tool
+    /// that hashes where it read an input from sees the same path after the input is rebuilt. the
+    /// owned sandbox binds the input there. under a derivation the program links it there itself,
+    /// as its backend tells it to. docs/architecture/rust-backend.md, "Named libraries", says why.
     pub fn named(mut self, name: &str, path: StorePath) -> Result<Self, ActionError> {
         input_name(name)?;
         self.inputs.insert(path.clone());
@@ -284,11 +272,11 @@ impl Action {
         self.args.iter().map(|arg| arg.render(output)).collect()
     }
 
-    /// the action's derivation: its program as the builder, its inputs as input sources and
+    /// the action's derivation, with its program as the builder, its inputs as input sources and
     /// `out` as its one output. the output's path appears in arguments and the environment as its
     /// placeholder, which the daemon replaces as the build starts. the family is in the
-    /// environment too, so two actions in different families never share a derivation, and the
-    /// output is never substituted: a unit's output is found through Shikumi's action index.
+    /// environment too, so two actions in different families never share a derivation. the output
+    /// is never substituted, since a unit's output is found through Shikumi's action index.
     pub fn derivation(&self, dir: &StoreDir) -> Result<StoreDerivation, ActionError> {
         let placeholder = output().placeholder();
         let mut drv = Derivation::new(
@@ -309,7 +297,7 @@ impl Action {
         Ok(dir.synthesize(drv)?)
     }
 
-    /// the variables the action's derivation sets, with `output` as the output's path; a daemon
+    /// the variables the action's derivation sets, with `output` as the output's path. a daemon
     /// adds `out` itself.
     fn derivation_env(&self, output: &str) -> BTreeMap<String, String> {
         let mut env: BTreeMap<String, String> = self
@@ -323,9 +311,9 @@ impl Action {
     }
 
     /// the action's identity with `exposed`, one of its inputs, stood in for by a fixed name,
-    /// wherever it's an input or its path is written: two actions that differ only in which store
-    /// path they're given there have one key. every field is in it, so a field added to an action
-    /// fails to build here until it's keyed.
+    /// wherever it's an input or its path is written. two actions that differ only in which store
+    /// path they're given there have one key. the destructuring names every field, so a field
+    /// added to an action fails to build here until it's keyed.
     pub fn key_standing_in(&self, dir: &StoreDir, exposed: &StorePath) -> Sha256 {
         let Self {
             name,
@@ -344,14 +332,7 @@ impl Action {
         let mut key = Labelled::default();
         key.field("name", name.as_str());
         key.field("family", family.as_str());
-        key.field(
-            "work",
-            match work {
-                Work::Compile => "compile",
-                Work::Link => "link",
-                Work::Unpack => "unpack",
-            },
-        );
+        key.field("work", work.as_str());
         key.field(
             "writes",
             match writes {
@@ -424,15 +405,7 @@ impl fmt::Display for ActionError {
     }
 }
 
-impl std::error::Error for ActionError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Derivation(error) => Some(error),
-            Self::Named(_, error) => Some(error),
-            Self::Reserved(_) | Self::Bootstrap => None,
-        }
-    }
-}
+impl std::error::Error for ActionError {}
 
 impl From<DerivationError> for ActionError {
     fn from(error: DerivationError) -> Self {
@@ -536,7 +509,7 @@ mod tests {
     }
 
     // a stable rustc with RUSTC_BOOTSTRAP set accepts unstable features, so a unit given it could
-    // build what a stable build refuses; no action, whoever makes it, can carry it.
+    // build what a stable build refuses. no action, whoever makes it, can carry it.
     #[test]
     fn an_action_refuses_rustc_bootstrap() {
         assert!(matches!(

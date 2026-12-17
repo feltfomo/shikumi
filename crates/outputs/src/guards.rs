@@ -1,9 +1,8 @@
-//! the guards a no-op build decides on without the daemon: when every one holds, what the build
+//! the guards a no-op build decides on without the daemon. when every one holds, what the build
 //! would root is what the worktree roots already, rooted in a way the next collection keeps, and
 //! the build asks the store nothing. when any fails, the build asks the store, as
-//! docs/architecture/scale.md says. every check reads files: the links, the generation's lists,
-//! the daemon's registration, the store's paths and the cache's copies, never the store's
-//! database.
+//! docs/architecture/scale.md says. every check reads files, never the store's database, as
+//! docs/architecture/roots-and-state.md says.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -28,11 +27,12 @@ shikumi_contract::closed_set! {
 }
 
 impl Generations {
-    /// the newest generation, when every [`Guard`] holds for a build whose outputs are `outputs`,
-    /// none when a unit wasn't found, with a plan that came from its cache when `cached`,
-    /// `copies` saying where the cache holds each of them it's home to; else the first guard that
-    /// fails. checked under the directory's lock, so no writer moves a link meanwhile, `on_wait`
-    /// called on a wait for it as [`shikumi_state::lock::take`] calls it.
+    /// the newest generation when every [`Guard`] holds, else the first guard that fails.
+    ///
+    /// `outputs` is the build's outputs, none when a unit wasn't found. `cached` says the plan came
+    /// from its cache. `copies` says where the cache holds each output it's home to. the guards are
+    /// checked under the directory's lock, so no writer moves a link meanwhile. `on_wait` is
+    /// called on a wait for that lock, as [`shikumi_state::lock::take`] calls it.
     pub async fn rooted<H: shikumi_state::lock::Held>(
         &self,
         dir: &StoreDir,
@@ -102,7 +102,6 @@ impl Generations {
     }
 }
 
-/// whether every path in `paths` is on disk.
 fn on_disk(local: &LocalRoots, paths: &[StorePath]) -> bool {
     paths
         .par_iter()

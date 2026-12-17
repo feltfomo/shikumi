@@ -1,11 +1,11 @@
 //! the one shape for work a worker does beside a lock's sharers. work a sharer may see half made
 //! runs a chunk at a time, each with the lock held whole and let go after it, a removal's chunk
 //! giving way before each of its steps to a sharer that waits. work that may not run beside a
-//! sharer at all holds no lock: a look before each of its steps finds whether one is in, and the
+//! sharer at all holds no lock. a look before each of its steps finds whether one is in, and the
 //! work stops at the first that does, leaving the rest to a later worker. who works in which
-//! lane, and what a sharer waits for, is in docs/architecture/memory-root.md and
-//! cache.md. [`crate::turns`] is what keeps a sharer from waiting past
-//! the chunk in progress, and how a look reads the lock.
+//! lane, and what a sharer waits for, is in docs/architecture/memory-root.md and cache.md.
+//! [`crate::turns`] is what keeps a sharer from waiting past the chunk in progress, and how a
+//! look reads the lock.
 
 use std::io;
 use std::path::Path;
@@ -28,7 +28,7 @@ pub enum Stop {
     NoGap,
 }
 
-/// what ended a worker's work in a lane early: a stop, which fails nothing, or a failure.
+/// what ended a worker's work in a lane early, a stop, which fails nothing, or a failure.
 #[derive(Debug)]
 pub enum Halt {
     Stopped(Stop),
@@ -47,7 +47,7 @@ impl Lane {
     }
 
     /// runs `work` as one chunk if no sharer holds the lane or waits for it at some look within
-    /// `patience`; stops, `work` not run, past that.
+    /// `patience`. past that it stops, `work` not run.
     pub fn chunk_within<R>(
         &self,
         patience: Duration,
@@ -65,7 +65,7 @@ impl Lane {
     }
 }
 
-/// a lane looked at before each step of work that may not run beside its sharers: a sharer that
+/// a lane looked at before each step of work that may not run beside its sharers. a sharer that
 /// comes meets the step in progress at most, and the work stops at the next look.
 #[derive(Debug)]
 pub struct Quiet(Look);
@@ -84,7 +84,7 @@ impl Quiet {
         Ok(work()?)
     }
 
-    /// `items`, each taken from them as one step: the item after a look finds a sharer is the
+    /// `items`, each taken from them as one step. the item after a look finds a sharer is the
     /// stop instead.
     pub fn steps<I: Iterator>(&self, items: I) -> Steps<'_, I> {
         Steps { quiet: self, items }

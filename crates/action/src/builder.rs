@@ -7,11 +7,7 @@
 //! for a build user with one uid, with the default `sandbox-build-dir`. the conformance checks
 //! compare what a program sees under both executors on every implementation.
 //!
-//! two things differ. a daemon's builder has no supplementary groups, while a program in the owned
-//! sandbox keeps its caller's, seen mapped or as `nogroup`: writing a group map unprivileged needs
-//! `setgroups` denied first (user_namespaces(7)), so nothing in the sandbox can drop them. and a
-//! program in the owned sandbox is told the engine's jobserver in `CARGO_MAKEFLAGS`, which a
-//! daemon's builder isn't; it decides how many threads a program runs, never what it writes.
+//! docs/architecture/sandbox.md, "What the program sees", says where the owned sandbox differs.
 
 use std::collections::BTreeMap;
 
@@ -24,11 +20,10 @@ pub const UID: u32 = 1000;
 pub const GID: u32 = 100;
 pub const HOSTNAME: &str = "localhost";
 
-/// the one build time every program a unit runs is told, in seconds since the Unix epoch:
+/// the one build time every program a unit runs is told, in seconds since the Unix epoch. it's
 /// 1980-01-01 00:00:00 UTC, the earliest a ZIP archive can hold. it's the same for every build
-/// and every commit, so a program that stamps the date gives the same bytes each time and a unit's
-/// environment never moves with the calendar. a daemon gives a builder no such time; Shikumi
-/// gives it.
+/// and every commit, so a program that stamps the date gives the same bytes each time. a daemon
+/// gives a builder no such time, so Shikumi sets it.
 pub const BUILD_TIME: u64 = 315_532_800;
 
 /// the variable that tells a program [`BUILD_TIME`], which C compilers read for `__DATE__` and
@@ -59,10 +54,10 @@ pub(crate) fn reserved(name: &str) -> bool {
         || FORCED.iter().any(|(forced, _)| *forced == name)
 }
 
-/// the builder's environment around the derivation's own variables `derivation`: defaults the
-/// derivation may override, then the variables it can't. `NIX_BUILD_CORES` is the daemon's
-/// `cores` setting there, which an executor of its own fills with what it lets a unit use; a
-/// program whose bytes depend on it isn't reproducible under either.
+/// the builder's environment around the derivation's own variables `derivation`. it holds
+/// defaults the derivation may override, then the variables it can't. under a daemon
+/// `NIX_BUILD_CORES` is its `cores` setting. the owned sandbox fills it with what it lets a unit
+/// use. a program whose bytes depend on it isn't reproducible under either.
 pub fn environment(
     dir: &StoreDir,
     derivation: BTreeMap<String, String>,

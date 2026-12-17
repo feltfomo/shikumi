@@ -109,7 +109,7 @@ impl SourceAddress {
 
 /// how a content-addressed path's bytes are described to a daemon. the daemon recomputes the path
 /// from this and the references, and an untrusted client's path that doesn't reproduce is refused,
-/// so this and the path computed here have to agree; both come from this module. it renders as
+/// so this and the path computed here have to agree. both come from this module. it renders as
 /// `renderContentAddress` does in CppNix 2.35.3 `src/libstore/content-address.cc`, which Lix 2.95.4
 /// and 2.96.0 parse alike.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -129,7 +129,7 @@ impl fmt::Display for ContentAddress {
     }
 }
 
-/// a content-addressed source can't name its own path: the path is a hash of the bytes, so bytes
+/// a content-addressed source can't name its own path. the path is a hash of the bytes, so bytes
 /// containing it can't exist without a rewrite Shikumi doesn't do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelfReference {
@@ -221,7 +221,7 @@ impl StoreDir {
         self.make_store_path(&kind, [], drv_hash, &name)
     }
 
-    /// `name` must already be a valid store name: every caller holds a `StoreName` or one built
+    /// `name` must already be a valid store name. every caller holds a `StoreName` or one built
     /// from one plus a suffix the derivation checks. the fingerprint is
     /// `<kind>[:<reference>...]:sha256:<hex>:<store dir>:<name>`, fed to the hash in pieces rather
     /// than formatted, since a `.drv` can carry thousands of references.
@@ -254,7 +254,7 @@ impl StoreDir {
 
 /// `fixed:out:<method and algorithm>:<hex>:<path>`, the one fixed-output fingerprint. with the
 /// path empty it's the payload of a flat output's path (`makeFixedOutputPath` in CppNix 2.35.3
-/// `src/libstore/store-dir-config.cc` writes `fixed:out:sha256:<hex>:`); with the output's path
+/// `src/libstore/store-dir-config.cc` writes `fixed:out:sha256:<hex>:`). with the output's path
 /// it's the hash modulo a dependent sees (`hashDerivationModulo` in `src/libstore/derivations.cc`).
 fn fixed_fingerprint(hash: &FixedHash, path: &str) -> Sha256 {
     let mut hex = [0u8; 64];

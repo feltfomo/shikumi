@@ -14,6 +14,7 @@ libc.workspace = true
 rustix = { workspace = true, features = ["event"] }
 schemars.workspace = true
 serde.workspace = true
+shikumi-closed.workspace = true
 shikumi-contract.workspace = true
 shikumi-descriptors.workspace = true
 shikumi-parallel.workspace = true

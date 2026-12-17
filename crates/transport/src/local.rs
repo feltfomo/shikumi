@@ -1,11 +1,6 @@
 //! a daemon's store and roots read as files, where this machine holds them: the local daemon at
 //! the store directory every path is named in. a check made here opens no connection, so it can
 //! decide what a build needs before the build has asked the daemon anything.
-//!
-//! the registrations are taken to be under `/nix/var/nix`, the default state directory of CppNix,
-//! Determinate Nix and Lix. that installers outside NixOS keep it there isn't verified. a daemon
-//! whose state is elsewhere makes its registrations where this never looks, so a check of one
-//! fails and costs the build a query.
 
 use std::path::{Path, PathBuf};
 
@@ -21,7 +16,9 @@ pub struct LocalRoots {
     auto: PathBuf,
 }
 
-/// the local daemon's state directory, where Nix keeps its registrations by default.
+/// the local daemon's state directory, the default of CppNix, Determinate Nix and Lix. that
+/// installers outside NixOS keep it there isn't verified. a daemon whose state is elsewhere makes
+/// its registrations where this never looks, so a check of one fails and costs the build a query.
 const STATE: &str = "/nix/var/nix";
 
 impl LocalRoots {
@@ -66,9 +63,9 @@ impl LocalRoots {
 mod tests {
     use super::*;
 
-    // the name the daemon's rule gives this link, the rule checked against every registration a
-    // Lix 2.95.4 daemon had made on one machine. a different name would make every check miss
-    // the registration and send every no-op to the store.
+    // the name the daemon's rule gives this link. the rule was checked against every registration
+    // a Lix 2.95.4 daemon had made. a different name would make every check miss the registration
+    // and send every no-op to the store.
     #[test]
     fn a_registration_is_named_as_the_daemon_names_it() {
         let roots = LocalRoots::new("/nix/store", "/nix/var/nix/gcroots/auto");

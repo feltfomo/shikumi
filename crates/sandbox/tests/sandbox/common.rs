@@ -1,10 +1,11 @@
-//! what the sandbox's test binaries share: specs that run busybox, a fresh root, and a run bounded
-//! so one that hangs fails its test rather than the suite.
+//! what the sandbox's tests share: specs that run busybox, a fresh root, and a run bounded so one
+//! that hangs fails its test rather than the suite.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use shikumi_closed::ClosedSet;
 use shikumi_sandbox::{Bind, Entries, Entry, Ran, Sandbox, Spec, View};
 pub(crate) use shikumi_testing::{assert_all_gone, busybox, running, runtime};
 
@@ -61,14 +62,15 @@ pub(crate) fn view() -> View {
     }
 }
 
-/// where a test gives a program its input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Given {
-    /// bound read-only at [`BOUND`].
-    Bound,
-    /// an entry of the slot's view, read-only at [`NAMED_ENTRY`] there, as the engine gives a
-    /// library.
-    Named,
+shikumi_closed::closed_set! {
+    /// where a test gives a program its input.
+    pub(crate) enum Given {
+        /// bound read-only at [`BOUND`].
+        Bound,
+        /// an entry of the slot's view, read-only at [`NAMED_ENTRY`] there, as the engine gives
+        /// a library.
+        Named,
+    }
 }
 
 /// where a [`Given::Bound`] input is.
@@ -77,8 +79,6 @@ pub(crate) const BOUND: &str = "/in";
 pub(crate) const NAMED_ENTRY: &str = ".shikumi-input";
 
 impl Given {
-    pub(crate) const BOTH: [Self; 2] = [Self::Bound, Self::Named];
-
     /// the path the program reads the input at.
     pub(crate) fn path(self) -> String {
         match self {
@@ -89,7 +89,7 @@ impl Given {
 
     /// the one whose [`Given::path`] is `path`, as a child process is told it.
     pub(crate) fn at(path: &str) -> Option<Self> {
-        Self::BOTH.into_iter().find(|given| given.path() == path)
+        Self::find_by(Self::path, path)
     }
 
     /// `spec` with `input` given this way.

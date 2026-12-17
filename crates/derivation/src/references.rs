@@ -18,8 +18,8 @@ pub fn scan_references<'a>(
 }
 
 /// [`scan_references`] over bytes written a piece at a time, as a NAR streams through on its way
-/// elsewhere, so the output never has to be whole in memory: a hash part split across two writes is
-/// found as it would be in one slice.
+/// elsewhere, so the output never has to be whole in memory. a hash part split across two writes
+/// is found as it would be in one slice.
 #[derive(Debug)]
 pub struct ReferenceScanner<'a> {
     wanted: HashMap<&'a [u8], &'a StorePath>,
@@ -65,8 +65,8 @@ impl<'a> ReferenceScanner<'a> {
     }
 
     /// every hash part wholly inside `bytes`. a hash part is 32 digits of Nix's base-32 alphabet,
-    /// so a window whose last non-digit is at `bad` can't hold one starting at or before it, and the
-    /// scan skips past it: most bytes are looked at once.
+    /// so a window whose last non-digit is at `bad` can't hold one starting at or before it. the
+    /// scan skips past it, so most bytes are looked at once.
     fn windows(&mut self, bytes: &[u8]) {
         let mut at = 0;
         while at + HASH_PART_LEN <= bytes.len() {
@@ -116,7 +116,7 @@ mod tests {
     }
 
     // a NAR streams through the scanner in whatever pieces its writer makes, so a hash part may be
-    // split at any byte, across several writes, some shorter than a hash part: every split has to
+    // split at any byte, across several writes, some shorter than a hash part. every split has to
     // find what one slice finds.
     #[test]
     fn a_hash_part_split_across_writes_is_found_as_in_one_slice() {

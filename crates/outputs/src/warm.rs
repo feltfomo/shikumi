@@ -1,11 +1,7 @@
 //! eviction: the warm manifest, one rooted manifest per user naming every output some command hit
 //! recently, so an output one worktree built stays alive for the others while it's in use. the
-//! last-used times are in the state database; the daemon's collector, which knows nothing of
+//! last-used times are in the state database. the daemon's collector, which knows nothing of
 //! recent use, takes whatever expired and nothing else roots.
-//!
-//! a refresh expires old entries, checks the rest are still valid, and writes the next generation
-//! of the manifest. what it costs, and why it belongs to an eviction pass rather than to every
-//! build, is in docs/architecture/scale.md.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -33,14 +29,7 @@ impl fmt::Display for EvictionError {
     }
 }
 
-impl std::error::Error for EvictionError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::State(error) => Some(error),
-            Self::Transport(error) => Some(error),
-        }
-    }
-}
+impl std::error::Error for EvictionError {}
 
 impl From<StateError> for EvictionError {
     fn from(error: StateError) -> Self {
@@ -97,9 +86,12 @@ impl WarmManifest {
 
     /// drops what expired by `now_ms` and what the store no longer holds, and roots the rest as
     /// the manifest's next generation. the action index's rows whose output the store no longer
-    /// holds go too; the rest stay, unrooted, since only a hit makes an output warm. the store is
-    /// asked only about paths whose home is the store: a path Shikumi's cache is home to stays,
+    /// holds go too. the rest stay, unrooted, since only a hit makes an output warm. the store is
+    /// asked only about paths whose home is the store. a path Shikumi's cache is home to stays,
     /// unrooted, and goes only when the cache evicts it.
+    ///
+    /// docs/architecture/scale.md says what a refresh costs, and why it belongs to an eviction
+    /// pass rather than to every build.
     pub async fn refresh<T: StoreTransport>(
         &self,
         store: &T,
@@ -110,7 +102,7 @@ impl WarmManifest {
             now_ms.saturating_sub(i64::try_from(self.expiry.as_millis()).unwrap_or(i64::MAX));
         // the expiry commits on its own and the listing reads beside other commands' writes, so
         // a scan of a large warm set never holds the write lock their hits wait on. a hit landing
-        // between the two is listed; one landing after the listing is rooted by the next refresh.
+        // between the two is listed. one landing after the listing is rooted by the next refresh.
         let expired = self
             .database
             .write_blocking(move |write| write.expire_warm(cutoff))
@@ -240,7 +232,7 @@ mod tests {
             store.collect_garbage();
             assert!(store.holds(&hit) && store.holds(&expired) && store.holds(&lost));
 
-            // twenty minutes on: the hit at fifteen keeps one; the other two were last used at
+            // twenty minutes on, the hit at fifteen keeps one. the other two were last used at
             // zero, and one of them has left the store some other way meanwhile.
             warm.hit(vec![hit.clone()], 15 * MINUTE).await.unwrap();
             store.remove(&lost);

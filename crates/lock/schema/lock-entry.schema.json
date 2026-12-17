@@ -45,7 +45,7 @@
     },
     "Url": {
       "type": "string",
-      "pattern": "^(https?|file)://\\S+$"
+      "pattern": "^(https://|http://|file://)\\S+$"
     }
   }
 }

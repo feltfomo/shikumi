@@ -2,8 +2,7 @@
 //! whose failure a setup step reports, and the clock they read. those processes share Shikumi's
 //! memory and may only make system calls on what was prepared before they use it, so every
 //! argument here is a reference to prepared memory or a plain value, and nothing here allocates. a
-//! setup call's failure is its return value; [`errno`] says why, and goes through the report
-//! pipe.
+//! setup call's failure is its return value. [`errno`] says why, and goes through the report pipe.
 
 use std::ffi::CStr;
 use std::os::fd::RawFd;
@@ -125,7 +124,7 @@ pub(super) fn openat(at: RawFd, path: &CStr, flags: libc::c_int, mode: libc::mod
 }
 
 pub(super) fn close(fd: RawFd) -> bool {
-    // SAFETY: close takes a descriptor, no memory; its callers close each one once.
+    // SAFETY: close takes a descriptor, no memory. its callers close each one once.
     ok(unsafe { libc::close(fd) })
 }
 
@@ -238,11 +237,11 @@ pub(super) fn fstat(fd: RawFd) -> Option<libc::stat> {
     ok(status).then(|| unsafe { stat.assume_init() })
 }
 
-/// a new anonymous session keyring for the caller, given no name; the keyring's serial or -1.
+/// joins the caller to a new anonymous session keyring, and gives its serial, or -1.
 pub(super) fn join_session_keyring() -> libc::c_long {
     /// `keyctl`'s operation for it (`include/uapi/linux/keyctl.h`).
     const KEYCTL_JOIN_SESSION_KEYRING: libc::c_long = 1;
-    // SAFETY: a null name asks for an anonymous keyring; nothing else is read.
+    // SAFETY: a null name asks for an anonymous keyring. nothing else is read.
     unsafe { libc::syscall(libc::SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING, 0) }
 }
 
@@ -272,7 +271,7 @@ pub(super) fn exit(code: libc::c_int) -> ! {
 /// sets the calling thread's signal mask to `mask`, and returns the one it replaced.
 pub(super) fn set_signal_mask(mask: &libc::sigset_t) -> libc::sigset_t {
     let mut before = empty_signal_set();
-    // SAFETY: both sets are live; the new one is read and the old one written.
+    // SAFETY: both sets are live. the new one is read and the old one written.
     unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, mask, &mut before) };
     before
 }

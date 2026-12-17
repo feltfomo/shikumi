@@ -1,6 +1,6 @@
-/// SplitMix64, written out rather than taken from a crate because the fixture's bytes are a contract:
-/// the same seed must give the same workspace across releases, and `rand` doesn't promise value
-/// stability for its generators between versions.
+/// SplitMix64, written out rather than taken from a crate because the fixture's bytes are a
+/// contract. the same seed must give the same workspace across releases, and `rand` doesn't
+/// promise value stability for its generators between versions.
 #[derive(Debug, Clone)]
 pub(crate) struct SplitMix64 {
     state: u64,
@@ -19,7 +19,7 @@ impl SplitMix64 {
         z ^ (z >> 31)
     }
 
-    /// uniform in `0..bound` by Lemire's widening multiply; the slight bias for bounds that don't
+    /// uniform in `0..bound` by Lemire's widening multiply. the slight bias for bounds that don't
     /// divide 2^64 is far below anything a fixture shape could show.
     pub(crate) fn below(&mut self, bound: usize) -> usize {
         assert!(bound > 0, "below() needs a non-empty range");
@@ -35,7 +35,7 @@ impl SplitMix64 {
 mod tests {
     use super::SplitMix64;
 
-    // reference outputs for seed 1234567 from the published SplitMix64 algorithm; a change here
+    // reference outputs for seed 1234567 from the published SplitMix64 algorithm. a change here
     // changes every generated fixture.
     #[test]
     fn matches_reference_sequence() {

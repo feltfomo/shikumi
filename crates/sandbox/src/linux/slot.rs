@@ -1,5 +1,6 @@
-//! a slot as Shikumi holds it: what its last run had bound, the difference the next run makes to
-//! that, and its view, which it empties between runs, so nothing a run leaves reaches the next.
+//! a slot as Shikumi holds it. that's what its last run had bound, the difference the next run
+//! makes to that, and its view, which it empties between runs, so nothing a run leaves reaches the
+//! next.
 //! the slot's process, which makes the changes and mounts the view, is the parent module's.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -27,9 +28,9 @@ use crate::{
     WatchLimit,
 };
 
-/// a path inside the sandbox in its one spelling: absolute, without `.` or `..`, and without
+/// a path inside the sandbox in its one spelling, absolute, without `.` or `..`, and without
 /// repeated or trailing slashes. a target is made as the caller's user on the host's filesystem, so
-/// one that climbed out with `..` would make files beside the root; and the slot's lookups key a
+/// one that climbed out with `..` would make files beside the root. the slot's lookups key a
 /// target by its bytes, so two spellings of one path would be two targets.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Target(PathBuf);
@@ -104,9 +105,9 @@ fn under(root: &Path, path: &Path) -> PathBuf {
     root.join(path.strip_prefix("/").expect("a target is absolute"))
 }
 
-/// a bind as a slot has it made: what it's checked against when the next run asks for one at the
-/// same target, and whether its source is a directory, which a bind made again keeps; only a new
-/// one has its source looked up.
+/// a bind as a slot has it made. it holds what it's checked against when the next run asks for one
+/// at the same target, and whether its source is a directory, which a bind made again keeps. only
+/// a new one has its source looked up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Applied {
     target: Target,
@@ -127,7 +128,7 @@ impl Applied {
 #[derive(Debug, Default)]
 struct Lasting {
     list: Vec<Applied>,
-    /// whether a bind comes before one it lies under, so a later mount hides it: such a list is
+    /// whether a bind comes before one it lies under, so a later mount hides it. such a list is
     /// made whole each run, since changing one of its binds changes what the others show. a bind
     /// lies under another when its target, or a directory above it, is the other's target.
     inverted: bool,
@@ -179,7 +180,7 @@ struct Members {
     /// the bound entries by name, in the order of `checks`, which removing one by a swap with
     /// the last keeps.
     bound: IndexMap<Box<[u8]>, Member>,
-    /// each bound entry's check, which the slot's process reads after a run; it's changed between
+    /// each bound entry's check, which the slot's process reads after a run. it's changed between
     /// runs, when the process holds no run.
     checks: Arc<Vec<Check>>,
     /// the bound entries' names, which the process tells a change it hears by, shared and
@@ -216,7 +217,7 @@ enum Mounted {
     Kept,
 }
 
-/// what taking a run's entries changes: the entries the slot's process takes down, those it binds
+/// what taking a run's entries changes, the entries the slot's process takes down, those it binds
 /// and looks up after the run, and the links that go.
 #[derive(Default)]
 struct Taken {
@@ -226,7 +227,7 @@ struct Taken {
     stale: Vec<CString>,
 }
 
-/// whether `name` is one name in a directory: not empty, not `.` or `..`, and without a `/`.
+/// whether `name` is one name in a directory, not empty, not `.` or `..`, and without a `/`.
 fn one_name(name: &[u8]) -> bool {
     !name.is_empty() && name != b"." && name != b".." && !name.contains(&b'/')
 }
@@ -368,7 +369,8 @@ impl Members {
         }
         // a mountpoint a removed entry leaves is renamed to the one an added entry of its kind
         // needs, so the view keeps its mountpoints across runs, and its directory work is the
-        // difference between closures: a name changed, rather than one removed and one made.
+        // difference between closures. that's a name changed, rather than one removed and one
+        // made.
         let mut reusable = Reusable::default();
         for (at, unmount) in taken.unmounts.iter().enumerate() {
             reusable.of(unmount.directory).push(at);
@@ -411,8 +413,8 @@ impl Reusable {
 }
 
 /// what a program can change about the view beyond its entries, as it was when the slot's process
-/// mounted it, so emptying it between runs puts that back too: its mode, its times, its extended
-/// attributes, ACLs among them, and its inode flags.
+/// mounted it, so emptying it between runs puts that back too. that's its mode, its times, its
+/// extended attributes, ACLs among them, and its inode flags.
 #[derive(Debug)]
 struct Recorded {
     mode: u32,
@@ -421,7 +423,7 @@ struct Recorded {
     flags: Option<IFlags>,
 }
 
-/// what the slot's process and the thread that waits for it share: the slot's setup and the run it
+/// what the slot's process and the thread that waits for it share, the slot's setup and the run it
 /// was last sent, which stay alive until the process has ended.
 struct Shared {
     prepared: Prepared,
@@ -460,7 +462,7 @@ impl Drop for Live {
     fn drop(&mut self) {
         // the view's descriptor can be the last hold on its copy of the tmpfs, which closing it
         // frees with whatever the last run left there, and the slot's records can name a whole
-        // closure's entries: neither is work for the thread dropping them, often a runtime's. the
+        // closure's entries. neither is work for the thread dropping them, often a runtime's. the
         // process is still ended here, so the slot's wait for its thread starts at once.
         let view = self.view.take();
         let records = (
@@ -519,9 +521,9 @@ impl Drop for Process {
 
 /// where a slot is in its life.
 enum State {
-    /// no process of the slot's runs: none has run yet, or the last found a bind changed or its
-    /// output moved. the
-    /// slot's entries stay, which the next run binds whole, in the new view of a new process.
+    /// no process of the slot's runs, since none has run yet, or the last found a bind changed or
+    /// its output moved. the slot's entries stay, which the next run binds whole, in the new view
+    /// of a new process.
     Fresh(Members),
     /// the slot's process waits for the next run.
     Idle(Box<Live>),
@@ -531,7 +533,7 @@ enum State {
     Ended,
 }
 
-/// a build slot's sandbox: one user namespace and its mount namespaces, kept from the slot's first
+/// a build slot's sandbox, one user namespace and its mount namespaces, kept from the slot's first
 /// run until it's dropped, which ends them and everything in them.
 pub(crate) struct Slot {
     root: PathBuf,
@@ -635,8 +637,8 @@ fn unmade<'a>(path: &'a Path, made: &mut BTreeSet<PathBuf>) -> Vec<&'a Path> {
     missing
 }
 
-/// the directories above `target`, every one, under the root, outermost first: for what's made
-/// each run whatever the last made, and for the view's way from the root.
+/// the directories above `target`, every one, under the root, outermost first. they're for what's
+/// made each run whatever the last made, and for the view's way from the root.
 fn every_above(root: &Path, target: &Target) -> Result<Vec<CString>, SandboxError> {
     target.above().map(|above| c_under(root, above)).collect()
 }
@@ -675,7 +677,7 @@ struct Kept {
     previous: Vec<bool>,
 }
 
-/// which of `next` the slot keeps from `previous`: one that's the same bind, under binds that
+/// which of `next` the slot keeps from `previous`, each one that's the same bind, under binds that
 /// are all kept too, in `previous` and in `next`. a bind under one that changes goes with it.
 /// `held` says, for each bind of `next`, where `previous` has the same bind, if it has it.
 /// neither list is inverted, so no two binds share a target and every bind enclosing one comes
@@ -712,7 +714,7 @@ struct Planned {
     written: Written,
 }
 
-/// what a slot wrote into its root rather than bound: the spec's files, by their targets, and
+/// what a slot wrote into its root rather than bound, the spec's files, by their targets, and
 /// the links standing for inputs that are links themselves, by their targets, with what they say.
 #[derive(Debug, Default)]
 struct Written {
@@ -749,7 +751,7 @@ fn plan(
     carried: Carried<'_>,
 ) -> Result<Planned, SandboxError> {
     let Carried { members, watched } = carried;
-    // what the run does with the slot's entries: a run without entries takes down those the slot
+    // what the run does with the slot's entries. a run without entries takes down those the slot
     // has.
     let handoff = match spec.entries {
         Some(entries) => Some(Handoff::Given(entries)),
@@ -781,7 +783,7 @@ fn plan(
             return Err(invalid(&target, "a bind lies at the slot's view or in it"));
         }
         // a bind the slot holds already shows what its source was when it was made, so only a
-        // new one is looked up on the host: a run's cost on this side follows what changed.
+        // new one is looked up on the host. a run's cost on this side follows what changed.
         let same = had.at(target.key()).find(|&index| {
             had.list[index].source == source && had.list[index].writable == writable
         });
@@ -790,7 +792,7 @@ fn plan(
             None => {
                 let metadata = std::fs::symlink_metadata(&source).map_err(at(&source))?;
                 // a source that's a link is shown as that link, as a daemon's sandbox shows an
-                // input that's one: a bind would follow it in the control namespace, where host
+                // input that's one. a bind would follow it in the control namespace, where host
                 // paths resolve, and show the program whatever on the host it names.
                 if metadata.is_symlink() {
                     links.insert(target, std::fs::read_link(&source).map_err(at(&source))?);
@@ -900,7 +902,7 @@ fn plan(
             stale_files.push(c_under(root, path)?);
         }
     }
-    // every link is made afresh each run: one in a directory the slot empties went with it.
+    // every link is made afresh each run. one in a directory the slot empties went with it.
     let mut made_links = Vec::with_capacity(links.len() + members.links.len());
     let entry_links = members
         .links
@@ -1004,7 +1006,7 @@ fn plan(
         argv: Strings::new(argv),
         envp: Strings::new(envp),
         // made as libc's rlimit, since the slot's process sets it through `sys`, whose failure
-        // report reads libc's errno: rustix's setrlimit makes the system call itself and returns
+        // report reads libc's errno. rustix's setrlimit makes the system call itself and returns
         // its errno, leaving libc's as it was (rustix 1.1.6, the linux_raw backend Linux builds
         // take), so a refusal would be reported with a stale one.
         descriptor_limit: shikumi_descriptors::given_back().map(|limit| {
@@ -1036,8 +1038,8 @@ type Watched = HashMap<Box<[u8]>, Arc<CStr>>;
 /// only then is its path sure to lead to the directory the process took up. when the view has no
 /// kept entry any more, the process starts its watches over, so none outlives the entries.
 ///
-/// `entries` is the view, with whether the slot keeps any of its entries; none where the slot
-/// binds none. their checks are the slot's to give.
+/// `entries` is the view, with whether the slot keeps any of its entries. it's none where the
+/// slot binds none. their checks are the slot's to give.
 fn reach(
     root: &Path,
     entries: Option<(&[u8], bool)>,
@@ -1123,7 +1125,7 @@ fn flags(directory: impl AsFd) -> io::Result<Option<IFlags>> {
     }
 }
 
-/// the view as a slot's process handed it over: a descriptor of a copy of the view's tmpfs
+/// the view as a slot's process handed it over, a descriptor of a copy of the view's tmpfs
 /// without the slot's binds, and what the view's directory was when the process mounted it.
 #[derive(Debug)]
 pub(crate) struct Opened {
@@ -1205,7 +1207,7 @@ fn clear(opened: &Opened, entries: &Members) -> io::Result<()> {
     Ok(())
 }
 
-/// the view's tmpfs options: its directory's mode and its two bounds.
+/// the view's tmpfs options, its directory's mode and its two bounds.
 fn view_options(view: &crate::View) -> CString {
     CString::new(format!(
         "mode=0755,size={},nr_inodes={}",
@@ -1308,11 +1310,11 @@ impl Slot {
         let hold = self.hold.clone();
         let thread = {
             let (shared, life) = (shared.clone(), life.clone());
-            // the thread is held for the slot's whole life, see [`spawn_and_wait`]; dropping the
-            // slot ends its process, and the thread then reaps it, drops what was prepared and its
-            // ends of the pipes, and comes back to be joined. it's a thread of its own, not the
-            // runtime's blocking pool, whose shutdown waits for its threads: a slot dropped after
-            // its runtime would wait for a runtime waiting for it.
+            // the thread is held for the slot's whole life, as [`spawn_and_wait`] says. dropping
+            // the slot ends its process, and the thread then reaps it, drops what was prepared and
+            // its ends of the pipes, and comes back to be joined. it's a thread of its own, not
+            // the runtime's blocking pool, whose shutdown waits for its threads. a slot dropped
+            // after its runtime would wait for a runtime waiting for it.
             shikumi_parallel::thread::dedicated("slot", move || {
                 // a failure here has reported itself to the slot, or ended its process,
                 // which closes the pipes the slot reads.
@@ -1335,7 +1337,7 @@ impl Slot {
             thread: Some(thread),
             ending: self.ending.clone(),
         };
-        // the process sends its view before it takes its first command; one that ended first
+        // the process sends its view before it takes its first command. one that ended first
         // failed a step of its setup, which its report says. the view is opened in the job that
         // receives it, and the descriptor it came in is closed there, off the runtime's thread.
         let commands = process.commands.try_clone().map_err(SandboxError::Run)?;
@@ -1394,7 +1396,7 @@ impl Slot {
         Ok(live)
     }
 
-    /// the slot's view as Shikumi reaches it, starting the slot's process if it has none: a
+    /// the slot's view as Shikumi reaches it, starting the slot's process if it has none. it's a
     /// descriptor no host path names, good until the slot starts again.
     #[cfg(test)]
     pub(crate) async fn view(&mut self, uid: u32, gid: u32) -> Result<Arc<OwnedFd>, SandboxError> {
@@ -1451,7 +1453,7 @@ struct Asked {
     live_ns: u64,
 }
 
-/// a run that reached its end: how it went, and what the slot is after it.
+/// a run that reached its end, how it went, and what the slot is after it.
 struct Done {
     ran: Result<Ran, SandboxError>,
     next: Next,
@@ -1556,8 +1558,8 @@ impl Live {
         let exit_ns = now_ns();
         let reported = reported.map_err(SandboxError::Run)?;
         // an output the program moved is still bound somewhere in the view, under a name the slot
-        // never made; ending the slot's namespaces is the one way to take it down that doesn't rest
-        // on that name.
+        // never made. ending the slot's namespaces is the one way to take it down that doesn't
+        // rest on that name.
         let next = if !reported.clean() {
             Next::Ended
         } else if reported.changed || reported.output_moved {
@@ -1604,7 +1606,7 @@ impl Live {
 }
 
 impl Process {
-    /// why the slot's process ended, which `error`, from talking to it, showed: a process whose
+    /// why the slot's process ended, which `error`, from talking to it, showed. a process whose
     /// setup failed reports the step that stopped it, and one that reported none ended as
     /// `error` says.
     async fn why_ended(&mut self, error: io::Error) -> SandboxError {
@@ -1618,8 +1620,8 @@ impl Process {
     }
 }
 
-/// what a run's processes reported, read once: why setup failed, why the program couldn't start,
-/// when setup started and ended, and how the first process ended.
+/// what a run's processes reported, read once. that's why setup failed, why the program couldn't
+/// start, when setup started and ended, and how the first process ended.
 #[derive(Debug, Default)]
 struct Reported {
     failed: Option<(Setup, i32)>,
@@ -1666,13 +1668,13 @@ impl Reported {
         }
     }
 
-    /// whether the slot is as the run left it: its first process ended and no step failed. a
+    /// whether the slot is as the run left it, its first process ended and no step failed. a
     /// program that failed, or couldn't be executed, leaves the slot to run again.
     fn clean(&self) -> bool {
         self.exited.is_some() && self.failed.is_none()
     }
 
-    /// how the run ended: the program's exit and when its setup started and ended, or why it
+    /// how the run ended, the program's exit and when its setup started and ended, or why it
     /// couldn't start.
     fn outcome(&self, mode: Mode, program: &Path) -> Result<(Exit, (u64, u64)), SandboxError> {
         if let Some((step, errno)) = self.failed {
@@ -1740,7 +1742,7 @@ pub(crate) async fn probe(root: &Path) -> Result<(), Cause> {
         uid: 1000,
         gid: 100,
     };
-    // the view is mounted as every slot's is; its size doesn't change whether it mounts.
+    // the view is mounted as every slot's is. its size doesn't change whether it mounts.
     let view = crate::View {
         target: PathBuf::from("/probe-view"),
         size: std::num::NonZeroU64::new(1 << 20).expect("a mebibyte isn't zero"),
@@ -1809,7 +1811,7 @@ mod tests {
     }
 
     // clearing the view keeps its entries' mountpoints, a directory's and a file's, and only
-    // those: whatever else a run left goes, a directory whose name an entry's only starts with
+    // those. whatever else a run left goes, a directory whose name an entry's only starts with
     // and what's inside a mountpoint on the host's side among it, and the view's own mode comes
     // back as it was.
     #[test]
@@ -1885,7 +1887,7 @@ mod tests {
         applied(target, source, false)
     }
 
-    // a run whose inputs differ from the last run's in one path changes only that path: the store
+    // a run whose inputs differ from the last run's in one path changes only that path. the store
     // and every other input stay bound.
     #[test]
     fn a_changed_input_is_the_only_change() {
@@ -1906,7 +1908,7 @@ mod tests {
         assert_eq!(kept(&previous, &next), [true, true, false]);
     }
 
-    // the diff's definition, comparing every bind with every other: what [`inverted`] and
+    // the diff's definition, comparing every bind with every other. it's what [`inverted`] and
     // [`kept`] have to agree with while looking only at each bind's ancestors.
     fn inverted_by_definition(binds: &[Applied]) -> bool {
         binds.iter().enumerate().any(|(i, earlier)| {
@@ -1986,8 +1988,8 @@ mod tests {
     }
 
     /// what [`reach`] gives for a view at `/nix/store`, with whether the slot keeps an entry
-    /// there: the directories watched already and the ones taken up, and whether the watches
-    /// start over.
+    /// there. it gives the directories watched already and the ones taken up, and whether the
+    /// watches start over.
     fn reached(kept: Option<bool>, watched: &mut Watched) -> (Vec<String>, Vec<String>, bool) {
         let entries = kept.map(|kept| (&b"/nix/store"[..], kept));
         let reach = reach(Path::new("/root"), entries, watched).unwrap();
@@ -2259,7 +2261,7 @@ mod tests {
     // a socket a run leaves in its slot's network namespace goes with the process holding it, so
     // the next run can bind the same port. the control keeps the run's processes past the run,
     // and its listener refuses the bind. a listener stands for every socket of the namespace's
-    // here, an abstract unix one included: the test's busybox binds no unix socket, and both live
+    // here, an abstract unix one included. the test's busybox binds no unix socket, and both live
     // exactly as long as their process.
     #[test]
     fn a_socket_a_run_leaves_doesnt_reach_the_next_run() {
@@ -2287,7 +2289,7 @@ mod tests {
             })
     }
 
-    // the network namespace a slot's runs share is its process's alone: one of its own, held while
+    // the network namespace a slot's runs share is its process's alone, one of its own, held while
     // the slot lives, and gone once it's ended, with nothing kept open on it. a run has no /proc,
     // so the namespace is read from the slot's process outside it.
     #[test]
@@ -2353,7 +2355,7 @@ mod tests {
     }
 
     // what a run leaves in the store view beside a named input, posing as another named input,
-    // is gone before the next run: the named inputs are entries of the store view, emptied of
+    // is gone before the next run. the named inputs are entries of the store view, emptied of
     // what a run left whatever its name.
     #[test]
     fn what_a_run_leaves_beside_a_named_input_doesnt_reach_the_next_run() {
@@ -2429,8 +2431,8 @@ mod tests {
         );
     }
 
-    // a program owns its store directory, as under a daemon, and may take every permission off it;
-    // the next run in its slot, another unit's, runs as if it hadn't.
+    // a program owns its store directory, as under a daemon, and may take every permission off
+    // it. the next run in its slot, another unit's, runs as if it hadn't.
     #[test]
     fn a_store_directory_its_program_locked_doesnt_fail_the_next_run() {
         let bb = bb();
@@ -2501,7 +2503,7 @@ mod tests {
             });
             let left = shikumi_testing::running(&marker);
             for pid in &left {
-                // SAFETY: kill sends a signal; the pid is a process this test started.
+                // SAFETY: kill sends a signal. the pid is a process this test started.
                 unsafe { libc::kill(*pid as libc::pid_t, libc::SIGKILL) };
             }
             assert_eq!(
@@ -2514,7 +2516,7 @@ mod tests {
     }
 
     // a view holds at most its bound, and a program that writes more is refused there rather than
-    // filling memory; the slot then says it's full, so the failure can name the bound. one that
+    // filling memory. the slot then says it's full, so the failure can name the bound. one that
     // fails for anything else leaves it with room.
     #[test]
     fn a_program_that_fills_its_view_is_refused_at_its_bound() {
@@ -2546,7 +2548,7 @@ mod tests {
         });
     }
 
-    // a view holds at most its bound in files and directories as well as in bytes; a program that
+    // a view holds at most its bound in files and directories as well as in bytes. a program that
     // made too many empty ones fills it as surely as one that wrote too much.
     #[test]
     fn a_program_that_fills_its_view_s_inodes_is_refused_at_its_bound() {
@@ -2575,7 +2577,7 @@ mod tests {
         });
     }
 
-    // a run that filled its view and also changed a bind sends its slot back to start again; that
+    // a run that filled its view and also changed a bind sends its slot back to start again. that
     // the view was full is still known, so the failure can name the bound.
     #[test]
     fn a_run_that_filled_its_view_and_changed_a_bind_says_its_view_was_full() {
@@ -2724,7 +2726,7 @@ mod tests {
     }
 
     // a slot that ends lets go of everything its process was given, its setup and its last run's
-    // closure among them: an engine runs for weeks and ends a slot with every build.
+    // closure among them. an engine runs for weeks and ends a slot with every build.
     #[test]
     fn an_ended_slot_lets_go_of_what_its_process_was_given() {
         let world = World::new();
@@ -2747,7 +2749,7 @@ mod tests {
     const LIMITED: &str = "SHIKUMI_SLOT_LIMITED";
 
     // a run that fails before its program starts, here because the run's own pipe can't be made,
-    // ends its slot, so the slot's binds and the record of them never part: a later run in a slot
+    // ends its slot, so the slot's binds and the record of them never part. a later run in a slot
     // that kept going would see an input the failed run had been about to take away.
     #[test]
     fn a_run_that_fails_to_set_up_ends_its_slot() {
@@ -2802,7 +2804,7 @@ mod tests {
         );
     }
 
-    /// three runs in one slot, the second with no descriptor free for its pipe: prints whether
+    /// three runs in one slot, the second with no descriptor free for its pipe. it prints whether
     /// the third ran, and what it saw if it did. it changes this process's descriptor limit, so
     /// it runs only in a process of its own.
     #[test]
@@ -2826,7 +2828,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(first.exit.success());
-            // the next run's spec is made first: making its input opens a file.
+            // the next run's spec is made first, since making its input opens a file.
             let next = world.handed(&script, &mut handing, &["bbbb-b"]);
             let limit = shikumi_descriptors::Limit::now();
             // SAFETY: dup takes a descriptor this process holds open and returns a new one.
@@ -2878,8 +2880,9 @@ mod tests {
         });
     }
 
-    // a run's unmounts say how many of the last run's entries it took down: none on the slot's
-    // first run, the one entry the next run dropped, and every bound entry on a run handed none.
+    // a run's unmounts say how many of the last run's entries it took down. that's none on the
+    // slot's first run, the one entry the next run dropped, and every bound entry on a run handed
+    // none.
     // the slot's process's CPU time across them is within the step's wall time.
     #[test]
     fn a_run_s_unmounts_count_what_it_took_down_and_their_cpu() {
@@ -2905,7 +2908,7 @@ mod tests {
         });
     }
 
-    // a program that fails leaves the slot as it was, to run again; a run that can't be set up
+    // a program that fails leaves the slot as it was, to run again. a run that can't be set up
     // ends the slot at once.
     #[test]
     fn a_failed_program_keeps_the_slot_and_a_failed_setup_ends_it() {
@@ -3005,7 +3008,7 @@ mod tests {
     /// this test binary, run in a slot as the escape probe doing `action`, with the host's store
     /// bound read-only for its libraries, in a slot from [`probe_slot`], whose view is at
     /// `/out`. the binary's directory is bound too, unless the store holds it, as in a VM that
-    /// copied the binary there: two binds at one target make the slot make its whole list again
+    /// copied the binary there. two binds at one target make the slot make its whole list again
     /// every run.
     fn probe_spec(action: &str) -> Spec {
         let exe = std::env::current_exe().unwrap();
@@ -3053,14 +3056,14 @@ mod tests {
         world.slot_at("/out", leaks)
     }
 
-    /// what [`killed_owner`] does when the test below runs it in a process of its own: the
-    /// directory it works in, and the marker its run carries, which the owner itself mustn't.
+    /// what [`killed_owner`] does when the test below runs it in a process of its own. it holds
+    /// the directory it works in, and the marker its run carries, which the owner itself mustn't.
     const OWNER: &str = "SHIKUMI_SLOT_OWNER";
     const OWNER_MARKER: &str = "SHIKUMI_SLOT_OWNER_MARKER";
     /// set when the owner's slot leaves out its death signal, for the control.
     const OWNER_UNDYING: &str = "SHIKUMI_SLOT_OWNER_UNDYING";
 
-    /// whether a run outlives the process holding its slot, killed outright, by a second; the
+    /// whether a run outlives the process holding its slot, killed outright, by a second. the
     /// slot leaves out its death signal if `undying`.
     fn outlives_its_owner(undying: bool) -> bool {
         let directory = tempfile::tempdir().unwrap();
@@ -3084,7 +3087,7 @@ mod tests {
     }
 
     // the process that holds a slot can be killed outright, as an engine is by SIGKILL or the
-    // OOM killer, while a run's program is still working; the program ends with it rather than
+    // OOM killer, while a run's program is still working. the program ends with it rather than
     // running on to its own end.
     #[test]
     fn a_run_ends_with_the_process_that_holds_its_slot() {
@@ -3160,7 +3163,7 @@ mod tests {
     }
 
     // a program can clear any death signal it was started with, which is all that would tie it to
-    // its slot otherwise; it ends with its slot anyway, since the slot's process is the init of
+    // its slot otherwise. it ends with its slot anyway, since the slot's process is the init of
     // every process its runs start.
     #[test]
     fn a_program_that_clears_its_death_signal_ends_with_its_slot() {
@@ -3177,7 +3180,7 @@ mod tests {
         );
     }
 
-    /// the probe that outlives its slot if it can: it execs itself so the thread it runs on, which
+    /// the probe that outlives its slot if it can. it execs itself so the thread it runs on, which
     /// has no death signal, is its process's own, then says it's ready and keeps writing its
     /// directory until it's killed.
     fn orphan() -> ! {
@@ -3191,7 +3194,7 @@ mod tests {
         }
     }
 
-    /// two probe runs in one slot, `leaks` left out of it: the first leaves a trace, the second
+    /// two probe runs in one slot, `leaks` left out of it. the first leaves a trace, the second
     /// looks for it, and what the second printed comes back.
     fn probed(leaks: Leaks, leave: &str, find: &str) -> String {
         let world = World::new();
@@ -3263,7 +3266,7 @@ mod tests {
         );
     }
 
-    /// the escape probe, which only does anything as a sandboxed program: it leaves a trace or
+    /// the escape probe, which only does anything as a sandboxed program. it leaves a trace or
     /// looks for one, by the action in its environment.
     #[test]
     #[ignore = "run by the escape tests inside a slot"]
@@ -3394,7 +3397,7 @@ mod tests {
         println!("probed");
     }
 
-    /// what a planting run does once it's out of the slot's tree: leave a tree of its own at an
+    /// what a planting run does once it's out of the slot's tree. it leaves a tree of its own at an
     /// input's name, or, in place of its output directory's bind, at the output's name, the bind
     /// removed or moved aside.
     #[derive(Clone, Copy)]
@@ -3404,7 +3407,7 @@ mod tests {
         OutputMoved,
     }
 
-    /// what a program making its own system calls can do to its store view: in a user and mount
+    /// what a program making its own system calls can do to its store view. in a user and mount
     /// namespace of its own, it keeps the view as its working directory, pivots into a tmpfs and
     /// lets go of the slot's tree, so the input's mountpoint is no mountpoint of its namespace. it
     /// can then remove that directory, which takes the input's bind from every namespace (Linux
@@ -3412,7 +3415,7 @@ mod tests {
     /// namespace takes a process with one thread, so the steps run in a forked child, with system
     /// calls only, and its exit code is the step it stopped at.
     fn plant(planting: Planting) {
-        // SAFETY: fork takes no memory; the child makes only system calls on static strings and
+        // SAFETY: fork takes no memory. the child makes only system calls on static strings and
         // its own stack, as a child of a threaded process may.
         let child = unsafe { libc::fork() };
         if child == 0 {
@@ -3426,7 +3429,7 @@ mod tests {
         println!("plant stopped at step {} errno {}", code / 32, code % 32);
     }
 
-    /// [`plant`]'s forked child, which never returns: its exit code is the step it stopped at and
+    /// [`plant`]'s forked child, which never returns. its exit code is the step it stopped at and
     /// the errno that stopped it.
     fn plant_input_child(planting: Planting) -> ! {
         let name = match planting {
@@ -3526,9 +3529,10 @@ mod tests {
         spec
     }
 
-    /// probe runs in one slot with the input `aaaa-a`, `leaks` left out of it: one plants a tree
-    /// at the input's name, the next reads the input; what that one read. with `kept`, a run that
-    /// only reads comes first, so the planting run finds the input's bind kept, not made.
+    /// probe runs in one slot with the input `aaaa-a`, `leaks` left out of it. one plants a tree
+    /// at the input's name, the next reads the input, and this gives what that one read. with
+    /// `kept`, a run that only reads comes first, so the planting run finds the input's bind kept,
+    /// not made.
     fn read_after_planting(leaks: Leaks, kept: bool) -> String {
         let world = World::new();
         shikumi_testing::runtime().block_on(async {
@@ -3555,8 +3559,8 @@ mod tests {
     }
 
     /// a probe run in a slot whose view is at `/store`, `leaks` left out of it, given a host
-    /// directory as its output: whether the run came back as a program's own, and whether the file
-    /// the program wrote at its output is in that directory.
+    /// directory as its output. it gives whether the run came back as a program's own, and
+    /// whether the file the program wrote at its output is in that directory.
     fn output_after(leaks: Leaks, action: &str) -> (bool, bool) {
         let world = World::new();
         let output = world.store.join("output");
@@ -3582,8 +3586,9 @@ mod tests {
     }
 
     // a program can take its output's bind away from a namespace of its own, by removing or
-    // renaming its mountpoint, and write where it was: what it wrote is then in the view's memory,
-    // not on disk. the slot finds the bind gone after the run and fails it, whatever was heard.
+    // renaming its mountpoint, and write where it was. what it wrote is then in the view's memory,
+    // not in its run directory. the slot finds the bind gone after the run and fails it, whatever
+    // was heard.
     #[test]
     fn a_run_that_takes_its_output_s_bind_away_fails() {
         for action in ["plant-output", "move-output"] {
@@ -3605,9 +3610,9 @@ mod tests {
     }
 
     /// a probe run in a slot whose view is at `/store`, `leaks` left out of it, that moves its
-    /// output's bind aside to `moved`, its output a host directory holding `secret`; then whether
-    /// the slot's process still has a mount at `moved`, and what a second run in the slot read
-    /// there.
+    /// output's bind aside to `moved`, its output a host directory holding `secret`. it gives
+    /// whether the slot's process still has a mount at `moved`, and what a second run in the slot
+    /// read there.
     fn after_a_moved_output(leaks: Leaks) -> (bool, String) {
         let world = World::new();
         let output = world.store.join("output");
@@ -3669,7 +3674,7 @@ mod tests {
         );
     }
 
-    // taking the output's bind down after a run can fail; the run's directory could then still be
+    // taking the output's bind down after a run can fail. the run's directory could then still be
     // bound in the view, writable, for the next run, so the run fails and the slot ends, as it does
     // for every other unmount that fails.
     #[test]
@@ -3893,8 +3898,8 @@ mod tests {
     }
 
     /// calls `waiting`, which may wait for the hold, while a thread lets the hold go once
-    /// `waiting` has returned or two seconds have passed; whether `waiting` returned while the
-    /// slot's thread was still held, which no wait for that thread can.
+    /// `waiting` has returned or two seconds have passed. it gives whether `waiting` returned while
+    /// the slot's thread was still held, which no wait for that thread can.
     fn returned_while_held(hold: &Arc<Hold>, waiting: impl FnOnce()) -> bool {
         let (returned, told) = std::sync::mpsc::channel::<()>();
         let releaser = {
@@ -3944,7 +3949,7 @@ mod tests {
         }
     }
 
-    /// rides in a slot's view: made on the thread that opens it, and dropped after its
+    /// rides in a slot's view. it's made on the thread that opens it, and dropped after its
     /// descriptor, on the thread that drops it.
     #[derive(Debug)]
     pub(super) struct Witness(Arc<Seen>);
@@ -3964,7 +3969,7 @@ mod tests {
     }
 
     // a slot starts and ends on a runtime's thread, a build's worker, which opening the view's
-    // copy of the tmpfs and letting it go, with what the last run left in it, would hold up: both
+    // copy of the tmpfs and letting it go, with what the last run left in it, would hold up. both
     // happen on the blocking pool, even when the slot is dropped from that thread.
     #[test]
     fn a_slot_opens_and_drops_its_view_off_the_thread_that_starts_and_drops_it() {
@@ -3997,7 +4002,7 @@ mod tests {
     }
 
     // slots are ended where blocking is the caller's own work, as a build ends its slots in one
-    // job of the blocking pool: each view goes on that thread, not in a job of its own, which
+    // job of the blocking pool. each view goes on that thread, not in a job of its own, which
     // would start a pool thread for each when none is idle.
     #[test]
     fn ending_slots_drops_their_views_on_the_thread_ending_them() {
@@ -4041,7 +4046,7 @@ mod tests {
     }
 
     // a run's future can be dropped before its slot is, as a build that's dropped drops its units'
-    // runs first: the slot's process is ended inside that future, and ending the slot afterwards
+    // runs first. the slot's process is ended inside that future, and ending the slot afterwards
     // still waits for that process's thread, so nothing a run started is left once it returns.
     #[test]
     fn ending_a_slot_waits_for_a_process_ended_inside_a_dropped_run() {
@@ -4055,7 +4060,7 @@ mod tests {
     }
 
     // a slot dropped while its runtime shuts down, as a build's slots are when the runtime that ran
-    // the build ends first, still waits for its processes' threads: the runtime drops blocking
+    // the build ends first, still waits for its processes' threads. the runtime drops blocking
     // work it hasn't started, and a wait dropped that way would leave them to no one.
     #[test]
     fn a_slot_dropped_as_its_runtime_shuts_down_still_waits_for_its_processes() {
@@ -4077,10 +4082,10 @@ mod tests {
     /// what [`unreadable_flags_run`] does when the test below runs it in a process of its own.
     const UNREADABLE_FLAGS: &str = "SHIKUMI_SLOT_UNREADABLE_FLAGS";
 
-    // the view's inode flags can fail to be read when the slot empties it: the slot can't then
+    // the view's inode flags can fail to be read when the slot empties it. the slot can't then
     // tell whether a flag a run set is still there, so the next run fails rather than running
-    // with it. a seccomp filter makes the
-    // read fail, set in a process of its own once the slot's process has started.
+    // with it. a seccomp filter makes the read fail, set in a process of its own once the slot's
+    // process has started.
     #[test]
     fn a_view_whose_flags_cant_be_read_fails_the_next_run() {
         let output = shikumi_testing::rerun("linux::slot::tests::unreadable_flags_run")
@@ -4097,7 +4102,7 @@ mod tests {
     }
 
     /// two probe runs in one slot, the first setting an inode flag on the slot's view, the second
-    /// after this process stops being able to read inode flags: prints how the second went. it
+    /// after this process stops being able to read inode flags. it prints how the second went. it
     /// changes this process for good, so it runs only in a process of its own.
     #[test]
     #[ignore = "run by a_view_whose_flags_cant_be_read_fails_the_next_run alone"]
@@ -4123,8 +4128,9 @@ mod tests {
     }
 
     /// makes every `FS_IOC_GETFLAGS` any thread of this process makes from now on fail with EIO,
-    /// through a seccomp filter: the call's number, then the low half of its second argument, the
-    /// request (`struct seccomp_data` in Linux 5.12 include/uapi/linux/seccomp.h).
+    /// through a seccomp filter. it checks the call's number, then the low half of its second
+    /// argument, the request (`struct seccomp_data` in Linux 5.12
+    /// include/uapi/linux/seccomp.h).
     fn refuse_reading_flags() {
         let load = |at: u32| libc::sock_filter {
             code: (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
@@ -4266,9 +4272,8 @@ mod tests {
 
     // a run's work on its entries follows what changed. of a thousand entries the slot has, the
     // run that adds one and removes one binds one, takes one down, renaming its mountpoint for
-    // the one it binds, and looks up one, and the
-    // slot's process is given every entry's check to look up only once it hears a change. a run
-    // with no entries takes every one down.
+    // the one it binds, and looks up one. the slot's process is given every entry's check to look
+    // up only once it hears a change. a run with no entries takes every one down.
     #[test]
     fn a_run_works_out_only_the_entries_that_changed() {
         let directory = tempfile::tempdir().unwrap();
@@ -4334,7 +4339,7 @@ mod tests {
     }
 
     // a run whose entries the slot can't take as the difference from what it has is refused,
-    // which ends the slot: the caller would otherwise think an entry gone that the slot keeps.
+    // which ends the slot. the caller would otherwise think an entry gone that the slot keeps.
     #[test]
     fn entries_the_slot_can_t_take_are_refused() {
         let directory = tempfile::tempdir().unwrap();
@@ -4393,7 +4398,7 @@ mod tests {
         }
     }
 
-    // nothing empties a writable bind between runs but the view, so a bind in one is refused: it
+    // nothing empties a writable bind between runs but the view, so a bind in one is refused. it
     // would find whatever the last run left on its way, such as a link to elsewhere.
     #[test]
     fn a_bind_in_a_writable_bind_is_refused() {
@@ -4420,8 +4425,8 @@ mod tests {
         assert!(Worked::default().plan(bare(beside, None)).is_ok());
     }
 
-    // binds stacked at one target are made whole every run, in the order given: which shows a
-    // program what depends on every one of them.
+    // binds stacked at one target are made whole every run, in the order given, since what that
+    // shows a program depends on every one of them.
     #[test]
     fn binds_stacked_at_one_target_are_made_whole_in_order_each_run() {
         let directory = tempfile::tempdir().unwrap();

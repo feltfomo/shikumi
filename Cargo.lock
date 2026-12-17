@@ -813,7 +813,8 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
- "sha2",
+ "shikumi-closed",
+ "shikumi-derivation",
 ]
 
 [[package]]
@@ -1000,6 +1001,7 @@ dependencies = [
  "rustix",
  "schemars",
  "serde",
+ "shikumi-closed",
  "shikumi-contract",
  "shikumi-descriptors",
  "shikumi-parallel",
@@ -1034,6 +1036,7 @@ dependencies = [
  "rusqlite",
  "rustix",
  "serde_json",
+ "shikumi-closed",
  "shikumi-contract",
  "shikumi-derivation",
  "shikumi-parallel",
@@ -1081,6 +1084,7 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2",
+ "shikumi-closed",
  "shikumi-contract",
  "shikumi-derivation",
  "shikumi-descriptors",

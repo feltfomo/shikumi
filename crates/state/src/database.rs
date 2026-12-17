@@ -1,16 +1,9 @@
-//! the database file and the transactions every access goes through.
-//!
-//! many commands on one machine write the database at once: two builds in two worktrees, a build
-//! beside a format. SQLite in WAL mode lets readers run beside one writer, and every write here
-//! starts with `BEGIN IMMEDIATE`, which takes the write lock before the transaction reads
-//! anything. a deferred transaction would read first and ask for the lock at its first write, so
-//! two of them could each read the same value and one would either lose the other's update or
-//! fail when its snapshot turned out stale. a write that finds the lock taken waits in the busy
-//! handler below, so contention costs time, never a write.
-//!
-//! within one process every write goes through its committer, which groups what's queued into one
-//! transaction, so the busy handler only ever waits for another process. reads run on a few
-//! connections of their own beside it.
+//! the database file and the transactions every access goes through. every write starts with
+//! `BEGIN IMMEDIATE`, and a write that finds the lock taken waits in the busy handler below, so
+//! contention costs time, never a write. within one process every write goes through its
+//! committer, so the busy handler only ever waits for another process. why, and how reads run
+//! beside the committer, is in docs/architecture/roots-and-state.md, "Transactions", "The
+//! committer" and "Reads".
 
 use std::cell::Cell;
 use std::fmt;
@@ -31,9 +24,9 @@ use crate::schema;
 /// how long a transaction waits for another command's write before it gives up. every write is
 /// a short batch, so a wait this long means a command is stuck, not busy.
 const WAIT: Duration = Duration::from_secs(60);
-/// connections kept open for reads, and how many reads run at once: a read past them waits for one
+/// connections kept open for reads, and how many reads run at once. a read past them waits for one
 /// to come back. a build starts a lookup per unit as units become ready, and a wide graph readies a
-/// thousand at once: run together, each would open a connection of its own, three descriptors and
+/// thousand at once. run together, each would open a connection of its own, three descriptors and
 /// a WAL handshake apiece, and run out of descriptors. they're all opened with the database, since
 /// a build reads while its compilers run, and opening one then is file work beside them.
 const IDLE: usize = 8;
@@ -49,12 +42,12 @@ pub enum Busy {
     Slept { from_ns: u64, to_ns: u64 },
 }
 
-/// called as a transaction waits for another command holding the write lock: as the wait starts
+/// called as a transaction waits for another command holding the write lock, as the wait starts
 /// and after each sleep in it.
 pub type Contention = Arc<dyn Fn(Busy) + Send + Sync>;
 
 /// the per-user state database. cloning it shares the same connections and committer. its calls
-/// block; async code uses the `_blocking` forms, which wait without holding a runtime worker.
+/// block. async code uses the `_blocking` forms, which wait without holding a runtime worker.
 #[derive(Clone)]
 pub struct Database {
     inner: Arc<Inner>,
@@ -82,13 +75,15 @@ struct Inner {
     checkpointer: Mutex<Connection>,
 }
 
-/// what one passive checkpoint did: the WAL's size in frames, the frames it copied into the
-/// database file, which stop at the oldest snapshot a reader holds, and when it ran, on the
-/// monotonic clock.
+/// what one passive checkpoint did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Checkpointed {
+    /// the WAL's size in frames.
     pub wal_frames: u64,
+    /// the frames it copied into the database file, which stop at the oldest snapshot a reader
+    /// holds.
     pub copied: u64,
+    /// when it ran, on the monotonic clock.
     pub ran: (u64, u64),
 }
 
@@ -160,7 +155,7 @@ impl<'a> Write<'a> {
         written
     }
 
-    /// what its commit has to do: wait for the disk unless every row it changed was a lossy
+    /// what its commit has to do. it waits for the disk unless every row it changed was a lossy
     /// write's.
     pub(crate) fn durability(&self) -> Durability {
         let changed = self.connection.total_changes() - self.began;
@@ -231,7 +226,7 @@ impl Database {
         })
     }
 
-    /// this database in the boot `boot` names: its binary's, or a test's own.
+    /// this database in the boot `boot` names, its binary's or a test's own.
     pub fn with_boot(mut self, boot: crate::Boot) -> Self {
         self.boot = boot;
         self
@@ -247,10 +242,10 @@ impl Database {
     }
 
     /// copies what it can of the WAL into the database file with a passive checkpoint, on the
-    /// checkpointer's own connection: it takes SQLite's checkpoint lock and never the writer's
+    /// checkpointer's own connection. it takes SQLite's checkpoint lock and never the writer's
     /// (sqlite3.c 3.54.1, `sqlite3WalCheckpoint`, which takes WAL_WRITE_LOCK only for a mode past
-    /// passive), so commits go on beside it, and it stops at a reader's snapshot rather than wait
-    /// for it; the next checkpoint carries on. the worktree's owner runs it after its upkeep, and
+    /// passive), so commits go on beside it. it stops at a reader's snapshot rather than wait for
+    /// it, and the next checkpoint carries on. the worktree's owner runs it after its upkeep, and
     /// no build does before it returns.
     pub fn checkpoint(&self) -> Result<Checkpointed, StateError> {
         let path = &self.inner.path;
@@ -309,7 +304,7 @@ impl Database {
 
     /// runs `run` in a read transaction, which sees one snapshot and never waits for a writer. it
     /// waits for a kept connection when every one is lent, so `run` never reads the database
-    /// again itself: with every connection lent to such reads, none would come back.
+    /// again itself. with every connection lent to such reads, none would come back.
     pub fn read<T>(
         &self,
         run: impl FnOnce(&Read<'_>) -> Result<T, StateError>,
@@ -328,7 +323,7 @@ impl Database {
         })
     }
 
-    /// [`Database::write`] for async code: the write waits in the committer's queue and its
+    /// [`Database::write`] for async code. the write waits in the committer's queue and its
     /// transaction runs on the committer's thread, so neither the wait for the lock nor the one for
     /// the disk holds one of the runtime's worker threads.
     pub async fn write_blocking<T: Send + 'static>(
@@ -406,7 +401,7 @@ fn connect(path: &Path, on_contention: Option<Contention>) -> Result<Connection,
     }
     // the last connection of a database to close checkpoints the whole WAL inside its close
     // (libsqlite3-sys 0.39.1, sqlite3/sqlite3.c, `sqlite3WalClose`), which a build waits on as it
-    // drops its database; the worktree owner's checkpointer is the one connection that copies the
+    // drops its database. the worktree owner's checkpointer is the one connection that copies the
     // WAL, so none checkpoints as it closes.
     let off = connection
         .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
@@ -419,7 +414,7 @@ fn connect(path: &Path, on_contention: Option<Contention>) -> Result<Connection,
     }
     // in WAL mode NORMAL can lose the last commits on power loss, and keeps the database whole.
     // a commit whose loss isn't only a miss is made durable by the committer, which syncs the
-    // WAL before its writers hear it committed, as FULL would at the commit: SQLite refuses to
+    // WAL before its writers hear it committed, as FULL would at the commit. SQLite refuses to
     // change the level inside a transaction, so it can't follow what the transaction wrote.
     connection
         .pragma_update(None, "synchronous", "NORMAL")
@@ -556,7 +551,7 @@ mod tests {
             .unwrap()
     }
 
-    // a database takes its kept sessions' boot from its binary, never from this machine: one given
+    // a database takes its kept sessions' boot from its binary, never from this machine. one given
     // none has no boot whose stats vouch for a session, and one given a planted boot has that one.
     #[test]
     fn a_database_vouches_only_in_the_boot_its_binary_gave_it() {
@@ -577,7 +572,7 @@ mod tests {
         assert_eq!(given.boot().id().unwrap(), "planted");
     }
 
-    // a database whose committer can't turn SQLite's own checkpoint off doesn't open: its commits
+    // a database whose committer can't turn SQLite's own checkpoint off doesn't open. its commits
     // would checkpoint inside themselves again, the stall the committer exists to keep off them.
     #[test]
     fn a_committer_that_can_t_turn_sqlite_s_checkpoint_off_doesn_t_start() {
@@ -636,9 +631,9 @@ mod tests {
     }
 
     // a write behind another command's write lock and behind a write of its own process's queued
-    // before it says where its time went: the queue while the committer ran the earlier write's
-    // group, the next transaction's wait for the lock, its own rows and the commit, in order,
-    // with nothing overlapping.
+    // before it says where its time went. its parts are the queue while the committer ran the
+    // earlier write's group, the next transaction's wait for the lock, its own rows and the
+    // commit, in order, with nothing overlapping.
     #[test]
     fn a_timed_write_splits_its_wait_into_queue_lock_rows_and_commit() {
         let directory = tempfile::tempdir().unwrap();
@@ -698,7 +693,7 @@ mod tests {
         );
     }
 
-    /// one command's read-modify-write of a counter, run in its own process by the test below:
+    /// one command's read-modify-write of a counter, run in its own process by the test below.
     /// it reads the counter, says so, waits for a line on stdin, then writes the value plus one.
     /// it says when it has to wait for the lock, and when it's done.
     #[test]
@@ -802,11 +797,11 @@ mod tests {
         }
     }
 
-    // the interleaving that loses an update without the write lock: the first process has read
+    // the interleaving that loses an update without the write lock. the first process has read
     // the counter and not yet written it when the second starts. holding the lock from the
     // start makes the second wait, which it says, and then read the first's value. a deferred
     // transaction would let the second read the same value, and one increment would be lost or
-    // fail on a stale snapshot; this fails either way.
+    // fail on a stale snapshot. this fails either way.
     #[test]
     fn two_processes_never_lose_a_write() {
         let directory = tempfile::tempdir().unwrap();
@@ -854,7 +849,7 @@ mod tests {
             .unwrap();
     }
 
-    // a build readies units by the thousand and each looks itself up as it starts; a connection
+    // a build readies units by the thousand and each looks itself up as it starts. a connection
     // for every lookup would run the process out of descriptors. reads run no more at once than
     // the connections kept for them, and writes one at a time on the committer's.
     #[test]
@@ -905,7 +900,7 @@ mod tests {
         );
     }
 
-    // a read on the blocking pool is a job of the caller's: the job, and the wait line a trace
+    // a read on the blocking pool is a job of the caller's. the job, and the wait line a trace
     // makes of it, name the line that asked for the read, not the database's own.
     #[test]
     fn a_blocking_read_s_job_names_its_caller() {
@@ -925,7 +920,7 @@ mod tests {
     }
 
     // every connection reads use is opened with the database, and as many reads as it keeps run
-    // at once, none waiting for another: each read here waits inside its transaction until all of
+    // at once, none waiting for another. each read here waits inside its transaction until all of
     // them are in theirs, so they hold every connection at once, and a read short of one would
     // never end.
     #[test]
@@ -959,7 +954,7 @@ mod tests {
     // many reads as the pool has threads can start together, past the connections kept. each read
     // here holds its connection until every read is either inside its transaction or waiting for
     // a connection, so the reads past the kept ones are all started before any connection comes
-    // back: none of them opens one, and all of them end.
+    // back. none of them opens one, and all of them end.
     #[test]
     fn sync_reads_past_the_connections_kept_wait_for_one() {
         use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -998,7 +993,7 @@ mod tests {
 
     // writers that queue while another write runs share the next commit, so a build's thousand
     // writes pay a few fsyncs, not a thousand taken in turn through the lock. the first write here
-    // runs until four more are waiting, so the four must commit together; one of them fails after
+    // runs until four more are waiting, so the four must commit together. one of them fails after
     // writing, and only its own row is gone.
     #[test]
     fn queued_writes_share_a_commit_and_a_failing_one_takes_only_its_own() {
@@ -1087,7 +1082,7 @@ mod tests {
     // the last handle can go on a runtime's worker, after Ctrl-C with writes still queued, and
     // the committer drains them before it ends, each commit waiting for the disk. the drop
     // mustn't hold that worker for the drain, and the drain still has to finish before the
-    // runtime does: here the write in the queue is held until the drop has returned, so a drop
+    // runtime does. here the write in the queue is held until the drop has returned, so a drop
     // that waited for the drain would never return, and this thread waits for it no longer than
     // a guard far past any load.
     #[test]
@@ -1146,7 +1141,7 @@ mod tests {
         );
     }
 
-    // what every write promises its callers, such as a refused provenance batch: a failure
+    // what every write promises its callers, such as a refused provenance batch. a failure
     // anywhere in it commits nothing it did before failing.
     #[test]
     fn a_failed_write_leaves_nothing_behind() {

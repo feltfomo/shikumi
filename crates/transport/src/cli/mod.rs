@@ -27,9 +27,9 @@ use crate::{
 pub use self::hold::CliHold;
 pub use self::implementation::{Family, Implementation};
 
-/// every `nix` invocation turns the command on: CppNix 2.35.3 and Lix 2.95.4 keep it experimental
-/// (src/libutil/args.cc and lix/libutil/args.cc, `Command::experimentalFeature`), and naming an
-/// enabled feature again is harmless on Determinate Nix 3.24.2, which stabilizes it
+/// every `nix` invocation turns the command on. CppNix 2.35.3 and Lix 2.95.4 keep it experimental
+/// (src/libutil/args.cc and lix/libutil/args.cc, `Command::experimentalFeature`). Determinate Nix
+/// 3.24.2 stabilizes it, and naming an enabled feature again is harmless there
 /// (src/libutil/experimental-features.cc, `stabilizedFeatures`).
 const NIX_COMMAND: [&str; 2] = ["--extra-experimental-features", "nix-command"];
 
@@ -231,12 +231,13 @@ impl StoreTransport for CliStore {
                 nar: source.nar,
             })
             .collect();
-        // the cache lives only until `nix copy` has read it, below.
+        // no other CLI command adds a NAR with references, since `nix store add` and
+        // `nix-store --add` take none. the cache lives only until `nix copy` has read it, below.
         let cache = FileCache::open(root.path(), &self.store_dir, Durability::Flushed).await?;
         cache.put(entries, self.parallelism.get()).await?;
         let from = cache.url();
         // sources that refer to each other have to arrive in order, so the batches run one after
-        // another; `nix copy` orders the paths inside one batch by their references itself.
+        // another. `nix copy` orders the paths inside one batch by their references itself.
         for batch in batches(paths, String::len) {
             let mut args = self.nix_args(["copy", "--no-recursive", "--from", &from]);
             args.extend(batch);
@@ -254,7 +255,7 @@ impl StoreTransport for CliStore {
         told: Option<Told>,
     ) -> Result<Vec<BTreeMap<OutputName, StorePath>>, TransportError> {
         // `drv!output` makes `nix-store --realise` print exactly one line per argument, in
-        // argument order, on every implementation, which is what lets the lines be matched back.
+        // argument order, on every implementation. that's what lets the lines be matched back.
         let wanted: Vec<(usize, &OutputName, String)> = targets
             .iter()
             .enumerate()
@@ -269,7 +270,7 @@ impl StoreTransport for CliStore {
         let jobs = batches
             .iter()
             .map(|batch| {
-                // the common options every implementation's `nix-store` takes; each invocation
+                // the common options every implementation's `nix-store` takes. each invocation
                 // builds its batch at once, as the worker transport's request does. `nix-store` is
                 // itself the client, so it tells the daemon its own configuration for the rest.
                 let told = told.map(|told| {
@@ -319,9 +320,9 @@ impl StoreTransport for CliStore {
                 async move {
                     match run("nix-store", &args, None).await {
                         Ok(_) => Ok(true),
-                        // a check whose bytes differ fails the command, with 104 or, as Lix 2.95.4
-                        // does in the conformance checks, with 1 and its message, which the
-                        // conformance checks hold every implementation to.
+                        // a check whose bytes differ fails the command with 104. Lix 2.95.4 exits
+                        // 1 with this message instead. the conformance checks hold every
+                        // implementation to one of the two.
                         Err(TransportError::Failed { status, stderr, .. })
                             if status.code() == Some(104)
                                 || stderr.contains("may not be deterministic") =>
@@ -398,8 +399,8 @@ impl StoreTransport for CliStore {
         // `nix-store --realise --add-root` makes the link and registers it with the daemon as an
         // indirect root on every implementation (`IndirectRootStore::addPermRoot` in CppNix
         // 2.35.3 `src/libstore/indirect-root-store.cc`, and in Lix 2.95.4 and 2.96.0
-        // `lix/libstore/gc.cc`). one root per invocation: given several paths, it numbers the
-        // links itself.
+        // `lix/libstore/gc.cc`). it's one root per invocation, since given several paths it
+        // numbers the links itself.
         let jobs = roots
             .iter()
             .map(|root| {

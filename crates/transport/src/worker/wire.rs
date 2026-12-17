@@ -19,7 +19,7 @@ use crate::{PathInfo, TransportError};
 pub(crate) const MAGIC_CLIENT: u64 = 0x6e69_7863;
 pub(crate) const MAGIC_DAEMON: u64 = 0x6478_696f;
 /// what Determinate Nix 3.24.2 sends instead of its greeting to a user `allowed-users` leaves out
-/// (`daemonLoop` in its `src/nix/unix/daemon.cc`); CppNix and Lix just close the connection.
+/// (`daemonLoop` in its `src/nix/unix/daemon.cc`). CppNix and Lix just close the connection.
 pub(crate) const MAGIC_ACCESS_DENIED: u64 = 0xab9a_9ff0;
 
 /// the newest minor version this client speaks. 1.38 adds a feature exchange that nothing here
@@ -54,7 +54,7 @@ pub(crate) mod op {
     pub(crate) const BUILD_PATHS_WITH_RESULTS: u64 = 46;
 }
 
-/// a string longer than this is a broken stream, not a message: nothing the daemon sends as one
+/// a string longer than this is a broken stream, not a message. nothing the daemon sends as one
 /// string comes near it, and reading the length as given would allocate whatever it says.
 const MAX_STRING: u64 = 64 << 20;
 
@@ -115,7 +115,7 @@ impl Encoder {
 
     /// a `ValidPathInfo` in its 1.16 layout, which is how `AddMultipleToStore` frames each path on
     /// every implementation. Shikumi sends no deriver, registration time or signatures, and never
-    /// claims `ultimate`: the daemon clears it for an untrusted client anyway.
+    /// claims `ultimate`, which the daemon clears for an untrusted client anyway.
     pub(crate) fn path_info<'a>(
         &mut self,
         dir: &StoreDir,
@@ -211,7 +211,7 @@ pub(crate) struct BuildResult {
 }
 
 /// the one field of a realisation this client reads. the rest, such as its signatures, is left
-/// unread rather than refused: this is Nix's JSON, not a contract Shikumi publishes, and each
+/// unread rather than refused. this is Nix's JSON, not a contract Shikumi publishes, and each
 /// implementation writes its own set of fields.
 #[derive(Deserialize)]
 struct Realisation {
@@ -349,8 +349,8 @@ impl<R: AsyncRead + Unpin> Decoder<R> {
             .map_err(|error| self.protocol(error.to_string()))
     }
 
-    /// a list of paths, into whichever collection the caller wants: a set where order and
-    /// duplicates don't matter, the daemon's order where they do or where a set costs too much.
+    /// a list of paths, into whichever collection the caller wants. that's a set where order and
+    /// duplicates don't matter, and the daemon's order where they do or where a set costs too much.
     pub(crate) async fn paths<C: Default + Extend<StorePath>>(
         &mut self,
         dir: &StoreDir,
@@ -376,7 +376,7 @@ impl<R: AsyncRead + Unpin> Decoder<R> {
         let _registration_time = self.u64().await?;
         let nar_size = self.u64().await?;
         let _ultimate = self.bool().await?;
-        // signatures and the content address: the address is computed, never taken from here.
+        // signatures, then the content address, which is computed, never taken from here.
         self.skip_list().await?;
         self.skip().await?;
         Ok(PathInfo {
@@ -390,7 +390,7 @@ impl<R: AsyncRead + Unpin> Decoder<R> {
 
     /// a `BuildResult` at `minor`, 1.29 or later. its outputs come as a map from an output id to a
     /// realisation in JSON, because this client doesn't negotiate the 1.38 feature that replaces
-    /// it; CppNix writes the id with a dummy hash and Lix with the real one, and both end it in
+    /// it. CppNix writes the id with a dummy hash and Lix with the real one. both end it in
     /// `!<output>` and give `outPath` as a base name.
     pub(crate) async fn build_result(
         &mut self,
@@ -642,8 +642,8 @@ mod tests {
             path("g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar"),
             path("n5wkd9frr45pa74if5gpz9j7mifg27fh-foo"),
         ]);
-        // the hash in the file's content address, `sha256-EMIJ+giQ/gLIWoxmPKjno3zHZrxbGymgzGGyZvZBIdM=`
-        // in its JSON.
+        // the hash in the file's content address, in its JSON
+        // `sha256-EMIJ+giQ/gLIWoxmPKjno3zHZrxbGymgzGGyZvZBIdM=`.
         let content =
             Sha256::parse_hex("10c209fa0890fe02c85a8c663ca8e7a37cc766bc5b1b29a0cc61b266f64121d3")
                 .unwrap();
@@ -718,7 +718,8 @@ mod tests {
         assert!(block_on(decoder.u64()).is_err(), "the file holds two");
     }
 
-    // as Lix 2.95.4 refused an untrusted add in the conformance VM.
+    // the colour codes are as Lix 2.95.4 wrote them refusing an untrusted add in the conformance
+    // VM.
     #[test]
     fn colour_codes_are_taken_out_of_daemon_text() {
         let mut encoder = Encoder::default();

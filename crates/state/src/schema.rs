@@ -2,9 +2,9 @@
 //! `user_version`, which lives in the file's header and changes inside a transaction like any
 //! other write.
 //!
-//! a migration, once released, never changes: a database somewhere was made by it. a newer schema
-//! is a new migration appended to [`MIGRATIONS`], and the fixture under `tests/` holds a database
-//! at an older version so the path from it is tested.
+//! a migration, once released, never changes, since a database somewhere was made by it. a newer
+//! schema is a new migration appended to [`MIGRATIONS`], and the fixture under `tests/` holds a
+//! database at an older version so the path from it is tested.
 
 use std::path::Path;
 
@@ -15,7 +15,7 @@ use crate::database::failure;
 
 /// each entry takes the schema from the version before it to its own, which is its index plus one.
 const MIGRATIONS: &[&str] = &[
-    // provenance: one row per output Shikumi produced or reused, with the NAR hash it had then.
+    // provenance, one row per output Shikumi produced or reused, with the NAR hash it had then.
     "CREATE TABLE outputs (
         path TEXT PRIMARY KEY NOT NULL,
         provenance INTEGER NOT NULL CHECK (provenance IN (0, 1)),
@@ -31,13 +31,13 @@ const MIGRATIONS: &[&str] = &[
     ) STRICT, WITHOUT ROWID;
     CREATE INDEX warm_by_last_use ON warm (last_used_ms);",
     // the output family an output was produced in, which confirmation has to match, and the
-    // action index: which output each unit's derivation gave. older rows have no family.
+    // action index of which output each unit's derivation gave. older rows have no family.
     "ALTER TABLE outputs ADD COLUMN family TEXT CHECK (family IS NULL OR length(family) > 0);
     CREATE TABLE actions (
         derivation TEXT PRIMARY KEY NOT NULL,
         output TEXT NOT NULL
     ) STRICT, WITHOUT ROWID;",
-    // the store snapshots of incremental sessions: per key, the one recorded last, the
+    // the store snapshots of incremental sessions. per key it holds the one recorded last, the
     // environment it read, and whether it was made from an empty start, which alone lets it be
     // shared.
     "CREATE TABLE snapshots (
@@ -46,8 +46,8 @@ const MIGRATIONS: &[&str] = &[
         reads TEXT NOT NULL,
         shareable INTEGER NOT NULL CHECK (shareable IN (0, 1))
     ) STRICT, WITHOUT ROWID;",
-    // the source-reads index: per key, what each run of it read, with what it gave and when it was
-    // recorded or last reused, which bounds how long a set is kept.
+    // the source-reads index. per key it holds what each run of it read, with what it gave and
+    // when it was recorded or last reused, which bounds how long a set is kept.
     "CREATE TABLE source_reads (
         key BLOB NOT NULL CHECK (length(key) = 32),
         digest BLOB NOT NULL CHECK (length(digest) = 32),
@@ -76,16 +76,16 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (worktree, path)
     ) STRICT, WITHOUT ROWID;",
     // whether the build that recorded a pending path held it, or knew the store lacked it, before
-    // it handed it over: one it didn't may be a path the store had before the build, which no one
+    // it handed it over. one it didn't may be a path the store had before the build, which no one
     // may name added. a row recorded before carries no such fact, so it's taken as unheld.
     "ALTER TABLE pending ADD COLUMN held INTEGER NOT NULL DEFAULT 0 CHECK (held IN (0, 1));",
-    // an output's home, the store (0) or Shikumi's own cache (1): every row from before had its
+    // an output's home, the store (0) or Shikumi's own cache (1). every row from before had its
     // bytes added to the store, so it reads as the store. `cached` is where the cache holds each
     // path it's home to, a unit's output tree (kind 0) or a session's snapshot NAR (kind 1), with
     // the stats its copy was recorded with and its copy in the front tier until it's landed.
     // only an output's copy is ever in the front tier, and the owner's landing finds those by
     // `cached_in_front`. `worktrees` names each worktree whose kept generations eviction leaves
-    // alone. nothing is pending any more: what a build made stays in the cache rather than
+    // alone. nothing is pending any more, since what a build made stays in the cache rather than
     // waiting for an add.
     "ALTER TABLE outputs ADD COLUMN home INTEGER NOT NULL DEFAULT 0 CHECK (home IN (0, 1));
     CREATE TABLE cached (
@@ -106,7 +106,7 @@ const MIGRATIONS: &[&str] = &[
     // reproducible, 1 a rebuild met another output in the action index, 2 the check found other
     // bytes. nothing was recorded before, so no derivation has a row. `gave` is every output each
     // derivation gave, which the action index forgets once a rebuild replaces it, so the push
-    // finds the derivation behind an older output a dependent was built on; outputs recorded
+    // finds the derivation behind an older output a dependent was built on. outputs recorded
     // before have none, as they have no mark to find.
     "CREATE TABLE reproducibility (
         derivation TEXT PRIMARY KEY NOT NULL,
@@ -117,10 +117,10 @@ const MIGRATIONS: &[&str] = &[
         derivation TEXT NOT NULL
     ) STRICT, WITHOUT ROWID;",
     // warm sessions rest in their worktrees' slots, each with the record its keep took, which
-    // replaces the store snapshots: per slot, by its worktree's sessions directory and its key,
-    // the worktree's roots, when it was kept and last used, and the record. the snapshots' rows go,
-    // and with them the cache's rows of their NARs, whose files the cache's sweep then takes as
-    // copies no row names.
+    // replaces the store snapshots. each slot, by its worktree's sessions directory and its key,
+    // has the worktree's roots, when it was kept and last used, and the record. the snapshots'
+    // rows go, and with them the cache's rows of their NARs, whose files the cache's sweep then
+    // takes as copies no row names.
     "DROP TABLE snapshots;
     DELETE FROM cached WHERE kind = 1;
     CREATE TABLE sessions (
@@ -209,7 +209,7 @@ mod tests {
     use crate::{Database, Facts, Family, OutputRecord, Provenance, Redistribution};
 
     /// a database at schema version 1, as the first release of the schema wrote it, holding one
-    /// asserted and one built output. it's tracked, never regenerated: a test that rebuilt it
+    /// asserted and one built output. it's tracked, never regenerated. a test that rebuilt it
     /// from today's code couldn't catch a change to the old migration.
     const V1: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/v1.sqlite");
 
@@ -410,7 +410,7 @@ mod tests {
 
     // a record from before Shikumi's cache had its bytes added to the store, so it reads as
     // store-homed, and a build holds it in the store rather than looking for a copy no cache has.
-    // what was pending then is dropped with its table: its record reads as the store too, and a
+    // what was pending then is dropped with its table. its record reads as the store too, and a
     // build that finds the store without it runs its unit again.
     #[test]
     fn a_record_from_before_the_cache_reads_as_store_homed() {
@@ -481,7 +481,7 @@ mod tests {
         assert_eq!(kinds, vec![0]);
     }
 
-    // a pair recorded before partners were, from the version 6 fixture taken to version 10: its
+    // a pair recorded before partners were, from the version 6 fixture taken to version 10. its
     // records and index entries stay, and it has no partner, so the engine runs it once more.
     #[test]
     fn a_pair_from_before_partners_keeps_its_entries_and_has_no_partner() {
@@ -530,7 +530,7 @@ mod tests {
         );
     }
 
-    // migrations 5 and 6 are released: the version 6 fixture is what they made.
+    // migrations 5 and 6 are released, and the version 6 fixture is what they made.
     #[test]
     fn the_first_six_migrations_still_make_the_version_six_schema() {
         let directory = tempfile::tempdir().unwrap();
@@ -555,7 +555,7 @@ mod tests {
         assert_eq!(version(&fixture, Path::new(V4)).unwrap(), 4);
     }
 
-    // like the first, migrations 2 and 3 are released: the version 3 fixture is what they made.
+    // like the first, migrations 2 and 3 are released, and the version 3 fixture is what they made.
     #[test]
     fn the_first_three_migrations_still_make_the_version_three_schema() {
         let directory = tempfile::tempdir().unwrap();

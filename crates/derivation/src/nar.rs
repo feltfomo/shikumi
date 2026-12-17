@@ -1,9 +1,10 @@
 //! NAR serialization of a file tree, held in memory, on disk, or chosen file by file from disk,
-//! and its recursive sha256: the bytes a content-addressed source is hashed and sent as. a NAR
-//! read back from a store is restored to disk by [`restore`].
+//! and its recursive sha256. those are the bytes a content-addressed source is hashed and sent
+//! as. a NAR read back from a store is restored to disk by [`restore`].
 //!
-//! the format follows `dumpPath` in CppNix 2.35.3 `src/libutil/archive.cc`: length-prefixed
-//! strings padded to eight bytes, and directory entries in byte order of their names.
+//! the format follows `dumpPath` in CppNix 2.35.3 `src/libutil/archive.cc`. strings are
+//! length-prefixed and padded to eight bytes, and directory entries come in byte order of their
+//! names.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -34,13 +35,14 @@ fn padding(len: u64) -> usize {
     ((8 - len % 8) % 8) as usize
 }
 
-/// whether `name` can be a directory entry: not empty, `.` or `..`, and holding neither `/` nor
-/// NUL, so it names one entry inside its directory and nothing outside it.
+/// whether `name` can be a directory entry. it's not empty, `.` or `..`, and holds neither `/`
+/// nor NUL, so it names one entry inside its directory and nothing outside it.
 fn entry_name_ok(name: &[u8]) -> bool {
     !(name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') || name.contains(&0))
 }
 
-/// whether `target` can be a symlink's: not empty and holding no NUL, which no filesystem stores.
+/// whether `target` can be a symlink's. it's not empty and holds no NUL, which no filesystem
+/// stores.
 fn symlink_target_ok(target: &[u8]) -> bool {
     !(target.is_empty() || target.contains(&0))
 }
@@ -121,8 +123,8 @@ impl NarNode {
         }
     }
 
-    /// serializes and hashes the tree, refusing one no filesystem can hold: its address would be
-    /// one no daemon produces.
+    /// serializes and hashes the tree, refusing one no filesystem can hold, since its address
+    /// would be one no daemon produces.
     pub fn to_nar(&self) -> Result<Nar, NarError> {
         self.validate()?;
         let mut writer = NarWriter { out: Vec::new() };
@@ -139,16 +141,15 @@ impl NarNode {
 }
 
 /// the NAR of the file tree at `path` on disk, written as it's read, without the tree held in
-/// memory beside it: regular files with their executable bit, symlinks with their targets, and
-/// directories with their entries in byte order of their names. it reads the disk and doesn't
-/// hash, so a caller runs it where blocking is fine and hashes the bytes where computing is.
+/// memory beside it. it reads the disk and doesn't hash, so a caller runs it where blocking is
+/// fine and hashes the bytes where computing is.
 pub fn dump(path: &Path) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     dump_into(path, &mut out)?;
     Ok(out)
 }
 
-/// [`dump`], writing the NAR into `out` as it's read: a file's contents go through a buffer, so
+/// [`dump`], writing the NAR into `out` as it's read. a file's contents go through a buffer, so
 /// the NAR is never whole in memory.
 pub fn dump_into(path: &Path, out: &mut impl Write) -> io::Result<()> {
     let mut writer = NarWriter { out };
@@ -156,15 +157,15 @@ pub fn dump_into(path: &Path, out: &mut impl Write) -> io::Result<()> {
     writer.path(path)
 }
 
-/// one entry of a tree [`dump_tree`] writes: a regular file whose contents are read from disk, or a
-/// symlink.
+/// one entry of a tree [`dump_tree`] writes, a regular file whose contents are read from disk or
+/// a symlink.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Leaf<'a> {
     File {
         /// where its contents are read from, which needn't be where the tree puts it.
         path: &'a Path,
         executable: bool,
-        /// the sha256 its contents had when the caller hashed them, if it did: contents that
+        /// the sha256 its contents had when the caller hashed them, if it did. contents that
         /// read otherwise are refused as changed, so the NAR is the one the digests describe.
         digest: Option<Sha256>,
     },
@@ -174,7 +175,7 @@ pub enum Leaf<'a> {
 }
 
 /// the NAR of a directory holding exactly `leaves`, each at its slash-separated path inside it,
-/// with the directories between made as they're needed, written into `out` as it's read: a
+/// with the directories between made as they're needed, written into `out` as it's read. a
 /// file's contents stream from disk through a buffer, so neither a file nor the NAR is ever whole
 /// in memory. a path given twice, a path that's both a file and a directory, or a name or target
 /// no filesystem holds is refused before anything is written.
@@ -446,14 +447,13 @@ impl<W: Write> NarWriter<W> {
 }
 
 /// the longest string a NAR may hold where it names something rather than holding a file's
-/// contents: a directory entry, a symlink target, or a keyword.
+/// contents, such as a directory entry, a symlink target or a keyword.
 const NAME_MAX: u64 = 4096;
 
-/// writes the file tree the NAR read from `nar` holds at `dest`, which mustn't exist yet: regular
-/// files, executable or not, symlinks and directories, as the NAR names them. a file's contents
-/// stream from the reader to the disk without the whole NAR in memory. an entry name that could
-/// leave `dest`, such as `..` or one holding `/`, is refused, and so is anything the format
-/// doesn't allow; whatever was written before a refusal is the caller's to remove.
+/// writes the file tree the NAR read from `nar` holds at `dest`, which mustn't exist yet. a
+/// file's contents stream from the reader to the disk without the whole NAR in memory. an entry
+/// name that could leave `dest`, such as `..` or one holding `/`, is refused, and so is anything
+/// the format doesn't allow. whatever was written before a refusal is the caller's to remove.
 pub fn restore(nar: &mut impl Read, dest: &Path) -> io::Result<()> {
     let mut reader = NarReader { inner: nar };
     reader.expect(MAGIC)?;
@@ -648,7 +648,7 @@ mod tests {
         }
     }
 
-    // a NAR from a store is still bytes from elsewhere: an entry that names its way out of the
+    // a NAR from a store is still bytes from elsewhere. an entry that names its way out of the
     // directory it's restored to, or a NAR cut short, is refused.
     #[test]
     fn a_nar_naming_its_way_out_or_cut_short_is_refused() {
@@ -660,8 +660,8 @@ mod tests {
         .to_nar()
         .unwrap()
         .bytes;
-        // the entry's name is the only "x" before its contents; write ".." over it would change its
-        // length, so the test builds the bytes by hand from a name of the same length.
+        // writing ".." over the entry's name "x" would change its length, so the test builds the
+        // bytes by hand.
         let mut writer = NarWriter { out: Vec::new() };
         writer.string(b"nix-archive-1").unwrap();
         writer.string(b"(").unwrap();
@@ -682,7 +682,7 @@ mod tests {
         assert!(restore(&mut &cut[..], &directory.path().join("cut")).is_err());
     }
 
-    // a NAR written from disk is the same bytes as the tree it holds, serialized from memory:
+    // a NAR written from disk is the same bytes as the tree it holds, serialized from memory, with
     // entries in byte order, the executable bit, a symlink's target, and a nested directory.
     #[test]
     fn a_tree_on_disk_dumps_as_its_nar() {
@@ -714,8 +714,8 @@ mod tests {
     }
 
     // a file set written from files elsewhere on disk, in any order, is the NAR of the directory
-    // that would hold exactly those files at their places: what a source's address is computed
-    // from without the directory ever being made.
+    // that would hold exactly those files at their places. a source's address is computed from it
+    // without the directory ever being made.
     #[test]
     fn a_file_set_dumps_as_the_directory_holding_only_it() {
         let directory = tempfile::tempdir().unwrap();
@@ -763,7 +763,7 @@ mod tests {
     }
 
     // a file whose contents aren't what its caller hashed changed between the two reads, so the
-    // NAR would describe neither; it's refused rather than hashed or sent.
+    // NAR would describe neither. it's refused rather than hashed or sent.
     #[test]
     fn a_file_that_changed_since_it_was_hashed_is_refused() {
         let directory = tempfile::tempdir().unwrap();

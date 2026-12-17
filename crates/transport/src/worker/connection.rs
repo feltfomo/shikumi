@@ -1,12 +1,5 @@
 //! one daemon connection, from its handshake to its close, and the pool that bounds how many are
-//! open.
-//!
-//! a connection goes back to the pool only after an operation it carried finished cleanly. any
-//! error, and any operation whose future is dropped part way, closes it instead: the stream may
-//! hold half a reply, and the daemon drops a connection itself after an error raised before an
-//! operation starts (`processConnection` in CppNix 2.35.3 `src/libstore/daemon.cc`, and in Lix
-//! 2.95.4 and 2.96.0 `lix/libstore/daemon.cc`). closing also ends whatever the daemon was doing
-//! for it: the daemon watches its end for a hangup and interrupts a running build.
+//! open. docs/architecture/store-transport.md says when a connection is reused or closed.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -149,7 +142,7 @@ impl Reader {
                         self.log(&line);
                     }
                 }
-                // no daemon sends these to a 1.35 to 1.37 client: they exist for operations this
+                // no daemon sends these to a 1.35 to 1.37 client. they exist for operations this
                 // client never sends.
                 STDERR_READ | STDERR_WRITE => {
                     return Err(self
@@ -166,7 +159,7 @@ impl Reader {
     }
 }
 
-/// this client's side of a connection: requests are encoded, then written in one go.
+/// this client's side of a connection. requests are encoded, then written in one go.
 pub(crate) struct Writer {
     stream: BufWriter<Box<dyn AsyncWrite + Send + Unpin>>,
     endpoint: Arc<str>,
@@ -279,8 +272,8 @@ pub(crate) struct Connection {
     pub(crate) writer: Writer,
     /// the ssh process for an `ssh-ng` connection. it's killed if the connection is dropped.
     child: Option<Child>,
-    /// a duplicate of a local daemon connection's socket, closed with the connection: what a hold
-    /// hands a process that takes its temporary roots over. none over `ssh-ng`.
+    /// a duplicate of a local daemon connection's socket, closed with the connection. a hold hands
+    /// it to a process that takes its temporary roots over. none over `ssh-ng`.
     pub(crate) socket: Option<std::os::fd::OwnedFd>,
     pub(crate) minor: u8,
     /// what this connection last told its daemon, which keeps it for the connection's daemon
@@ -331,9 +324,9 @@ impl Connection {
                 (Box::new(read), Box::new(SocketWriter(Some(write))), None)
             }
             Endpoint::Ssh(destination) => {
-                // no agent or X11 forwarding and no tty, and no prompt a program can't answer;
-                // the remote program is what Nix's own `ssh-ng` client runs. ssh's own messages
-                // go to this process's stderr, as Nix's do.
+                // no agent or X11 forwarding, no tty, and no prompt a program can't answer. the
+                // remote program is what Nix's own `ssh-ng` client runs. ssh's own messages go to
+                // this process's stderr, as Nix's do.
                 let mut command = shikumi_descriptors::command("ssh");
                 command
                     .args([
@@ -373,7 +366,7 @@ impl Connection {
             socket,
             minor: 0,
             told: None,
-            // a stand-in until the daemon answers, which no one reads: a connection's opening is
+            // a stand-in until the daemon answers, which no one reads. a connection's opening is
             // kept, and counted among the process's local ones, only once it's greeted, as the one
             // below.
             opening: Opened::new(Opening::new(began_ns, began_ns, began_ns), None),
@@ -461,9 +454,9 @@ impl Connection {
         })
     }
 
-    /// ends the connection the way the daemon expects a client to: no more requests, then wait
-    /// until the daemon has hung up its end, so whatever it held for this connection is released
-    /// by the time this returns.
+    /// ends the connection the way the daemon expects a client to. it sends no more requests,
+    /// then waits until the daemon has hung up its end. so whatever the daemon held for this
+    /// connection is released by the time this returns.
     async fn close(mut self) -> Result<(), TransportError> {
         let endpoint = self.writer.endpoint.to_string();
         let failed = |source| TransportError::Connection {
@@ -504,9 +497,9 @@ pub(crate) struct Pool {
     local: Arc<Local>,
 }
 
-/// what every pool of one store shares: what the daemon said of itself, from whichever connection
-/// opened first, when each connection was opened, and the process's connections to daemons here,
-/// which a connection to one joins while it's open.
+/// what every pool of one store shares. it's what the daemon said of itself, from whichever
+/// connection opened first, and when each connection was opened. it's also the process's
+/// connections to daemons here, which a connection to one joins while it's open.
 #[derive(Clone)]
 pub(crate) struct Shared {
     pub(crate) hello: Arc<OnceLock<Hello>>,
@@ -558,7 +551,7 @@ impl Pool {
         self.changed.notify_waiters();
     }
 
-    /// an idle connection, or a new one once no fill's greet is still pending: a fill opening
+    /// an idle connection, or a new one once no fill's greet is still pending. a fill opening
     /// connections already will hand one over sooner than a handshake of the caller's own.
     async fn idle_or_new(&self) -> Result<Connection, TransportError> {
         loop {
@@ -627,11 +620,11 @@ impl Pool {
         })
     }
 
-    /// a connection that leaves the pool for good and takes no slot, for a hold, which keeps it
-    /// for as long as the caller keeps the hold: a slot held that long could starve every
-    /// operation. an idle one is taken if there is one, since a new connection costs a handshake,
-    /// and on a socket-activated daemon a process of its own, on the path of whatever asked; the
-    /// pool opens another when an operation next needs one.
+    /// a connection that leaves the pool for good and takes no slot, for a hold. the hold keeps it
+    /// for as long as the caller keeps the hold, and a slot held that long could starve every
+    /// operation. an idle one is taken if there is one. a new connection costs a handshake on the
+    /// path of whatever asked, and on a socket-activated daemon a process of its own. the pool
+    /// opens another when an operation next needs one.
     pub(crate) async fn take_unpooled(&self) -> Result<Connection, TransportError> {
         self.idle_or_new().await
     }
@@ -659,9 +652,9 @@ impl Pool {
     }
 }
 
-/// a fill's greet from its spawn until it ends, answered, failed or dropped: callers waiting for a
-/// connection look again, and open their own once none is pending. it's made before the spawn and
-/// moved into the task, so a task aborted before its first poll still drops it.
+/// a fill's greet from its spawn until it ends, answered, failed or dropped. when it ends, callers
+/// waiting for a connection look again, and open their own once none is pending. it's made before
+/// the spawn and moved into the task, so a task aborted before its first poll still drops it.
 struct Pending(Arc<Pool>);
 
 impl Pending {
@@ -689,8 +682,14 @@ impl Pool {
     }
 }
 
-/// a connection out of the pool. dropped, it closes the connection; only [`Pooled::release`]
+/// a connection out of the pool. dropped, it closes the connection. only [`Pooled::release`]
 /// returns it for reuse, which a caller does once an operation's reply has been read in full.
+///
+/// after an error the stream may hold half a reply. the daemon also drops a connection itself
+/// after an error raised before an operation starts (`processConnection` in CppNix 2.35.3
+/// `src/libstore/daemon.cc`, and in Lix 2.95.4 and 2.96.0 `lix/libstore/daemon.cc`). closing ends
+/// whatever the daemon was doing for it, since the daemon watches its end for a hangup and
+/// interrupts a running build.
 #[derive(Debug)]
 pub(crate) struct Pooled {
     connection: Option<Connection>,

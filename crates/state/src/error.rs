@@ -110,12 +110,4 @@ impl fmt::Display for StateError {
     }
 }
 
-impl std::error::Error for StateError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io { source, .. } => Some(source),
-            Self::Database { source, .. } => Some(source),
-            _ => None,
-        }
-    }
-}
+impl std::error::Error for StateError {}

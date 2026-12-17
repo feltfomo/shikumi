@@ -1,14 +1,10 @@
 //! re-addressing: a built output's bytes added again at the content-addressed path those bytes
 //! give, so a dependent that names that path is unchanged whenever the bytes are, whatever built
 //! them. that's early cutoff without content-addressed derivations, which Lix doesn't have.
+//! docs/architecture/cutoff.md says how a batch moves only the bytes that changed.
 //!
-//! the address is computed here, from the NAR hash and references the daemon records for the
-//! output, with the same code that computes every other path. bytes move only for an address
-//! that isn't valid yet, which is exactly when the output changed and its dependents rebuild
-//! anyway.
-//!
-//! re-addressing owns its addresses' provenance: each is recorded with its output's record before
-//! the daemon holds it, so an asserted output's bytes stay asserted under their new path.
+//! the address is computed here, with the same code that computes every other path. re-addressing
+//! owns its addresses' provenance.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -59,15 +55,7 @@ impl fmt::Display for ReaddressError {
     }
 }
 
-impl std::error::Error for ReaddressError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Transport(error) => Some(error),
-            Self::State(error) => Some(error),
-            Self::SelfReference(_) => None,
-        }
-    }
-}
+impl std::error::Error for ReaddressError {}
 
 impl From<TransportError> for ReaddressError {
     fn from(error: TransportError) -> Self {
@@ -91,16 +79,13 @@ pub fn output_address(dir: &StoreDir, info: &PathInfo) -> Result<SourceAddress, 
     )
 }
 
-/// re-addresses each output, in input order, putting every address into `hold`, which the caller
-/// keeps while it builds on them: an address found valid isn't sent again, and without the hold an
-/// unrooted one could be collected between that check and the build that names it. the outputs
-/// must be valid, held by the caller, and have a provenance record in `database`. an output whose
-/// references include itself, or that has no record, fails the whole batch before anything is
-/// added, naming every such output.
+/// re-addresses each output, in input order, putting every address into `hold`. the caller keeps
+/// the hold while it builds on them. an address found valid isn't sent again, and without the hold
+/// an unrooted one could be collected between that check and the build that names it.
 ///
-/// cost is linear in the batch: one path-info query, one write transaction carrying the records
-/// and one validity query over all of it, then one add carrying only the NARs of addresses that
-/// weren't valid, each streamed from the daemon back to it as it's read.
+/// the outputs must be valid, held by the caller, and have a provenance record in `database`. an
+/// output whose references include itself, or that has no record, fails the whole batch before
+/// anything is added, naming every such output.
 pub async fn readdress<T: StoreTransport>(
     store: &T,
     dir: &StoreDir,
@@ -142,8 +127,9 @@ where
     if !refusing.is_empty() {
         return Err(ReaddressError::SelfReference(refusing));
     }
-    // each address is recorded before the daemon holds it, as the output it was made from is:
-    // a valid content-addressed path without a record is one the push path lets through.
+    // each address is recorded with its output's record before the daemon holds it, so an
+    // asserted output's bytes stay asserted under their new path. a valid content-addressed path
+    // without a record is one the push path lets through.
     let carried: Vec<(StorePath, StorePath)> = outputs
         .iter()
         .zip(&addresses)
@@ -163,7 +149,7 @@ where
         .collect();
     let valid = store.hold(hold, &paths).await?;
     let counters: Vec<Arc<AtomicU64>> = infos.iter().map(|_| Arc::default()).collect();
-    // two outputs with the same bytes and name share an address; its bytes go once.
+    // two outputs with the same bytes and name share an address. its bytes go once.
     let mut sending = HashSet::new();
     let sources: Vec<SourceNar> = infos
         .iter()
@@ -468,7 +454,7 @@ mod tests {
         let rebuilt =
             StorePath::from_base_name(&format!("{}-a", &second.base_name()[..32])).unwrap();
         world.built(&rebuilt, BTreeSet::new(), nar(b"same"));
-        // the rebuilt output is the caller's, rooted by it; the earlier address isn't rooted.
+        // the rebuilt output is the caller's, rooted by it. the earlier address isn't rooted.
         let links = tempfile::tempdir().unwrap();
         block_on(world.store.add_roots(&[shikumi_transport::GcRoot {
             link: links.path().join("rebuilt"),
