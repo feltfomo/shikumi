@@ -1,9 +1,9 @@
 //! the dependency builds a green gate keeps for the next one. each is rooted under the main
-//! checkout's `.runtime/gate/kept/<lock>/`, where `<lock>` is `Cargo.lock`'s Git blob hash, and one
-//! record there names every path the keep holds or has let go, with its size, its lock and the
-//! branch that kept it. a lock's set is let go once no branch has that lock; letting go drops the
-//! root, and freeing what's let go is the store-delete tool's, fed by `gate released`.
+//! checkout's `.runtime/gate/kept/<lock>/`, where `<lock>` is `Cargo.lock`'s Git blob hash. one
+//! record there names every path the keep holds or has let go. `docs/guides/contributing.md`, in
+//! "What it keeps", says what's kept, when it's let go and who frees it.
 
+use shikumi_closed::ClosedSet;
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -12,7 +12,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// under the main checkout's root; `.runtime/` is gitignored.
+/// under the main checkout's root. `.runtime/` is gitignored.
 const KEPT: &str = ".runtime/gate/kept";
 
 /// the record's name inside `KEPT`, beside one directory of roots per lock, whose names are hex.
@@ -24,10 +24,10 @@ const RECORD_LOCK: &str = "record.lock";
 /// the bytes the keep may hold across every lock. a set that would take it past this isn't kept.
 pub(crate) const CAP: u64 = 2_000_000_000;
 
-/// the record's first line; a file with any other is from another format and isn't read.
+/// the record's first line. a file with any other is from another format and isn't read.
 const HEADER: &str = "shikumi-gate-kept 1";
 
-/// the branch a row names when the gated tree's HEAD is detached; Git refuses it as a branch name.
+/// the branch a row names when the gated tree's HEAD is detached. Git refuses it as a branch name.
 const DETACHED: &str = "HEAD";
 
 /// prints each dependency build's output and derivation, one `<name> <out> <drv>` line each.
@@ -53,31 +53,21 @@ impl Tools {
     }
 }
 
-/// what the keep's first-argument commands print for the store-delete tool.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum Release {
-    /// `gate release`: lets every kept set go, then lists every path let go.
-    Everything,
-    /// `gate released`: lists what's been let go and not yet freed.
-    Released,
+shikumi_closed::closed_set! {
+    /// what the keep's first-argument commands print for the store-delete tool.
+    pub(crate) enum Release (word: &'static str) {
+        /// `gate release`: lets every kept set go, then lists every path let go.
+        Everything => { word: "release" },
+        /// `gate released`: lists what's been let go and not yet freed.
+        Released => { word: "released" },
+    }
 }
 
 impl Release {
-    const ALL: [Release; 2] = [Release::Everything, Release::Released];
-
-    fn word(self) -> &'static str {
-        match self {
-            Release::Everything => "release",
-            Release::Released => "released",
-        }
-    }
-
     /// the command a gate's first argument names, if it names one. Nix's own arguments start with
     /// `-` or are a flake reference, so neither word is one of them.
     pub(crate) fn named(arg: &OsStr) -> Option<Release> {
-        Release::ALL
-            .into_iter()
-            .find(|release| arg == release.word())
+        Release::find_by(Release::word, arg)
     }
 }
 
@@ -98,22 +88,12 @@ impl From<io::Error> for KeepError {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
-    /// held live by a root under `KEPT`, or by its output's root, for a deriver.
-    Kept,
-    /// its root is gone, and it waits for the store-delete tool.
-    Released,
-}
-
-impl State {
-    const ALL: [State; 2] = [State::Kept, State::Released];
-
-    fn word(self) -> &'static str {
-        match self {
-            State::Kept => "kept",
-            State::Released => "released",
-        }
+shikumi_closed::closed_set! {
+    enum State (word: &'static str) {
+        /// held live by a root under `KEPT`, or by its output's root, for a deriver.
+        Kept => { word: "kept" },
+        /// its root is gone, and it waits for the store-delete tool.
+        Released => { word: "released" },
     }
 }
 
@@ -124,7 +104,7 @@ struct Row {
     lock: String,
     branch: String,
     path: String,
-    /// the output whose root holds it: itself, or a deriver's output.
+    /// the output whose root holds it. that's itself, or a deriver's output.
     rooted_by: String,
 }
 
@@ -164,10 +144,7 @@ impl Record {
                     return Err(bad());
                 };
                 Ok(Row {
-                    state: State::ALL
-                        .into_iter()
-                        .find(|s| s.word() == state)
-                        .ok_or_else(bad)?,
+                    state: State::find_by(State::word, state).ok_or_else(bad)?,
                     bytes: bytes.parse().map_err(|_| bad())?,
                     lock: lock.to_owned(),
                     branch: branch.to_owned(),
@@ -259,14 +236,15 @@ impl Kept {
                 }
                 _ => {}
             }
-            // a lock's directory goes with its last root; one that still holds a root stays.
+            // a lock's directory goes with its last root. one that still holds a root stays.
             let _ = fs::remove_dir(self.dir.join(&row.lock));
         }
         row.state = State::Released;
         Ok(())
     }
 
-    /// forgets the let-go rows whose paths the store no longer has: the store-delete tool freed them.
+    /// forgets the let-go rows whose paths the store no longer has, since the store-delete tool
+    /// freed them.
     fn forget_freed(&mut self, tools: &Tools) -> Result<(), KeepError> {
         let released: Vec<&str> = self
             .record
@@ -433,7 +411,8 @@ fn held_line(tools: &Tools, record: &Record) -> Result<String, KeepError> {
     ))
 }
 
-/// `gate release` and `gate released`: the paths let go, one a line, for the store-delete tool.
+/// `gate release` and `gate released`. gives the paths let go, one a line, for the store-delete
+/// tool.
 pub(crate) fn release(tools: &Tools, tree: &Path, what: Release) -> Result<String, KeepError> {
     let main = main_checkout(tools, tree)?;
     let mut kept = Kept::open(&main)?;
@@ -508,8 +487,9 @@ fn dependency_builds(tools: &Tools, tree: &Path) -> Result<Vec<Build>, KeepError
         .collect()
 }
 
-/// whether the store keeps a live output's derivation live too: Lix 2.95's `keep-derivations`,
-/// read in `libstore/gc.cc` at that tag. with it on, a deriver is held by its output's root.
+/// whether the store keeps a live output's derivation live too. that's Lix 2.95's
+/// `keep-derivations`, read in `libstore/gc.cc` at that tag. with it on, a deriver is held by its
+/// output's root.
 fn keeps_derivations(tools: &Tools) -> Result<bool, KeepError> {
     let value = run(Command::new(&tools.nix).args(["config", "show", "keep-derivations"]))?;
     match value.trim() {
@@ -555,7 +535,7 @@ fn sizes(tools: &Tools, paths: &[&str]) -> Result<Vec<u64>, KeepError> {
     Ok(sizes)
 }
 
-/// an indirect root: the store registers `root`, which points at `path`, so deleting `root` lets
+/// an indirect root. the store registers `root`, which points at `path`, so deleting `root` lets
 /// `path` go. realising a path that's already valid builds nothing.
 fn add_root(tools: &Tools, root: &Path, path: &str) -> Result<(), KeepError> {
     run(nix_store(tools)
@@ -588,7 +568,7 @@ fn run_with_input(command: &mut Command, input: &str) -> Result<String, KeepErro
         .spawn()
         .map_err(|error| KeepError(format!("starting {shown}: {error}")))?;
     let mut stdin = child.stdin.take().expect("stdin is piped above");
-    // a program that exits without reading its input closes the pipe; its status says why.
+    // a program that exits without reading its input closes the pipe. its status says why.
     let _ = stdin.write_all(input.as_bytes());
     drop(stdin);
     let output = child
@@ -618,9 +598,10 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    /// a scratch main checkout whose branches carry the given locks, and stand-ins for `nix` and
-    /// `nix-store` that answer from files in `state`: the builds, which paths are valid, their
-    /// sizes, and what closures hold besides their roots. a root is a symlink, as an indirect one is.
+    /// a scratch main checkout whose branches carry the given locks, with stand-ins for `nix` and
+    /// `nix-store`. the stand-ins answer from files in `state`, which hold the builds, which paths
+    /// are valid, their sizes, and what closures hold besides their roots. a root is a symlink, as
+    /// an indirect one is.
     struct Scratch {
         _dir: tempfile::TempDir,
         repo: PathBuf,
@@ -653,7 +634,7 @@ mod tests {
     }
 
     impl Scratch {
-        /// the tree's branch is `main`, with `lock` as its `Cargo.lock`; each of `others` is a
+        /// the tree's branch is `main`, with `lock` as its `Cargo.lock`. each of `others` is a
         /// branch of its own with that text as its lock.
         fn new(lock: &str, others: &[(&str, &str)]) -> Scratch {
             let dir = tempfile::tempdir().unwrap();
@@ -775,7 +756,7 @@ mod tests {
             .collect()
     }
 
-    // the second gate under one lock compiles no dependency because the first kept its builds:
+    // the second gate under one lock compiles no dependency because the first kept its builds.
     // each output is rooted under the lock, and the record names every kept path with its size,
     // its lock and its branch.
     #[test]
@@ -819,7 +800,7 @@ mod tests {
         );
     }
 
-    // a set kept for a lock no branch has any more is let go: its roots go, its rows say so,
+    // a set kept for a lock no branch has any more is let go. its roots go, its rows say so,
     // and the gate's report names each path and how to free it.
     #[test]
     fn a_lock_no_branch_has_lets_its_set_go() {
@@ -827,7 +808,7 @@ mod tests {
         let old = ["/nix/store/oldx-dependencies".to_owned()];
         scratch.valid(&old, 50);
         scratch.seed(&Record {
-            rows: kept_rows(&old, 50, "0123456789abcdef", "effort/gone"),
+            rows: kept_rows(&old, 50, "0123456789abcdef", "gone"),
         });
         let old_root = scratch.kept().join("0123456789abcdef/oldx-dependencies");
         fs::create_dir_all(old_root.parent().unwrap()).unwrap();
@@ -860,12 +841,12 @@ mod tests {
     // a set that would take the record past its cap isn't kept, and the record stays as it was.
     #[test]
     fn the_cap_refuses_to_keep() {
-        let scratch = Scratch::new("lock one\n", &[("effort/other", "lock other\n")]);
-        let other_lock = git_in(&scratch.repo, &["rev-parse", "effort/other:Cargo.lock"]);
+        let scratch = Scratch::new("lock one\n", &[("other", "lock other\n")]);
+        let other_lock = git_in(&scratch.repo, &["rev-parse", "other:Cargo.lock"]);
         let other = ["/nix/store/otherx-dependencies".to_owned()];
         scratch.valid(&other, 1_900_000_000);
         let before = Record {
-            rows: kept_rows(&other, 1_900_000_000, &other_lock, "effort/other"),
+            rows: kept_rows(&other, 1_900_000_000, &other_lock, "other"),
         };
         scratch.seed(&before);
         scratch.builds("c", 20_000_000);

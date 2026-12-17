@@ -12,7 +12,9 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+libc.workspace = true
 nixlog.workspace = true
+shikumi-closed.workspace = true
 shikumi-parallel.workspace = true
 
 [dev-dependencies]

@@ -1,30 +1,93 @@
-//! what a gate run added, for a run that frees what it added: the gate's own entry, every
-//! derivation Nix started a build of, as the run's internal-json stream names it, each output those
-//! derivations name, and every derivation the evaluation wrote that needs one of them, one store
-//! path a line, written whole under the checkout's `.runtime/` each run, red or green. a path a
-//! build was refused or failed before writing isn't in the store, which the reader of the list
-//! finds for itself.
+//! the list of what a gate run added, for a run that frees what it added. it holds one store path
+//! a line, in a file of the run's own under the checkout's `.runtime/`, written red or green.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::keep::{self, Tools};
 
-/// where each run's list is written, under the checkout's root; `.runtime/` is gitignored.
-pub(crate) const ADDED: &str = ".runtime/gate/added";
+/// where each run's list is, under the checkout's root, a file named for the run.
+pub(crate) const RUNS: &str = ".runtime/gate/runs";
+
+/// how many runs' lists are kept, the newest. a run that frees its store paths does it once its
+/// gate ends, so a list is read long before this many later gates have run, and the directory
+/// stays this size however many gates the checkout sees.
+pub(crate) const KEPT: usize = 16;
+
+/// a gate run's name: the second it started and its process, so no two runs share one, and a
+/// later run's list never takes an earlier one's place.
+pub(crate) fn run_name(started: SystemTime, process: u32) -> String {
+    let seconds = started
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    format!("{seconds}-{process}")
+}
+
+/// where run `run`'s list is, under `root`.
+pub(crate) fn list(root: &Path, run: &str) -> PathBuf {
+    root.join(RUNS).join(run)
+}
+
+/// the runs whose lists `runs` holds, oldest first. a run's name is the second it started, then
+/// its process.
+fn runs_in(runs: &Path) -> std::io::Result<Vec<(u64, u32, PathBuf)>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(runs)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some((seconds, process)) = name.split_once('-') else {
+            continue;
+        };
+        if let (Ok(seconds), Ok(process), true) = (
+            seconds.parse(),
+            process.parse(),
+            entry.file_type()?.is_file(),
+        ) {
+            found.push((seconds, process, entry.path()));
+        }
+    }
+    found.sort_unstable();
+    Ok(found)
+}
+
+/// removes every list in `runs` but the [`KEPT`] newest.
+fn keep_newest(runs: &Path) -> std::io::Result<()> {
+    remove_older(&runs_in(runs)?)
+}
+
+/// removes every list of `found`, oldest first as [`runs_in`] gives them, but the [`KEPT`] newest.
+/// a list already gone counts as removed, since another gate in the checkout may have removed it
+/// after both listed it.
+fn remove_older(found: &[(u64, u32, PathBuf)]) -> std::io::Result<()> {
+    for (_, _, path) in &found[..found.len().saturating_sub(KEPT)] {
+        match std::fs::remove_file(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            removed => removed?,
+        }
+    }
+    Ok(())
+}
 
 /// paths a query names at once, which keeps each argument list well under the kernel's limit
 /// whatever the run built.
 const BATCH: usize = 500;
 
-/// writes the entry `entry` runs from, `built`, every output they name and every derivation under
-/// `checks` that needs one of `built` to [`ADDED`] under `root`, and says what it wrote. a part it
-/// can't name is left out and said, and the list is written anyway, so the last run's is never
-/// read as this one's; the list holds store paths alone, which is all its reader takes, so what's
-/// missing is in the line it returns.
+/// writes run `run`'s [`list`] under `root`, and says what it wrote. the list names:
+///
+/// - the entry `entry` runs from;
+/// - each derivation in `built`, which the run's internal-json stream started a build of;
+/// - every output those derivations name;
+/// - every derivation under `checks` that needs one of `built`.
+///
+/// a path a build was refused, or failed before writing, isn't in the store. the list's reader
+/// finds that for itself. a part `write` can't name is left out and said, and the list is written
+/// anyway. the list holds store paths alone, which is all its reader takes, so what's missing is
+/// in the line it returns.
 pub(crate) fn write(
     tools: &Tools,
     root: &Path,
+    run: &str,
     built: &BTreeSet<String>,
     checks: &[String],
     entry: &Path,
@@ -50,8 +113,10 @@ pub(crate) fn write(
         .map(String::as_str)
         .collect();
     let text: String = listed.iter().map(|path| format!("{path}\n")).collect();
-    let at = root.join(ADDED);
+    let at = list(root, run);
     crate::write_whole(&at, &text).map_err(|error| format!("writing {}: {error}", at.display()))?;
+    keep_newest(&root.join(RUNS))
+        .map_err(|error| format!("letting go of the oldest runs' lists: {error}"))?;
     let missing = if unnamed.is_empty() {
         String::new()
     } else {
@@ -72,9 +137,11 @@ pub(crate) fn write(
 
 /// the gate's own entry, as the store path holding `program` and the derivation that built it.
 /// `nix run .#gate` builds it before the gate starts, so no build of the gate's names it. it's
-/// named whether or not this run built it: the gate can't tell when the store registered it, and
-/// the store recorder that reads the list refuses a path registered before its run's mark. its
-/// references are left to the list's reader, which follows them from the entry: they're the
+/// named whether or not this run built it, since the gate can't tell when the store registered it.
+/// so the list's reader can rely on it naming the entry, and not on the entry being new to the
+/// store.
+///
+/// its references are left to the list's reader, which follows them from the entry. they're the
 /// entry's source and vendored crates, or older paths the run didn't add. an entry with no
 /// recorded derivation, such as one a cache gave, is named alone.
 fn entry_of(tools: &Tools, program: &Path) -> Result<Vec<String>, String> {
@@ -92,10 +159,10 @@ fn entry_of(tools: &Tools, program: &Path) -> Result<Vec<String>, String> {
 }
 
 /// the derivations under `checks` that need one of `built` but weren't built themselves, such as a
-/// check a failed build stopped. each refers to a path the list names, so left off it, it's a dead
-/// referrer the store's collector takes with that path, and a delete of the list is refused. a new
-/// input-addressed derivation is either built or stopped by a build that started, so it's among
-/// these.
+/// check a failed build stopped. each refers to a path the list names. left off the list, it's a
+/// dead referrer the store's collector takes with that path, and a delete of the list is refused.
+/// a new input-addressed derivation is either built or stopped by a build that started, so it's
+/// among these.
 fn evaluated(
     tools: &Tools,
     built: &BTreeSet<String>,
@@ -142,7 +209,10 @@ mod tests {
     /// where the planted entry runs from, in the store path [`ENTRY`] names.
     const PROGRAM: &str = "/nix/store/e-gate-0.1.0/bin/gate";
 
-    /// the planted entry's lines in a list: its derivation and its store path.
+    /// the run every test writes as, unless it says otherwise.
+    const RUN: &str = "1797000000-41";
+
+    /// the planted entry's lines in a list, its derivation and its store path.
     const ENTRY: &str = "/nix/store/d-gate-0.1.0.drv\n/nix/store/e-gate-0.1.0\n";
 
     /// a nix that finds [`PROGRAM`]'s store path, and a nix-store that finds its derivation, if
@@ -180,7 +250,7 @@ mod tests {
         }
     }
 
-    // a run frees what it added only if it can name it: the list holds each derivation the
+    // a run frees what it added only if it can name it. the list holds each derivation the
     // stream started a build of and each output it names, once, and nothing the stream didn't
     // build.
     #[test]
@@ -195,13 +265,13 @@ mod tests {
         let built: BTreeSet<String> = ["/nix/store/b-nextest.drv", "/nix/store/a-clippy.drv"]
             .map(str::to_owned)
             .into();
-        let said = write(&tools, dir.path(), &built, &[], Path::new(PROGRAM)).unwrap();
+        let said = write(&tools, dir.path(), RUN, &built, &[], Path::new(PROGRAM)).unwrap();
         assert!(
             said.contains("2 built derivation(s), their 4 output(s) and 0 evaluated"),
             "{said}"
         );
         assert_eq!(
-            std::fs::read_to_string(dir.path().join(ADDED)).unwrap(),
+            std::fs::read_to_string(list(dir.path(), RUN)).unwrap(),
             "/nix/store/a-clippy\n/nix/store/a-clippy-doc\n/nix/store/a-clippy.drv\n\
              /nix/store/b-nextest\n/nix/store/b-nextest-doc\n/nix/store/b-nextest.drv\n\
              /nix/store/d-gate-0.1.0.drv\n/nix/store/e-gate-0.1.0\n"
@@ -209,7 +279,7 @@ mod tests {
     }
 
     // `nix run .#gate` builds the gate's own entry before the gate starts, so no build the gate
-    // runs names it, yet the run added it: the list names the entry's store path and its
+    // runs names it, yet the run added it. the list names the entry's store path and its
     // derivation, or the path alone where no derivation is recorded for it.
     #[test]
     fn the_list_names_the_gate_s_own_entry() {
@@ -218,32 +288,34 @@ mod tests {
         write(
             &tools,
             dir.path(),
+            RUN,
             &BTreeSet::new(),
             &[],
             Path::new(PROGRAM),
         )
         .unwrap();
         assert_eq!(
-            std::fs::read_to_string(dir.path().join(ADDED)).unwrap(),
+            std::fs::read_to_string(list(dir.path(), RUN)).unwrap(),
             ENTRY
         );
         let tools = tools_with(dir.path(), false, "");
         write(
             &tools,
             dir.path(),
+            RUN,
             &BTreeSet::new(),
             &[],
             Path::new(PROGRAM),
         )
         .unwrap();
         assert_eq!(
-            std::fs::read_to_string(dir.path().join(ADDED)).unwrap(),
+            std::fs::read_to_string(list(dir.path(), RUN)).unwrap(),
             "/nix/store/e-gate-0.1.0\n"
         );
     }
 
-    // a run whose entry can't be named still writes its list, in place of the last run's, so the
-    // last run's isn't read as this one's, and says the entry is missing from it.
+    // a run whose entry can't be named still writes its list, and says the entry is missing from
+    // it.
     #[test]
     fn a_run_whose_entry_cant_be_named_still_writes_its_list() {
         let dir = tempfile::tempdir().unwrap();
@@ -252,13 +324,12 @@ mod tests {
             true,
             "'--query --outputs '*) shift 2\nfor p; do echo \"${p%.drv}\"; done ;;",
         );
-        let at = dir.path().join(ADDED);
-        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
-        std::fs::write(&at, "/nix/store/x-the-last-run\n").unwrap();
+        let at = list(dir.path(), RUN);
         let built: BTreeSet<String> = ["/nix/store/a-clippy.drv".to_owned()].into();
         let said = write(
             &tools,
             dir.path(),
+            RUN,
             &built,
             &[],
             Path::new("/not/in/the/store/gate"),
@@ -271,10 +342,86 @@ mod tests {
         assert!(said.contains("couldn't name its entry"), "{said}");
     }
 
-    // a red gate's evaluation wrote derivations nothing built: a check whose dependency failed
+    // a run that frees its paths may come after a later gate has run. each run keeps its own
+    // list, so the later one leaves the earlier one's as it was.
+    #[test]
+    fn a_later_run_leaves_an_earlier_run_s_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = tools_with(
+            dir.path(),
+            true,
+            "'--query --outputs '*) shift 2\nfor p; do echo \"${p%.drv}\"; done ;;",
+        );
+        let earlier: BTreeSet<String> = ["/nix/store/a-clippy.drv".to_owned()].into();
+        let later: BTreeSet<String> = ["/nix/store/b-nextest.drv".to_owned()].into();
+        write(&tools, dir.path(), "1-1", &earlier, &[], Path::new(PROGRAM)).unwrap();
+        write(&tools, dir.path(), "2-2", &later, &[], Path::new(PROGRAM)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(list(dir.path(), "1-1")).unwrap(),
+            format!("/nix/store/a-clippy\n/nix/store/a-clippy.drv\n{ENTRY}")
+        );
+        assert_eq!(
+            std::fs::read_to_string(list(dir.path(), "2-2")).unwrap(),
+            format!("/nix/store/b-nextest\n/nix/store/b-nextest.drv\n{ENTRY}")
+        );
+    }
+
+    // however many gates run, the checkout keeps only the newest runs' lists.
+    #[test]
+    fn only_the_newest_runs_lists_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = tools_with(dir.path(), true, "");
+        for second in 1..=u64::try_from(KEPT).unwrap() + 4 {
+            let run = format!("{second}-7");
+            write(
+                &tools,
+                dir.path(),
+                &run,
+                &BTreeSet::new(),
+                &[],
+                Path::new(PROGRAM),
+            )
+            .unwrap();
+        }
+        let kept: Vec<u64> = runs_in(&dir.path().join(RUNS))
+            .unwrap()
+            .into_iter()
+            .map(|(second, _, _)| second)
+            .collect();
+        assert_eq!(
+            kept,
+            (5..=u64::try_from(KEPT).unwrap() + 4).collect::<Vec<_>>()
+        );
+    }
+
+    // two gates in one checkout can both find an old list, and the one that removes it second
+    // finds it gone. that's the list removed, and the rest still go.
+    #[test]
+    fn a_list_another_run_removed_first_counts_as_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = dir.path().join(RUNS);
+        std::fs::create_dir_all(&runs).unwrap();
+        for second in 1..=u64::try_from(KEPT).unwrap() + 2 {
+            std::fs::write(runs.join(format!("{second}-7")), "").unwrap();
+        }
+        let found = runs_in(&runs).unwrap();
+        std::fs::remove_file(runs.join("1-7")).unwrap();
+        remove_older(&found).unwrap();
+        let kept: Vec<u64> = runs_in(&runs)
+            .unwrap()
+            .into_iter()
+            .map(|(second, _, _)| second)
+            .collect();
+        assert_eq!(
+            kept,
+            (3..=u64::try_from(KEPT).unwrap() + 2).collect::<Vec<_>>()
+        );
+    }
+
+    // a red gate's evaluation wrote derivations nothing built. a check whose dependency failed
     // refers to the failed build's derivation, so left off the list it's a dead referrer, and the
-    // delete is refused. the list names it, and leaves out what the checks need that needs nothing
-    // the run built, the source and a derivation from before.
+    // delete is refused. the list names it. it leaves out what the checks need that needs nothing
+    // the run built, here the source and a derivation from before.
     #[test]
     fn a_derivation_the_evaluation_wrote_that_needs_a_built_one_is_named() {
         let dir = tempfile::tempdir().unwrap();
@@ -293,6 +440,7 @@ mod tests {
         let said = write(
             &tools,
             dir.path(),
+            RUN,
             &built,
             &["/nix/store/registry-cli.drv".to_owned()],
             Path::new(PROGRAM),
@@ -300,7 +448,7 @@ mod tests {
         .unwrap();
         assert!(said.contains("2 evaluated derivation(s)"), "{said}");
         assert_eq!(
-            std::fs::read_to_string(dir.path().join(ADDED)).unwrap(),
+            std::fs::read_to_string(list(dir.path(), RUN)).unwrap(),
             "/nix/store/binaries\n/nix/store/binaries.drv\n/nix/store/d-gate-0.1.0.drv\n\
              /nix/store/driver.drv\n/nix/store/e-gate-0.1.0\n/nix/store/registry-cli.drv\n"
         );

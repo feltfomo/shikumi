@@ -1,7 +1,7 @@
-//! the machine's memory as the gate admits checks against it: what's available now and what the
-//! machine has at all, each bounded by the gate's own cgroup where that sets a limit, as cores
-//! are by `available_parallelism`. Linux's files are read; a machine without them gives none,
-//! and the gate then runs the checks that declare memory one at a time.
+//! the machine's memory as the gate admits checks against it. that's what's available now and what
+//! the machine has at all, each bounded by the gate's own cgroup where that sets a limit, as cores
+//! are by `available_parallelism`. it's read from Linux's files, and a machine without them gives
+//! no figures.
 
 use std::fs;
 use std::io;
@@ -11,7 +11,7 @@ use std::path::Path;
 /// the machine's memory, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Machine {
-    /// available as the gate starts: the room its declared checks are admitted into.
+    /// available as the gate starts. it's the room the declared checks are admitted into.
     pub(crate) memory: u64,
     /// all the gate may ever use, above which a check can never run.
     pub(crate) total: u64,
@@ -60,7 +60,7 @@ impl Sources {
     }
 
     /// the gate's cgroup's `memory.max` and `memory.current`, where it sets a limit. a cgroup
-    /// file that can't be read sets none: the machine's own figures still bound the gate.
+    /// file that can't be read sets none, and the machine's own figures still bound the gate.
     fn limit(&self) -> Option<(u64, u64)> {
         let listed = fs::read_to_string(&self.cgroup).ok()?;
         let path = listed.lines().find_map(|line| line.strip_prefix("0::"))?;
@@ -127,7 +127,7 @@ pub(crate) fn planted(
 mod tests {
     use super::*;
 
-    // a cgroup with no limit writes `max`, which bounds nothing; one with a limit bounds both
+    // a cgroup with no limit writes `max`, which bounds nothing. one with a limit bounds both
     // figures, the room by what it has left.
     #[test]
     fn the_cgroup_s_limit_bounds_the_machine_s_figures() {

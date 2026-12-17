@@ -1,10 +1,7 @@
-//! which of the flake's checks run when. a check that declares `memory` (in MiB, on its attribute
-//! set, as `nix/conformance.nix` does for its VM tests) runs in a Nix build of its own, admitted
-//! while it fits the room the machine had as the gate started beside the declared checks already
-//! running, and while the memory available now covers it, which sees what the undeclared checks'
-//! build actually holds. every other check, and every derivation a declared check needs before
-//! its own, runs in one build from the start. a check above all the gate may use is refused by
-//! name; one above the room but within that waits until nothing else of the gate's runs.
+//! which of the flake's checks run when. a check that declares `memory`, in MiB on its attribute
+//! set as `nix/conformance.nix` does for its VM tests, runs in a Nix build of its own once
+//! `admits` lets it start. every other check, and every derivation a declared check needs before
+//! its own, runs in one build from the start.
 
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader};
@@ -88,9 +85,9 @@ impl Checks {
             .collect()
     }
 
-    /// gives each declared check the input derivations `inputs` reads from its derivation: every
-    /// derivation its own build needs, which build with the undeclared checks, so the check starts
-    /// on its own build once it's admitted.
+    /// gives each declared check the input derivations `inputs` reads from its derivation. those
+    /// are every derivation its own build needs. they build with the undeclared checks, so the
+    /// check starts on its own build once it's admitted.
     pub(crate) fn needing(
         mut self,
         inputs: impl Fn(&str) -> Result<Vec<String>, String>,
@@ -106,7 +103,8 @@ impl Checks {
 }
 
 /// applied to the current system's checks, prints each one's name, its declared memory in MiB and
-/// its derivation, whose context is dropped as it's printed: the gate builds it by its path.
+/// its derivation. the derivation's context is dropped as it's printed, since the gate builds it
+/// by its path.
 pub(crate) const LISTING: &str = "checks: builtins.concatStringsSep \"\" (builtins.attrValues \
     (builtins.mapAttrs (name: check: builtins.unsafeDiscardStringContext \
     \"${name} ${toString (check.memory or 0)} ${check.drvPath}\\n\") checks))";
@@ -122,8 +120,8 @@ pub(crate) enum Job {
     Declared(Declared),
 }
 
-/// the undeclared job's derivations: the undeclared checks', then each admitted declared check's
-/// prerequisites, each once. a refused check's aren't built.
+/// the undeclared job's derivations. they're the undeclared checks', then each admitted declared
+/// check's prerequisites, each once. a refused check's aren't built.
 fn undeclared_job(undeclared: &[Check], admitted: &VecDeque<Declared>) -> Vec<String> {
     let mut derivations: Vec<String> = undeclared
         .iter()
@@ -143,11 +141,13 @@ fn undeclared_job(undeclared: &[Check], admitted: &VecDeque<Declared>) -> Vec<St
     derivations
 }
 
-/// the room the declared checks are admitted into: the machine as the gate read it at its start,
-/// or nothing, when it couldn't be read, and then they run one at a time, which always finishes.
+/// the room the declared checks are admitted into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Room {
+    /// the machine as the gate read it at its start.
     Read(Machine),
+    /// the machine couldn't be read, so the declared checks run one at a time, which always
+    /// finishes.
     Unread,
 }
 
@@ -166,10 +166,15 @@ enum Wait {
     OneAtATime,
 }
 
-/// whether a declared check of `memory` bytes starts now: `held` by the declared checks running,
-/// `others` whether any build of the gate's runs, `available` what's available now, if it reads.
-/// with nothing of the gate's running there's nothing to wait for: what's short is another
-/// program's, and the room read at the start already counted it.
+/// whether a declared check of `memory` bytes starts now, or why it waits. `held` is what the
+/// declared checks running hold. `others` is whether any build of the gate's runs. `available` is
+/// what's available now, if it reads.
+///
+/// a check starts while it fits the room the machine had as the gate started, beside the declared
+/// checks already running. the memory available now has to cover it too, since that sees what the
+/// undeclared checks' build actually holds. a check above the room waits until nothing else of
+/// the gate's runs. with nothing of the gate's running there's nothing to wait for. what's short
+/// is then another program's, and the room read at the start already counted it.
 fn admits(
     memory: u64,
     held: u64,
@@ -229,8 +234,8 @@ enum Heard {
     Exited(u32, io::Result<ExitStatus>),
 }
 
-/// what the gate runs Nix with: a job's command, started, and the memory available now, if it
-/// reads.
+/// what the gate runs Nix with. it starts a job's command, and reads the memory available now, if
+/// that reads.
 pub(crate) trait Runner {
     fn start(&self, job: &Job) -> io::Result<Child>;
     fn available(&self) -> Option<u64>;
@@ -242,7 +247,7 @@ const TICK: Duration = Duration::from_secs(1);
 /// runs the evaluation, then the checks, admitting the declared ones by memory, and hands each
 /// line any Nix writes to `line` with when it came. the status is the first failure's, in the
 /// order the builds started, or a failure of the gate's own when a check was refused. a failing
-/// check leaves the rest to run, so a red gate names every check that fails; only a failed
+/// check leaves the rest to run, so a red gate names every check that fails. only a failed
 /// evaluation, which leaves nothing to build, or a signal starts nothing more.
 pub(crate) fn run(
     listing: impl FnOnce() -> Result<Checks, String> + Send,
@@ -282,6 +287,7 @@ pub(crate) fn run(
                         .map_err(|_| listing_failed("the listing panicked"))?
                         .map_err(|error| listing_failed(&error))?;
                     let admitted;
+                    // a check above all the gate may use is refused by name.
                     (refused, admitted) = checks
                         .declared
                         .into_iter()
@@ -378,8 +384,8 @@ fn listing_failed(error: &str) -> io::Error {
     io::Error::other(format!("listing the flake's checks: {error}"))
 }
 
-/// starts `job`, relaying its stderr and its exit to the loop on two threads of `scope`, which
-/// waits for both, so a job's relays end with the gate's run; gives its pid.
+/// starts `job` and gives its pid. its stderr and its exit go to the loop on two threads of
+/// `scope`, which waits for both, so a job's relays end with the gate's run.
 fn start(
     scope: shikumi_parallel::thread::Scope<'_, '_>,
     runner: &impl Runner,
@@ -430,10 +436,10 @@ mod tests {
 
     const MIB: u64 = 1024 * 1024;
 
-    /// stand-ins for Nix: each job sleeps as a script, writing when it ran to `log`, and holds its
-    /// memory while it runs in a file of its own under `held/`, which `available` subtracts, as
-    /// the machine's MemAvailable sees what a build holds. the undeclared build holds `holding`
-    /// MiB and ends after `sleeps`; a declared check holds what it declares for three times that.
+    /// stand-ins for Nix. each job sleeps as a script and writes when it ran to `log`. while it
+    /// runs it holds its memory in a file of its own under `held/`, which `available` subtracts,
+    /// as the machine's MemAvailable sees what a build holds. the undeclared build holds `holding`
+    /// MiB and ends after `sleeps`. a declared check holds what it declares for three times that.
     /// a machine that isn't read reads nothing available either. a check whose name starts with
     /// `failing` fails, as a red build does. every job started is kept in `jobs`.
     struct Planted {
@@ -551,8 +557,8 @@ mod tests {
     }
 
     // four 10 GiB checks against 24,000 MiB of room run two at a time. the first starts beside the
-    // undeclared build, which holds 8,000 MiB; the second fits the room but waits for that build
-    // to let its memory go; the third waits for room while two hold 20,480 MiB.
+    // undeclared build, which holds 8,000 MiB. the second fits the room but waits for that build
+    // to let its memory go. the third waits for room while two hold 20,480 MiB.
     #[test]
     fn declared_checks_run_as_the_room_and_the_undeclared_build_allow() {
         let dir = tempfile::tempdir().unwrap();
@@ -612,7 +618,7 @@ mod tests {
         }
     }
 
-    // a check above the room but within what the gate may use runs alone; one above that is
+    // a check above the room but within what the gate may use runs alone. one above that is
     // refused by name, the others still run, and the gate's status is a failure.
     #[test]
     fn a_check_above_the_room_runs_alone_and_one_above_the_machine_is_refused() {
@@ -811,7 +817,7 @@ mod tests {
         assert_eq!(declared, ["/nix/store/a.drv", "/nix/store/b.drv"]);
     }
 
-    // the listing runs beside the evaluation, not before it: both evaluate every check, and a
+    // the listing runs beside the evaluation, not before it. both evaluate every check, and a
     // listing the evaluation waited on would hold every core idle at the gate's start. the
     // listing here waits a moment, then finds the evaluation started and not yet ended.
     #[test]

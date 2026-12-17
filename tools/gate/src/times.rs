@@ -1,23 +1,24 @@
-//! each gate run's times: its wall, the time before its first build starts and each derivation's
-//! build, kept for the last green run under the checkout's `.runtime/`, and what grew against it.
+//! each gate run's times, the last green run's as the checkout's `.runtime/` keeps them, and what
+//! grew against them.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::time::Duration;
 
 use nixlog::shown_name;
+use shikumi_closed::ClosedSet;
 
 /// a part grows when it took more than this much longer than in the last green run, as a fraction.
 const GROWTH: f64 = 0.10;
 
-/// and by more than this: a build of under a second moves by a tenth from scheduling alone, so
-/// its ratio would name noise every run.
+/// a part grows only when it also took more than this much longer. a build of under a second
+/// moves by a tenth from scheduling alone, so its ratio would name noise every run.
 const FLOOR: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Times {
     pub(crate) wall: Duration,
-    /// Nix's evaluation of the checks and its fetches; `None` when nothing was built.
+    /// Nix's evaluation of the checks and its fetches. `None` when nothing was built.
     pub(crate) before_first_build: Option<Duration>,
     /// by the derivation's shown name, so a run compares with another over a changed tree, whose
     /// derivations have other hashes.
@@ -145,28 +146,16 @@ pub(crate) struct Kept {
     pub(crate) times: Times,
 }
 
-/// the kept file's first line; a file with any other is from another format and is not compared.
+/// the kept file's first line. a file with any other is from another format and is not compared.
 const HEADER: &str = "shikumi-gate-times 1";
 
-/// the kept file's line kinds, one per line after the header, each a word and its values.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Key {
-    Ended,
-    Wall,
-    BeforeFirstBuild,
-    Build,
-}
-
-impl Key {
-    const ALL: [Key; 4] = [Key::Ended, Key::Wall, Key::BeforeFirstBuild, Key::Build];
-
-    fn word(self) -> &'static str {
-        match self {
-            Key::Ended => "ended",
-            Key::Wall => "wall",
-            Key::BeforeFirstBuild => "before-first-build",
-            Key::Build => "build",
-        }
+shikumi_closed::closed_set! {
+    /// the kept file's line kinds, one per line after the header, each a word and its values.
+    enum Key (word: &'static str) {
+        Ended => { word: "ended" },
+        Wall => { word: "wall" },
+        BeforeFirstBuild => { word: "before-first-build" },
+        Build => { word: "build" },
     }
 }
 
@@ -182,7 +171,7 @@ impl fmt::Display for UnreadRecord {
 impl std::error::Error for UnreadRecord {}
 
 impl Kept {
-    /// one line per entry; a derivation's name never holds whitespace, so a line splits on it.
+    /// one line per entry. a derivation's name never holds whitespace, so a line splits on it.
     pub(crate) fn render(&self) -> String {
         let seconds = |d: Duration| format!("{:.3}", d.as_secs_f64());
         let mut out = format!("{HEADER}\n");
@@ -217,10 +206,7 @@ impl Kept {
             };
             let mut words = line.split_whitespace();
             let word = words.next().ok_or_else(bad)?;
-            let key = Key::ALL
-                .into_iter()
-                .find(|key| key.word() == word)
-                .ok_or_else(bad)?;
+            let key = Key::find_by(Key::word, word).ok_or_else(bad)?;
             match key {
                 Key::Ended => {
                     ended = Some(words.next().ok_or_else(bad)?.parse().map_err(|_| bad())?)
@@ -315,9 +301,9 @@ mod tests {
         }
     }
 
-    // a planted pair from g25 and g29's records: the time before the first build and the binaries'
-    // compile grew past a tenth and are named, largest rise first; clippy moved under a tenth and a
-    // lint by more than a tenth but under the floor, so neither is named.
+    // in a planted pair of runs, the time before the first build and the binaries' compile grew
+    // past a tenth and are named, largest rise first. clippy moved under a tenth, and a lint by
+    // more than a tenth but under the floor, so neither is named.
     #[test]
     fn a_part_that_grew_by_more_than_a_tenth_is_named() {
         let last = times(
@@ -394,8 +380,8 @@ mod tests {
         assert_eq!(this.new_since(&last), [("vm-test-run-x", s(90.0))]);
     }
 
-    // builds of one name add up; a stop for another activity, or a build left running, adds
-    // nothing; the first build's start is the time before it.
+    // builds of one name add up. a stop for another activity, or a build left running, adds
+    // nothing. the first build's start is the time before it.
     #[test]
     fn timing_sums_builds_by_name() {
         let mut timing = Timing::default();

@@ -1,7 +1,7 @@
-//! the repository's gate: every output of the flake evaluated, then every check built, with its
-//! build slots and each build's cores sized from the machine this process runs on and the checks
-//! that declare memory admitted by what the machine has, its time against the last green gate's,
-//! the dependency builds a green gate keeps for the next, and what each run built.
+//! the repository's gate. it evaluates every output of the flake, then builds every check. it sizes
+//! the build slots and each build's cores from the machine it runs on, and admits the checks that
+//! declare memory by what the machine has. it times the run against the last green gate, keeps a
+//! green gate's dependency builds for the next, and lists what each run built.
 
 mod added;
 mod admit;
@@ -25,11 +25,12 @@ use memory::{Sources, mib};
 use nixlog::Event;
 use times::{Kept, Times, Timing};
 
-/// where a green run's times are kept, under the checkout's root; `.runtime/` is gitignored.
+/// where a green run's times are kept, under the checkout's root. `.runtime/` is gitignored.
 const KEPT: &str = ".runtime/gate/last-green";
 
 fn main() -> ExitCode {
     let started = Instant::now();
+    let run = added::run_name(SystemTime::now(), std::process::id());
     // `available_parallelism` follows this process's CPU affinity and its cgroup's quota rather
     // than the machine's count.
     let cores = match thread::available_parallelism() {
@@ -109,14 +110,14 @@ fn main() -> ExitCode {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let written = env::current_exe()
                 .map_err(|error| format!("finding the gate's own program: {error}"))
-                .and_then(|entry| added::write(&tools, &root, &built, &checks, &entry));
+                .and_then(|entry| added::write(&tools, &root, &run, &built, &checks, &entry));
             match written {
                 Ok(line) => eprintln!("{line}"),
                 Err(error) => eprintln!("gate: naming what it built: {error}"),
             }
             compare(&times, status.success(), &root.join(KEPT));
             if status.success() {
-                // the gate's result is Nix's: a keep that fails leaves the builds to the run's
+                // the gate's result is Nix's. a keep that fails leaves the builds to the run's
                 // own cleanup, as if none were kept.
                 match keep::after_green(&tools, &root) {
                     Ok(lines) => lines.iter().for_each(|line| eprintln!("{line}")),
@@ -158,7 +159,7 @@ fn listed(tools: &keep::Tools) -> Result<Checks, String> {
     })
 }
 
-/// `gate release` and `gate released`: the paths let go on stdout, for the store-delete tool.
+/// `gate release` and `gate released`. the paths let go go to stdout, for the store-delete tool.
 fn released(tools: &keep::Tools, what: keep::Release) -> ExitCode {
     let listed = env::current_dir()
         .map_err(|error| error.to_string())
@@ -208,17 +209,16 @@ impl admit::Runner for Nix {
 /// `NIX_BUILD_CORES` that follows from them.
 ///
 /// `cores` is both the slot count and each build's cores, in each build the gate runs. every
-/// build may use every core: the cargo compiles overlap at the start and the kernel shares the
-/// cores between them, and the binaries' compile, which most checks wait on, gets every core once
-/// it's alone. a slot per core means a ready build waits for a slot only when it would have no
+/// build may use every core. the cargo compiles overlap at the start and the kernel shares the
+/// cores between them. the binaries' compile, which most checks wait on, gets every core once
+/// it's alone. with a slot per core, a ready build waits for a slot only when it would have no
 /// core of its own anyway. a declared check's build holds one VM test, whose own cores are its
 /// VMs'.
 ///
 /// every build names derivations the listing evaluated once, so none evaluates the flake again.
-/// `--keep-going` so a red gate names every failing check rather than the first. internal-json
-/// so the gate can time each build. the caller's arguments, such as `--log-format
-/// internal-json`, come last, and Nix takes the last value a setting is given, so a caller can
-/// still narrow the budget or pick the log's format.
+/// `--keep-going` makes a red gate name every failing check rather than the first. internal-json
+/// lets the gate time each build. Nix takes the last value a setting is given, so the caller's
+/// arguments come last and can still narrow the budget or pick the log's format.
 fn command(
     nix: &OsString,
     job: &Job,
@@ -274,9 +274,9 @@ fn sets_log_format(forwarded: &[OsString]) -> bool {
     })
 }
 
-/// every Nix's stderr, relayed as it comes and timed: each build from its start to its stop, and
-/// every derivation a build was started of. Nix's activity ids carry its pid, so the ids of the
-/// gate's several Nix processes don't collide.
+/// every Nix's stderr, relayed as it comes. it times each build from its start to its stop, and
+/// keeps every derivation a build was started of. Nix's activity ids carry its pid, so the ids of
+/// the gate's several Nix processes don't collide.
 struct Relay {
     shown: Shown,
     timing: Timing,
@@ -334,7 +334,7 @@ fn checkout(dir: &Path) -> Option<PathBuf> {
 }
 
 /// prints this run against the last green one kept at `kept`, then keeps this one if it's green
-/// and built something; a run that built nothing, such as one the cache answered whole, would
+/// and built something. a run that built nothing, such as one the cache answered whole, would
 /// make the next run's every build look new.
 fn compare(times: &Times, green: bool, kept: &Path) {
     let now = SystemTime::now()
@@ -482,8 +482,8 @@ mod tests {
     }
 
     // two builds' lines are timed, and what a run built is the derivations its streams started,
-    // so a run that frees what it added can name them. the line shown for each is checked by
-    // `log`'s tests.
+    // so a run that frees what it added can name them. nixlog's tests check the line shown for
+    // each.
     #[test]
     fn the_relay_times_its_builds_and_names_what_they_built() {
         let lines = [
@@ -520,7 +520,7 @@ mod tests {
         assert_eq!(exit_code(ExitStatus::from_raw(15)), ExitCode::from(143));
     }
 
-    // a green run that built something replaces the kept times; a red run, or one that built
+    // a green run that built something replaces the kept times. a red run, or one that built
     // nothing, leaves them, and the next run compares with what's kept.
     #[test]
     fn only_a_green_run_that_built_something_is_kept() {
