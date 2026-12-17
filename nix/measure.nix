@@ -1,14 +1,16 @@
 # the store measurement VMs, one per Nix implementation, from the same definitions the conformance
-# checks use. each is a NixOS test driver run by hand, never a check: it fills its store to millions
-# of paths and collects garbage in it, builds the overhead fixture through the engine with
-# `shikumi-bench overhead`, whose units run the busybox the flake defines for tests, or builds a
-# generated workspace with `shikumi build`, alone or against Cargo with `shikumi-bench bar`, which
-# keeps each workspace in a Git repository of its own and runs the toolchain's own cargo. the VM has
-# no network, so a plan that builds a checkout fixture with registry crates first adds each `.crate`
-# from the fixture's Cargo home to the store by content, as the fixed-output download it stands
-# for, which an untrusted user may do. its daemon
-# keeps NixOS's default `cores` of 0, which gives a build the whole machine unless its client says
-# otherwise.
+# checks use. each is a NixOS test driver run by hand, never a check. a VM's plan can do these.
+#
+# - fill its store to millions of paths and collect garbage in it.
+# - build the overhead fixture through the engine with `shikumi-bench overhead`, whose units run
+#   the busybox the flake defines for tests.
+# - build a generated workspace with `shikumi build`, alone or against Cargo with
+#   `shikumi-bench bar`. the bar keeps each workspace in a Git repository of its own and runs the
+#   toolchain's own cargo.
+#
+# the VM has no network. so a plan that builds a checkout fixture with registry crates first adds
+# each `.crate` from the fixture's Cargo home to the store by content, as the fixed-output download
+# it stands for, which an untrusted user may do.
 #
 # the driver keeps its VM's state under `$XDG_RUNTIME_DIR` and shares `$XDG_RUNTIME_DIR/shared-xchg`
 # with it, which the VM sees at /tmp/shared. it runs `plan.sh` from there as the untrusted user
@@ -61,7 +63,7 @@ let
         useNixStoreImage = lib.mkForce false;
         writableStore = lib.mkForce false;
       };
-      # the system image is only as large as the closure; the disk behind it is diskSize, so the
+      # the system image is only as large as the closure. the disk behind it is diskSize, so the
       # partition and the filesystem grow into it at boot. growpart runs before
       # systemd-growfs-root, which autoResize asks for. it's set through virtualisation.fileSystems
       # because the VM module overrides fileSystems with that, and drops a plain fileSystems."/".
@@ -91,6 +93,8 @@ let
         };
         nix = {
           inherit package;
+          # `cores` stays NixOS's default of 0, which gives a build the whole machine unless its
+          # client says otherwise.
           settings = {
             # the VM has no network, and a substituter it can't reach turns every build into a
             # wait for a timeout.

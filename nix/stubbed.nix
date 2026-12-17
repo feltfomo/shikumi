@@ -1,9 +1,8 @@
-# a Cargo workspace as Cargo reads it before it builds a package: the root's manifest, lock and
-# Cargo config, every member's manifest, and the members `own` names whole with every workspace
+# a Cargo workspace as Cargo reads it before it builds a package. that's the root's manifest, lock
+# and Cargo config, every member's manifest, and the members `own` names whole with every workspace
 # member they depend on. the config's flags are the workspace's, so a dependency built without them
-# would be built again by the build that starts from it. every other member's targets are stubs,
-# made in the build: what Cargo would find of it, its library, its binaries and its build script,
-# so an edit to a member's source leaves the source as it was.
+# would be built again by the build that starts from it. every other member's targets are stubs
+# made in the build, so an edit to a member's source leaves the source as it was.
 {
   lib,
   # the workspace's root directory.
@@ -89,7 +88,7 @@ let
           manifest.${kind} or [ ]
         );
       binaries = named "bin" "src/bin" ++ named "example" "examples";
-      # a test or a bench libtest runs needs no `main` of its own; one with `harness = false` does.
+      # a test or a bench libtest runs needs no `main` of its own. one with `harness = false` does.
       harnessed = named "test" "tests" ++ named "bench" "benches";
       own = lib.partition (target: target.harness or true) harnessed;
       build = manifest.package.build or "build.rs";

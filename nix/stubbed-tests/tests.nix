@@ -1,7 +1,7 @@
-# nix-unit tests of the dependency builds, run by the gate's `dependency-source` check: the
-# stubbed workspace they build from reads the manifests, the lock and the Cargo config alone, and
-# each dependency build stays as it was across an edit to a member's source, whatever its own
-# build is given that's built from the workspace. each fixture beside this file is a one-member
+# nix-unit tests of the dependency builds, run by the gate's `dependency-source` check. the
+# stubbed workspace they build from reads the manifests, the lock and the Cargo config alone. each
+# dependency build stays as it was across an edit to a member's source, whatever its own build is
+# given that's built from the workspace. each fixture beside this file is a one-member
 # workspace, the same but for the file its name says was edited.
 {
   nixpkgs,
@@ -23,7 +23,7 @@ let
 
   # the dependency build of each build that starts from one, over `fixture`. the tests'
   # environment names a program built from the fixture's own source, as the real one names the
-  # toolchain; nextest's tools take repo-check from the fixture's binaries, as the real one does.
+  # toolchain. nextest's tools take repo-check from the fixture's binaries, as the real one does.
   dependenciesOver =
     fixture:
     lib.mapAttrs (_: started: started.dependencies.drvPath)

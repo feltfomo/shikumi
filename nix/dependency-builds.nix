@@ -1,7 +1,7 @@
 # the builds that start from a dependency build: the binaries, clippy and nextest, each beside the
 # build of its dependencies alone over the stubbed workspace, built once for each lockfile and not
 # once for each tree. `root` is the workspace, read for its manifests and its lock, and `source` is
-# what its own builds compile; the `dependency-source` check calls this with fixture workspaces.
+# what its own builds compile. the `dependency-source` check calls this with fixture workspaces.
 {
   pkgs,
   lib,
@@ -23,7 +23,7 @@ let
   dependencySource = import stubbed { inherit lib root; };
 
   # a build's dependencies, built by `derivation` over the stubbed workspace with the build's own
-  # command, flags and environment, its target directory the output: what Cargo reuses when a
+  # command, flags and environment. its target directory is the output, which Cargo reuses when a
   # build over the real workspace starts from it. the dependency-info files name the build's
   # directory, so the output skips fixup and its audit.
   dependenciesOf =
@@ -51,12 +51,12 @@ let
 
   # a build that starts from `dependencies`' target directory, and fails if it compiled any of
   # them again. Cargo 1.99.0 and 1.100.0 take an output as current while nothing it was built from
-  # is newer than it, so the times are set in three bands:
-  # - the vendored sources, copied in as the build unpacks, carry that moment;
+  # is newer than it, so the times are set in three bands.
+  # - the vendored sources, copied in as the build unpacks, carry that moment.
   # - every output of the copy then gets one time, a whole second after it. the store gives an
-  #   output's files the same old time, older than those sources, and `cp`'s own times, in
-  #   whatever order it takes the files, make a unit look older than its build script;
-  # - every file of the real workspace a second later still, or Cargo would take the stubs'
+  #   output's files the same old time, older than those sources. `cp`'s own times, in whatever
+  #   order it takes the files, make a unit look older than its build script.
+  # - every file of the real workspace gets a second later still, or Cargo would take the stubs'
   #   outputs for the members'.
   # a unit Cargo builds rewrites its fingerprint's files, so after the build a fingerprint file
   # newer than the copy's time whose package isn't a member's is a dependency built again. the
@@ -88,7 +88,7 @@ let
   # runs Cargo over the workspace with the vendored dependencies and records success. `env`
   # becomes the build's environment, for what the command's tests read. `dependencies` is the
   # command that builds its dependencies alone, the same build with no member's code, with
-  # `dependencyTools` and no `env`: a tool or a variable built from the workspace, such as
+  # `dependencyTools` and no `env`. a tool or a variable built from the workspace, such as
   # repo-check or the toolchain, would move the dependency build with every edit.
   cargoCheck =
     {
@@ -155,7 +155,7 @@ let
       "--package"
       "shikumi"
     ];
-    # nextest owns the workspace tests; building them again here would only add time.
+    # nextest owns the workspace tests. building them again here would only add time.
     doCheck = false;
   };
   binaries = binariesBuild.overrideAttrs (fromDependencies (dependenciesOf binariesBuild));
@@ -193,10 +193,10 @@ in
         pkgs.cargo-nextest
         pkgs.git
       ];
-      # the tests get cache, state and config directories of their own, and fail the check,
-      # named, by writing in the source tree or the memory filesystem: what's writable here that
-      # isn't theirs. watching the run the check already makes costs the walks, where a check of
-      # its own would build every test again.
+      # the tests get cache, state and config directories of their own. a test fails the check,
+      # named, by writing in the source tree or the memory filesystem, which are what's writable
+      # here that isn't theirs. watching the run the check already makes costs the walks, where a
+      # check of its own would build every test again.
       command = ''
         repo-check writes --scratch "$NIX_BUILD_TOP/scratch-home" \
           --watch "$PWD" --watch /dev/shm --skip "$PWD/target" \

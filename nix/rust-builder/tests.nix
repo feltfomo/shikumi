@@ -8,6 +8,9 @@
   lock,
   manifest,
   source,
+  # the root Cargo.toml, and a tree holding the workspace crates the builder takes.
+  workspace,
+  root,
 }:
 let
   pkgs = import nixpkgs {
@@ -21,8 +24,14 @@ let
   builderOf =
     parsed:
     (import ./. {
-      inherit pkgs manifest source;
+      inherit
+        pkgs
+        manifest
+        source
+        root
+        ;
       lock = parsed;
+      workspace = builtins.fromTOML (builtins.readFile workspace);
     }).drvPath;
 
   # the tracked lock with `edit` applied to every package `select` picks.

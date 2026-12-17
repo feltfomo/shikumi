@@ -1,9 +1,10 @@
-# `LINK_RPATH` in crates/rust, written by each toolchain the flake's `toolchainWith` makes, on
-# Linux: the rpath lld's wrapper gives a link that names no library of its own, read from a probe
-# of each shape Shikumi links with the arguments its plan gives them, and the variable that turns
-# the wrapper's own search off, read from the wrapper; and `LINK_ARGS`, the arguments every link
-# with this toolchain takes beside those, which the probes link with too. the probes are written to
-# the working directory.
+# `LINK_RPATH` and `LINK_ARGS` in crates/rust, as each toolchain the flake's `toolchainWith` makes
+# writes them. the probes are written to the working directory.
+#
+# `LINK_RPATH` is the rpath lld's wrapper gives a link that names no library of its own. it's read
+# from a probe of each shape Shikumi links, with the arguments its plan gives them. it also holds
+# the variable that turns the wrapper's own search off, read from the wrapper. `LINK_ARGS` is the
+# arguments every link with this toolchain takes beside those, which the probes link with too.
 #
 # usage: link-rpath.sh RUSTC CC LLD BINTOOLS OUT ARGS
 #
@@ -28,8 +29,8 @@ args=$6
 # below, and that lld sets neither the store's dynamic linker nor an rpath
 # (`default_linux_linker_overrides`, `src/bootstrap/src/core/config/toml/target.rs`, at 1.99.0 and
 # 1.100.0). `-Clink-self-contained=-linker` turns it off, and it's stable on that target alone
-# (`check_unstable_variants`, `rustc_session/src/config.rs`). nixpkgs' rustc has it off already:
-# it's built with `--disable-lld` (pkgs/development/compilers/rust/rustc.nix).
+# (`check_unstable_variants`, `rustc_session/src/config.rs`). nixpkgs' rustc has it off already,
+# since it's built with `--disable-lld` (pkgs/development/compilers/rust/rustc.nix).
 extra=()
 host=$("$rustc/bin/rustc" -vV | sed -n 's/^host: //p')
 if [ "$host" = x86_64-unknown-linux-gnu ]; then

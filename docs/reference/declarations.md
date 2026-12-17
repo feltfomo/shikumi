@@ -3,11 +3,13 @@
 What a project's declaration and the repository's manifest may contain, and the finding codes the
 checker reports. `shikumi registry reference` generates this page from the vocabulary the checker
 checks with, so it can't describe anything else; regenerate it rather than editing it.
-[The declarations capability page](declarations.md) says how declarations work.
+[The declarations capability page](../capabilities/declarations.md) says how declarations work.
 
 ## The declaration record
 
-A project's `project.nix` returns `shikumi.project` applied to a record with these fields. A field marked required has no default; one with a default takes it when it's absent. `<name>` stands for any identifier.
+A project's `project.nix` returns `shikumi.project` applied to a record with these fields. A field
+marked required has no default; one with a default takes it when it's absent. `<name>` stands for
+any identifier.
 
 | Field | Type | Presence | What it is |
 | --- | --- | --- | --- |
@@ -36,7 +38,9 @@ A project's `project.nix` returns `shikumi.project` applied to a record with the
 | `extensions` | record | default `{ }` | the repository's own metadata, one namespace per schema its manifest declares |
 | `overrides` | refused: the one overlay is the catalog's `overrides` | optional | never set: the repository has one overlay, the catalog's |
 
-Each namespace under `extensions` is checked against the schema the manifest declares for it, and a namespace without one is refused. A catalog package's location, the value of a variable under `env`, has these fields:
+Each namespace under `extensions` is checked against the schema the manifest declares for it, and a
+namespace without one is refused. A catalog package's location, the value of a variable under `env`,
+has these fields:
 
 | Field | Type | Presence | What it is |
 | --- | --- | --- | --- |
@@ -57,7 +61,10 @@ Each namespace under `extensions` is checked against the schema the manifest dec
 
 ## The catalog
 
-`catalog.nix` in the directory the manifest names, a record or a function of `{ lib }` returning one. It names each package by its attribute path in the pinned nixpkgs, which Shikumi resolves for each of the manifest's systems with the catalog's `overrides` applied as its one overlay. `<attribute>` stands for the name of the nixpkgs attribute an entry replaces or adds.
+`catalog.nix` in the directory the manifest names, a record or a function of `{ lib }` returning
+one. It names each package by its attribute path in the pinned nixpkgs, which Shikumi resolves for
+each of the manifest's systems with the catalog's `overrides` applied as its one overlay.
+`<attribute>` stands for the name of the nixpkgs attribute an entry replaces or adds.
 
 | Field | Type | Presence | What it is |
 | --- | --- | --- | --- |
@@ -87,7 +94,8 @@ The constructors in `shikumi.lib.types`, which extension schemas are written wit
 | `required t` | a record field that has to be defined |
 | `optional t` | a record field that may be left out, and is then absent |
 
-Text, identifiers, paths, globs and JSON strings can't contain the repository's location or refer to a store path, since the registry document carries neither.
+Text, identifiers, paths, globs and JSON strings can't contain the repository's location or refer to
+a store path, since the registry document carries neither.
 
 ## Finding codes
 
