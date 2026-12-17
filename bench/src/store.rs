@@ -120,8 +120,8 @@ fn nix_store_delete(dir: &StoreDir, paths: &[StorePath]) -> Result<(), String> {
 ///
 /// the tree is moved aside first, which unroots what it roots as removing it would: a root a
 /// build registers is a link at a path in the tree, and the daemon takes one whose link is gone
-/// from that path for stale, as it does a removed one (CppNix 2.35.3, src/libstore/gc.cc; Lix
-/// 2.95.4, lix/libstore/gc.cc; each `LocalStore::findRoots`). so the walk that removes the tree,
+/// from that path for stale, as it does a removed one (`LocalStore::findRoots` in CppNix 2.35.3
+/// src/libstore/gc.cc and in Lix 2.95.4 lix/libstore/gc.cc). so the walk that removes the tree,
 /// which takes seconds for a round's targets, runs beside the delete rather than before it.
 async fn clean(
     tree: &Path,
@@ -180,7 +180,7 @@ impl Gathered {
 /// deletes `added` with `command` and confirms every path is gone. the delete skips a path
 /// that's still live without a word (`--skip-live`; CppNix 2.35.3, src/nix/store-delete.cc, Lix
 /// 2.95.4, lix/nix/store-delete.cc, `CmdStoreDelete`), so a bar that took its exit for the paths'
-/// removal would say it freed what it left; each path still there fails it by name.
+/// removal would say it freed what it left. each path still there fails it by name.
 async fn delete_gathered(added: Vec<String>, command: Command) -> Result<usize, String> {
     let _deleting = CleanPart::Delete.mark();
     let paths = added.len();
@@ -269,10 +269,10 @@ async fn clean_by(
 /// how many names [`move_aside`] tries after the one it wanted was taken.
 const ASIDE_TRIES: u32 = 1000;
 
-/// moves `tree` to where [`clean`] removes it, and returns where; none if there's no tree. the
-/// place is beside it, so the move stays on its filesystem and costs one rename, and it's a
-/// directory this call made empty, which the rename replaces: a name an interrupted clean left
-/// holding its own tree is passed over, never written into.
+/// moves `tree` to where [`clean`] removes it, and returns where. none if there's no tree. the
+/// place is beside it, so the move stays on its filesystem and costs one rename. it's a directory
+/// this call made empty, which the rename replaces. a name an interrupted clean left holding its
+/// own tree is passed over, never written into.
 fn move_aside(tree: &Path) -> std::io::Result<Option<PathBuf>> {
     let mut tries = 0;
     let aside = loop {
@@ -650,12 +650,14 @@ fn fixture(units: NonZeroU32) -> Fixture {
 
 /// measures `iterations` collections and hands each record to `write` as it's made. a collection
 /// is measured through the daemon a user who isn't trusted reaches, by `nix-store --gc`, the same
-/// command a user runs, so the number is the daemon's: it walks every root, marks the live
-/// closure and deletes the rest of the store. the same cell can instead free the store by one
-/// candidate-scoped delete, `nix store delete --skip-live --stdin`, naming what the worktree
-/// stopped rooting: the daemon keeps its authority over liveness, under the same lock and root
-/// scan, but deletes only what it's named (CppNix 2.35.3 and Determinate 3.24.2,
-/// src/libstore/gc.cc; Lix 2.95.4, lix/libstore/gc.cc; each `LocalStore::collectGarbage`).
+/// command a user runs, so the number is the daemon's. it walks every root, marks the live
+/// closure and deletes the rest of the store.
+///
+/// the same cell can instead free the store by one candidate-scoped delete,
+/// `nix store delete --skip-live --stdin`, naming what the worktree stopped rooting. the daemon
+/// keeps its authority over liveness, under the same lock and root scan, but deletes only what
+/// it's named (CppNix 2.35.3 and Determinate 3.24.2, src/libstore/gc.cc. Lix 2.95.4,
+/// lix/libstore/gc.cc. each `LocalStore::collectGarbage`).
 pub async fn collect(
     session: &Session,
     collection: &Collection,
@@ -879,7 +881,7 @@ struct Prepared {
     all: Vec<StorePath>,
     /// the units the kept generations root.
     rooted: BTreeSet<StorePath>,
-    /// what a delete names; empty for a collection.
+    /// what a delete names. empty for a collection.
     named: Vec<StorePath>,
     /// the named manifests, which must all go.
     dead_manifests: Vec<StorePath>,
@@ -889,9 +891,9 @@ struct Prepared {
 
 /// adds `count` fresh units and the sentinel, writes the worktree's root generations over the
 /// units, and works out what a delete names. a one-path delete gets one more path of its own,
-/// unrooted and referred to by nothing, since a unit a dead manifest still refers to is kept by
-/// CppNix and Determinate and taken with its referrer by Lix: different work on each (CppNix
-/// 2.35.3, src/libstore/gc.cc, `maybeDeleteReferrersClosure`; Lix 2.95.4, lix/libstore/gc.cc,
+/// unrooted and referred to by nothing. a unit a dead manifest still refers to is kept by CppNix
+/// and Determinate and taken with its referrer by Lix, which is different work on each (CppNix
+/// 2.35.3, src/libstore/gc.cc, `maybeDeleteReferrersClosure`. Lix 2.95.4, lix/libstore/gc.cc,
 /// `deleteReferrersClosure`).
 async fn prepare<T: StoreTransport>(
     store: &T,
@@ -1409,7 +1411,7 @@ mod tests {
     }
 
     // a clean an earlier run left unfinished leaves its aside directory where the next clean of
-    // the same tree would put its own; that clean still moves its tree aside and removes it, and
+    // the same tree would put its own. that clean still moves its tree aside and removes it, and
     // leaves the stale one as it found it.
     #[test]
     fn a_stale_aside_from_an_interrupted_clean_doesn_t_stop_the_next() {
@@ -1492,7 +1494,7 @@ mod tests {
 
     // a gathered path the delete leaves, as `--skip-live` leaves one a root or a session still
     // holds without a word, fails the bar's delete by name, so a bar never says it deleted paths
-    // that are still there. the stand-in delete reads the names and deletes nothing; the path
+    // that are still there. the stand-in delete reads the names and deletes nothing. the path
     // it's given that doesn't exist is no failure.
     #[test]
     fn a_gathered_path_the_delete_leaves_fails_it_by_name() {

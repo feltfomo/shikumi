@@ -19,6 +19,7 @@ use crate::fixture::checkout::{self, Checkout, EditFile, Graph, Snapshot};
 use crate::record::{
     Candidate, CheckoutEdit, Fixture, Mechanism, OwnShape, Record, Scenario, ShortStart,
 };
+use shikumi_closed::ClosedSet;
 use shikumi_fixtures::rust_workspace::{Edit, Edits, RustWorkspace, RustWorkspaceParams};
 
 /// the rows that each build a copy of the round's fixture of their own, with a state of their
@@ -33,7 +34,7 @@ pub const OWN_COPY: [Scenario; 7] = [
     Scenario::PublicSignatureNearReserve,
 ];
 
-/// the rows a round times only when they're asked for by name: a row near the reserve holds the
+/// the rows a round times only when they're asked for by name. a row near the reserve holds the
 /// machine's memory down for its build, which no campaign does unasked.
 pub const ON_REQUEST: [Scenario; 2] = [
     Scenario::ColdNearReserve,
@@ -61,7 +62,7 @@ const fn rows() -> [Scenario; SEQUENCE.len() + BACK_TO_BACK.len() + OWN_COPY.len
 }
 
 /// writes a copy of a round's fixture at the path it's given, which doesn't exist yet or is
-/// empty: the one way every copy of a round is written, its own copies' included.
+/// empty. it's the one way every copy of a round is written, its own copies' included.
 type Writer = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
 
 /// what a bar measurement runs.
@@ -79,12 +80,12 @@ pub struct Bar {
     /// slots, so each is paired with the same Cargo build.
     pub shikumi: Vec<Shikumi>,
     /// where each Shikumi build's trace is kept, as `round-<n>-<scenario>-<candidate>.jsonl`,
-    /// failed or not, the candidate named as its rows name it; otherwise each goes with its
+    /// failed or not, the candidate named as its rows name it. without it, each goes with its
     /// round's work directory.
     pub traces: Option<PathBuf>,
     /// where each timed round appends a manifest of each Shikumi build's sessions after each row
     /// of [`SEQUENCE`], once the build's step and its owner are done, as
-    /// [`crate::session_files::take`] reads them; none to take none.
+    /// [`crate::session_files::take`] reads them. with none, it takes none.
     pub session_manifests: Option<PathBuf>,
     /// whether each timed round builds Cargo's side again, untimed, with `--timings`, in a copy of
     /// its own, for Cargo's critical path, a [`CargoPath`] line per build.
@@ -100,7 +101,7 @@ pub struct Bar {
     pub isolation: Isolation,
 }
 
-/// the disk the bar stops on: no round starts that would take the filesystem `at` is on to
+/// the disk the bar stops on. no round starts that would take the filesystem `at` is on to
 /// `used` bytes in use, as `df` counts them, from what `read` says of it, [`blocks_at`] for a
 /// bar.
 #[derive(Debug, Clone)]
@@ -156,7 +157,7 @@ pub struct Flush {
 impl DiskStop {
     /// whether round `round`, expected to add `expected` bytes, may start, the disk read now.
     /// where it would reach the stop, `flush` deletes what the rounds before it gathered, giving
-    /// how many paths and bytes that was, and the disk is read again: the round is refused only if
+    /// how many paths and bytes that was, and the disk is read again. the round is refused only if
     /// it would still reach the stop. a flush pays the daemon's sweep of the store's links, so the
     /// bar flushes only when the disk needs it, and ends with its one delete otherwise.
     async fn before<F>(
@@ -203,7 +204,7 @@ impl DiskStop {
     }
 }
 
-/// the bytes the store paths `paths` take on disk, each file's blocks counted once; a path
+/// the bytes the store paths `paths` take on disk, each file's blocks counted once. a path
 /// that's gone counts nothing.
 fn store_bytes(paths: &[String]) -> u64 {
     use std::os::unix::fs::MetadataExt;
@@ -226,9 +227,9 @@ fn store_bytes(paths: &[String]) -> u64 {
     bytes
 }
 
-/// the rows a round times, from those `chosen`, in [`ROWS`]' order: every row where none is
+/// the rows a round times, from those `chosen`, in [`ROWS`]' order, or every row where none is
 /// chosen. a row in the round's own copy starts from what the rows before it left there, so one
-/// may be chosen only with every row before it in that copy; the cold row always runs, since the
+/// may be chosen only with every row before it in that copy. the cold row always runs, since the
 /// rows in a copy of their own measure against it, a short-memory row sizing its filesystem from
 /// its sessions.
 pub fn rows_chosen(chosen: &[Scenario]) -> Result<Vec<Scenario>, String> {
@@ -294,7 +295,7 @@ pub enum BarFixture {
     },
 }
 
-/// the bar's fixture as its rounds use it: a checkout carries what every round shares.
+/// the bar's fixture as its rounds use it. a checkout carries what every round shares.
 enum Measuring<'a> {
     Workspace {
         seed: u64,
@@ -391,9 +392,9 @@ enum RoundStep {
     Flush,
     /// one candidate's timed build of the scenario.
     Time(Scenario, Side),
-    /// the copies a row in a copy of its own builds, written before any of its builds: one for
-    /// each candidate and one for each Shikumi build's reference, the reference with the row's
-    /// edits in it already.
+    /// the copies a row in a copy of its own builds, written before any of its builds. there's
+    /// one for each candidate and one for each Shikumi build's reference, the reference with the
+    /// row's edits in it already.
     Copy(Scenario),
 }
 
@@ -417,8 +418,8 @@ fn round_steps(number: u32, shikumi: usize, rows: &[Scenario]) -> Vec<RoundStep>
 }
 
 /// marks part of round `number` as a job step on stderr, ended when the mark is dropped, so a job
-/// recorded with `shikumi-bench cores` breaks down by round and by build: the round itself with
-/// no `part`.
+/// recorded with `shikumi-bench cores` breaks down by round and by build. the round itself is
+/// marked with no `part`.
 fn mark(number: u32, counted: bool, part: Option<&str>) -> crate::cores::Marked {
     crate::cores::Marked::start(step_name(number, counted, part))
 }
@@ -432,163 +433,83 @@ fn step_name(number: u32, counted: bool, part: Option<&str>) -> Text {
     Text::new(name).expect("a round's name is never blank")
 }
 
-/// a part of a round outside its builds, marked as a job step inside the round.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RoundPart {
-    /// the round's copies written, salted, locked and committed.
-    Write,
-    /// the copies' roots found and a placed run's directories placed, before the first build.
-    Prepare,
-    /// the round's Shikumi states read for an output two builds share, and a placed run's
-    /// placement checked.
-    Check,
-    /// a reference copy's state, which a reference is planned of, copied before an edit changes
-    /// it, inside the step that edits it.
-    Copy,
-    /// the round's reference builds, side by side, once its timed builds are done, and its
-    /// records finished with their digests.
-    References,
-    /// the round's records, counts and Cargo paths written out.
-    Records,
-    /// the round's trees removed and what its builds added deleted.
-    Clean,
-}
-
-impl RoundPart {
-    #[cfg(test)]
-    const ALL: [Self; 7] = [
-        Self::Write,
-        Self::Prepare,
-        Self::Check,
-        Self::Copy,
-        Self::References,
-        Self::Records,
-        Self::Clean,
-    ];
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Write => "write",
-            Self::Prepare => "prepare",
-            Self::Check => "check",
-            Self::Copy => "reference copy",
-            Self::References => "references",
-            Self::Records => "records",
-            Self::Clean => "clean",
-        }
+shikumi_closed::closed_set! {
+    /// a part of a round outside its builds, marked as a job step inside the round.
+    enum RoundPart (name: &'static str) {
+        /// the round's copies written, salted, locked and committed.
+        Write => { name: "write" },
+        /// the copies' roots found and a placed run's directories placed, before the first build.
+        Prepare => { name: "prepare" },
+        /// the round's Shikumi states read for an output two builds share, and a placed run's
+        /// placement checked.
+        Check => { name: "check" },
+        /// a reference copy's state, which a reference is planned of, copied before an edit changes
+        /// it, inside the step that edits it.
+        Copy => { name: "reference copy" },
+        /// the round's reference builds, side by side, once its timed builds are done, and its
+        /// records finished with their digests.
+        References => { name: "references" },
+        /// the round's records, counts and Cargo paths written out.
+        Records => { name: "records" },
+        /// the round's trees removed and what its builds added deleted.
+        Clean => { name: "clean" },
     }
 }
 
-/// a part of a bar outside its rounds, marked as a job step of its own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BarPart {
-    /// the command line read into a bar: the fixture generated, and each checkout's build of
-    /// Shikumi and its toolchain found.
-    Setup,
-    /// the checkout's snapshot taken, Cargo's version read and each build's session opened.
-    Open,
-    /// each build's session closed.
-    Close,
+shikumi_closed::closed_set! {
+    /// a part of a bar outside its rounds, marked as a job step of its own.
+    pub enum BarPart (name: &'static str) {
+        /// the command line read into a bar: the fixture generated, and each checkout's build of
+        /// Shikumi and its toolchain found.
+        Setup => { name: "bar setup" },
+        /// the checkout's snapshot taken, Cargo's version read and each build's session opened.
+        Open => { name: "bar open" },
+        /// each build's session closed.
+        Close => { name: "bar close" },
+    }
 }
 
 impl BarPart {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Setup => "bar setup",
-            Self::Open => "bar open",
-            Self::Close => "bar close",
-        }
-    }
-
     /// marks the part as a job step, ended when the mark is dropped.
     pub fn mark(self) -> crate::cores::Marked {
         crate::cores::Marked::start(Text::new(self.name()).expect("a bar part's name isn't blank"))
     }
 }
 
-/// a part of one timed build's step, marked as a job step inside it, so a reading names where
-/// the step's wall went beside the build's own timer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Part {
-    /// a back-to-back row's lead edit written to the candidate's copy.
-    LeadEdit,
-    /// a back-to-back row's first build, untimed.
-    Lead,
-    /// a back-to-back row's timed edit written to the copy and the reference copy, the reference
-    /// copy's state copied first if a reference is planned of it, the file checked as the build
-    /// starts, and its digests kept.
-    TimedEdit,
-    /// a cold row's start: Cargo's extracted sources removed, and the fixture's downloads put in
-    /// Shikumi's store.
-    ColdStart,
-    /// the timed build: its timer's window, and what starts and ends the command around it.
-    Timed,
-    /// the wait after the timer for the worktree's owner to add what the build handed it.
-    OwnerWait,
-    /// the build's trace, its work products and its owners' adds read into the record's parts.
-    Trace,
-    /// a copy of the build's state database read for its outputs.
-    Outputs,
-    /// Cargo's compiled crates and incremental state checked against the scenario.
-    CargoCheck,
-    /// the record made and checked.
-    Record,
-    /// Cargo's untimed `--timings` builds of a copy of its own.
-    Timings,
-    /// the build's trace, and its lead's, kept beside the job's traces, and what the lead added.
-    Keep,
-}
-
-impl Part {
-    const ALL: [Self; 12] = [
-        Self::LeadEdit,
-        Self::Lead,
-        Self::TimedEdit,
-        Self::ColdStart,
-        Self::Timed,
-        Self::OwnerWait,
-        Self::Trace,
-        Self::Outputs,
-        Self::CargoCheck,
-        Self::Record,
-        Self::Timings,
-        Self::Keep,
-    ];
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::LeadEdit => "lead edit",
-            Self::Lead => "lead build",
-            Self::TimedEdit => "timed edit",
-            Self::ColdStart => "cold start",
-            Self::Timed => "timed build",
-            Self::OwnerWait => "owner wait",
-            Self::Trace => "trace",
-            Self::Outputs => "outputs",
-            Self::CargoCheck => "cargo check",
-            Self::Record => "record",
-            Self::Timings => "timings",
-            Self::Keep => "keep",
-        }
-    }
-
-    /// what the time rule counts the part's wall as: the build a record times, the owner's work
-    /// after it, the lead build its scenario needs first, or none of them, the job's own cost.
-    fn measured(self) -> Option<crate::cores::Measured> {
-        match self {
-            Self::Timed => Some(crate::cores::Measured::Timed),
-            Self::OwnerWait => Some(crate::cores::Measured::OwnerWait),
-            Self::Lead => Some(crate::cores::Measured::Lead),
-            Self::LeadEdit
-            | Self::TimedEdit
-            | Self::ColdStart
-            | Self::Trace
-            | Self::Outputs
-            | Self::CargoCheck
-            | Self::Record
-            | Self::Timings
-            | Self::Keep => None,
-        }
+shikumi_closed::closed_set! {
+    /// a part of one timed build's step, marked as a job step inside it, so a reading names where
+    /// the step's wall went beside the build's own timer. `measured` is what the time rule counts
+    /// the part's wall as: the build a record times, the owner's work after it, the lead build its
+    /// scenario needs first, or none of them, the job's own cost.
+    pub(crate) enum Part (name: &'static str, measured: Option<crate::cores::Measured>) {
+        /// a back-to-back row's lead edit written to the candidate's copy.
+        LeadEdit => { name: "lead edit", measured: None },
+        /// a back-to-back row's first build, untimed.
+        Lead => { name: "lead build", measured: Some(crate::cores::Measured::Lead) },
+        /// a back-to-back row's timed edit written to the copy and the reference copy, the
+        /// reference copy's state copied first if a reference is planned of it, the file checked as
+        /// the build starts, and its digests kept.
+        TimedEdit => { name: "timed edit", measured: None },
+        /// a cold row's start: Cargo's extracted sources removed, and the fixture's downloads put
+        /// in Shikumi's store.
+        ColdStart => { name: "cold start", measured: None },
+        /// the timed build: its timer's window, and what starts and ends the command around it.
+        Timed => { name: "timed build", measured: Some(crate::cores::Measured::Timed) },
+        /// the wait after the timer for the worktree's owner to add what the build handed it.
+        OwnerWait => { name: "owner wait", measured: Some(crate::cores::Measured::OwnerWait) },
+        /// the build's trace, its work products and its owners' adds read into the record's parts.
+        Trace => { name: "trace", measured: None },
+        /// a copy of the build's state database read for its outputs.
+        Outputs => { name: "outputs", measured: None },
+        /// Cargo's compiled crates and incremental state checked against the scenario.
+        CargoCheck => { name: "cargo check", measured: None },
+        /// the record made and checked.
+        Record => { name: "record", measured: None },
+        /// Cargo's untimed `--timings` builds of a copy of its own.
+        Timings => { name: "timings", measured: None },
+        /// the build's trace, and its lead's, kept beside the job's traces, and what the lead
+        /// added.
+        Keep => { name: "keep", measured: None },
     }
 }
 
@@ -596,14 +517,11 @@ impl Part {
 /// [`part_name`] gives it, or none for every other step.
 pub fn measured(name: &str) -> Option<crate::cores::Measured> {
     let (_, part) = name.rsplit_once(": ")?;
-    Part::ALL
-        .into_iter()
-        .find(|candidate| candidate.name() == part)?
-        .measured()
+    Part::find_by(Part::name, part)?.measured()
 }
 
 /// the row, round and candidate of a timed build's job step, as [`step_part`] and [`part_name`]
-/// name it, `round <n> build <row> <candidate>: timed build`; none for every other step.
+/// name it, `round <n> build <row> <candidate>: timed build`. none for every other step.
 pub fn timed_build(name: &str) -> Option<(String, u32, String)> {
     let (step, part) = name.rsplit_once(": ")?;
     if part != Part::Timed.name() {
@@ -624,7 +542,7 @@ fn part_name(step: &Text, part: Part) -> Text {
     Text::new(format!("{step}: {}", part.name())).expect("a part's name isn't blank")
 }
 
-/// the parts of one build step, marked in turn: the step moves from part to part, so a part ends
+/// the parts of one build step, marked in turn. the step moves from part to part, so a part ends
 /// as the next starts, and the last ends when the parts are dropped, however the step ends. a
 /// step with no name, as a measurement outside the bar has, marks none.
 pub(crate) struct Parts<M = crate::cores::Marked> {
@@ -672,8 +590,8 @@ fn step_part(step: RoundStep, candidate: &dyn Fn(Side) -> String) -> String {
 }
 
 /// the order the candidates run in, Cargo and `shikumi` Shikumi builds, for a scenario at `index`
-/// of `round`'s sequence: their one order, rotated by both, so each goes first, and each follows
-/// each other, as often as any.
+/// of `round`'s sequence. it's their one order, rotated by both, so each goes first, and each
+/// follows each other, as often as any.
 fn order(round: u32, index: usize, shikumi: usize) -> Vec<Side> {
     let sides: Vec<Side> = std::iter::once(Side::Cargo)
         .chain((0..shikumi).map(Side::Shikumi))
@@ -810,7 +728,7 @@ pub async fn measure(
             let _round = mark(round, counted, None);
             let part = |part: RoundPart| mark(round, counted, Some(part.name()));
             // a round's trees are its own once they're written, since writing refuses a directory
-            // that isn't empty: from there it's cleaned however it ends.
+            // that isn't empty. from there it's cleaned however it ends.
             let written = {
                 let _write = part(RoundPart::Write);
                 write_round(bar, &sessions, &trees, &mut measuring, round).await?
@@ -860,7 +778,7 @@ pub async fn measure(
             }
             .await;
             // everything the round's builds added goes before the next round adds its own, however
-            // the round went: a bar ends with the store as it began, or fails having left it so.
+            // the round went. a bar ends with the store as it began, or fails having left it so.
             let clean = part(RoundPart::Clean);
             let before = gathered.added().len();
             let ended =
@@ -1379,7 +1297,7 @@ async fn measure_round(
             RoundStep::Time(scenario, side) => (scenario, side),
         };
         // under `cores record` a timed build is counted in a cgroup of its own, which the reading
-        // gives an exact row; its start and end write to the cgroup filesystem, so both run on
+        // gives an exact row. its start and end write to the cgroup filesystem, so both run on
         // the blocking pool.
         let mut parts = Parts::of(&name);
         let step = match run.job.cloned() {
@@ -1421,7 +1339,7 @@ async fn measure_round(
             // a back-to-back row's first build follows an edit of this candidate's copy, and its
             // timed build follows another at once. each adds an item to the edit's file the
             // workspace never had, so neither is of a state an earlier build made, which Shikumi
-            // would reuse. the file's digest is kept after each edit: an edit the file doesn't
+            // would reuse. the file's digest is kept after each edit. an edit the file doesn't
             // show, or a write between the timed edit and its build, stops the job, which keeps
             // the round.
             if let Some(edit) = scenario.back_to_back() {
@@ -1614,7 +1532,7 @@ async fn manifest(
 }
 
 /// what the sessions of the worktree at `root`, whose builds' state is `state`, take on disk, at
-/// each file once; none where they can't be read.
+/// each file once. none where they can't be read.
 async fn sessions_bytes(state: &Path, root: &Path) -> Option<u64> {
     let sessions = crate::backend::sessions_dir(state, root).ok()?;
     shikumi_parallel::blocking(move || {
@@ -1712,7 +1630,7 @@ async fn time_cargo(
         parts,
     )
     .await?;
-    // what Cargo said, kept beside Shikumi's builds' traces as theirs is, outside the timer: a
+    // what Cargo said, kept beside Shikumi's builds' traces as theirs is, outside the timer. a
     // per-unit comparison reads each rustc's run from it.
     if let Some(traces) = &run.bar.traces {
         let kept = format!(
@@ -1801,7 +1719,7 @@ async fn time_shikumi(
         Err(other) => return Err(other.into()),
     };
     ran.added.extend(row.added);
-    // a cold row compares cold builds, not cold networks: one whose build still fetched started
+    // a cold row compares cold builds, not cold networks. one whose build still fetched started
     // from other downloads than Cargo's, and isn't a comparison.
     if scenario == Scenario::Cold {
         let path = target.trace.clone();
@@ -2004,7 +1922,7 @@ impl OwnRow {
             }
             // the copy's cold build is the timed build, with nothing before it.
             OwnShape::NearReserve(None) => parts.next(Part::TimedEdit),
-            // the cold build and its owner done, the edit's build is the timed one; the load is
+            // the cold build and its owner done, the edit's build is the timed one. the load is
             // held across that build alone.
             OwnShape::NearReserve(Some(edit)) => {
                 parts.next(Part::Lead);
@@ -2153,7 +2071,7 @@ impl OwnRow {
 
     /// what the row's memory filesystem `namespace` has as its timed build starts, refused
     /// unless it's under the reserve with the copy's sessions and the filler of `filler` bytes in
-    /// it: the row is there to time that start and nothing else. `edited` is what the control's
+    /// it. the row is there to time that start and nothing else. `edited` is what the control's
     /// sessions took, which sized it.
     fn under_reserve(
         &self,
@@ -2211,8 +2129,8 @@ async fn worktree_add(repository: &Path, to: &Path) -> Result<(), String> {
 }
 
 /// a row as its build's step leaves it: Cargo's record, made, or a Shikumi build's at `at`, waiting
-/// on its reference, with where that reference would go; for a row in a copy of its own, the
-/// reference copy's root it's planned of too.
+/// on its reference, with where that reference would go. for a row in a copy of its own, it also
+/// carries the reference copy's root the reference is planned of.
 enum Made {
     Done(Record),
     Waiting(usize, Pending, Place),
@@ -2263,9 +2181,9 @@ async fn finish_rows(
 /// how many of `planned` reference builds run at once and with how many slots each, on `cores`:
 /// every one at once, up to the cores, each with an equal share of them. a build opens a daemon
 /// connection for each slot it has, so builds side by side with every core's slots each would
-/// open the cores' square, past what a daemon's socket takes at once: a socket-activated daemon's
+/// open the cores' square, past what a daemon's socket takes at once. a socket-activated daemon's
 /// unit, under systemd 262, refuses past its `MaxConnections`, 64 unless the unit sets another
-/// (systemd.socket(5)), each refused connection a reset on the client's side.
+/// (systemd.socket(5)), and each refused connection is a reset on the client's side.
 fn sharing(
     cores: std::num::NonZeroUsize,
     planned: usize,
@@ -2279,11 +2197,11 @@ fn sharing(
 
 /// a round's rows in the order they were timed, each Shikumi row's record waiting on the reference
 /// build of the state its build was of. the round builds them with [`Rows::build`] once its timed
-/// builds are done, so none runs beside one, in a third copy of its own: a build roots its outputs
-/// in the worktree it built, so one in Shikumi's copy would change what Shikumi's next build
-/// roots. a Shikumi build's reference copy moves on with the round's edits, so the state a
-/// reference is planned of is copied before an edit changes it, and the reference builds the
-/// copy: what its timed build saw, whenever it runs.
+/// builds are done, so none runs beside one, in a third copy of its own. a build roots its
+/// outputs in the worktree it built, so one in Shikumi's copy would change what Shikumi's next
+/// build roots. a Shikumi build's reference copy moves on with the round's edits, so the state a
+/// reference is planned of is copied before an edit changes it. the reference builds the copy,
+/// which is what its timed build saw, whenever it runs.
 struct Rows {
     /// the workspace's root, from each reference copy's.
     workspace: PathBuf,
@@ -2390,7 +2308,7 @@ impl Rows {
         self.rows.push(Row::Waiting(pending, reference));
     }
 
-    /// readies Shikumi build `at`'s reference copy for a change: the state a reference unbuilt yet
+    /// readies Shikumi build `at`'s reference copy for a change. the state a reference unbuilt yet
     /// is planned of is copied first, under the mark `mark` starts, and the copy's canonical root
     /// comes back, a worktree the round's builds will use.
     async fn changing<M>(
@@ -2511,7 +2429,7 @@ impl Rows {
     }
 
     /// every row's record in the order they were timed, each held to its reference's action index
-    /// with what `marks` says each side marks, and checked; the first a check refuses is the
+    /// with what `marks` says each side marks, and checked. the first a check refuses is the
     /// error.
     fn records(self, marks: &[backend::Marked]) -> Result<Vec<Record>, RowError> {
         let Self { planned, rows, .. } = self;
@@ -2539,10 +2457,10 @@ impl Rows {
 
 /// refuses a Shikumi side's cold start, naming them, when the store already holds any of the
 /// member sources a plan of its workspace names. the plan is of a copy of the side's `tree`, in
-/// `scratch`, made by this program run again with the row's `cargo_home`: planning writes its
-/// caches beside the workspace, which would warm the row, and takes Cargo's home from its
-/// process's environment, which this one can't set for itself while it runs threads. the copy goes
-/// once the plan is made, whatever it found.
+/// `scratch`, made by this program run again with the row's `cargo_home`. planning writes its
+/// caches beside the workspace, which would warm the row. it takes Cargo's home from its
+/// process's environment, which this one can't set for itself while it runs threads. the copy
+/// goes once the plan is made, whatever it found.
 async fn refuse_held_sources(
     tree: &Path,
     workspace: &Path,
@@ -2732,7 +2650,7 @@ impl Trees {
     /// appends each Shikumi build's salt to every one of `roots` in its copy and its reference
     /// copy, on the blocking pool. Cargo's copy stays as the fixture renders it. builds that share
     /// a toolchain give the same output for the same source, so without its own salt the second
-    /// Shikumi build in a round would find the first's outputs in the store; a round whose Shikumi
+    /// Shikumi build in a round would find the first's outputs in the store. a round whose Shikumi
     /// builds recorded a shared output is refused. a salt changes no dependency edge, so the
     /// graph read once from the first round's copy holds for every round.
     async fn salt(&self, roots: &[String]) -> Result<(), String> {
@@ -2839,7 +2757,7 @@ fn item(edit: Edit, scenario: Scenario, which: ItemFor) -> String {
 
 /// appends `text` to the file at `path`, and returns the file's digest once it reads as the edit
 /// left it. the edit is std's, on one blocking task, since `tokio::fs::File`'s write returns once
-/// the pool has the bytes rather than the file: a build started on that return can read the file
+/// the pool has the bytes rather than the file. a build started on that return can read the file
 /// as it was before the edit.
 async fn append(path: &Path, text: &str) -> Result<shikumi_contract::Sha256, String> {
     let (path, text) = (path.to_owned(), text.to_owned());
@@ -2862,7 +2780,7 @@ async fn append(path: &Path, text: &str) -> Result<shikumi_contract::Sha256, Str
     .await
 }
 
-/// whether `after` is `before` with `text` appended, as the file an append wrote has to read: a
+/// whether `after` is `before` with `text` appended, as the file an append wrote has to read. a
 /// build of anything else measures a state its row didn't make.
 fn landed(before: &[u8], after: &[u8], text: &str) -> Result<(), String> {
     if after.len() == before.len() + text.len()
@@ -2889,7 +2807,7 @@ async fn digest(path: &Path) -> Result<shikumi_contract::Sha256, String> {
     Ok(shikumi_contract::Sha256::of(&now))
 }
 
-/// refuses a timed build whose edited file isn't what its timed edit left, `timed`: another
+/// refuses a timed build whose edited file isn't what its timed edit left, `timed`. another
 /// write between the edit and the build would make it measure another state.
 async fn unchanged(path: &Path, timed: shikumi_contract::Sha256) -> Result<(), String> {
     match digest(path).await? == timed {
@@ -2901,7 +2819,7 @@ async fn unchanged(path: &Path, timed: shikumi_contract::Sha256) -> Result<(), S
     }
 }
 
-/// a back-to-back row's first Cargo build of `tree`, incremental on, unmeasured and unchecked:
+/// a back-to-back row's first Cargo build of `tree`, incremental on, unmeasured and unchecked.
 /// the row is the build after it.
 async fn lead_cargo(
     bar: &Bar,
@@ -2936,7 +2854,7 @@ async fn cargo_timings(
 }
 
 /// one Cargo build of `tree`, incremental on, measured as the baseline measures one: its
-/// measurement, the crates it compiled and its counts. it runs on the blocking pool, alone: its
+/// measurement, the crates it compiled and its counts. it runs on the blocking pool, alone. its
 /// CPU comes from `RUSAGE_CHILDREN`, which no other child is reaped into while no other job runs.
 async fn cargo_row(
     bar: &Bar,
@@ -2988,7 +2906,7 @@ mod tests {
     /// which the planted rounds below walk.
     const IN_THE_ROUND_S_COPY: &[Scenario] = ROWS.split_at(SEQUENCE.len() + BACK_TO_BACK.len()).0;
 
-    // a bar piped into a reader that stops early writes its lines to a pipe no one reads: a line
+    // a bar piped into a reader that stops early writes its lines to a pipe no one reads. a line
     // it can't write mustn't end it, since a bar that ends before its rounds' close leaves what
     // they added in the store. the pipe's read end is closed before the bar starts, so its first
     // line always fails to write.
@@ -3314,7 +3232,11 @@ mod tests {
         for counted in [false, true] {
             let steps = round_steps(3, 2, &ROWS);
             let mut names: Vec<Text> = std::iter::once(step_name(3, counted, None))
-                .chain(RoundPart::ALL.map(|part| step_name(3, counted, Some(part.name()))))
+                .chain(
+                    RoundPart::ALL
+                        .iter()
+                        .map(|part| step_name(3, counted, Some(part.name()))),
+                )
                 .chain(
                     steps
                         .iter()
@@ -3322,7 +3244,7 @@ mod tests {
                 )
                 .collect();
             for name in &names {
-                for edge in [Edge::Start, Edge::End] {
+                for &edge in <Edge as clap::ValueEnum>::value_variants() {
                     let mark = StepMark {
                         edge,
                         name: name.clone(),
@@ -3354,14 +3276,14 @@ mod tests {
             Side::Shikumi(at) => format!("shikumi-{at}"),
         };
         let mut names = std::collections::BTreeSet::new();
-        for part in RoundPart::ALL {
+        for &part in RoundPart::ALL {
             names.insert(step_name(0, false, Some(part.name())));
         }
         for step in round_steps(0, 2, &ROWS) {
             let RoundStep::Time(..) = step else { continue };
             let build = step_name(0, false, Some(&step_part(step, &candidate)));
             names.insert(build.clone());
-            for part in Part::ALL {
+            for &part in Part::ALL {
                 let name = part_name(&build, part);
                 assert!(name.as_str().starts_with(build.as_str()), "{name}");
                 let mark = StepMark {
@@ -3385,7 +3307,7 @@ mod tests {
     fn every_part_s_step_reads_back_as_what_the_time_rule_counts_it() {
         for counted in [false, true] {
             let build = step_name(0, counted, Some("build cold cargo"));
-            for part in Part::ALL {
+            for &part in Part::ALL {
                 assert_eq!(
                     measured(part_name(&build, part).as_str()),
                     part.measured(),
@@ -3495,7 +3417,7 @@ mod tests {
     }
 
     // within a round, the items the rows add, lead and timed for each row and each of a row's
-    // leads, differ from each other, so each of those builds is of a state of its own; only the
+    // leads, differ from each other, so each of those builds is of a state of its own. only the
     // hub's are public.
     #[test]
     fn back_to_back_builds_each_add_an_item_of_their_own() {
@@ -3869,12 +3791,13 @@ mod tests {
         }
     }
 
-    /// when a planted round builds its references: after each row, inside the row's step, the
-    /// control, or once its timed builds are done, as the bar does.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum Order {
-        EachRow,
-        AfterTimed,
+    shikumi_closed::closed_set! {
+        /// when a planted round builds its references: after each row, inside the row's step,
+        /// the control, or once its timed builds are done, as the bar does.
+        enum Order {
+            EachRow,
+            AfterTimed,
+        }
     }
 
     /// what a planted round's reference builds saw.
@@ -4135,7 +4058,7 @@ mod tests {
     // round builds it, and keeps the round as a refusal.
     #[test]
     fn a_planted_reference_mismatch_fails_its_record_in_either_order() {
-        for order in [Order::EachRow, Order::AfterTimed] {
+        for &order in Order::ALL {
             let wrong = Planting {
                 wrong: Some(3),
                 ..planting()

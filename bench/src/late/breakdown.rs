@@ -142,11 +142,10 @@ impl Observed {
     }
 
     /// what covers a parked stretch at `ns`: a part named by what the unpark line that ended its
-    /// park says, else `fallback`, and the locks waited for over it; or [`At::Unnamed`] for a park
-    /// a wake from a blocking-pool job or a thread ended with neither a site nor a lock wait to
-    /// name it. a parked
-    /// stretch is one the worker spent in epoll's wait or no switch records cover, so no
-    /// kernel chain names it either.
+    /// park says, else `fallback`, with the locks waited for over it. it's [`At::Unnamed`] for a
+    /// park a wake from a blocking-pool job or a thread ended with neither a site nor a lock wait
+    /// to name it. a parked stretch is one the worker spent in epoll's wait or no switch records
+    /// cover, so no kernel chain names it either.
     fn parked(&self, ns: u64, fallback: &str) -> At {
         let park = self.parks.as_ref().and_then(|parks| parks.closed_at(ns));
         let locks = self.locks_at(ns);
@@ -173,7 +172,7 @@ impl Observed {
 pub trait Stretch: Clone + fmt::Display {
     /// its ends, in nanoseconds after its build's trace started.
     fn ends(&self) -> (u64, u64);
-    /// the thread of the worker it's read on; none for the one runtime thread of a trace from
+    /// the thread of the worker it's read on. none for the one runtime thread of a trace from
     /// before workers.
     fn worker(&self) -> Option<u32>;
     /// what was going on over it, as a line of its worker's samples names it.
@@ -240,8 +239,9 @@ pub struct Broken<S = Late> {
     pub late: S,
     pub parts: BTreeMap<Part, u64>,
     pub remainder_ns: u64,
-    /// time parked until a wake from a blocking-pool job or a thread that nothing names, kept apart
-    /// from every part and from the remainder: a part would give it the wake's kind alone.
+    /// time parked until a wake from a blocking-pool job or a thread that nothing names. it's kept
+    /// apart from every part and from the remainder, since a part would give it the wake's kind
+    /// alone.
     pub unnamed_ns: u64,
     /// the lateness split by the step's worker's scheduler counters, beside the parts.
     pub cpu: Cpu,
@@ -271,7 +271,7 @@ impl<S: Stretch> Broken<S> {
 }
 
 /// each of `late` split over what `observed` says. a stretch is cut at every record's edge, and
-/// each piece goes to the one part its record says; a piece no record covers is the remainder,
+/// each piece goes to the one part its record says. a piece no record covers is the remainder,
 /// the stretch minus every part.
 pub fn break_down<S: Stretch>(late: &[S], observed: &Observed) -> Vec<Broken<S>> {
     late.iter()

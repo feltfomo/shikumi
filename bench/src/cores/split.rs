@@ -12,7 +12,7 @@ pub enum Measured {
     /// a build a record times.
     Timed,
     /// the wait after a timed Shikumi build for its ingest owner to finish what the build handed
-    /// it: Shikumi's own work, which a user waits for, so it counts with the timed builds.
+    /// it. that's Shikumi's own work, which a user waits for, so it counts with the timed builds.
     OwnerWait,
     /// an untimed build a back-to-back scenario runs before its timed one. a lead, cold or warm, is
     /// part of what its row measures, so it counts with the timed builds.
@@ -74,9 +74,9 @@ impl TimeSplit {
 }
 
 /// a job's everything else, as [`TimeSplit`] counts it, split by the deepest job step over each
-/// stretch of it, the earliest started where steps of one depth overlap; what no step covers is
-/// `unmarked_ns`. the parts, in the order their steps first started, and `unmarked_ns` add up to
-/// the split's `rest_ns`.
+/// stretch of it. where steps of one depth overlap, the earliest started takes the stretch. what
+/// no step covers is `unmarked_ns`. the parts, in the order their steps first started, and
+/// `unmarked_ns` add up to the split's `rest_ns`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestSplit {
     pub parts: Vec<(String, u64)>,
@@ -213,12 +213,8 @@ mod tests {
         TimeSplit::of(&plan.record())
     }
 
-    // a job's everything else comes back by the deepest step over each stretch: in a 2.1 s job,
-    // a build from 50 to 1000 ms whose lead, timed build and owner wait take 100 to 400 and 500 to
-    // 1000, and a clean from 1000 to 1900 whose store delete, 1100 to 1800, sweeps the store's
-    // links from 1200 to 1700, inside a round to 2000. the round's own 150 ms, the build's 150
-    // outside its measured parts, the clean's 200, the delete's 200 outside its sweep, the
-    // sweep's 500 and the 100 after the round add up to the job's 1300 ms of everything else.
+    // a stretch goes to the deepest step over it, so a step's part leaves out its nested steps'
+    // time, and the parts with the time in no step add up to the time rule's rest.
     #[test]
     fn a_job_s_everything_else_is_split_by_its_deepest_step() {
         let mut plan = Plan::new(21);
@@ -271,7 +267,7 @@ mod tests {
     }
 
     // a job whose wall outside its timed builds, owner waits and lead builds outgrows all three
-    // fails the rule, by the split it prints; one whose rest stays under them passes.
+    // fails the rule, by the split it prints. one whose rest stays under them passes.
     #[test]
     fn a_job_whose_untimed_part_outgrows_its_timed_builds_fails_the_rule() {
         let slow = planted(900, 100);
@@ -297,7 +293,7 @@ mod tests {
         assert!(fast.holds(), "{fast}");
     }
 
-    // the owner wait after a timed build is Shikumi's own work, so it counts with the timed build:
+    // the owner wait after a timed build is Shikumi's own work, so it counts with the timed build.
     // a job whose rest is more than its timed builds alone, but within them and its owner wait,
     // passes.
     #[test]
@@ -311,9 +307,9 @@ mod tests {
         assert!(split.holds(), "{split}");
     }
 
-    // a row's lead build, cold or warm, is part of what the row measures: a cold lead that takes
-    // longer than the timed build after it leaves a job whose rest outgrows the timed build and
-    // its owner wait, and that job passes, while a rest past the lead as well is still refused.
+    // a row's lead build, cold or warm, is part of what the row measures. a rest past the timed
+    // build, its owner wait and its lead is refused. one past the timed build and its owner wait
+    // but within the lead as well passes.
     #[test]
     fn a_cold_lead_counts_with_the_timed_builds_it_leads() {
         let cold_lead = planted(700, 100);

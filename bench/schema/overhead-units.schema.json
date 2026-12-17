@@ -5,7 +5,7 @@
   "type": "object",
   "properties": {
     "action": {
-      "description": "what every unit's builder does: one action for the graph, so a measurement's units all pay\nfor the same output.",
+      "description": "what every unit's builder does. it's one action for the graph, so a measurement's units\nall pay for the same output.",
       "$ref": "#/$defs/Action"
     },
     "schema_version": {
@@ -15,7 +15,7 @@
       "$ref": "#/$defs/Shape"
     },
     "units": {
-      "description": "in dependency order: every unit appears after all of its inputs.",
+      "description": "in dependency order, so every unit appears after all of its inputs.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/Unit"
@@ -39,7 +39,7 @@
           "const": "empty-output"
         },
         {
-          "description": "create an output file of `bytes` bytes: the unit's own program, a static binary, copied end\nto end as often as it takes and cut there. it's for what an executor pays to hash, scan and\nadd an output the size of a library or a linked test, so the bytes are a real binary's:\nzeros are the reference scanner's cheapest input and a sparse file on disk. the program\nnames its own store path, so each output refers to one path its unit declares, as a linked\nbinary refers to its libraries.",
+          "description": "create an output file of `bytes` bytes. it's the unit's own program, a static binary,\ncopied end to end as often as it takes and cut there. it's for what an executor pays to\nhash, scan and add an output the size of a library or a linked test. so the bytes are a\nreal binary's, since zeros are the reference scanner's cheapest input and a sparse file on\ndisk. the program names its own store path, so each output refers to one path its unit\ndeclares, as a linked binary refers to its libraries.",
           "type": "object",
           "properties": {
             "repeated-program": {
@@ -98,7 +98,7 @@
           "const": "chain"
         },
         {
-          "description": "each unit takes the units 1, 2, 4, 8 and so on before it, so it reaches every earlier\nunit through a few direct inputs, as a crate reaches the libraries below it: for a unit's\ncost against its reach.",
+          "description": "each unit takes the units 1, 2, 4, 8 and so on before it, so it reaches every earlier\nunit through a few direct inputs, as a crate reaches the libraries below it. it's for\na unit's cost against its reach.",
           "type": "string",
           "const": "fan-in"
         }

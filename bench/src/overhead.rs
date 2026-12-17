@@ -1,10 +1,7 @@
 //! the overhead measurement: the overhead fixture's units built by the engine, through either
-//! executor, one record per build. every unit's program does nothing but write its output, empty or
-//! of the graph's size made of the program's own bytes, so a record's time is what the executor
-//! adds per unit for a wide graph, per level for a chain, and per unit against its reach for a
-//! fan-in graph, whose units declare every unit they reach. each build's units are new to the
-//! store, so every one of them runs. [`again`] measures a command that finds its work done
-//! instead.
+//! executor, one record per build. docs/bench/fixtures.md, under "An overhead fixture", says what
+//! each shape's record measures. each build's units are new to the store, so every one of them
+//! runs. [`again`] measures a command that finds its work done instead.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -175,7 +172,7 @@ impl Units {
     }
 
     /// the same units with the first leaf's output renamed, so its action and the actions of the
-    /// units that take its output are new; the rest are as they were.
+    /// units that take its output are new. the rest are as they were.
     fn edited(mut self, salt: &str) -> Self {
         let leaf = self.first_leaf();
         self.names[leaf] = format!("{salt}-edited-{}", self.units[leaf].name);
@@ -238,11 +235,12 @@ fn reach(direct: &[Vec<usize>]) -> Vec<Vec<usize>> {
     reach
 }
 
-/// `action` running the busybox applets that do what `does` says, into a file `out` in the output,
-/// a directory, as the owned sandbox makes it: made here too if it isn't there, as under a daemon.
-/// a sized output is the copies of the binary written end to end, then cut to its size:
-/// `truncate` shortens it in place, so no pipe's reader stops before its writer. a unit has no
-/// PATH, so the shell names each applet through the binary, which its first copy, `$1`, is.
+/// `action` running the busybox applets that do what `does` says, into a file `out` in the output.
+/// the output is a directory, as the owned sandbox makes it, and is made here too if it isn't
+/// there, as under a daemon. a sized output is the copies of the binary written end to end, then
+/// cut to its size. `truncate` shortens it in place, so no pipe's reader stops before its writer.
+/// a unit has no PATH, so the shell names each applet through the binary, which its first copy,
+/// `$1`, is.
 fn doing(action: Action, does: overhead::Action, busybox: &Busybox) -> Action {
     match does {
         overhead::Action::EmptyOutput => action
@@ -466,7 +464,7 @@ async fn command(
             .and_then(|now| now.since(cpu))
             .map_err(|e| e.to_string())?;
         // the bench writes the build's roots itself, in a directory of this command's own, so every
-        // path they link to is one it added; the engine recorded the rest.
+        // path they link to is one it added. the engine recorded the rest.
         let (roots, store_dir) = (work.join("roots"), dir.clone());
         let roots =
             shikumi_parallel::start_blocking(move || shikumi_engine::linked(&roots, &store_dir))
@@ -676,9 +674,8 @@ pub async fn measure(
 /// with the graph as `again` leaves it, and writes its trace to `<traces>/<iteration>.jsonl`. a
 /// line per iteration on `summary` gives the command's wall and machine CPU time, which a trace
 /// doesn't carry. the second command has to run exactly the units the change reaches before early
-/// cutoff, or the measurement stops: a no-op that ran something measures something else. a trace
-/// carries the hold's spans beside the build's, so the hold's share of a no-op or an edit is read
-/// from it; no record scenario describes these builds, so none is written.
+/// cutoff, or the measurement stops. a no-op that ran something measures something else. no record
+/// scenario describes these builds, so none is written.
 pub async fn again(
     overhead: &Overhead,
     again: Again,
@@ -707,7 +704,7 @@ pub async fn again(
             // the timed command's first commit syncs the database's directory, and on btrfs that
             // can commit the whole transaction, with whatever metadata the untimed build left
             // uncommitted, when the inode's log can't be used (Linux v7.3.1, fs/btrfs/file.c,
-            // `btrfs_sync_file`): the edit would pay for the build before it.
+            // `btrfs_sync_file`). the edit would then pay for the build before it.
             crate::measure::flush_step(
                 Text::new("overhead flush").expect("a fixed step name is valid text"),
             )
@@ -787,9 +784,9 @@ mod tests {
         assert_eq!(reach(&[vec![], vec![0], vec![], vec![1, 2]])[3], [0, 1, 2]);
     }
 
-    // a timed second build stops the measurement unless it ran exactly what the edit made new,
-    // so the count has to follow the graph and early cutoff: the leaf's dependents remake the
-    // same empty outputs under the same names, so a chain's edit stops at its second unit.
+    // a timed second build stops the measurement unless it ran exactly what the edit made new, so
+    // the count has to follow the graph and early cutoff. the leaf's dependents remake the same
+    // empty outputs under the same names, so a chain's edit stops at its second unit.
     #[test]
     fn an_edit_runs_the_first_leaf_and_what_takes_its_output() {
         let busybox = busybox();

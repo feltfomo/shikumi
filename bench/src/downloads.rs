@@ -1,9 +1,5 @@
-//! a cold row's two sides starting from the same downloads, as docs/bench/bar.md says. a
-//! checkout's Cargo home holds every registry crate its lock names, as Cargo downloaded them, and
-//! Shikumi's store is given the same `.crate` files at the paths its plan's downloads name. what
-//! Cargo extracted from them goes before each cold row, since Shikumi unpacks its own as units,
-//! so neither side starts with the other's extraction. a Shikumi cold row that still fetched
-//! anything is refused rather than counted.
+//! a cold row's two sides starting from the same downloads, with nothing extracted, as
+//! docs/bench/bar.md says.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -69,8 +65,9 @@ pub fn downloads(cargo_home: &Path, dir: &StoreDir) -> Result<Vec<Download>, Str
 }
 
 /// sets a cold row's start in `cargo_home`: Cargo's extracted sources gone, and each download
-/// Shikumi's store lacks added there, flat, at its download's path. returns the store paths it
-/// added, which the run frees with its own; one the store had already isn't the run's.
+/// Shikumi's store lacks added there, flat, at its download's path. Shikumi unpacks its own as
+/// units, so neither side starts with the other's extraction. returns the store paths it added,
+/// which the run frees with its own. one the store had already isn't the run's.
 pub async fn start_cold(cargo_home: &Path) -> Result<Vec<String>, String> {
     let home = cargo_home.to_owned();
     shikumi_parallel::blocking(move || {
@@ -154,9 +151,10 @@ fn invalid<'a>(
 
 /// the member sources a plan of the workspace at `manifest` names: what its build adds before
 /// any unit runs when the store lacks them, and holds instead when it has them. `plan` reads and
-/// writes nothing of the store, so this leaves a cold start cold; it writes its caches beside the
+/// writes nothing of the store, so this leaves a cold start cold. it writes its caches beside the
 /// workspace, so the workspace is a copy the caller throws away. the selection decides which
-/// packages are planned; the executor only whether their trees are kept, which no address reads.
+/// packages are planned. the executor decides only whether their trees are kept, which no address
+/// reads.
 pub fn member_sources(
     manifest: &Path,
     toolchain: &Path,
@@ -225,8 +223,9 @@ pub fn refuse_held_in_store(sources: &[StorePath]) -> Result<(), String> {
     refuse_held(sources, &invalid, &dir)
 }
 
-/// whether a build's trace `lines` fetched anything: a build step that serves the whole build,
-/// which only a fetch's is, a unit's derivation build naming its unit.
+/// whether a build's trace `lines` fetched anything, so a Shikumi cold row that did is refused
+/// rather than counted. a fetch's build step serves the whole build. a unit's derivation build
+/// names its unit.
 pub fn fetched(lines: &[Line]) -> bool {
     lines.iter().any(|line| {
         matches!(line, Line::Span(span) if span.step() == Step::Build && span.unit().is_none())
@@ -291,7 +290,7 @@ mod tests {
     }
 
     // a cold row whose member source the store already holds would hold it rather than add it,
-    // and take no source-add step, so its start is refused naming that source; a row whose
+    // and take no source-add step, so its start is refused naming that source. a row whose
     // sources the store lacks starts. the paths are two of jj's, as a round left one valid.
     #[test]
     fn a_cold_start_is_refused_when_the_store_holds_a_member_source() {
@@ -310,7 +309,7 @@ mod tests {
     }
 
     // a plan of a one-package workspace names that package's source, by the name a build adds it
-    // under, and nothing it downloads; its caches land beside the workspace, which is why a cold
+    // under, and nothing it downloads. its caches land beside the workspace, which is why a cold
     // row's start plans a copy.
     #[test]
     fn a_workspace_s_plan_names_its_member_sources() {

@@ -1,13 +1,13 @@
-//! the compiler runs the per-unit comparison reads: the line `rustc-timer` writes as each run of
-//! the rustc it stands in for ends, read back from either tool's stderr, the unit each run was for,
-//! and its command line and environment with what differs between two tools' builds of the same
-//! unit for reasons other than the unit cut away.
+//! the compiler runs the per-unit comparison reads. each is the line `rustc-timer` writes as a run
+//! of the rustc it stands in for ends, read back from either tool's stderr. this file also says
+//! which unit each run was for. it cuts away what differs between two tools' command lines and
+//! environments for the same unit for reasons other than the unit.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-/// what starts each line `rustc-timer` writes; what follows it is a [`RustcRun`] as JSON. it isn't
+/// what starts each line `rustc-timer` writes. what follows it is a [`RustcRun`] as JSON. it isn't
 /// `{`, so the Rust builder (crates/rust-builder/src/main.rs, its rustc message loop) and Cargo
 /// 1.99.0 and 1.100.0 (`on_stderr_line_inner` in src/cargo/core/compiler/mod.rs) each pass the line
 /// through as text rather than reading it as rustc's JSON.
@@ -33,15 +33,15 @@ pub struct RustcRun {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Unit {
     pub name: String,
-    /// `CARGO_PKG_NAME`, which both tools give rustc: what tells apart crates of one name, such as
-    /// every package's `build_script_build`; none where a run wasn't given it.
+    /// `CARGO_PKG_NAME`, which both tools give rustc. it tells apart crates of one name, such as
+    /// every package's `build_script_build`. none where a run wasn't given it.
     pub package: Option<String>,
-    /// `CARGO_PKG_VERSION`, which both tools give rustc; none where a run wasn't given it.
+    /// `CARGO_PKG_VERSION`, which both tools give rustc. none where a run wasn't given it.
     pub version: Option<String>,
     pub types: Vec<String>,
     pub test: bool,
-    /// which build of the crate this is, where a build makes more than one: a digest of its
-    /// features and of the builds it links, as [`joined_units`] reads them; empty from
+    /// which build of the crate this is, where a build makes more than one. it's a digest of its
+    /// features and of the builds it links, as [`joined_units`] reads them. it's empty from
     /// [`RustcRun::unit`], which sees one run alone.
     pub variant: String,
 }
@@ -80,13 +80,16 @@ impl std::fmt::Display for Unit {
     }
 }
 
-/// each of one build's runs as the unit it was for, with its variant: a digest of its features and,
-/// through each `--extern`, of the build of each crate it links, so two builds of one crate with
-/// other features, or linking other builds of a dependency, are two units, and the same build is
-/// the same unit under either tool. a run links the run that made what an `--extern` names: under
-/// Cargo 1.99.0 and 1.100.0 the one whose `-C extra-filename` is in the file's name, under Shikumi
-/// the one whose `out` is the extern's directory with `-codegen` for `-metadata`. an extern no run
-/// made, such as the sysroot's, counts by its crate's name alone.
+/// each of one build's runs as the unit it was for, with its variant. the variant is a digest of
+/// its features and, through each `--extern`, of the build of each crate it links. so two builds
+/// of one crate with other features, or linking other builds of a dependency, are two units. the
+/// same build is the same unit under either tool.
+///
+/// a run links the run that made what an `--extern` names:
+/// - under Cargo 1.99.0 and 1.100.0, the one whose `-C extra-filename` is in the file's name.
+/// - under Shikumi, the one whose `out` is the extern's directory with `-codegen` for `-metadata`.
+///
+/// an extern no run made, such as the sysroot's, counts by its crate's name alone.
 pub fn joined_units(runs: &[RustcRun]) -> Vec<Option<Unit>> {
     let mut made: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (index, run) in runs.iter().enumerate() {
@@ -240,7 +243,7 @@ impl RustcRun {
                 }
                 _ => None,
             })
-            // Cargo names a binary's own package's library twice; a link is one link.
+            // Cargo names a binary's own package's library twice. a link is one link.
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect()
@@ -365,7 +368,7 @@ const TAKES_VALUE: &[&str] = &[
 ];
 
 /// `args` as each option and its value, however the tool spelled them: `--name value`,
-/// `--name=value`, and the short `-Cvalue`, `-Lvalue`, `-Zvalue` and `-lvalue` alike; an argument
+/// `--name=value`, and the short `-Cvalue`, `-Lvalue`, `-Zvalue` and `-lvalue` alike. an argument
 /// that isn't an option, such as the source file, is a flag with no value.
 fn flags(args: &[String]) -> impl Iterator<Item = (&str, Option<&str>)> {
     let mut args = args.iter().map(String::as_str);
@@ -408,7 +411,7 @@ fn emitted(value: &str) -> String {
         .join(",")
 }
 
-/// a path cut to its file's name; anything else as it is.
+/// a path cut to its file's name, and anything else as it is.
 fn named(value: &str) -> &str {
     if value.contains('/') {
         value.rsplit('/').next().unwrap_or(value)
@@ -417,9 +420,9 @@ fn named(value: &str) -> &str {
     }
 }
 
-/// the `rustc.real` beside the timer: by `started`, the path it was started as, since both tools
-/// start rustc by an absolute path and the owned sandbox gives no `/proc/self/exe` for
-/// `current_exe` to read, or by `current_exe` where it was started by a bare name.
+/// the `rustc.real` beside the timer, found by `started`, the path it was started as. both tools
+/// start rustc by an absolute path, and the owned sandbox gives no `/proc/self/exe` for
+/// `current_exe` to read. `current_exe` is asked only where it was started by a bare name.
 pub fn real_rustc(
     started: Option<std::ffi::OsString>,
     current_exe: impl FnOnce() -> Option<std::path::PathBuf>,
@@ -433,7 +436,7 @@ pub fn real_rustc(
     Some(this.with_file_name("rustc.real"))
 }
 
-/// every run the timer wrote in `stderr`, a build's, in the order it wrote them; a marked line
+/// every run the timer wrote in `stderr`, a build's, in the order it wrote them. a marked line
 /// that doesn't read is refused with its text, since a run left out would read as a unit the tool
 /// never built.
 pub fn runs(stderr: &str) -> Result<Vec<RustcRun>, String> {
@@ -478,7 +481,7 @@ mod tests {
     }
 
     // a unit is its crate's name, its version, its types and whether it's a test, whatever order
-    // the tool gave them in; a run that names no crate is no unit's.
+    // the tool gave them in. a run that names no crate is no unit's.
     #[test]
     fn a_run_s_unit_is_read_from_its_command_line_and_version() {
         let lib = run(&[
@@ -509,7 +512,7 @@ mod tests {
     }
 
     // in the owned sandbox `current_exe` reads nothing, and the timer started by its absolute path
-    // still finds the real rustc beside it; started by a bare name, it asks `current_exe`.
+    // still finds the real rustc beside it. started by a bare name, it asks `current_exe`.
     #[test]
     fn the_timer_finds_the_real_rustc_beside_the_path_it_was_started_as() {
         let in_sandbox = || None;
@@ -537,7 +540,7 @@ mod tests {
     }
 
     // a build script's probe compiles from stdin under a name of its own each build, as autocfg
-    // 1.5.1's do (`new_crate_name`); it's no unit of the workspace's, as `rustc -vV` isn't.
+    // 1.5.1's do (`new_crate_name`). it's no unit of the workspace's, as `rustc -vV` isn't.
     #[test]
     fn a_probe_compiled_from_stdin_is_no_unit() {
         let probe = run(&["--crate-name", "autocfg_1a2b_0", "--crate-type=lib", "-"]);
@@ -609,8 +612,8 @@ mod tests {
         assert_eq!(joined.normalized_args(), apart.normalized_args());
     }
 
-    // the same unit under two tools differs by where each keeps its files and by its hashes; cut
-    // to names those agree, and a flag that really differs still shows.
+    // the same unit under two tools differs by where each keeps its files and by its hashes. cut
+    // to names, those agree, and a flag that really differs still shows.
     #[test]
     fn two_tools_runs_of_one_unit_agree_but_for_what_really_differs() {
         let cargo = run(&[

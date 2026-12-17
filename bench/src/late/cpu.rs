@@ -23,7 +23,7 @@ pub struct Split {
     /// the rest of the lateness, off its CPU and not waiting for one.
     pub parked_ns: u64,
     /// how far the two counters' growth passed the lateness, which the readings' own distance
-    /// from their clock readings makes; it's the split's remainder, and parked is none then.
+    /// from their clock readings makes. it's the split's remainder, and parked is none then.
     pub over_ns: u64,
 }
 
@@ -52,7 +52,7 @@ impl fmt::Display for Unsplit {
     }
 }
 
-/// `late` split by its counters: every trace version the bench reads records them.
+/// `late` split by its counters, which every trace version the bench reads records.
 pub(super) fn split(late: &Late) -> Cpu {
     let (start, end) = match late.counters {
         Counted::Read { start, end, .. } => (start, end),

@@ -1,17 +1,17 @@
 //! `shikumi-bench store frames`: how long the worker store's add of one source takes at a frame
-//! size, for NARs of each size, against the daemon: the wall, this process's CPU and the daemon's,
-//! each add of a NAR no store holds yet, and `store frames-read`, the medians of what it wrote.
-//! one invocation measures one frame size, so a job frees what each added before the next; what
-//! the figures settled is in docs/records/frame-size.md.
+//! size, for NARs of each size, against the daemon. `store frames-read` gives the medians of what
+//! it wrote. docs/records/frame-size.md holds what the figures settled.
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use crate::ms;
 use shikumi_derivation::{NarNode, References, StoreDir, StoreName};
 use shikumi_transport::{Endpoint, SourceNar, StoreTransport, WorkerStore};
 
-/// what a frame-size measurement runs.
+/// what a frame-size measurement runs. one invocation measures one frame size, so a job frees
+/// what each added before the next.
 #[derive(Debug, Clone)]
 pub struct Frames {
     pub socket: PathBuf,
@@ -20,7 +20,7 @@ pub struct Frames {
     /// each NAR's size, its one file's bytes.
     pub sizes: Vec<u64>,
     pub rounds: u32,
-    /// the daemon's cgroup, whose `cpu.stat` counts every connection's work; none to leave the
+    /// the daemon's cgroup, whose `cpu.stat` counts every connection's work. none to leave the
     /// daemon's CPU unread.
     pub daemon_cgroup: Option<PathBuf>,
     /// in every NAR's name and bytes, so no add finds its path already valid.
@@ -53,7 +53,7 @@ pub struct Sample {
     pub wall_ns: u64,
     /// this process's user and system CPU over the add.
     pub client_cpu_ns: u64,
-    /// the daemon cgroup's CPU over the add, every connection's; none where it isn't read.
+    /// the daemon cgroup's CPU over the add, every connection's. none where it isn't read.
     pub daemon_cpu_ns: Option<u64>,
     /// the machine's load averages as the add started.
     pub load: String,
@@ -255,7 +255,7 @@ pub fn summarize(samples: &[Sample]) -> Vec<Summary> {
         .collect()
 }
 
-/// the median of `values`, the mean of the middle two for an even count; zero for none.
+/// the median of `values`, the mean of the middle two for an even count. zero for none.
 fn median(mut values: Vec<u64>) -> u64 {
     values.sort_unstable();
     match values.len() {
@@ -270,7 +270,6 @@ pub fn render(summaries: &[Summary]) -> String {
     let mut text =
         String::from("size\tframe\trounds\twall_ms\tMiB/s\tclient_cpu_ms\tdaemon_cpu_ms\n");
     for summary in summaries {
-        let ms = |ns: u64| ns as f64 / 1e6;
         text.push_str(&format!(
             "{}\t{}\t{}\t{:.2}\t{:.1}\t{:.2}\t{}\n",
             summary.size,

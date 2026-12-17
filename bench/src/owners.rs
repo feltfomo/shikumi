@@ -1,6 +1,6 @@
-//! `bar owner-work`: what the worktree's owners of each timed Shikumi build of a bar's job did
-//! after it returned: the sessions they kept, counted and summed, and each part of their upkeep,
-//! summed, from the spans their kept traces carry.
+//! `bar owner-work`: what the worktree's owners did after each timed Shikumi build of a bar's job
+//! returned. it counts and sums the sessions they kept, and sums each part of their upkeep, from
+//! the spans their kept traces carry.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -28,7 +28,7 @@ fn owners(step: Step) -> bool {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Spent {
     pub spans: u64,
-    /// the spans' lengths, summed: keeps run one after another, so this is their wall too.
+    /// the spans' lengths, summed. keeps run one after another, so this is their wall too.
     pub ns: u64,
 }
 
@@ -68,14 +68,11 @@ fn said_by(paths: &[&Path]) -> Result<BTreeMap<Step, Spent>, String> {
 /// traces beside it say, in `records`' order, read on the pool.
 pub fn read_job(records: &[Record], traces: &Path) -> Result<Vec<Build>, String> {
     crate::traces::each_kept(records, traces, |record, kept| {
-        let owners: Vec<std::path::PathBuf> = [
-            shikumi_rust::OwnerTrace::Started,
-            shikumi_rust::OwnerTrace::Waited,
-        ]
-        .into_iter()
-        .map(|which| which.of(&kept.path))
-        .filter(|owner| owner.exists())
-        .collect();
+        let owners: Vec<std::path::PathBuf> = shikumi_rust::OwnerTrace::ALL
+            .iter()
+            .map(|which| which.of(&kept.path))
+            .filter(|owner| owner.exists())
+            .collect();
         let paths: Vec<&Path> = owners.iter().map(std::path::PathBuf::as_path).collect();
         Ok(Some(Build {
             row: record.scenario(),
@@ -135,7 +132,7 @@ mod tests {
     }
 
     // an owner's keeps and each part of its upkeep add up by step, across the traces of the
-    // owners a build started and waited for, and nothing else in them counts; a build whose owners
+    // owners a build started and waited for. nothing else in them counts. a build whose owners
     // did nothing renders as such.
     #[test]
     fn owner_steps_add_up_by_step() {

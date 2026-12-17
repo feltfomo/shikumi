@@ -1,8 +1,6 @@
-//! `cores record`: runs a command as a child and samples beside it every CPU's and every process's
-//! CPU time and I/O, the exact CPU of the cgroup the command runs in, of each step cgroup under it
-//! and of each Nix daemon connection's unit, each step cgroup's stall on I/O and swap, and the
-//! machine's memory, and keeps the build activities Nix reports and the step marks on the child's
-//! stderr, all as one record's lines.
+//! `cores record`, which runs a command as a child and writes one record's lines beside it. the
+//! lines are the samples of the machine and the command, and the build activities and step marks
+//! on the child's stderr. docs/bench/measurements.md lists what a sample holds.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -24,11 +22,11 @@ use crate::record::CpuTime;
 /// how long the sampler waits between two samples.
 pub(super) const INTERVAL: Duration = Duration::from_millis(100);
 
-/// the /proc/schedstat version whose per-CPU lines this reads: Linux v7.3's, `SCHEDSTAT_VERSION`
+/// the /proc/schedstat version whose per-CPU lines this reads, Linux v7.3's `SCHEDSTAT_VERSION`
 /// in `kernel/sched/stats.c` line 107.
 pub(super) const SCHEDSTAT_VERSION: u32 = 17;
 
-/// where cgroup v2 is mounted; a cgroup's path in /proc/<pid>/cgroup is under it.
+/// where cgroup v2 is mounted. a cgroup's path in /proc/<pid>/cgroup is under it.
 pub(super) const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
 /// the slice systemd starts a socket-activated Nix daemon's per-connection units in, as its
@@ -36,18 +34,17 @@ pub(super) const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 /// unit, so the unit's cpu.stat counts them too.
 pub(super) const DAEMON_SLICE: &str = "/system.slice/system-nix\\x2ddaemon.slice";
 
-/// where a record reads the machine: its machine-wide /proc files (stat, vmstat, meminfo,
-/// pressure/io, pressure/cpu, pressure/memory, schedstat and sys/kernel/task_delayacct), the
-/// memory filesystem the memory root is on, the cgroup v2 mount, and the job's cgroup in it.
-/// [`Host::machine`] is the one the product reads; a test plants its own. a process's /proc entry
-/// is always read where the process is, since the recorded command and its children are real.
+/// where a record reads the machine. that's its machine-wide /proc files, the memory filesystem
+/// the memory root is on, the cgroup v2 mount, and the job's cgroup in it. [`Host::machine`] is
+/// the one the product reads, and a test plants its own. a process's /proc entry is always read
+/// where the process is, since the recorded command and its children are real.
 #[derive(Debug, Clone)]
 pub struct Host {
     proc: std::path::PathBuf,
-    /// where each process is listed and read: `/proc`, which a planted host's machine-wide files
-    /// stand apart from, since its tests record real commands.
+    /// where each process is listed and read. it's `/proc` even on a planted host, whose
+    /// machine-wide files stand apart from it, since its tests record real commands.
     processes: String,
-    /// where each block device's directory is: `/sys/block`.
+    /// where each block device's directory is, `/sys/block` on a machine.
     block: std::path::PathBuf,
     memory_filesystem: std::path::PathBuf,
     cgroup: String,
@@ -66,7 +63,7 @@ enum JobAt {
     /// the one at this path under the host's cgroup mount.
     #[cfg(test)]
     Path(String),
-    /// none: the record says the job's total wasn't read.
+    /// none, so the record says the job's total wasn't read.
     #[cfg(test)]
     Absent,
 }
@@ -108,8 +105,8 @@ impl Host {
         self.proc.join(name)
     }
 
-    /// where the sampler says how many samples it has taken: a test's file, and nowhere on a
-    /// machine.
+    /// where the sampler says how many samples it has taken. that's a test's file, and nowhere
+    /// on a machine.
     #[cfg(test)]
     fn sampled(&self) -> Option<&Path> {
         self.sampled.as_deref()
@@ -219,7 +216,7 @@ fn record_on(out: &Path, command: &[String], host: &Host) -> Result<Recorded, St
     let (stop, stopped) = mpsc::channel::<()>();
     let writing = &writer;
     // the command is waited for whatever went wrong here, so a failed record never leaves it
-    // running unwatched; the first failure is reported once it has exited.
+    // running unwatched. the first failure is reported once it has exited.
     let (sampled, relayed, exited) = shikumi_parallel::thread::beside(|scope| {
         let sampler = scope
             .start("sampler", move || {
@@ -282,7 +279,7 @@ fn write_bytes(writer: &Mutex<BufWriter<File>>, text: &[u8]) -> io::Result<()> {
 }
 
 /// samples with `sampler`, which took the record's first sample before the command started,
-/// every [`INTERVAL`] from then until `stop` is dropped, then once more: the command has exited
+/// every [`INTERVAL`] from then until `stop` is dropped, then once more. the command has exited
 /// by then but isn't reaped yet, so the last sample still reads what it used.
 fn sample_until(
     writer: &Mutex<BufWriter<File>>,
@@ -333,8 +330,7 @@ impl Sampler {
     }
 }
 
-/// the cgroups a record reads: the job's, by its path under the cgroup v2 mount, and whether the
-/// daemon's connection units are read.
+/// the cgroups a record reads. `job` is the job's path under the cgroup v2 mount.
 #[derive(Debug, Clone)]
 struct Cgroups {
     job: Option<String>,
@@ -355,7 +351,7 @@ struct Sampler {
     job_stat: Option<String>,
     /// the job's cgroup, as a full path, whose step cgroups each sample lists.
     job_dir: Option<std::ffi::CString>,
-    /// the daemon's slice, as a full path, opened again for each sample: systemd may remove it
+    /// the daemon's slice, as a full path, opened again for each sample. systemd may remove it
     /// once its last connection closes and make it again for the next.
     daemon_slice: Option<std::ffi::CString>,
     /// the machine-wide /proc files each sample reads, at the record's host.
@@ -383,14 +379,13 @@ struct Known {
     generation: u64,
 }
 
-/// a child cgroup as it was last listed: what was read of it, and the sample that last saw it.
+/// a child cgroup as it was last listed, with the sample that last saw it.
 struct KnownCgroup<R> {
     read: R,
     generation: u64,
 }
 
-/// what a sample reads of a step's cgroup: its CPU, its tasks' stall on storage I/O, and its
-/// swap and page-cache counts. a step is listed again when any of them changed.
+/// what a sample reads of a step's cgroup. a step is listed again when any of it changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct StepRead {
     usage_usec: u64,
@@ -601,7 +596,7 @@ impl Sampler {
             if listed && reads_cgroups {
                 match read_placement(pid, cgroups, path, buffer) {
                     Some(placement) => process.cgroup = placement,
-                    // it exited between its two reads: an unchanged process stays as it was
+                    // it exited between its two reads. an unchanged process stays as it was
                     // listed, and a new one waits for the next sample.
                     None => {
                         if let Some(reused) = reused {
@@ -642,10 +637,10 @@ impl Sampler {
     }
 }
 
-/// each device under `block`'s sectors written, the seventh field of its `stat`
-/// (Documentation/block/stat.rst at linux-7.3), written over `into`'s entries in place, a device
-/// added once it's first seen; none where `block` can't be listed, and a device whose stat can't
-/// be read is left as it was.
+/// each device under `block`'s sectors written, the seventh field of its `stat`, as
+/// Documentation/block/stat.rst has it at linux-7.3. they're written over `into`'s entries in
+/// place, and a device is added once it's first seen. none where `block` can't be listed. a
+/// device whose stat can't be read is left as it was.
 fn devices_written(block: &Path, buffer: &mut Vec<u8>, into: &mut Option<Vec<DeviceWrites>>) {
     let Ok(entries) = std::fs::read_dir(block) else {
         *into = None;
@@ -723,9 +718,7 @@ enum Seen<R> {
     Gone(Text),
 }
 
-/// the contents of the file `name` in the cgroup whose directory `path` holds, into `buffer`,
-/// with `path` as it was after; false if it can't be read.
-/// the stall a pressure file at `path` gives, read through `buffer`: none where it can't be read
+/// the stall a pressure file at `path` gives, read through `buffer`. none where it can't be read
 /// or parsed, as a kernel built without pressure stall information has no file.
 fn read_pressure(path: &std::path::Path, buffer: &mut Vec<u8>) -> Option<crate::record::Stall> {
     buffer.clear();
@@ -735,6 +728,8 @@ fn read_pressure(path: &std::path::Path, buffer: &mut Vec<u8>) -> Option<crate::
     crate::measure::pressure(std::str::from_utf8(buffer).ok()?)
 }
 
+/// the contents of the file `name` in the cgroup whose directory `path` holds, into `buffer`,
+/// with `path` as it was after. false if it can't be read.
 fn read_in(path: &mut String, name: &str, buffer: &mut Vec<u8>) -> bool {
     let at = path.len();
     path.push('/');
@@ -877,8 +872,8 @@ fn read_placement(
     }))
 }
 
-/// the cgroup v2 path a /proc/<pid>/cgroup body gives: its `0::` line's, which cgroups(7) says
-/// the unified hierarchy's line is. a body without one is a process outside cgroup v2.
+/// the cgroup v2 path a /proc/<pid>/cgroup body gives on its `0::` line, which cgroups(7) says
+/// is the unified hierarchy's line. a body without one is a process outside cgroup v2.
 pub(super) fn cgroup_path(body: &[u8]) -> Option<&str> {
     body.split(|&b| b == b'\n')
         .find_map(|line| line.strip_prefix(b"0::"))
@@ -886,7 +881,7 @@ pub(super) fn cgroup_path(body: &[u8]) -> Option<&str> {
         .filter(|path| path.starts_with('/'))
 }
 
-/// the `usage_usec` a cgroup's cpu.stat body gives: the CPU every task in the cgroup and its
+/// the `usage_usec` a cgroup's cpu.stat body gives. it's the CPU every task in the cgroup and its
 /// descendants has used, in microseconds, which cgroup v2 keeps whether or not the cpu
 /// controller is enabled there.
 pub(super) fn usage_usec(body: &[u8]) -> Option<u64> {
@@ -920,8 +915,9 @@ fn within(path: &str, cgroup: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// where the record's exact total for the job comes from: the cgroup v2 process `pid` runs in, if
-/// its cpu.stat reads, or why not. the root cgroup counts the whole machine, so it's no job's own.
+/// where the record's exact total for the job comes from. it's the cgroup v2 process `pid` runs
+/// in, if its cpu.stat reads, or why not. the root cgroup counts the whole machine, so it's no
+/// job's own.
 fn job_cgroup_source(pid: u32, host: &Host) -> JobCgroupSource {
     let unavailable = |why: String| JobCgroupSource::Unavailable {
         why: Text::new(why).expect("a reason is never blank"),
@@ -961,9 +957,9 @@ fn job_cgroup_source(pid: u32, host: &Host) -> JobCgroupSource {
     }
 }
 
-/// whether the kernel keeps each task's delays, /proc/sys/kernel/task_delayacct's `1` or `0`
-/// (Documentation/accounting/delay-accounting.rst at Linux v7.3), or none where the file can't
-/// be read or says neither. it's the user's setting, read and never changed.
+/// whether the kernel keeps each task's delays, from /proc/sys/kernel/task_delayacct's `1` or
+/// `0`, as Documentation/accounting/delay-accounting.rst has it at Linux v7.3. none where the
+/// file can't be read or says neither. it's the user's setting, read and never changed.
 fn delay_accounting(host: &Host) -> Option<bool> {
     match std::fs::read(host.file("sys/kernel/task_delayacct"))
         .ok()?
@@ -975,7 +971,7 @@ fn delay_accounting(host: &Host) -> Option<bool> {
     }
 }
 
-/// where the record's daemon connections come from: the daemon's slice, if it's there.
+/// where the record's daemon connections come from, the daemon's slice if it's there.
 fn daemon_source(host: &Host) -> DaemonSource {
     let slice = format!("{}{DAEMON_SLICE}", host.cgroup);
     match std::fs::metadata(&slice) {
@@ -995,15 +991,16 @@ fn daemon_source(host: &Host) -> DaemonSource {
     }
 }
 
-/// what begins and ends a daemon connection unit's name.
+/// what begins a daemon connection unit's name.
 const UNIT_PREFIX: &str = "nix-daemon@";
+/// what ends a daemon connection unit's name.
 const UNIT_SUFFIX: &str = ".service";
 
 /// the client pid a daemon connection unit's name carries. a socket-activated daemon's unit is
-/// `nix-daemon@<n>-<n>-<pid>_<n>-<uid>.service`, its third dash-separated field before the `_`
-/// the connecting client's pid, as Lix 2.95.4's socket-activated daemon was seen to name them
-/// under systemd, where `ps -p` of that field was the live client. a name of another shape is
-/// refused by name rather than read for a pid it may not hold.
+/// `nix-daemon@<n>-<n>-<pid>_<n>-<uid>.service`. its third dash-separated field before the `_`
+/// is the connecting client's pid. that's how Lix 2.95.4's socket-activated daemon was seen to
+/// name them under systemd, where `ps -p` of that field was the live client. a name of another
+/// shape is refused by name rather than read for a pid it may not hold.
 pub(super) fn unit_client_pid(unit: &str) -> Result<u32, String> {
     let refused =
         || format!("{unit} isn't named {UNIT_PREFIX}<n>-<n>-<client pid>_<n>-<uid>{UNIT_SUFFIX}");
@@ -1024,10 +1021,10 @@ pub(super) fn unit_client_pid(unit: &str) -> Result<u32, String> {
 }
 
 /// a directory listed with `getdents64` into a buffer it keeps, through rustix's `RawDir`, so a
-/// listing allocates nothing: `/proc`, held open across samples and read again from its start
-/// for each one, and the cgroups a sample lists. std's `read_dir`, and rustix's own `Dir`, make
-/// every entry's name a `CString`, which a sample of thousands of processes ten times a second
-/// can't afford.
+/// listing allocates nothing. it lists `/proc`, held open across samples and read again from its
+/// start for each one, and the cgroups a sample lists. std's `read_dir`, and rustix's own `Dir`,
+/// make every entry's name a `CString`, which a sample of thousands of processes ten times a
+/// second can't afford.
 struct RawDir {
     fd: rustix::fd::OwnedFd,
     /// only its spare capacity is used, as `getdents64` fills it.
@@ -1084,8 +1081,8 @@ fn read_process(
     path.push_str("/io");
     buffer.clear();
     // a process refuses its I/O to anyone who can't trace it, as another user's does, which
-    // leaves it listed without. it's asked again each sample: the check is against the process's
-    // credentials and dumpable flag as they are at the read, which it can change.
+    // leaves it listed without. it's asked again each sample, since the check is against the
+    // process's credentials and dumpable flag as they are at the read, which it can change.
     if File::open(path.as_str())
         .and_then(|mut file| file.read_to_end(buffer))
         .is_ok()
@@ -1095,8 +1092,8 @@ fn read_process(
     Some(process)
 }
 
-/// a process's counters from its /proc/<pid>/io: none unless all three storage counts are
-/// there, and each call count none on its own where its key isn't.
+/// a process's counters from its /proc/<pid>/io. none unless all three storage counts are
+/// there. each call count is none on its own where its key isn't.
 fn parse_io(io: &[u8]) -> Option<ProcessIo> {
     use crate::measure::{count, keyed};
     let [read_bytes, write_bytes, cancelled_write_bytes, rchar, wchar] = keyed(
@@ -1159,8 +1156,9 @@ fn per_cpu(stat: &[u8], into: &mut Vec<CpuBusy>) {
         let Some(cpu) = fields.next().and_then(number) else {
             continue;
         };
-        // user, nice, system, idle, iowait, irq and softirq, in that order (Linux v7.3.1,
-        // Documentation/filesystems/proc.rst, "1.7 Miscellaneous kernel statistics in /proc/stat").
+        // user, nice, system, idle, iowait, irq and softirq, in that order, as Linux v7.3.1's
+        // Documentation/filesystems/proc.rst has them in "1.7 Miscellaneous kernel statistics in
+        // /proc/stat".
         let mut ticks = [0u64; 7];
         for (at, field) in ticks.iter_mut().zip(fields) {
             *at = number(field).unwrap_or(0);
@@ -1177,10 +1175,11 @@ fn per_cpu(stat: &[u8], into: &mut Vec<CpuBusy>) {
     }
 }
 
-/// where this machine's per-CPU run time comes from: /proc/schedstat if it reads at the version
-/// [`run_times`] knows and lists a CPU, or why not. it exists only in a kernel built with
-/// `CONFIG_SCHEDSTATS` (`kernel/sched/build_utility.c` lines 73-74 at v7.3), which selects
-/// `CONFIG_SCHED_INFO` (`lib/Kconfig.debug` lines 1353-1356), the code that keeps the run time.
+/// where this machine's per-CPU run time comes from. it's /proc/schedstat if it reads at the
+/// version [`run_times`] knows and lists a CPU, or why not. the file exists only in a kernel
+/// built with `CONFIG_SCHEDSTATS`, per `kernel/sched/build_utility.c` lines 73-74 at v7.3. that
+/// selects `CONFIG_SCHED_INFO`, the code that keeps the run time, per `lib/Kconfig.debug` lines
+/// 1353-1356.
 fn run_time_source(host: &Host) -> RunTimeSource {
     let unavailable = |why: String| RunTimeSource::Unavailable {
         why: Text::new(why).expect("a reason is never blank"),
@@ -1209,13 +1208,15 @@ fn run_time_source(host: &Host) -> RunTimeSource {
     }
 }
 
-/// each online CPU's run time from /proc/schedstat at [`SCHEDSTAT_VERSION`]: `show_schedstat`
-/// in Linux v7.3's `kernel/sched/stats.c`, lines 124-130, writes `cpu<N>` and then nine numbers,
-/// the seventh `rq_cpu_time`, for each CPU `schedstat_start` (lines 175-195) walks in the online
-/// mask. `rq_cpu_time` gains a task's run, on `rq_clock`, as it leaves the CPU
-/// (`sched_info_depart` in `kernel/sched/stats.h`, lines 305-313, and `rq_sched_info_depart`,
-/// lines 24-29), so it counts what the tasks' own runtimes count, the interrupts that land while
-/// a task runs too, but a run still going isn't in it until the task leaves.
+/// each online CPU's run time from /proc/schedstat at [`SCHEDSTAT_VERSION`].
+///
+/// `show_schedstat` in Linux v7.3's `kernel/sched/stats.c`, lines 124-130, writes `cpu<N>` and
+/// then nine numbers, the seventh `rq_cpu_time`. it does so for each CPU `schedstat_start`, lines
+/// 175-195, walks in the online mask. `rq_cpu_time` gains a task's run, on `rq_clock`, as it
+/// leaves the CPU. that's `sched_info_depart` in `kernel/sched/stats.h`, lines 305-313, and
+/// `rq_sched_info_depart`, lines 24-29. so it counts what the tasks' own runtimes count, the
+/// interrupts that land while a task runs too. a run still going isn't in it until the task
+/// leaves.
 fn run_times(schedstat: &[u8], mut each: impl FnMut(u32, u64)) {
     for line in schedstat.split(|&b| b == b'\n') {
         let Some(rest) = line.strip_prefix(b"cpu") else {
@@ -1332,7 +1333,7 @@ fn relay(writer: &Mutex<BufWriter<File>>, stderr: ChildStderr) -> io::Result<()>
     let mut line = Vec::new();
     let mut builds = HashMap::new();
     // held until the command's stderr closes, so the recorder writes nothing else to stderr
-    // while the command runs: its warnings go out before the command starts. a write from
+    // while the command runs. its warnings go out before the command starts. a write from
     // another thread in that time would wait here for the command, and a thread that waits so,
     // such as one the command waits on in turn, hangs the record.
     let mut terminal = io::stderr().lock();
@@ -1368,9 +1369,9 @@ mod tests {
     use super::*;
     use crate::cores::fixtures::*;
 
-    // a process's three block-layer counters are read by name from its /proc/<pid>/io, and one
-    // missing leaves the process without I/O rather than with a zero; its call counts are read
-    // beside them, each none on its own where its key isn't there.
+    // one of a process's three block-layer counters missing leaves the process without I/O
+    // rather than with a zero. its call counts are each none on their own where their key isn't
+    // there.
     #[test]
     fn a_process_s_io_is_read_by_name_and_all_three_or_none() {
         let io = b"rchar: 900\nwchar: 800\nsyscr: 3\nread_bytes: 4096\nwrite_bytes: 8192\n\
@@ -1394,8 +1395,8 @@ mod tests {
         );
     }
 
-    // /proc/vmstat's compaction counters come back by name and every other line is passed over;
-    // a sample's map keeps its entries and takes each new count over the last.
+    // every line but a compaction counter's is passed over. a sample's map keeps its entries and
+    // takes each new count over the last.
     #[test]
     fn vmstat_s_compaction_counters_are_read_by_name() {
         let mut counted = std::collections::BTreeMap::new();
@@ -1457,8 +1458,7 @@ mod tests {
     }
 
     // a message and a build's log line come out on stderr as Nix prints them without
-    // internal-json, the log line under its derivation's name, so a failing run still says why;
-    // a line nothing prints is dropped.
+    // internal-json, the log line under its derivation's name. a line nothing prints is dropped.
     #[test]
     fn messages_and_build_log_lines_are_shown_and_the_rest_dropped() {
         let mut builds = HashMap::new();
@@ -1482,8 +1482,8 @@ mod tests {
         assert_eq!(relayed(b"plain\n", 5, &mut builds), Relayed::Passed);
     }
 
-    // /proc/schedstat's per-CPU lines as Linux v7.3 writes them: the seventh number after the
-    // name is the run time; the version, timestamp and domain lines aren't CPUs.
+    // /proc/schedstat's lines as Linux v7.3 writes them. the version, timestamp and domain lines
+    // aren't CPUs.
     #[test]
     fn schedstat_cpu_lines_give_each_cpu_s_run_time() {
         let text = b"version 17\ntimestamp 4326726794\n\
@@ -1495,10 +1495,10 @@ mod tests {
         assert_eq!(got, [(0, 8_689_685_074_603), (3, 77)]);
     }
 
-    // a command whose CPU is all in children that start and end between two samples, as a
-    // registry run's evaluators and `nix-store` do: the command's row holds what the kernel says
-    // its tree used, at its own tick's rounding, and the by-program lines say it came from
-    // reaped children. a reader that counts only listed processes gets almost none of it.
+    // a command's CPU is all in children that start and end between two samples, as a registry
+    // run's evaluators and `nix-store` are. the command's row holds what the kernel says its tree
+    // used, at its own tick's rounding, and the by-program lines say it came from reaped
+    // children. a reader that counts only listed processes gets almost none of it.
     #[test]
     fn children_that_live_between_two_samples_are_counted() {
         let dir = tempfile::tempdir().unwrap();
@@ -1517,7 +1517,7 @@ mod tests {
         let breakdown = breakdown(&record, SECOND);
         let counted = breakdown.steps[0].usage.ns;
         // each process's ticks round down on their own, so the row can fall short by a tick a
-        // child; it can't hold less than three quarters of a tree this size.
+        // child. it can't hold less than three quarters of a tree this size.
         assert!(
             counted * 4 >= used * 3,
             "the command's tree used {used} ns and its row holds {counted} ns: {:?}",
@@ -1533,10 +1533,10 @@ mod tests {
         );
     }
 
-    /// a planted machine for a record to read: two CPUs in /proc/stat, schedstat at the version
-    /// the recorder reads with each CPU's run time, still pressure and vmstat, and, given a
-    /// usage, a job cgroup `/job` whose cpu.stat says it; with none, no job cgroup, so the
-    /// command's CPU is its processes'.
+    /// a planted machine for a record to read. it has two CPUs in /proc/stat, schedstat at the
+    /// version the recorder reads with each CPU's run time, and still pressure and vmstat. given
+    /// a usage, it has a job cgroup `/job` whose cpu.stat says it. with none, it has no job
+    /// cgroup, so the command's CPU is its processes'.
     fn planted_host(dir: &Path, job_usage_usec: Option<u64>) -> Host {
         let proc = dir.join("proc");
         std::fs::create_dir_all(proc.join("pressure")).unwrap();
@@ -1596,7 +1596,7 @@ mod tests {
         Host::planted(&proc, &cgroup, Some("/job"))
     }
 
-    /// a command that spins for 450 ms of wall time, however fast the machine counts: it runs
+    /// a command that spins for 450 ms of wall time, however fast the machine counts. it runs
     /// until a `sleep` it started ends, so it lasts a known span and uses CPU all of it.
     const SPINS: &str = "sleep 0.45 & s=$!; while kill -0 $s 2>/dev/null; do :; done; ";
 
@@ -1621,8 +1621,8 @@ mod tests {
         let recorded = record_on(&out, &command, &host).unwrap();
         assert_eq!(recorded.exit.code(), 0);
         let record = read(&std::fs::read_to_string(&out).unwrap()).unwrap();
-        // 450 ms against a 100 ms interval: a sample as it starts, at least three between, and
-        // one as it ends.
+        // 450 ms against a 100 ms interval gives a sample as it starts, at least three between,
+        // and one as it ends.
         assert!(
             record.samples.len() >= 3,
             "{} samples",
@@ -1698,7 +1698,7 @@ mod tests {
         assert!(matches!(breakdown.job, Exact::NotRecorded(_)));
     }
 
-    // a job cgroup at the host's mount is the record's: the header names it, and every sample
+    // a job cgroup at the host's mount is the record's. the header names it, and every sample
     // reads its planted usage.
     #[test]
     fn a_planted_job_s_usage_is_read_in_every_sample() {
@@ -1764,7 +1764,7 @@ mod tests {
     }
 
     // each step cgroup's stall on I/O and its memory.stat counts are read in a sample beside its
-    // CPU, with the machine's swap, dirty and writeback pages and its delay accounting; a step
+    // CPU, with the machine's swap, dirty and writeback pages and its delay accounting. a step
     // cgroup without io.pressure, and a memory.stat without a key, give none for that count
     // alone, never a count of none.
     #[test]
@@ -1856,7 +1856,7 @@ mod tests {
 
     // the record's first sample is taken before the command starts, so a step the command marks
     // as its first act has a sample before it, however late the sampler's thread would start
-    // beside the command on a loaded machine; a step with none before it is read as no step.
+    // beside the command on a loaded machine. a step with none before it is read as no step.
     #[test]
     fn the_first_sample_comes_before_the_command_starts() {
         let dir = tempfile::tempdir().unwrap();
@@ -1896,23 +1896,26 @@ mod tests {
         }
     }
 
-    // a real writer inside a step: the command marks a step, writes 64 MiB in its test's
-    // directory from a subshell's `dd`, ends the step, then writes 32 MiB more outside it, which
-    // the step's window leaves out. the command orders itself by the sampler's own samples,
-    // never by a sleep against the interval: after each thing it does it waits for the second
-    // count past the one it read, since the sample that writes the first may have read /proc
-    // before that thing was done, and a subshell that exits on such a sample leaves its reaped
-    // `dd` on the command. the reading puts the 64 MiB on the pids below the command, whole,
-    // however the samples fell: on `dd` where a sample saw it after its last write, on the
-    // subshell that reaped it where none saw it, and split between the two where one saw it
-    // mid-write, which the next test forces. it's held to write calls, which the kernel counts
-    // on any filesystem, so the test holds the same whatever filesystem the directory is on.
+    // a real writer inside a step. the command marks a step, writes 64 MiB in its test's
+    // directory from a subshell's `dd`, and ends the step. it then writes 32 MiB more outside it,
+    // which the step's window leaves out.
+    //
+    // the command orders itself by the sampler's own samples, never by a sleep against the
+    // interval. after each thing it does it waits for the second count past the one it read. the
+    // sample that writes the first may have read /proc before that thing was done, and a
+    // subshell that exits on such a sample leaves its reaped `dd` on the command.
+    //
+    // the reading puts the 64 MiB on the pids below the command, whole, however the samples fell.
+    // it's on `dd` where a sample saw it after its last write, and on the subshell that reaped it
+    // where none saw it. it's split between the two where one saw it mid-write, which the next
+    // test forces. it's held to write calls, which the kernel counts on any filesystem, so the
+    // test holds the same whatever filesystem the directory is on.
     //
     // the window lists every writer on the machine, and other programs write in it as they
-    // please, so what the step's own writing is held to is the command's processes: the pids
-    // whose sampled parents reach the command. a writer outside the command, this test's own
-    // thread, writes 64 MiB inside the step, ordered there by files the two wait on, so a count
-    // of every writer can't pass.
+    // please. so the step's own writing is held to the command's processes, the pids whose
+    // sampled parents reach the command. a writer outside the command, this test's own thread,
+    // writes 64 MiB inside the step, ordered there by files the two wait on, so a count of every
+    // writer can't pass.
     #[test]
     fn a_step_s_writes_are_held_whole_by_the_command_s_descendants() {
         let dir = tempfile::tempdir().unwrap();
@@ -2001,11 +2004,11 @@ mod tests {
         );
     }
 
-    // a child that a sample lists mid-write, then writes the rest and is reaped before the next
-    // sample: the listing is all the samples saw of it, so the rest is on the process that
+    // a sample lists a child mid-write, and the child writes the rest and is reaped before the
+    // next sample. the listing is all the samples saw of it, so the rest is on the process that
     // reaped it, and the two hold every byte together. the test takes the samples itself, each
-    // once the state it reads is reached: `dd`'s first 32 MiB in its file, then `dd` reaped by
-    // the shell, which says so with a file before it waits to be let go.
+    // once the state it reads is reached. that's `dd`'s first 32 MiB in its file, then `dd`
+    // reaped by the shell, which says so with a file before it waits to be let go.
     #[test]
     fn a_child_s_writes_after_its_last_sample_land_on_its_reaper() {
         const HALF: u64 = 32 << 20;
@@ -2094,9 +2097,9 @@ mod tests {
         );
     }
 
-    // a job's stderr is kept line by line, each with when it came, an internal-json activity the
-    // record has no line of its own for included, and in the order it came; a step mark is kept
-    // as the step it marks and not again.
+    // a job's stderr is kept line by line, in the order it came, each with when it came. that
+    // includes an internal-json activity the record has no line of its own for. a step mark is
+    // kept as the step it marks and not again.
     #[test]
     fn a_job_s_stderr_is_kept_with_each_line_s_time() {
         let dir = tempfile::tempdir().unwrap();
@@ -2128,8 +2131,8 @@ mod tests {
         );
     }
 
-    // the fields a sample reads: /proc/<pid>/stat counted from the name's last parenthesis, and
-    // /proc/stat's per-CPU busy fields, without the machine-wide line.
+    // /proc/<pid>/stat is counted from the name's last parenthesis, and /proc/stat's per-CPU
+    // busy fields are read without the machine-wide line.
     #[test]
     fn stat_lines_parse_from_the_last_parenthesis() {
         let stat = b"42 (a) (b c) S 7 42 42 0 -1 4194560 100 0 0 0 11 12 13 14 20 0 1 0 999 1 2\n";
@@ -2169,7 +2172,7 @@ mod tests {
         );
     }
 
-    // the name this host's daemon gave a connection's unit gives the client's pid; a name of
+    // a name a socket-activated daemon gave a connection's unit gives the client's pid. a name of
     // another shape is refused, naming it, rather than read for a pid.
     #[test]
     fn a_unit_name_gives_its_client_pid_or_is_named() {
@@ -2193,8 +2196,8 @@ mod tests {
         }
     }
 
-    // what the recorder reads: the cgroup v2 line of /proc/<pid>/cgroup, a cgroup's cpu.stat
-    // usage, and where a cgroup path sits among the job's cgroup and the daemon's slice.
+    // the recorder reads the cgroup v2 line of /proc/<pid>/cgroup and a cgroup's cpu.stat usage,
+    // and places a cgroup path among the job's cgroup and the daemon's slice.
     #[test]
     fn cgroup_files_parse_and_place_a_process() {
         assert_eq!(

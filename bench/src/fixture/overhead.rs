@@ -1,6 +1,6 @@
 //! the overhead fixture: units whose builders do nothing but write their output, so a measurement
 //! of them is the floor cost an executor adds per unit. the graph is plain JSON rather than a Nix
-//! expression or a Cargo workspace, so no executor gets a format it alone reads natively; each one
+//! expression or a Cargo workspace, so no executor gets a format it alone reads natively. each one
 //! translates it into its own unit of work.
 
 use std::collections::HashSet;
@@ -11,19 +11,19 @@ use serde::{Deserialize, Serialize};
 
 use shikumi_contract::{ContractError, Identifier, Sha256, contract_version};
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, clap::ValueEnum,
-)]
-#[serde(rename_all = "kebab-case")]
-pub enum Shape {
-    /// independent units with no inputs, for throughput.
-    Wide,
-    /// each unit takes the one before it as its only input, for latency.
-    Chain,
-    /// each unit takes the units 1, 2, 4, 8 and so on before it, so it reaches every earlier
-    /// unit through a few direct inputs, as a crate reaches the libraries below it: for a unit's
-    /// cost against its reach.
-    FanIn,
+shikumi_closed::closed_set! {
+    #[derive(Serialize, Deserialize, JsonSchema, clap::ValueEnum)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum Shape {
+        /// independent units with no inputs, for throughput.
+        Wide,
+        /// each unit takes the one before it as its only input, for latency.
+        Chain,
+        /// each unit takes the units 1, 2, 4, 8 and so on before it, so it reaches every earlier
+        /// unit through a few direct inputs, as a crate reaches the libraries below it. it's for
+        /// a unit's cost against its reach.
+        FanIn,
+    }
 }
 
 impl Shape {
@@ -61,12 +61,12 @@ impl Shape {
 pub enum Action {
     /// create an empty output and nothing else.
     EmptyOutput,
-    /// create an output file of `bytes` bytes: the unit's own program, a static binary, copied end
-    /// to end as often as it takes and cut there. it's for what an executor pays to hash, scan and
-    /// add an output the size of a library or a linked test, so the bytes are a real binary's:
-    /// zeros are the reference scanner's cheapest input and a sparse file on disk. the program
-    /// names its own store path, so each output refers to one path its unit declares, as a linked
-    /// binary refers to its libraries.
+    /// create an output file of `bytes` bytes. it's the unit's own program, a static binary,
+    /// copied end to end as often as it takes and cut there. it's for what an executor pays to
+    /// hash, scan and add an output the size of a library or a linked test. so the bytes are a
+    /// real binary's, since zeros are the reference scanner's cheapest input and a sparse file on
+    /// disk. the program names its own store path, so each output refers to one path its unit
+    /// declares, as a linked binary refers to its libraries.
     RepeatedProgram { bytes: NonZeroU64 },
 }
 
@@ -106,17 +106,17 @@ pub struct UnitGraph {
 
 contract_version!(GraphVersion, 4, 0);
 
-/// the wire form before validation; the published schema describes this shape.
+/// the wire form before validation. the published schema describes this shape.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(title = "Shikumi overhead unit graph")]
 struct RawGraph {
     schema_version: GraphVersion,
     shape: Shape,
-    /// what every unit's builder does: one action for the graph, so a measurement's units all pay
-    /// for the same output.
+    /// what every unit's builder does. it's one action for the graph, so a measurement's units
+    /// all pay for the same output.
     action: Action,
-    /// in dependency order: every unit appears after all of its inputs.
+    /// in dependency order, so every unit appears after all of its inputs.
     units: Vec<Unit>,
 }
 
@@ -195,7 +195,7 @@ impl UnitGraph {
         &self.units
     }
 
-    /// the canonical bytes: what the generator writes and what the digest covers.
+    /// the canonical bytes, which the generator writes and the digest covers.
     pub fn to_canonical_json(&self) -> String {
         let mut json = serde_json::to_string_pretty(self).expect("a unit graph always serializes");
         json.push('\n');
@@ -290,10 +290,10 @@ mod tests {
         );
     }
 
-    // the action is the graph's rather than each unit's, which no 2.x reader required, and a 3.0
-    // graph's sized outputs were zeros, which no 4.0 action makes, so a graph any earlier version
-    // wrote is refused rather than read as something it didn't build: by its version, or, when it
-    // names the zeros, by that action, which the error names.
+    // the action is the graph's rather than each unit's, which no 2.x reader required. a 3.0
+    // graph's sized outputs were zeros, which no 4.0 action makes. so a graph any earlier version
+    // wrote is refused rather than read as something it didn't build. it's refused by its
+    // version, or, when it names the zeros, by that action, which the error names.
     #[test]
     fn a_graph_an_earlier_version_wrote_is_refused() {
         let unit = |name: &str, inputs: &[&str]| json!({ "name": name, "inputs": inputs });
@@ -336,7 +336,7 @@ mod tests {
         }
     }
 
-    // a record names a graph by shape, unit count and digest, so the canonical bytes are pinned:
+    // a record names a graph by shape, unit count and digest, so the canonical bytes are pinned.
     // a change to them is a change to every recorded overhead fixture.
     #[test]
     fn canonical_json_round_trips_and_is_pinned() {

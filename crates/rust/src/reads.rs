@@ -1,13 +1,12 @@
 //! what a unit of a package read of its source, in the words the engine's source-reads index
-//! keeps: a compile's files from rustc's dep-info, and a build script run's declared files and
-//! directories, or its package's files when it declared none. which reads a unit has, and why, is
-//! in docs/architecture/rust-sources.md, under What a unit is built from, and in rust-backend.md
-//! beside it, under Build scripts.
+//! keeps. which reads a unit has, and why, is in docs/architecture/rust-sources.md, under What a
+//! unit is built from, and in rust-backend.md beside it, under Build scripts.
 
 use shikumi_derivation::Sha256;
 use shikumi_rust_builder::{Directive, normalize, read_source_reads};
 
 use crate::source::{Entry, Files};
+use shikumi_closed::ClosedSet;
 
 /// one thing a unit read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,33 +20,14 @@ pub(crate) enum Read {
     Missing { path: String },
 }
 
-/// each kind of read, as its line in a record starts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    File,
-    Executable,
-    Symlink,
-    Directory,
-    Missing,
-}
-
-impl Kind {
-    const ALL: [Self; 5] = [
-        Self::File,
-        Self::Executable,
-        Self::Symlink,
-        Self::Directory,
-        Self::Missing,
-    ];
-
-    fn word(self) -> &'static str {
-        match self {
-            Self::File => "file",
-            Self::Executable => "executable",
-            Self::Symlink => "symlink",
-            Self::Directory => "directory",
-            Self::Missing => "missing",
-        }
+shikumi_closed::closed_set! {
+    /// each kind of read, as its line in a record starts.
+    enum Kind (word: &'static str) {
+        File => { word: "file" },
+        Executable => { word: "executable" },
+        Symlink => { word: "symlink" },
+        Directory => { word: "directory" },
+        Missing => { word: "missing" },
     }
 }
 
@@ -112,13 +92,13 @@ pub(crate) fn render(reads: &[Read]) -> Option<String> {
     Some(lines.concat())
 }
 
-/// reads what [`render`] wrote; none for a record this version doesn't read.
+/// reads what [`render`] wrote. it's none for a record this version doesn't read.
 pub(crate) fn parse(text: &str) -> Option<Vec<Read>> {
     text.lines()
         .map(|line| {
             let mut fields = line.splitn(3, '\t');
             let (word, path, value) = (fields.next()?, fields.next()?, fields.next()?);
-            let kind = Kind::ALL.into_iter().find(|kind| kind.word() == word)?;
+            let kind = Kind::find_by(Kind::word, word)?;
             let path = path.to_owned();
             let digest = || Sha256::parse_hex(value).ok();
             Some(match kind {

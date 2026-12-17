@@ -36,7 +36,7 @@
       "$ref": "#/$defs/Operations"
     },
     "placement": {
-      "description": "where a diagnostic run placed Shikumi's own directories, as the run's records say it;\nnull for the layout Shikumi makes.",
+      "description": "where a diagnostic run placed Shikumi's own directories, as the run's records say it. null\nfor the layout Shikumi makes.",
       "anyOf": [
         {
           "$ref": "#/$defs/Placement"
@@ -48,7 +48,7 @@
       "default": null
     },
     "programs": {
-      "description": "each program's share of `operations`, by the name of the file it ran, such as `rustc`;\n`unknown` for calls whose caller had ended before it was named.",
+      "description": "each program's share of `operations`, by the name of the file it ran, such as `rustc`.\n`unknown` holds the calls whose caller had ended before it was named.",
       "type": "object",
       "additionalProperties": {
         "$ref": "#/$defs/Operations"
@@ -93,7 +93,7 @@
           "const": "empty-output"
         },
         {
-          "description": "create an output file of `bytes` bytes: the unit's own program, a static binary, copied end\nto end as often as it takes and cut there. it's for what an executor pays to hash, scan and\nadd an output the size of a library or a linked test, so the bytes are a real binary's:\nzeros are the reference scanner's cheapest input and a sparse file on disk. the program\nnames its own store path, so each output refers to one path its unit declares, as a linked\nbinary refers to its libraries.",
+          "description": "create an output file of `bytes` bytes. it's the unit's own program, a static binary,\ncopied end to end as often as it takes and cut there. it's for what an executor pays to\nhash, scan and add an output the size of a library or a linked test. so the bytes are a\nreal binary's, since zeros are the reference scanner's cheapest input and a sparse file on\ndisk. the program names its own store path, so each output refers to one path its unit\ndeclares, as a linked binary refers to its libraries.",
           "type": "object",
           "properties": {
             "repeated-program": {
@@ -226,7 +226,7 @@
       "description": "a scenario's change to a workspace's source, by the name a checkout's edits directory and\na record call it. each edit rewrites exactly one file, and the same edit always produces\nthe same bytes.",
       "oneOf": [
         {
-          "description": "in a generated workspace, the body of a private function in a leaf: the large crate\nwhen there is one, otherwise the last crate of the top layer.",
+          "description": "in a generated workspace, the body of a private function in a leaf. the leaf is the\nlarge crate when there is one, otherwise the last crate of the top layer.",
           "type": "string",
           "const": "one-function"
         },
@@ -236,12 +236,12 @@
           "const": "public-signature"
         },
         {
-          "description": "in a generated workspace, a public function added to the hub. the hub's interface\nchanges, so everything that depends on it has to be checked again, but nothing it\nalready had changes: not one generic is instantiated differently, so which upstream\ncrate supplies a shared generic can't turn on this edit as it can on the one above.",
+          "description": "in a generated workspace, a public function added to the hub. the hub's interface\nchanges, so everything that depends on it has to be checked again. nothing it already\nhad changes, and not one generic is instantiated differently. so which upstream crate\nsupplies a shared generic can't turn on this edit as it can on the one above.",
           "type": "string",
           "const": "public-item"
         },
         {
-          "description": "in a generated workspace, the notes file in the hub's crate directory, which rustc never\nreads, so no unit that reads its package's source for what rustc read rebuilds. it's the\nonly edit that can't change an rlib from an empty start: rustc 1.99.0 and 1.100.0 write\na content hash of each source file the crate's spans name into its metadata, so changing\na read file, even a comment of the same length, changes it.",
+          "description": "in a generated workspace, the notes file in the hub's crate directory, which rustc never\nreads, so no unit that reads its package's source for what rustc read rebuilds. it's the\nonly edit that can't change an rlib from an empty start. rustc 1.99.0 and 1.100.0 write\na content hash of each source file the crate's spans name into its metadata, so changing\na read file, even a comment of the same length, changes it.",
           "type": "string",
           "const": "identical-output"
         }
@@ -329,7 +329,7 @@
               "$ref": "#/$defs/Sha256"
             },
             "edits": {
-              "description": "the edits measured on it, in the order the scenarios name them, each at most once; a\nbar names every edit.",
+              "description": "the edits measured on it, in the order the scenarios name them, each at most once. a\nbar names every edit.",
               "type": "array",
               "items": {
                 "$ref": "#/$defs/CheckoutEdit"
@@ -384,7 +384,7 @@
       "type": "object",
       "properties": {
         "dependencies": {
-          "description": "how many of the other crates it depends on directly; at most `crates`.",
+          "description": "how many of the other crates it depends on directly, at most `crates`.",
           "type": "integer",
           "format": "uint32",
           "minimum": 1
@@ -503,7 +503,7 @@
       "additionalProperties": false
     },
     "RustWorkspaceParams": {
-      "description": "the shape of a generated workspace. the types hold each count above zero; [`Self::validate`]\nholds the rules between counts, and a record checks them when it's read.",
+      "description": "the shape of a generated workspace. the types hold each count above zero. [`Self::validate`]\nholds the rules between counts, and a record checks them when it's read.",
       "type": "object",
       "properties": {
         "crates": {
@@ -534,7 +534,7 @@
           "$ref": "#/$defs/Percent"
         },
         "large_crate": {
-          "description": "one crate much larger than the rest, for work below the crate; null for none.",
+          "description": "one crate much larger than the rest, for work below the crate. null for none.",
           "anyOf": [
             {
               "$ref": "#/$defs/LargeCrateParams"
@@ -702,7 +702,7 @@
           "const": "chain"
         },
         {
-          "description": "each unit takes the units 1, 2, 4, 8 and so on before it, so it reaches every earlier\nunit through a few direct inputs, as a crate reaches the libraries below it: for a unit's\ncost against its reach.",
+          "description": "each unit takes the units 1, 2, 4, 8 and so on before it, so it reaches every earlier\nunit through a few direct inputs, as a crate reaches the libraries below it. it's for\na unit's cost against its reach.",
           "type": "string",
           "const": "fan-in"
         }

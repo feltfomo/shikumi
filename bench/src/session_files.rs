@@ -1,9 +1,9 @@
 //! what a worktree's kept sessions hold, file by file, and what each of its builds changed of
-//! them: the manifest a bar takes of a worktree's sessions after a build and its owner, outside
-//! every timer, one line per build, and `bar session-changes`, which reads a build's manifest
-//! against the one before it. it answers how much of a new session's bytes an earlier session
-//! already held, by inode and by content, which is what a store of sessions by file would save
-//! over one by whole session.
+//! them. a bar takes a manifest of a worktree's sessions after a build and its owner, outside
+//! every timer, one line per build. `bar session-changes` reads a build's manifest against the one
+//! before it. it answers how much of a new session's bytes an earlier session already held, by
+//! inode and by content. that's what a store of sessions by file would save over one by whole
+//! session.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -22,8 +22,9 @@ contract_version!(ManifestVersion, 1, 0);
 /// in a slot, the directory its session is in, as the engine keeps it.
 const SESSION: &str = "session";
 
-/// what a component of a session file's path starts with when it names one of rustc's sessions.
-const RUSTC_SESSION: &str = "s-";
+/// a component of a session file's path that names one of rustc's sessions, as a file's name is
+/// written, so it's the same name in every session of a crate.
+const ANY_SESSION: &str = "s-*";
 
 /// a worktree's sessions as one of a bar's Shikumi builds left them, once its owner was done.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -50,7 +51,7 @@ pub struct Manifest {
 pub struct File {
     /// the slot's name, its key.
     pub slot: Text,
-    /// the rustc session the file is in, by its directory's name; null for a file of the slot's
+    /// the rustc session the file is in, by its directory's name. null for a file of the slot's
     /// session outside every one, such as what the builder records beside them.
     #[serde(deserialize_with = "Option::deserialize")]
     pub session: Option<Text>,
@@ -151,24 +152,19 @@ fn reading(path: &Path) -> impl FnOnce(std::io::Error) -> String + '_ {
     move |e| format!("reading {}: {e}", path.display())
 }
 
-/// the rustc session a path inside a slot's session is in, and its name with that component written
-/// as `s-*`. a worktree's sessions directory holds a slot per key, each with the session rustc
-/// keeps there in `session`, and inside it rustc names each of its own sessions
-/// `s-<time>-<random>-<hash>` (rustc 1.99.0 and 1.100.0,
-/// compiler/rustc_incremental/src/persist/fs.rs, `generate_session_dir_path` and
-/// `finalize_session_directory`), so a file's name with that component written as `s-*` is the same
-/// name in every session of a crate.
+/// the rustc session a path inside a slot's session is in, and its name with that component
+/// written as [`ANY_SESSION`]. a worktree's sessions directory holds a slot per key, each with the
+/// session rustc keeps there in `session`, inside which rustc names its own sessions as
+/// [`shikumi_rustc_session::SessionName`] reads them.
 fn named(inside: &Path) -> (Option<String>, String) {
     let mut session = None;
     let parts: Vec<String> = inside
         .components()
         .map(|part| {
             let part = part.as_os_str().to_string_lossy().into_owned();
-            // rustc 1.99.0's and 1.100.0's lock file beside a session (`lock_file_path`) is
-            // `s-...lock`, which names no session's files.
-            if session.is_none() && part.starts_with(RUSTC_SESSION) && !part.ends_with(".lock") {
+            if session.is_none() && shikumi_rustc_session::SessionName::of(&part).is_session() {
                 session = Some(part);
-                format!("{RUSTC_SESSION}*")
+                ANY_SESSION.to_owned()
             } else {
                 part
             }
@@ -222,9 +218,9 @@ pub struct Changes {
     pub candidate: String,
     pub from: Scenario,
     pub to: Scenario,
-    /// the rustc sessions the later manifest has and the earlier doesn't, and the slots they're
-    /// in.
+    /// the rustc sessions the later manifest has and the earlier doesn't.
     pub sessions: usize,
+    /// the slots those sessions are in.
     pub slots: usize,
     /// the new sessions' files' bytes and count, by kind and class.
     pub cells: BTreeMap<(Kind, Class), (u64, u64)>,
@@ -405,11 +401,13 @@ mod tests {
         session
     }
 
-    // an edited session is classed file by file against the cold one before it: a work product
-    // rustc linked over shares its inode, a file rewritten with the same bytes is the same bytes,
-    // one rewritten with others is changed, and one the cold session lacked is new. its share of
-    // each comes back by kind, the cold session's own files and a slot nothing rebuilt count for
-    // nothing, and a manifest reads back as it was written.
+    // an edited session is classed file by file against the cold one before it:
+    // - a work product rustc linked over shares its inode.
+    // - a file rewritten with the same bytes is the same bytes.
+    // - one rewritten with others is changed.
+    // - one the cold session lacked is new.
+    // its share of each comes back by kind. the cold session's own files and a slot nothing
+    // rebuilt count for nothing. a manifest reads back as it was written.
     #[test]
     fn an_edited_session_s_files_come_back_by_inode_bytes_and_name() {
         let directory = tempfile::tempdir().unwrap();
@@ -503,5 +501,25 @@ mod tests {
                 (0, "b", Scenario::OneFunctionEdit)
             ]
         );
+    }
+
+    // the readings page's table of classes is the reader's copy of `Class`: it names every class
+    // and nothing else.
+    #[test]
+    fn the_readings_page_lists_every_class() {
+        let page = include_str!("../../docs/bench/readings.md");
+        let listed: Vec<&str> = page
+            .lines()
+            .skip_while(|line| !line.starts_with("| Class |"))
+            .skip(2)
+            .take_while(|line| line.starts_with('|'))
+            .filter_map(|row| {
+                row.strip_prefix("| `")?
+                    .split_once('`')
+                    .map(|(name, _)| name)
+            })
+            .collect();
+        let classes: Vec<&str> = Class::ALL.iter().map(|class| class.as_str()).collect();
+        assert_eq!(listed, classes);
     }
 }

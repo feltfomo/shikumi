@@ -14,7 +14,7 @@ pub struct ParkWait {
     pub worker: u32,
     pub ready_ns: u64,
     /// its park over the ready time, from and to in nanoseconds after the trace started, with what
-    /// ended it; none where it wasn't parked then.
+    /// ended it. none where it wasn't parked then.
     pub parked: Option<(u64, u64, String)>,
     /// the build's other workers not parked at the ready time, and how many others there were.
     pub not_parked: Vec<u32>,
@@ -38,7 +38,7 @@ pub(super) fn workers_parks(lines: &[Line], end_ns: u64) -> BTreeMap<u32, Option
 }
 
 /// `worker`'s state as a step of the build whose workers' parks are `parks` became ready at
-/// `ready_ns`; none where the build's wake lines don't name the worker.
+/// `ready_ns`. none where the build's wake lines don't name the worker.
 pub(super) fn park_wait(
     parks: &BTreeMap<u32, Option<Parks>>,
     ready_ns: u64,
@@ -96,7 +96,7 @@ mod tests {
         })
     }
 
-    // a step is ready at 30 ms. worker 1 parked from 10 to 50 ms and worker 2 from 5 to 60 ms;
+    // a step is ready at 30 ms. worker 1 parked from 10 to 50 ms and worker 2 from 5 to 60 ms.
     // worker 3 last parked from 0 to 20 ms, so it was up. worker 1's wait names its park, and of
     // the other two only worker 3 could have taken the step. a worker no wake line names has none.
     #[test]

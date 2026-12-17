@@ -1,11 +1,12 @@
 //! `bar daemon-waits`: each timed Shikumi build's connect and hold steps split along the daemon
-//! connections its trace says opened in them, each connection's own socket and greeting, with the
-//! process that served the last of them and the worker that started the step beside the parts.
+//! connections its trace says opened in them. beside the parts come each connection's own socket
+//! and greeting, the process that served the last of them, and the worker that started the step.
 
 use std::path::Path;
 
 use shikumi_trace::{DaemonConnection, Line, SchedClass, Step, UnreadRead};
 
+use crate::ms;
 use crate::record::Record;
 
 /// one connect or hold step, in its trace's time.
@@ -15,7 +16,7 @@ pub struct Waited {
     pub step: Step,
     pub from_ns: u64,
     pub to_ns: u64,
-    /// what the trace says of the build's connections; none in a trace from before it said.
+    /// what the trace says of the build's connections. none in a trace from before it said.
     pub opened: Option<Opened>,
     /// the worker that started the step, over it: its time on a CPU and waiting for one, where
     /// the span's counters are one worker's at both ends.
@@ -37,14 +38,14 @@ pub struct Opened {
     /// those found that couldn't be, and the daemon's processes in a form the reading doesn't
     /// take.
     pub at_end: (u32, u32, u32, u32),
-    /// what each of those that couldn't be read said failed; empty in a trace from before builds
+    /// what each of those that couldn't be read said failed. empty in a trace from before builds
     /// said.
     pub unread: Vec<UnreadRead>,
 }
 
 /// a step's wall time, split along the last connection it opened: before that connection began
-/// opening, its socket's connect, its greeting, and from its greeting to the step's end; with no
-/// connection opened in it, the whole step, on connections already open. what those don't cover
+/// opening, its socket's connect, its greeting, and from its greeting to the step's end. with no
+/// connection opened in it, the whole step is on connections already open. what those don't cover
 /// is the remainder.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Parts {
@@ -57,7 +58,7 @@ pub struct Parts {
 }
 
 impl Opened {
-    /// the one that greeted its daemon last before the step ended; none where none did.
+    /// the one that greeted its daemon last before the step ended. none where none did.
     pub fn last(&self) -> Option<&DaemonConnection> {
         self.connections.last()
     }
@@ -152,7 +153,6 @@ pub fn read_job(records: &[Record], traces: &Path) -> Result<Vec<Waited>, String
 
 /// each step with its parts, one line a part.
 pub fn render(waits: &[Waited]) -> String {
-    let ms = |ns: u64| ns as f64 / 1e6;
     let class = |class: &SchedClass| format!("policy {}, nice {}", class.policy, class.nice);
     let mut out = String::new();
     for wait in waits {
@@ -270,7 +270,7 @@ mod tests {
 
     use super::*;
 
-    const MS: u64 = 1_000_000;
+    use crate::MS;
 
     fn build_line(daemon: Option<Daemon>) -> Line {
         Line::Build(BuildLine {
@@ -297,8 +297,7 @@ mod tests {
     // ms before that connection, 5 ms of socket, 55 ms of greeting and 120 ms after, adding up to
     // the hold. a connection that began in the hold and greeted after it ended, as the pool's fill
     // does, isn't counted as the hold's but kept behind it. a connect with none opened in it is on
-    // connections already open,
-    // and a trace from before builds said gives no parts.
+    // connections already open, and a trace from before builds said gives no parts.
     #[test]
     fn a_hold_is_split_along_the_last_connection_it_opened() {
         let class = SchedClass {
@@ -372,7 +371,7 @@ mod tests {
     }
 
     // each connection a hold opened prints its own socket and greeting, in the order they greeted,
-    // the last named; one that began in the hold and greeted only after it ended, as the pool's
+    // the last named. one that began in the hold and greeted only after it ended, as the pool's
     // rest opening behind it does, prints its own line as behind it, and isn't counted among the
     // hold's.
     #[test]

@@ -1,13 +1,11 @@
-//! a library's reach node: the file that names what a compile reading the library needs beside
-//! the library itself, so a unit's action names only its direct libraries and the builder finds
-//! the rest when it runs. a node names the direct libraries of its own library and their nodes,
-//! never everything below, so it costs what a library's direct dependencies cost, and its store
-//! path, which refers to each path it names, stands for every library under it.
-//!
-//! the backend writes a node and the builder reads it, both through [`Node`], one line per entry.
+//! a library's reach node, the file that names what a compile reading the library needs beside
+//! the library itself. the backend writes a node and the builder reads it, both through [`Node`],
+//! one line per entry. docs/architecture/rust-backend.md, "Reach nodes", says what a node names
+//! and what it costs.
 
-/// what a node names: libraries a compile reads at their named paths, build script runs whose
-/// search paths a link takes, and the nodes of the libraries it names.
+/// what a node names. it names the direct libraries of its own library, never everything below,
+/// and their nodes, so its store path, which refers to each path it names, stands for every
+/// library under it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Node {
     /// each library, as the path rustc is given it at, named for its unit, and the store path
@@ -23,7 +21,7 @@ const LIBRARY: &str = "library";
 const SEARCH: &str = "search";
 const NODE: &str = "node";
 
-/// why `word` can't stand in a node's line and be read back as itself, if it can't: it has to be
+/// why `word` can't stand in a node's line and be read back as itself, if it can't. it has to be
 /// an absolute path with no whitespace in it, since a line is its words split by single spaces.
 fn refused(word: &str) -> Option<&'static str> {
     if !word.starts_with('/') {
@@ -83,7 +81,7 @@ impl Node {
         Ok(text)
     }
 
-    /// reads what [`Node::render`] wrote, and nothing else: every line ends in a newline, and
+    /// reads what [`Node::render`] wrote, and nothing else. every line ends in a newline, and
     /// every word after its first is a word `render` would write.
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut node = Self::default();

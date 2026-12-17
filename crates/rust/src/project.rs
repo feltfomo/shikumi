@@ -1,10 +1,7 @@
-//! rust-project.json, rust-analyzer's project model for a build it doesn't run itself (its format
-//! is rust-analyzer's, read at its 2026-11-09 tag in `crates/project-model/src/project_json.rs`).
-//! each library is a crate, and each workspace member's binaries too: a package read from disk has
-//! its crate roots in its files on disk, so the editor and the analysis agree on them, and a
-//! build that changed its source needn't have put the source in the store; a registry crate's
-//! root is its unpacked crate in the store. what a build script gave, its `OUT_DIR`, cfgs and
-//! variables, and each proc macro's library come from a finished build's outputs.
+//! rust-project.json, rust-analyzer's project model for a build it doesn't run itself. its format
+//! is rust-analyzer's, read at its 2026-11-09 tag in `crates/project-model/src/project_json.rs`.
+//! where its crate roots and build script outputs come from is in
+//! docs/architecture/rust-backend.md, under rust-project.json.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -17,10 +14,13 @@ use shikumi_rust_builder::{DIRECTIVES, Directive, OUT_DIR};
 use crate::RustError;
 use crate::plan::{PkgSource, RustPlan};
 
-/// the project model for `plan`, given each unit's output, in plan order, the sysroot and its
-/// library's sources, which rust-analyzer reads `std` from, the path the model names each output
-/// at, which for one in Shikumi's cache is its stable name, and how to read a file a build script
-/// run recorded, at that path.
+/// the project model for `plan`, with each library as a crate and each workspace member's binaries
+/// too. it's given:
+///
+/// - each unit's output, in plan order;
+/// - the sysroot and its library's sources, which rust-analyzer reads `std` from;
+/// - the path the model names each output at, which for one in Shikumi's cache is its stable name;
+/// - how to read a file a build script run recorded, at that path.
 pub fn rust_project(
     plan: &RustPlan,
     outputs: &[StorePath],
@@ -32,6 +32,8 @@ pub fn rust_project(
     for krate in &plan.crates {
         let pkg = &plan.packages[krate.pkg];
         let root = match &pkg.source {
+            // a package read from disk keeps its roots on disk, so the editor and the analysis
+            // agree on them, and a build that changed its source needn't have put it in the store.
             PkgSource::Store { .. } => pkg.disk.to_string_lossy().into_owned(),
             PkgSource::Unit(unit) => named(&outputs[*unit]),
         };
@@ -100,10 +102,10 @@ pub fn rust_project(
 }
 
 /// where the project model names each proc macro whose copy, at `copies`, is on a filesystem that
-/// `runs` says runs no programs: a directory under the worktree's `.shikumi/proc-macros/`, one per
-/// unit, holding a copy of its dylib taken from its stable name in `names`, since an editor loads
-/// the dylib as code. each copy is said by name in the warnings, beside any that couldn't be made,
-/// whose proc macro the model names at its stable name.
+/// `runs` says runs no programs. an editor loads the dylib as code, so each gets a directory of
+/// its unit's under the worktree's `.shikumi/proc-macros/`, holding a copy taken from its stable
+/// name in `names`. the warnings name each copy, and each that couldn't be made, whose proc macro
+/// the model names at its stable name.
 pub fn place_proc_macros(
     plan: &RustPlan,
     outputs: &[StorePath],

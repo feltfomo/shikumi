@@ -1,7 +1,7 @@
-//! the operation counts record: how many filesystem syncs, creates, renames and removals, mounts
-//! and daemon connections one build made, a line per build of a bar's counted round. a counted
-//! build runs under [`shikumi_sandbox::count`], which slows every call it counts, so a counted
-//! round is never timed, and these lines live beside the timing records rather than in them.
+//! the operation counts record: how many of each [`Operation`] one build made, a line per build of
+//! a bar's counted round. a counted build runs under [`shikumi_sandbox::count`], which slows every
+//! call it counts. so a counted round is never timed, and these lines live beside the timing
+//! records rather than in them.
 
 use std::collections::BTreeMap;
 
@@ -44,12 +44,12 @@ pub struct Counted {
     /// what the measured checkout builds, as the run's records say it.
     #[serde(default)]
     pub checkout: Option<crate::identity::Built>,
-    /// where a diagnostic run placed Shikumi's own directories, as the run's records say it;
-    /// null for the layout Shikumi makes.
+    /// where a diagnostic run placed Shikumi's own directories, as the run's records say it. null
+    /// for the layout Shikumi makes.
     #[serde(default)]
     pub placement: Option<crate::placement::Placement>,
-    /// each program's share of `operations`, by the name of the file it ran, such as `rustc`;
-    /// `unknown` for calls whose caller had ended before it was named.
+    /// each program's share of `operations`, by the name of the file it ran, such as `rustc`.
+    /// `unknown` holds the calls whose caller had ended before it was named.
     pub programs: BTreeMap<String, Operations>,
 }
 

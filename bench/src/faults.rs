@@ -1,12 +1,6 @@
 //! `bar faults`: what each timed build of a bar's job, Shikumi's and Cargo's in the same rounds,
-//! met of the machine's memory: its process tree's major faults by the file each read and where
-//! that file lived, in memory or on disk, the time its threads spent switched out before each
-//! fault ended, and its counts of faults and switches beside its wall; the same over its first
-//! 50 ms, and over each late step a Shikumi build's trace names, on its own thread. it reads two
-//! system-wide captures on the monotonic clock, of major faults with their addresses and of
-//! context switches, as docs/bench/readings.md records them; the job's `cores record`, whose
-//! samples give each process's parent; its kept traces; and the machine's mount table, which says
-//! what filesystem each mapped file's device is.
+//! met of the machine's memory. docs/bench/readings.md, under what a build met of the machine's
+//! memory, says what it reads and prints.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -14,19 +8,21 @@ use std::path::Path;
 use shikumi_parallel::rayon::prelude::*;
 
 use crate::cores::{Edge, Record as Cores};
+use crate::ms;
 use crate::perf_data::{Mapping, Read, Sample};
 use crate::record::{Mechanism, Record};
 
 /// how long after its thread came back on a CPU a fault may end and still be the fault that
 /// stretch was spent in. a thread woken inside a fault goes on in the kernel to map the page and
-/// account the fault, which emits the event at the end of `handle_mm_fault` (mm/memory.c at
-/// v7.3, `mm_account_fault`), with no user code between, so the gap is the fault path's own
-/// work. the bound is a choice, not a measurement of that gap, and it isn't tuned to any run's
-/// figures. a larger one would take a stretch spent asleep in a syscall, after which the thread
-/// ran briefly and then took a fault that never blocked, as a swap-in from compressed memory
-/// doesn't. a smaller one would drop a fault whose path after waking is long, such as one that
-/// retried. either error moves faults between placed and unplaced, which the reading prints.
-pub const NEAR_NS: u64 = 1_000_000;
+/// account the fault. that emits the event at the end of `handle_mm_fault` (mm/memory.c at v7.3,
+/// `mm_account_fault`), with no user code between, so the gap is the fault path's own work.
+///
+/// the bound is a choice, not a measurement of that gap, and it isn't tuned to any run's figures.
+/// a larger one would take a stretch spent asleep in a syscall, after which the thread ran briefly
+/// and then took a fault that never blocked, as a swap-in from compressed memory doesn't. a
+/// smaller one would drop a fault whose path after waking is long, such as one that retried.
+/// either error moves faults between placed and unplaced, which the reading prints.
+pub const NEAR_NS: u64 = crate::MS;
 
 /// how far before a build's window its switch capture is read, so a stretch that began before
 /// the build's timer is still found.
@@ -158,7 +154,7 @@ impl<'r> Index<'r> {
         parents: &'r BTreeMap<i64, i64>,
         places: &'r Places,
     ) -> Self {
-        // each map is one pass over a list of millions, so the three passes run side by side; the
+        // each map is one pass over a list of millions, so the three passes run side by side. the
         // lists are in time order, so each key's times come out sorted.
         let ((by_tid, by_cpu), regions) = shikumi_parallel::rayon::join(
             || {
@@ -248,7 +244,7 @@ impl<'r> Index<'r> {
         (out < back && fault.at_ns - back <= NEAR_NS).then(|| back - out)
     }
 
-    /// the region of `pid`'s that held `addr` at `at_ns`, the latest mapped first; a pid with no
+    /// the region of `pid`'s that held `addr` at `at_ns`, the latest mapped first. a pid with no
     /// such region has its parent's, which a child keeps across fork until it execs.
     fn region(&self, pid: i64, at_ns: u64, addr: u64) -> Option<&'r Mapping> {
         let mut at = pid;
@@ -396,7 +392,7 @@ pub fn read(inputs: &Inputs<'_>) -> Result<Vec<Timed>, String> {
                 Ok(timer) => timer,
                 Err(why) => return Ok(timed(record, Err(why.clone()))),
             };
-            // the root's exec, from its COMM record, is its timer's start; the cores sample that
+            // the root's exec, from its COMM record, is its timer's start. the cores sample that
             // first listed it is within a sample's interval after.
             let from_ns = faults
                 .comms
@@ -421,7 +417,7 @@ struct LateWindow {
     name: String,
     ready_ns: u64,
     started_ns: u64,
-    /// the worker's thread id; none in a trace from before workers, whose one runtime thread was
+    /// the worker's thread id. none in a trace from before workers, whose one runtime thread was
     /// its root's main thread.
     worker: Option<u32>,
 }
@@ -460,7 +456,7 @@ fn timed(record: &Record, met: Result<Builds, String>) -> Timed {
 }
 
 /// each step of `record`'s kept trace that started late, as the late reader counts them, by its
-/// step's name and unit; none for a record whose trace wasn't kept, such as Cargo's.
+/// step's name and unit. none for a record whose trace wasn't kept, such as Cargo's.
 fn late_steps(record: &Record, traces: &Path) -> Result<Vec<LateWindow>, String> {
     let Some(kept) = crate::traces::kept(record, traces)? else {
         return Ok(Vec::new());
@@ -485,7 +481,7 @@ fn late_steps(record: &Record, traces: &Path) -> Result<Vec<LateWindow>, String>
 }
 
 /// each timed-build step's start and end, by row, round and candidate, as
-/// [`crate::placement::of_record`] names it: the bar marks one step per timed build, which
+/// [`crate::placement::of_record`] names it. the bar marks one step per timed build, which
 /// [`crate::bar::timed_build`] reads, so two Shikumi builds of one round are two steps.
 fn timed_marks(steps: &[crate::cores::StepLine]) -> BTreeMap<(String, u32, String), (u64, u64)> {
     let mut out: BTreeMap<(String, u32, String), (u64, u64)> = BTreeMap::new();
@@ -521,7 +517,6 @@ fn descendants(root: i64, children: &BTreeMap<i64, Vec<i64>>) -> BTreeSet<i64> {
 pub fn render(builds: &[Timed]) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
-    let ms = |ns: u64| ns as f64 / 1e6;
     const WRITING: &str = "writing to a String can't fail";
     // one stretch's line, then its `shown` most faulted files.
     let section = |out: &mut String, label: &str, met: &Met, shown: usize| {
@@ -574,7 +569,7 @@ pub fn render(builds: &[Timed]) -> String {
             Err(why) => writeln!(out, "  not read: {why}").expect(WRITING),
             Ok(builds) => {
                 section(&mut out, "its timer", &builds.whole, 8);
-                let first = format!("its first {} ms", START_NS / 1_000_000);
+                let first = format!("its first {} ms", START_NS / crate::MS);
                 section(&mut out, &first, &builds.start, 4);
                 for (step, met) in &builds.late {
                     let late = format!("late step {step}, on its own thread");
@@ -603,7 +598,7 @@ pub fn render(builds: &[Timed]) -> String {
 mod tests {
     use super::*;
 
-    const MS: u64 = 1_000_000;
+    use crate::MS;
 
     fn sample(pid: i64, tid: i64, cpu: u32, at_ns: u64, addr: Option<u64>) -> Sample {
         Sample {
@@ -672,11 +667,12 @@ mod tests {
         assert_eq!(places.of_dev(None), Place::NotRecorded);
     }
 
-    // a fault of the build's thread placed after its thread came back on the fault's CPU just
-    // before it ended gets that stretch and its file; one whose thread had run since gets none and
-    // is counted apart; a child's fault in a region its parent mapped is named by the parent's;
-    // each file's place is its device's filesystem, a tmpfs memory and btrfs disk; a fault and a
-    // switch outside the tree or the window aren't counted.
+    // - a fault of the build's thread placed after its thread came back on the fault's CPU just
+    //   before it ended gets that stretch and its file.
+    // - one whose thread had run since gets none and is counted apart.
+    // - a child's fault in a region its parent mapped is named by the parent's.
+    // - each file's place is its device's filesystem, a tmpfs memory and btrfs disk.
+    // - a fault and a switch outside the tree or the window aren't counted.
     #[test]
     fn a_build_s_faults_get_their_files_places_and_the_stretch_before_each() {
         let (faults, switches) = captures();
@@ -720,10 +716,10 @@ mod tests {
         }
     }
 
-    // a build whose root is 7, over a second from 0: its timer holds its three faults; its first
-    // 50 ms only the fault at 30 ms; and a late step from 100 to 450 ms of a trace from before
-    // workers only the root's own thread's fault there and its switch, not its child's fault at
-    // 400 ms.
+    // a build whose root is 7, over a second from 0. its timer holds its three faults. its first
+    // 50 ms holds only the fault at 30 ms. a late step from 100 to 450 ms of a trace from before
+    // workers holds only the root's own thread's fault there and its switch, not its child's
+    // fault at 400 ms.
     #[test]
     fn a_build_s_start_and_a_late_step_count_only_their_own_window_and_thread() {
         let (faults, switches) = captures();
@@ -813,6 +809,18 @@ mod tests {
         assert_eq!(
             (window("cargo"), window(plain), window(placed)),
             ((10, 20), (30, 40), (50, 60))
+        );
+    }
+
+    // the readings page says how near a fault's return has to be to count, the bound `NEAR_NS`
+    // holds.
+    #[test]
+    fn the_readings_page_states_the_bound_a_return_counts_within() {
+        let page = include_str!("../../docs/bench/readings.md").replace("\n", " ");
+        let bound = format!("within {} ms of the fault's end", NEAR_NS / crate::MS);
+        assert!(
+            page.contains(&bound),
+            "the readings page doesn't say {bound:?}"
         );
     }
 }

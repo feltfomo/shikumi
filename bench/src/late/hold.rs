@@ -1,13 +1,14 @@
 //! the Nix daemon over each timed Shikumi build's `hold` step, the one call that asks the daemon
-//! to hold the build's store paths: what its processes ran on their CPUs, from a cpu-clock
-//! capture, and what they switched off them in, from a switch capture, inside the step, with the
-//! rest of the step a remainder.
+//! to hold the build's store paths. a cpu-clock capture says what its processes ran on their CPUs
+//! inside the step, and a switch capture what they switched off them in. the rest of the step is a
+//! remainder.
 
 use std::path::Path;
 
 use shikumi_trace::Step;
 
 use super::owner::DaemonSamples;
+use crate::ms;
 use crate::record::Record;
 
 /// one `hold` step of a build, on the monotonic clock its captures use.
@@ -48,7 +49,6 @@ pub fn render_holds(
     period_ns: u64,
     switched: &DaemonSamples<usize>,
 ) -> String {
-    let ms = |ns: u64| ns as f64 / 1e6;
     let named = |counts: Option<&std::collections::BTreeMap<String, u64>>| -> (u64, String) {
         let Some(counts) = counts else {
             return (0, "none".to_owned());
@@ -96,7 +96,7 @@ mod tests {
     use super::super::owner::{IN_THE_PROGRAM, daemon_samples};
     use super::*;
 
-    const MS: u64 = 1_000_000;
+    use crate::MS;
 
     // a build's hold is read from its trace onto the captures' clock, and the daemon's samples
     // inside it, and none outside it or of another process, are what it ran and what it switched

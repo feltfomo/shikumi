@@ -151,7 +151,7 @@ mod tests {
     use super::*;
 
     // a waker's chain is named past the tracepoint's frames and the wakeup's own, so it says what
-    // the waker was doing; one with nothing past them is unnamed.
+    // the waker was doing. one with nothing past them is unnamed.
     #[test]
     fn a_waker_s_chain_is_named_past_the_wakeup_itself() {
         assert_eq!(

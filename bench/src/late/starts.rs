@@ -1,10 +1,9 @@
-//! how a build's run started its units' tasks, read from their lines: how many units each poll of
-//! the run's task started, what starting them cost by its parts, and each late ask's stretch from
-//! ready to ask split by its unit's start, into waiting to be spawned, waiting to be polled, and
-//! its task's own work before it asked.
+//! how a build's run started its units' tasks, read from their lines, and each late ask's stretch
+//! from ready to ask split by its unit's start.
 
 use std::collections::{BTreeMap, HashMap};
 
+use crate::ms;
 use shikumi_trace::{Late, Lateness, Line, Started};
 
 /// a build's starts, as [`of`] reads them.
@@ -87,7 +86,8 @@ impl AskParts {
         }
     }
 
-    /// waiting to be spawned, to be polled and the task's own work; none for an ask the run made.
+    /// waiting to be spawned, to be polled and the task's own work. all zero for an ask the run
+    /// made.
     fn task_parts(self) -> (u64, u64, u64) {
         match self {
             Self::ByRun { .. } => (0, 0, 0),
@@ -156,7 +156,7 @@ pub(super) fn of(lines: &[Line], late: &[Late]) -> Starts {
         // stretch, so the parts follow each other whatever order the readings came in.
         let (ready, asked) = (ask.allowed_ns, ask.at_ns.max(ask.allowed_ns));
         // an ask the run made itself, before the unit had a task, waited on the run's own work in
-        // its poll: there's no task to spawn or poll before it.
+        // its poll. there's no task to spawn or poll before it.
         let parts = if start
             .asked
             .is_some_and(|by_run| ask.at_ns <= by_run.start_ns)
@@ -189,7 +189,6 @@ pub(super) fn of(lines: &[Line], late: &[Late]) -> Starts {
 
 /// a build's starts as lines of the report.
 pub(super) fn render(starts: &Starts) -> String {
-    let ms = |ns: u64| ns as f64 / 1e6;
     let asks = &starts.asks;
     let each: String = asks
         .each
@@ -255,12 +254,12 @@ mod tests {
     use super::*;
     use shikumi_trace::Step;
 
-    const MS: u64 = 1_000_000;
+    use crate::MS;
 
     // a unit the run asked admission for before making its task: ready at 10 ms, gathered from 28
     // to its ask at 30, granted at 90, and its task made and spawned from 90 to 92. its late ask's
-    // 20 ms is the run's own work before it asked, none of it a wait to be spawned; its gathering
-    // is 2 ms, not the 62 ms to its wrapping; and its 60 ms from ask to grant is its own part.
+    // 20 ms is the run's own work before it asked, none of it a wait to be spawned. its gathering
+    // is 2 ms, not the 62 ms to its wrapping. its 60 ms from ask to grant is its own part.
     #[test]
     fn an_ask_the_run_makes_is_a_part_of_its_own() {
         let line: Line = serde_json::from_value(serde_json::json!({

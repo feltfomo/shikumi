@@ -1,7 +1,7 @@
 //! Cargo's critical path in one of a bar's builds, read from the report `cargo build --timings`
-//! writes: what Shikumi's path is held beside, in the same terms where the report can say them.
-//! where a bar takes it from is on docs/bench/bar.md, under Cargo's critical path. a
-//! line per build lives beside the timing records, never in them.
+//! writes. Shikumi's path is held beside it, in the same terms where the report can say them.
+//! docs/bench/bar.md, under Cargo's critical path, says where a bar takes it from. a line per build
+//! lives beside the timing records, never in them.
 
 use schemars::{JsonSchema, Schema};
 use serde::{Deserialize, Serialize};
@@ -36,18 +36,18 @@ pub struct CargoPath {
     /// the round whose timed Cargo build this one follows.
     pub round: u32,
     /// the untimed build's wall time, from its command's start to its exit, which its path sums
-    /// to: never the timed build's, which its row reports.
+    /// to. it's never the timed build's, which its row reports.
     pub wall_time_ns: u64,
     /// the report's resolution, which each of the path's stretches is to.
     pub resolution_ns: u64,
     /// how many jobs Cargo ran at most, as its report says.
     pub jobs: u32,
     /// the path, summed by what it was spent on, in the trace's terms:
-    /// - rustc's runs are the compile tool's;
+    /// - rustc's runs are the compile tool's.
     /// - a unit's wait between what let it start and its start, at an instant every job ran a
-    ///   rustc, is the job slots held by those rustc runs;
-    /// - the rest of that wait, and the wait before the first unit, is unrecorded, which the
-    ///   report doesn't name: Cargo's own work, or a slot it hadn't given yet;
+    ///   rustc, is the job slots held by those rustc runs.
+    /// - the rest of that wait, and the wait before the first unit, is unrecorded. the report
+    ///   doesn't name it: it's Cargo's own work, or a slot it hadn't given yet.
     /// - the time outside the report's clock, before it started and after the last unit, is
     ///   the end, which the report can't split.
     pub critical_path: Vec<Stretch>,
@@ -146,10 +146,10 @@ fn ns(seconds: f64) -> u64 {
 }
 
 impl Report {
-    /// reads the report Cargo 1.99.0 and 1.100.0 write (src/compiler/timings/), which names, for
-    /// each unit, when rustc ran and which units its end, or its metadata, let start; it doesn't
-    /// name when Cargo found a unit ready, nor what Cargo did between units, nor what ran before
-    /// its clock started or after its last unit.
+    /// reads the report Cargo 1.99.0 and 1.100.0 write (src/compiler/timings/). for each unit it
+    /// names when rustc ran and which units its end, or its metadata, let start. it doesn't name
+    /// when Cargo found a unit ready, what Cargo did between units, or what ran before its clock
+    /// started or after its last unit.
     fn read(html: &str) -> Result<Self, ContractError> {
         let refuse = |detail: &str| ContractError::new(format!("Cargo's timing report {detail}"));
         let data = html
@@ -315,7 +315,7 @@ mod tests {
             .map_or(0, |(_, ns)| *ns)
     }
 
-    const MS: u64 = 1_000_000;
+    use crate::MS;
 
     // Cargo 1.99.0 and 1.100.0 write `"sections": null` for a unit it has no sections for, as for
     // the test harnesses a tests build runs, and the report still reads: such a unit has no
@@ -333,11 +333,11 @@ mod tests {
     }
 
     // a unit let start by another's metadata, which waited while every job ran a rustc, waited
-    // behind those rustc runs; its wait with a job free is Cargo's own, which the report doesn't
-    // name; the path sums to the build's wall time.
+    // behind those rustc runs. its wait with a job free is Cargo's own, which the report doesn't
+    // name. the path sums to the build's wall time.
     #[test]
     fn a_wait_while_every_job_runs_rustc_is_held_by_them() {
-        // two jobs. c0 runs 0.05-0.45 s, and its metadata at 0.15 s unblocks c2; c1 runs
+        // two jobs. c0 runs 0.05-0.45 s, and its metadata at 0.15 s unblocks c2. c1 runs
         // 0.15-0.35 s, so c2, ready at 0.15 s, finds both jobs running a rustc until 0.35 s, then
         // one free until it starts at 0.45 s, and runs to 0.65 s.
         let units = format!(

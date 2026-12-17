@@ -17,6 +17,7 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 shikumi-contract.workspace = true
 shikumi-action.workspace = true
+shikumi-closed.workspace = true
 shikumi-derivation.workspace = true
 shikumi-descriptors.workspace = true
 shikumi-engine.workspace = true

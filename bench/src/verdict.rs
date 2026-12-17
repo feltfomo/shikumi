@@ -1,15 +1,7 @@
 //! the bar's verdict: for each set of records, fixture, selection and judged scenario, the cold
-//! build included, Shikumi's wall time against Cargo's from the same rounds, the count of rounds
-//! Shikumi won, each side's median CPU as the machine's, the same row from the last campaign, and
-//! where Shikumi's time went: the compiler's and the linker's own time along its critical path,
-//! which is the floor its wall time is held to, and the rest of the gap by what it was spent on.
-//!
-//! a round is one pair: the two candidates built the same workspace in it, one after the other,
-//! under whatever load the machine had then. a row fails when the median of its paired
-//! differences, Shikumi's wall minus Cargo's in each round, is above zero, when Shikumi's median is
-//! above the last campaign's for the same row, or when a build of Shikumi's waited for something
-//! its trace didn't say. none of these has a margin: a spread of paired differences is answered
-//! with more rounds, which the campaign states, never by the verdict.
+//! build included, Shikumi's wall time against Cargo's from the same rounds, and where Shikumi's
+//! time went. docs/bench/bar.md, under "The verdict", says what a row holds, how its rounds pair
+//! and when it fails.
 
 use std::collections::BTreeMap;
 
@@ -26,7 +18,7 @@ pub struct Side {
     pub median_ns: u64,
     pub min_ns: u64,
     pub max_ns: u64,
-    /// the job's CPU over the build, user and system, as a median: its own cgroup's and the
+    /// the job's CPU over the build, user and system, as a median. it's its own cgroup's and the
     /// daemon's, so both candidates are charged for their work wherever it ran, and for the
     /// daemon's other clients too, as [`crate::measure::charge_daemon`] says. none when a round's
     /// record has no job's CPU.
@@ -45,7 +37,7 @@ pub struct Paired {
 }
 
 impl Paired {
-    /// the differences of the rounds `pairs`, each Shikumi's wall then Cargo's; none without a
+    /// the differences of the rounds `pairs`, each Shikumi's wall then Cargo's. none without a
     /// pair. the median of an even count is the lower middle one, as a side's is.
     pub fn of(pairs: &[(u64, u64)]) -> Option<Self> {
         let mut differences: Vec<i64> = pairs
@@ -81,9 +73,9 @@ pub enum Failure {
     /// [`shikumi_trace::held`]: a step queued behind that worker could wait the poll out.
     Held,
     /// a record of Shikumi's says nothing of its waits or its critical path, which every record
-    /// a current bench writes does: only the last campaign's records, read as the baseline, may.
-    /// or its path crosses a compile or link that didn't say when its tool ran, so the floor
-    /// can't be told from the program's own work.
+    /// a current bench writes does. only the last campaign's records, read as the baseline, may
+    /// lack them. a record also fails this way when its path crosses a compile or link that
+    /// didn't say when its tool ran, so the floor can't be told from the program's own work.
     Unmeasured,
 }
 
@@ -109,7 +101,7 @@ pub enum Verdict {
 pub struct Row {
     /// the label the records were given, such as the environment they were taken in.
     pub records: String,
-    /// the Shikumi build the row measured, as [`crate::identity::Built::name`] names it; none
+    /// the Shikumi build the row measured, as [`crate::identity::Built::name`] names it. none
     /// for records that don't say.
     pub candidate: Option<String>,
     pub fixture: String,
@@ -122,7 +114,7 @@ pub struct Row {
     /// rounds Shikumi's wall time was lower in, of the rounds both candidates built.
     pub wins: usize,
     pub pairs: usize,
-    /// the paired differences the row is judged on; none for a row with no pair.
+    /// the paired differences the row is judged on. none for a row with no pair.
     pub paired: Option<Paired>,
     pub verdict: Verdict,
     /// the critical path of Shikumi's median round, by what it was spent on: what's
@@ -134,10 +126,10 @@ pub struct Row {
     /// the round it was in.
     pub late: Vec<(u32, LateStep)>,
     /// each poll of Shikumi's builds that held its worker past the late bound, with the round it
-    /// was in; any fails the row.
+    /// was in. any fails the row.
     pub held: Vec<(u32, crate::record::HeldPoll)>,
     /// for a row in a copy of its own, its control's Shikumi side from the same records and
-    /// candidate, where they measured it; the control is the row's scenario's.
+    /// candidate, where they measured it. the control is the row's scenario's.
     pub control: Option<Side>,
 }
 
@@ -221,9 +213,9 @@ pub struct Measured {
     key: Key,
     cargo: bool,
     /// the Shikumi build a Shikumi record measured. a run can time two builds beside one Cargo,
-    /// so each is a row of its own, every one paired with that Cargo's builds; none for Cargo's.
+    /// so each is a row of its own, every one paired with that Cargo's builds. none for Cargo's.
     candidate: Option<String>,
-    /// what the Shikumi build placed, which makes its row a diagnostic; none for the layout
+    /// what the Shikumi build placed, which makes its row a diagnostic. none for the layout
     /// Shikumi makes, and for Cargo's.
     placed: Option<String>,
     /// the file the record was read from. a round pairs two builds of one job, so rounds of two
@@ -247,7 +239,7 @@ pub struct Measured {
 
 impl Measured {
     /// `record` as the verdict reads it, from the set labelled `label` and the job's file
-    /// numbered `job`; none for a scenario the bar doesn't judge.
+    /// numbered `job`. none for a scenario the bar doesn't judge.
     pub fn of(label: &str, job: u32, record: &Record) -> Option<Self> {
         let scenario = record.scenario();
         if !judged(scenario) {
@@ -935,7 +927,7 @@ fn opening(rows: &[Row]) -> String {
 /// the rows as a markdown table, then each row's steps past the late bound: how many are late by
 /// the trace's rule beside how many the bound alone counts, the workers' wait for a CPU
 /// across them on its own line, and each step, marked where its wait for a CPU kept it from
-/// being late; then each row's gap above its floor by what it was spent on, its findings named.
+/// being late. then each row's gap above its floor by what it was spent on, its findings named.
 pub fn render(rows: &[Row]) -> String {
     use crate::table::{Align, Table};
     let seconds = crate::table::seconds;
@@ -1151,14 +1143,14 @@ pub fn render(rows: &[Row]) -> String {
 pub struct CountedBuild {
     key: Key,
     cargo: bool,
-    /// the Shikumi build counted, as a row names it; none for Cargo's.
+    /// the Shikumi build counted, as a row names it. none for Cargo's.
     candidate: Option<String>,
     built: u32,
     operations: crate::counts::Operations,
 }
 
 impl CountedBuild {
-    /// `counted` as the verdict reads it, from the set labelled `label`; none for a scenario the
+    /// `counted` as the verdict reads it, from the set labelled `label`. none for a scenario the
     /// bar doesn't judge.
     pub fn of(label: &str, counted: &crate::counts::Counted) -> Option<Self> {
         if !judged(counted.scenario) {
@@ -1289,7 +1281,7 @@ mod tests {
     fn stretch(on: Critical, ms: u64) -> Stretch {
         Stretch {
             on: on.into(),
-            ns: ms * 1_000_000,
+            ns: ms * crate::MS,
         }
     }
 
@@ -1439,7 +1431,7 @@ mod tests {
     }
 
     // a row's counts set Shikumi's beside Cargo's, per crate the scenario builds, each the median
-    // of its counted rounds; an operation neither made is left out, and a scenario that builds
+    // of its counted rounds. an operation neither made is left out, and a scenario that builds
     // nothing says so rather than dividing by it.
     #[test]
     fn counts_are_shown_per_crate_beside_cargo_s() {
@@ -1476,7 +1468,7 @@ mod tests {
         );
     }
 
-    // a paired median above zero fails, however close and whatever the ranges; a paired median of
+    // a paired median above zero fails, however close and whatever the ranges. a paired median of
     // zero ties, and one below meets.
     #[test]
     fn a_paired_median_above_zero_fails_and_only_zero_ties() {
@@ -1496,9 +1488,9 @@ mod tests {
     #[test]
     fn a_row_s_verdict_comes_from_its_pairs_not_its_medians() {
         let verdict = |ours, theirs| rows(&paired(ours, theirs), &[])[0].verdict.clone();
-        // medians 30 against 25 would fail; the pairs differ by -1, -1 and +7.
+        // medians 30 against 25 would fail. the pairs differ by -1, -1 and +7.
         assert_eq!(verdict(&[10, 30, 32], &[11, 31, 25]), Verdict::Met);
-        // medians 20 against 25 would meet; the pairs differ by +1, +1 and -15.
+        // medians 20 against 25 would meet. the pairs differ by +1, +1 and -15.
         assert_eq!(
             verdict(&[12, 20, 30], &[11, 19, 45]),
             Verdict::Failed(Failure::SlowerThanCargo, Vec::new())
@@ -1526,7 +1518,7 @@ mod tests {
     }
 
     // each round's conditions are read across both candidates' builds in it: the outside cores
-    // over their walls, the least memory and swap, and the stalls summed; a round none of whose
+    // over their walls, the least memory and swap, and the stalls summed. a round none of whose
     // records say is left out.
     #[test]
     fn a_round_s_conditions_are_read_across_its_builds() {
@@ -1610,7 +1602,7 @@ mod tests {
         );
     }
 
-    // a row slower than the same row in the last campaign fails, by any amount; one no slower
+    // a row slower than the same row in the last campaign fails, by any amount. one no slower
     // than it is judged on the rest, and a row the last campaign didn't have has nothing to be
     // slower than.
     #[test]
@@ -1686,7 +1678,7 @@ mod tests {
     }
 
     // an older record's critical path charged its waits as its version did, so the gap read from
-    // one says which version it was and what that version charged a wait to; a current record's
+    // one says which version it was and what that version charged a wait to. a current record's
     // says nothing more. a retired step on an older path is named as it was, and is a finding.
     #[test]
     fn a_gap_read_from_an_older_record_names_its_version() {
@@ -1723,7 +1715,7 @@ mod tests {
 
     // the floor is the compiler's and the linker's own time along the median round's critical
     // path. a planted step that isn't either, and isn't a full resource, is named a finding with
-    // its time; a path of only the tools' runs and a queue for a slot names none.
+    // its time. a path of only the tools' runs and a queue for a slot names none.
     #[test]
     fn a_step_on_the_critical_path_that_isn_t_the_compiler_is_named() {
         let mut all = paired(&[100], &[200]);
@@ -1761,7 +1753,7 @@ mod tests {
     #[test]
     fn a_wait_behind_a_named_holder_is_named_by_it() {
         use shikumi_trace::{Release, Span, SpanId, Tail};
-        let ms = 1_000_000;
+        let ms = crate::MS;
         let span = |at: u32| -> SpanId { serde_json::from_value(serde_json::json!(at)).unwrap() };
         let lock = Resource::WriteLock;
         let spans = [
@@ -1815,7 +1807,7 @@ mod tests {
     }
 
     // a compile span on the path is split into rustc's own run, the floor, and the builder's work
-    // around it, which the table gives beside the floor and names a finding; a compile whose
+    // around it, which the table gives beside the floor and names a finding. a compile whose
     // program didn't say when rustc ran can't be split, so its row isn't measured, however fast.
     #[test]
     fn a_compile_span_is_reported_only_with_rustc_s_own_run() {
@@ -1851,7 +1843,7 @@ mod tests {
         );
     }
 
-    // every current record of Shikumi's says what its build waited for and its critical path;
+    // every current record of Shikumi's says what its build waited for and its critical path.
     // one that doesn't, as a record that lost them would, fails its row instead of passing with
     // no floor and no findings. Cargo's say neither, and that's no failure.
     #[test]
@@ -1952,7 +1944,7 @@ mod tests {
     }
 
     // a build that waited for what its trace didn't say fails its row, however fast it was, and
-    // the table names the step; the same row with only real waits is judged by its times.
+    // the table names the step. the same row with only real waits is judged by its times.
     #[test]
     fn a_late_step_fails_its_row_and_is_named() {
         let late = LateStep {
@@ -2036,8 +2028,8 @@ mod tests {
             step: Step::Connect.into(),
             unit: None,
             what: shikumi_trace::Lateness::Started,
-            by_ns: by_ms * 1_000_000,
-            cpu_wait_ns: waited_ms.map(|ms| ms * 1_000_000),
+            by_ns: by_ms * crate::MS,
+            cpu_wait_ns: waited_ms.map(|ms| ms * crate::MS),
         };
         let judged = |late: Vec<LateStep>| {
             rows(

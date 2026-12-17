@@ -1,9 +1,10 @@
 //! the per-unit compiler comparison: each unit's rustc under Shikumi against the same unit's under
-//! Cargo, from the timer's runs over several rounds of cold builds of one workspace, both tools on
-//! one comparison toolchain. per unit, the median and spread of its wall and CPU under each tool;
-//! which differ, and how; where the seconds Shikumi loses go, on its critical path and off it; the
-//! units only one tool built; and the flags and variables that differ between two tools' runs of
-//! one unit.
+//! Cargo. it reads the timer's runs over several rounds of cold builds of one workspace, both tools
+//! on one comparison toolchain. it gives:
+//! - per unit, the median and spread of its wall and CPU under each tool, which differ, and how.
+//! - where the seconds Shikumi loses go, on its critical path and off it.
+//! - the units only one tool built.
+//! - the flags and variables that differ between two tools' runs of one unit.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -205,12 +206,13 @@ pub struct Compared {
 }
 
 /// what differs between two tools' runs of one unit, cut to what isn't where each keeps its
-/// files: the arguments only one has, and the variables that differ, a variable only one side has
-/// named without its value, since the caller's environment reaches Cargo's rustc whole.
+/// files.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Flags {
     pub only_shikumi: Vec<String>,
     pub only_cargo: Vec<String>,
+    /// the variables that differ. a variable only one side has is named without its value, since
+    /// the caller's environment reaches Cargo's rustc whole.
     pub env: Vec<String>,
 }
 
@@ -228,11 +230,13 @@ pub struct Comparison {
     pub common: Flags,
     /// what else differs, by unit.
     pub flags: BTreeMap<Unit, Flags>,
-    /// what Shikumi lost summed over every unit, and over its critical path's alone.
+    /// what Shikumi lost summed over every unit.
     pub lost_ns: i64,
+    /// what Shikumi lost summed over its critical path's units alone.
     pub path_lost_ns: i64,
-    /// how many units lost anything, and the five that lost most's share of what they lost.
+    /// how many units lost anything.
     pub losing: usize,
+    /// the five units that lost most, as their share of what every losing unit lost.
     pub top_five_share: f64,
 }
 
@@ -472,7 +476,7 @@ fn carrying(comparison: &Comparison, unit: &Compared) -> String {
         reading => out.push_str(&format!("; {reading}.\n")),
     }
     // a unit's own flags are what a reader came for, so the summary names them rather than send
-    // the reader to a block hundreds of lines down; past a handful it names the first few.
+    // the reader to a block hundreds of lines down. past a handful it names the first few.
     const NAMED: usize = 8;
     let Some(flags) = comparison.flags.get(&unit.unit) else {
         out.push_str("    no flags of its own differ; only those that differ for every unit\n");
@@ -571,7 +575,7 @@ pub fn render(comparison: &Comparison, walls: &[Walls]) -> String {
         other => other.replacen("Shikumi ", "was ", 1),
     };
     out.push('\n');
-    // the build's wall comes first: it's what a person waits on, and the rustc sums below only
+    // the build's wall comes first. it's what a person waits on, and the rustc sums below only
     // say where it went.
     out.push_str(&wrap(&if walls.is_empty() {
         "The job's records hold no round of the cold row with both this build and Cargo's, so \
@@ -604,7 +608,7 @@ pub fn render(comparison: &Comparison, walls: &[Walls]) -> String {
         comparison.losing,
         comparison.top_five_share * 100.0
     )));
-    // the units that carry the critical path's difference, the way it went: the path is what the
+    // the units that carry the critical path's difference, the way it went. the path is what the
     // build's wall waits on, so its units are the ones worth reading first.
     let on_path: Vec<&Compared> = comparison.units.iter().filter(|u| u.on_path).collect();
     let pool = if on_path.is_empty() {
@@ -716,11 +720,11 @@ pub fn render(comparison: &Comparison, walls: &[Walls]) -> String {
 mod tests {
     use super::*;
 
-    const MS: u64 = 1_000_000;
+    use crate::MS;
 
     // the comparison shows only what differs in what the tools asked rustc for. a package's
-    // directory is named by the package, not where each tool keeps it, and a flag that spells
-    // out rustc's default reads as leaving it off, or a unit that differs by those alone would
+    // directory is named by the package, not where each tool keeps it. a flag that spells out
+    // rustc's default reads as leaving it off. otherwise a unit that differs by those alone would
     // bury the flags that do differ. a real difference still shows beside them.
     #[test]
     fn a_location_or_a_spelled_out_default_is_no_difference() {
@@ -799,8 +803,8 @@ mod tests {
     }
 
     // two builds of one crate with the same features, each linking another build of a
-    // dependency, are two units under either tool, and pair
-    // across the tools by what they link, however each tool names its files.
+    // dependency, are two units under either tool. they pair across the tools by what they link,
+    // however each tool names its files.
     #[test]
     fn builds_of_one_crate_linking_other_builds_are_two_units() {
         let cargo = |name: &str, extra: &str, cfg: &[&str], externs: &[(&str, &str)]| {
@@ -1010,7 +1014,7 @@ mod tests {
         assert_eq!(c.units[0].wide, Some(Tool::Shikumi));
     }
 
-    // a loss on the critical path can hide under a gain off it in the sum over every unit; the
+    // a loss on the critical path can hide under a gain off it in the sum over every unit. the
     // path's own sum shows it.
     #[test]
     fn a_loss_on_the_path_hidden_by_a_gain_off_it_shows_in_the_path_s_sum() {
@@ -1049,7 +1053,7 @@ mod tests {
     }
 
     // a run is on the path when the path names its package and most of its wall is inside the
-    // path's stretches, by the clock the trace and the timer share: one mostly outside isn't, and
+    // path's stretches, by the clock the trace and the timer share. one mostly outside isn't, and
     // neither is one beside the path at the same time that the path doesn't name.
     #[test]
     fn a_run_the_path_names_and_mostly_inside_it_is_on_it() {
@@ -1086,7 +1090,7 @@ mod tests {
         assert_eq!(package_of("fetch"), None);
     }
 
-    // a trace's span times are from its start, and the timer's from the machine's monotonic clock:
+    // a trace's span times are from its start, and the timer's from the machine's monotonic clock.
     // the path's stretches are put on the timer's clock by the header's start.
     #[test]
     fn the_path_s_stretches_are_on_the_monotonic_clock() {
@@ -1103,7 +1107,7 @@ mod tests {
         assert_eq!(path.packages, [("a".to_owned(), "1.0.0".to_owned())].into());
     }
 
-    // four rounds give no unit a verdict, and five do; the report says which.
+    // four rounds give no unit a verdict, and five do. the report says which.
     #[test]
     fn no_verdict_below_five_rounds_and_one_at_five() {
         let each = |i: u64| {
@@ -1121,9 +1125,9 @@ mod tests {
     }
 
     // the report opens by saying how far apart the tools were, which way, and on which unit, so a
-    // reader learns what the gap is before any table: a planted round where one unit on the
+    // reader learns what the gap is before any table. a planted round where one unit on the
     // critical path took Shikumi 2 s longer names that unit, the 2 s, the direction in words and
-    // the flag only it was given. its table lines up, cut to what answers the question: one round
+    // the flag only it was given. its table lines up, cut to what answers the question. one round
     // has no spreads and no readings, so neither gets a column.
     #[test]
     fn the_summary_names_the_gap_its_direction_and_the_unit_that_carries_it() {

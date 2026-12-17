@@ -28,7 +28,7 @@ pub struct Thread {
     /// when its records begin and end: outside them, nothing was there to observe it.
     pub(super) from: u64,
     pub(super) to: u64,
-    /// its wakeups from a wakeup capture, by when, and the stretch that capture was on for; none
+    /// its wakeups from a wakeup capture, by when, and the stretch that capture was on for. none
     /// when no wakeup capture was on for its build.
     pub(super) woken: Option<(Vec<Woken>, (u64, u64))>,
 }
@@ -49,7 +49,7 @@ impl Thread {
     /// the thread `tid`'s stretches from a system-wide capture's switches, every task's, each
     /// CPU's in time order, read only within `decoded`, ranges on the capture's clock. each sample
     /// names the task leaving its CPU, so the thread held that CPU from the sample before its own
-    /// there. it's off from a switch-out until a later switch-in a record says; where none does,
+    /// there. it's off from a switch-out until a later switch-in a record says. where none does,
     /// the time is left to no stretch. a stretch is made only between two records in the same
     /// range, since the time between ranges wasn't read and could hold any switch, and only where
     /// none of `losses` could lie between them, since a lost record could be any switch too.

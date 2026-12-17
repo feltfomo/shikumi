@@ -31,7 +31,7 @@ struct Regions {
 #[derive(Debug)]
 struct Table {
     /// the file's inode as it was read, which a mapping of the file at this path names too. the
-    /// device isn't compared: the kernel's device for a file needn't be the one `stat` gives it,
+    /// device isn't compared. the kernel's device for a file needn't be the one `stat` gives it,
     /// as on btrfs, where `stat` gives the subvolume's.
     ino: u64,
     /// each load segment's file offset, its length in the file, and its address.
@@ -74,7 +74,7 @@ impl UserSymbols {
         Self { regions, tables }
     }
 
-    /// `ip` in process `pid` at `at_ns`, by its symbol, demangled; or why it has none.
+    /// `ip` in process `pid` at `at_ns`, by its symbol, demangled, or why it has none.
     pub fn name(&self, pid: i64, at_ns: u64, ip: u64) -> String {
         let Some(mapping) = self.mapping(pid, at_ns, ip) else {
             return "[no mapping holds it]".to_owned();
@@ -157,10 +157,9 @@ pub(crate) mod tests {
         std::hint::black_box(7)
     }
 
-    /// the region of this process that holds `marker`, as its own `/proc/self/maps` line says,
-    /// the way an MMAP2 record of it reads: the device and inode as the kernel's mapping names
-    /// them, the device not necessarily the one `stat` gives the file, as on btrfs, where `stat`
-    /// gives a subvolume's.
+    /// the region of this process that holds `marker`, as its own `/proc/self/maps` line says it.
+    /// it reads the way an MMAP2 record of it does, with the device and inode as the kernel's
+    /// mapping names them.
     pub(crate) fn marker_mapping(pid: i64) -> Mapping {
         let address = marker as fn() -> u64 as usize as u64;
         let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
@@ -195,9 +194,9 @@ pub(crate) mod tests {
     }
 
     // an address inside a function of a mapped file is named by that function, demangled, from
-    // the file's own symbol table, whatever device the mapping names, since the kernel's device
-    // for a file needn't be the one `stat` gives it; a mapping whose inode isn't the file's at its
-    // path, and an address no mapping of its process holds, say so rather than name something else.
+    // the file's own symbol table, whatever device the mapping names. a mapping whose inode isn't
+    // the file's at its path says so rather than name something else. so does an address no
+    // mapping of its process holds.
     #[test]
     fn a_user_address_is_named_by_the_function_of_the_file_mapped_there() {
         let address = marker as fn() -> u64 as usize as u64;

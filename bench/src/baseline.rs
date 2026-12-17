@@ -1,7 +1,5 @@
-//! the plain-Cargo baseline every other candidate is compared against. for each iteration and each
-//! incremental setting it builds a freshly generated workspace in place, with its own target
-//! directory, through the scenarios in the only order that makes them meaningful: cold, no-op,
-//! then the edits stacked on each other, each build reusing the session the previous one left.
+//! the plain-Cargo baseline every other candidate is compared against, and the isolated Cargo
+//! command every Cargo build of the bench runs.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -94,19 +92,23 @@ fn io_error(context: impl Into<String>) -> impl FnOnce(io::Error) -> BaselineErr
 /// home and a temporary directory. everything else Cargo or rustc reads is set by the row or left
 /// unset, so a build is the same whoever starts the bench. a redirected target directory, extra
 /// flags, a profile, another rustc or a wrapper would each make the baseline something else
-/// without the record saying so, and a session's own variables would reach every rustc Cargo
-/// runs, which the per-unit comparison then reads as a difference between the tools.
+/// without the record saying so. a session's own variables would reach every rustc Cargo runs,
+/// which the per-unit comparison then reads as a difference between the tools.
 const KEPT_ENV: &[&str] = &["PATH", "HOME", "TMPDIR"];
 
-/// the same for configuration files: the user's own is left out by giving Cargo a home of its own,
-/// the target directory is overridden, and an ancestor of the work directory, or the home, whose
-/// Cargo config sets what can't be overridden, such as rustflags, a wrapper or a profile, is
-/// refused before anything is written. the workspace's own configs apply, rustflags included, as
-/// they do to Shikumi's side, which refuses rustflags from outside the repository. a config that
-/// replaces sources or names a linker, as the Nix build sandbox's does, is allowed. a wrapper isn't overridden with `--config`: an empty `build.rustc-wrapper`, the one
-/// value that would clear an ancestor's, turns off Cargo's cache of `rustc -vV`, which makes every
-/// build pay probes plain Cargo doesn't (Cargo 1.99.0 and 1.100.0, src/util/rustc.rs,
-/// `Cache::load`).
+/// the same for configuration files.
+///
+/// - the user's own is left out by giving Cargo a home of its own.
+/// - the target directory is overridden.
+/// - an ancestor of the work directory, or the home, whose Cargo config sets what can't be
+///   overridden, such as rustflags, a wrapper or a profile, is refused before anything is written.
+/// - the workspace's own configs apply, rustflags included, as they do to Shikumi's side, which
+///   refuses rustflags from outside the repository.
+/// - a config that replaces sources or names a linker, as the Nix build sandbox's does, is allowed.
+///
+/// a wrapper isn't overridden with `--config`. an empty `build.rustc-wrapper`, the one value that
+/// would clear an ancestor's, turns off Cargo's cache of `rustc -vV`. every build would then pay
+/// probes plain Cargo doesn't (Cargo 1.99.0 and 1.100.0, src/util/rustc.rs, `Cache::load`).
 #[derive(Debug, Clone)]
 pub struct Isolation {
     /// what a build takes from the environment the bench was started in.
@@ -114,9 +116,9 @@ pub struct Isolation {
     /// the Cargo home every build shares, when the fixture brings one: a checkout's, which holds
     /// the registry crates it resolves offline. without one, each build directory has its own.
     home: Option<PathBuf>,
-    /// the rustc every build is given as `RUSTC`, the one beside the Shikumi build it's measured
-    /// against; without one, the baseline's, Cargo finds rustc on the stated `PATH` as it would
-    /// for a user.
+    /// the rustc every build is given as `RUSTC`: the one beside the Shikumi build it's measured
+    /// against. without one, as in the baseline, Cargo finds rustc on the stated `PATH` as it
+    /// would for a user.
     rustc: Option<PathBuf>,
 }
 
@@ -211,10 +213,10 @@ fn refuse_config_in(dir: &Path) -> Result<(), BaselineError> {
 }
 
 /// the first setting in a Cargo config that changes how rustc builds and that the baseline can't
-/// override from its environment: a profile or env table, rustflags under `build` or a `target`
-/// table, or a `build` key for the compiler, its wrappers, target or parallelism. the target
-/// directory and incremental are overridden instead. read line by line rather than as TOML: a
-/// dotted key or a table header names the setting either way.
+/// override from its environment. that's a profile or env table, rustflags under `build` or a
+/// `target` table, or a `build` key for the compiler, its wrappers, target or parallelism. the
+/// target directory and incremental are overridden instead. the config is read line by line
+/// rather than as TOML, since a dotted key or a table header names the setting either way.
 fn configures_build(text: &str) -> Option<String> {
     const BUILD: &[&str] = &[
         "rustc",
@@ -304,7 +306,9 @@ pub const SEQUENCE: [Scenario; 6] = [
 pub const BACK_TO_BACK: [Scenario; 2] = [Scenario::BackToBackLeafEdit, Scenario::BackToBackHubEdit];
 
 /// runs every scenario and hands each record to `sink` as soon as it's measured, so an interrupted
-/// run keeps what it finished.
+/// run keeps what it finished. each iteration and incremental setting builds a freshly generated
+/// workspace in place, with its own target directory, through [`SEQUENCE`]. each build reuses the
+/// session the previous one left.
 pub fn run(
     config: &BaselineConfig,
     sink: &mut dyn FnMut(&Record) -> io::Result<()>,
@@ -631,7 +635,7 @@ mod tests {
         let path = std::env::var_os("PATH").unwrap();
         let launching = [
             ("PATH".into(), path.clone()),
-            ("SHIKUMI_PLANTED_SESSION".into(), "agent".into()),
+            ("SHIKUMI_PLANTED_SESSION".into(), "launcher".into()),
             ("CARGO_PROFILE_DEV_OPT_LEVEL".into(), "3".into()),
         ];
         let isolation = Isolation::new(dir.path(), None, launching).unwrap();
@@ -762,7 +766,7 @@ mod tests {
 
     // the Nix build sandbox vendors crates through a Cargo config in `/build/.cargo`, above every
     // temporary directory there, which also names the target's linker (nixpkgs f9a75f41,
-    // pkgs/build-support/rust/hooks/cargo-setup-hook.sh, with its flags taken out by the checks);
+    // pkgs/build-support/rust/hooks/cargo-setup-hook.sh, with its flags taken out by the checks).
     // that changes nothing the baseline measures.
     #[test]
     fn a_vendoring_config_above_the_workspace_is_allowed() {
@@ -854,7 +858,7 @@ mod tests {
 
     #[test]
     fn a_count_other_than_the_model_predicts_is_rejected() {
-        // an edit that landed in the hub instead of a leaf rebuilds everything; only the exact
+        // an edit that landed in the hub instead of a leaf rebuilds everything. only the exact
         // count tells that apart from a one-function edit.
         assert!(check_compiled(Scenario::OneFunctionEdit, 4, 1).is_err());
         assert!(check_compiled(Scenario::PublicSignatureEdit, 1, 4).is_err());

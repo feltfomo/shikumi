@@ -12,7 +12,7 @@ use crate::record::Stall;
 pub enum OwnRead<T> {
     /// the step ran in no cgroup of its own, so nothing is its own.
     Uncounted,
-    /// its cgroup didn't give the count, as a kernel without it doesn't; never read as none.
+    /// its cgroup didn't give the count, as a kernel without it doesn't. it's never read as none.
     NotRead,
     Read(T),
 }
@@ -32,20 +32,22 @@ pub struct StepStall {
     pub name: String,
     pub depth: usize,
     pub wall_ns: u64,
-    /// the machine's stall over the step; none where either end's sample has no pressure.
+    /// the machine's stall over the step. none where either end's sample has no pressure.
     pub machine: Option<Stall>,
     /// the stall of the tasks in the step's own cgroup.
     pub own: OwnRead<Stall>,
-    /// pages the machine swapped in and out over the step; none where vmstat gave no count.
+    /// pages the machine swapped in and out over the step. none where vmstat gave no count.
     pub swapped: Option<Swapped>,
     /// pages the step's own cgroup swapped in and out.
     pub own_swapped: OwnRead<Swapped>,
-    /// /proc/meminfo's `Dirty` and `Writeback` at the step's start, from the last sample at or
-    /// before it, in bytes: what the step began with still to write.
+    /// /proc/meminfo's `Dirty` at the step's start, in bytes, from the last sample at or before
+    /// it. it's what the step began with still to write.
     pub start_dirty: Option<u64>,
+    /// /proc/meminfo's `Writeback` at the step's start, read as `start_dirty` is.
     pub start_writeback: Option<u64>,
-    /// the most /proc/meminfo's `Dirty` and `Writeback` held over the step, in bytes.
+    /// the most /proc/meminfo's `Dirty` held over the step, in bytes.
     pub most_dirty: Option<u64>,
+    /// the most /proc/meminfo's `Writeback` held over the step, in bytes.
     pub most_writeback: Option<u64>,
     /// every process that wrote inside the step, most written first.
     pub writers: Vec<Writer>,
@@ -53,10 +55,12 @@ pub struct StepStall {
 
 impl StepStall {
     /// the time over the step some task outside its own cgroup was stalled while none of the
-    /// cgroup's was: the machine's `some` less the cgroup's, which lies inside it. `full` has no
-    /// such difference: it's the time every non-idle task of its scope was stalled at once
-    /// (Documentation/accounting/psi.rst, as docs.kernel.org served it on 2026-12-10), so the
-    /// machine's full time lies inside the cgroup's, not beside it. none unless both are read.
+    /// cgroup's was. it's the machine's `some` less the cgroup's, which lies inside it. none
+    /// unless both are read.
+    ///
+    /// `full` has no such difference. it's the time every non-idle task of its scope was stalled
+    /// at once, per Documentation/accounting/psi.rst as docs.kernel.org served it on 2026-12-10.
+    /// so the machine's full time lies inside the cgroup's, not beside it.
     pub fn outside_some_us(&self) -> Option<u64> {
         match (self.machine, self.own) {
             (Some(machine), OwnRead::Read(own)) => {
@@ -67,9 +71,9 @@ impl StepStall {
     }
 }
 
-/// the step cgroup `dir`'s last listing at or before sample `at`, by place in the record; none
-/// if it wasn't listed by then. a cgroup is listed only when a count of it changed, so its value
-/// at a sample is its last listing before it.
+/// the step cgroup `dir`'s last listing at or before sample `at`, by place in the record. none if
+/// it wasn't listed by then. a cgroup is listed only when a count of it changed, so its value at
+/// a sample is its last listing before it.
 fn listed<'a>(record: &'a Record, dir: &str, at: usize) -> Option<&'a StepUsage> {
     record.samples[..=at]
         .iter()
@@ -106,7 +110,7 @@ fn own_swapped(step: &StepUsage) -> Option<Swapped> {
 }
 
 /// the machine's stall on storage I/O over the stretch from `from_ns` to `to_ns`, from the samples
-/// around it; none where no sample surrounds it or either lacks the reading.
+/// around it. none where no sample surrounds it or either lacks the reading.
 pub fn machine_stall(record: &Record, (from_ns, to_ns): (u64, u64)) -> Option<Stall> {
     let samples = &record.samples;
     let (first, last) = super::around(samples, |sample| sample.at_ns, (from_ns, to_ns))?;
@@ -116,7 +120,7 @@ pub fn machine_stall(record: &Record, (from_ns, to_ns): (u64, u64)) -> Option<St
         .map(|(before, after)| after.since(before))
 }
 
-/// each of `steps`, as the breakdown paired them, with its stall on storage I/O; a step no
+/// each of `steps`, as the breakdown paired them, with its stall on storage I/O. a step no
 /// sample surrounds has none. every count is read over the samples from the last at or before the
 /// step's start to the first at or after its end, as the memory reading reads them.
 pub fn stall(record: &Record, steps: &[JobStep]) -> Vec<StepStall> {
@@ -370,10 +374,9 @@ mod tests {
         })
     }
 
-    // a step's own cgroup stalled some 5 s of the machine's 7 and full 4 s of its 6, and swapped
-    // 1,000 pages out: the reading places 1,000 pages on its swap and the 2 s of some only tasks
-    // outside the cgroup stalled beside it, and draws no full difference, since the machine's
-    // full time lies inside the cgroup's.
+    // a step's own cgroup stalled some 5 s of the machine's 7 and full 4 s of its 6. the reading
+    // places the 2 s of some only tasks outside the cgroup stalled beside it. it draws no full
+    // difference, since the machine's full time lies inside the cgroup's.
     #[test]
     fn a_step_s_stall_is_placed_on_its_cgroup_with_only_the_outside_some_beside_it() {
         let lines = vec![
@@ -420,7 +423,7 @@ mod tests {
     }
 
     // a step's dirty and writeback at its start are the last sample's at or before it, apart
-    // from the most of each over the step: a build that starts with 250 MiB still to write is
+    // from the most of each over the step. a build that starts with 250 MiB still to write is
     // read so, whatever the step later grows or flushes to.
     #[test]
     fn a_step_s_dirty_at_its_start_is_the_sample_before_it() {

@@ -1,13 +1,14 @@
-//! what a build's worker ran over each of its late steps, from a system-wide cpu-clock
-//! capture sampled at a fixed period with kernel chains: each sample of the thread inside the
-//! step's stretch is in the kernel, named by its whole kernel chain, or in the program, which
-//! a kernel chain can't name further; the stretch no sample covers is the remainder.
+//! what a build's worker ran over each of its late steps, from a system-wide cpu-clock capture
+//! sampled at a fixed period with kernel chains. each sample of the thread inside the step's
+//! stretch is in the kernel, named by its whole kernel chain, or in the program, which a kernel
+//! chain can't name further. the stretch no sample covers is the remainder.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
 use super::{Build, Stretch, Traced};
+use crate::ms;
 use crate::perf_data::{Comm, Read, Sample, Symbols};
 
 /// one late step and what its worker's samples say it ran.
@@ -109,8 +110,8 @@ fn ran_in<S: Stretch>(
     stretches
         .iter()
         .map(|late| {
-            // a step is read on the worker that started it; one from before workers on the
-            // build's one runtime thread, its process's main thread.
+            // a step is read on the worker that started it. one from before workers is read on
+            // the build's one runtime thread, its process's main thread.
             let tid = match late.worker() {
                 Some(worker) => i64::from(worker),
                 None => main.ok_or_else(|| {
@@ -175,7 +176,6 @@ fn ran_section(
     what: &str,
     pick: impl Fn(&Build) -> &Option<Result<Vec<Ran>, String>>,
 ) -> String {
-    let ms = |ns: u64| ns as f64 / 1e6;
     let mut out = format!(
         "\nwhat each {whose}, from a cpu-clock capture: its samples in the kernel by their \
          kernel chain, to where the thread entered the kernel, or in the program; the stretch no \
@@ -252,7 +252,7 @@ mod tests {
     }
 
     // the build's own process is the shikumi that took its name last before the trace began, not
-    // its owner started later; its samples inside the late step are placed in the kernel by their
+    // its owner started later. its samples inside the late step are placed in the kernel by their
     // whole kernel chain, to where the thread entered the kernel, or in the program, the other
     // process's are passed over, and the stretch no sample covers is the remainder.
     #[test]

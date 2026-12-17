@@ -1,7 +1,7 @@
 //! which threads may have held the lock a stretch's thread waited on, from the other threads'
-//! switch-outs: a thread that switched out, not in a futex wait of its own, with the code the
-//! waiter took the lock from among its user frames, while the waiter waited. the frames show it
-//! was inside that code, not that it held the lock: the code can switch out before taking it or
+//! switch-outs. such a thread switched out while the waiter waited, not in a futex wait of its
+//! own, with the code the waiter took the lock from among its user frames. the frames show it was
+//! inside that code, not that it held the lock, since the code can switch out before taking it or
 //! after letting it go.
 
 use super::breakdown::{called_from, chain_to};
@@ -114,7 +114,7 @@ mod tests {
 
     // a waiter blocks in a futex at 120 ms under `app::take_lock`, past the lock's machinery,
     // over a stretch from 100 to 200 ms. thread 2 switched out inside `app::take_lock` at 50 ms,
-    // in the stretch's length again before it, and is named; thread 3 switched out elsewhere,
+    // in the stretch's length again before it, and is named. thread 3 switched out elsewhere,
     // thread 4 waited in a futex inside the same code, the waiter itself was switched out there at
     // 160 ms, and thread 5 switched out inside it after the stretch, and none of them is.
     #[test]

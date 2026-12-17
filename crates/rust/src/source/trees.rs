@@ -1,9 +1,8 @@
-//! each source read from disk, kept as a tree under the workspace's sources cache: a directory
-//! laid out as the source's NAR, named for its store path, which the owned sandbox shows a unit
-//! in the store path's place. a build that changes a source then sends the store none of it
-//! unless an output it keeps refers to it, which [`shikumi_engine::Input`] describes, so what an
-//! edit costs grows with what it changed, not with the package. how a tree is made, trusted
-//! across a boot and removed is in docs/architecture/rust-sources.md, under Source trees.
+//! each source read from disk, kept as a tree under the workspace's sources cache. a tree is a
+//! directory laid out as the source's NAR, named for its store path, which the owned sandbox
+//! shows a unit in the store path's place. how a tree is made, trusted across a boot and removed,
+//! and what an edit then sends the store, is in docs/architecture/rust-sources.md, under Source
+//! trees.
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File};
@@ -39,11 +38,9 @@ struct Kept {
     _lock: File,
 }
 
-/// each of `sources`' tree, in their order, made where it isn't kept yet, under `caches`, each
-/// holding the lock that keeps it, in `boot`. `workspace` is every package id the workspace has.
-/// a build holds the trees' lock shared for as long as its plan lives, through each input's
-/// [`shikumi_engine::Tree`]; one that can take it alone first sweeps, keeping every tree of a
-/// package this build didn't select, so builds of different selections don't undo each other's.
+/// each of `sources`' tree, in their order, made under `caches` where it isn't kept yet, in
+/// `boot`. each [`shikumi_engine::Tree`] holds the trees' lock shared, for as long as the plan
+/// lives. `workspace` is every package id the workspace has, which a sweep keeps the trees of.
 pub(super) fn keep(
     caches: &Path,
     sources: &[(&Laid, &SourceAddress)],
@@ -72,8 +69,8 @@ pub(super) fn keep(
     let workspace: HashSet<String> = workspace.iter().map(|id| package(id)).collect();
     // a sweep needs the lock alone, and is skipped while another build holds it. the lock alone
     // is given up before the shared one is taken, since a second lock on one file through
-    // another handle would wait for it; a tree another build's sweep removed in between is made
-    // again under the shared lock, which no sweep runs beside.
+    // another handle would wait for it. a tree another build's sweep removed in between is made
+    // again under the shared lock.
     let shared = loop {
         let alone = shikumi_state::lock::try_take(&at).map_err(failed(&at))?;
         if alone.is_some() {
@@ -289,7 +286,7 @@ impl Cache {
     }
 
     /// the name in the files of the file with `digest`'s bytes, copied from `disk` if it isn't
-    /// there yet and held to the digest as it's copied: a file changed since its source was
+    /// there yet and held to the digest as it's copied. a file changed since its source was
     /// addressed is refused, since its tree would show other bytes than the address says.
     fn stored(&self, disk: &Path, digest: &Sha256, executable: bool) -> Result<String, RustError> {
         let name = stored_name(digest, executable);
@@ -341,12 +338,10 @@ impl Cache {
     }
 }
 
-/// the indices of `files` in the order a NAR holds them: depth first, each directory's entries
-/// by name. a tree is made in this order, as Nix unpacks a store path, so a filesystem that lists
-/// a directory in the order its entries were made, as btrfs does, lists the tree as it lists the
-/// store path, and a build script that lists its source reads the same under both executors. a
-/// laid source is sorted by its paths' bytes, where `src/unicode.h` comes before
-/// `src/unicode/arabic.h`, since `.` sorts before `/`; a NAR has the directory `unicode` first.
+/// the indices of `files` in the order a NAR holds them, depth first and each directory's entries
+/// by name. docs/architecture/rust-sources.md says why a tree is made in this order. a laid source
+/// is sorted by its paths' bytes, where `src/unicode.h` comes before `src/unicode/arabic.h`, since
+/// `.` sorts before `/`. a NAR has the directory `unicode` first.
 fn nar_order(files: &[Placed]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..files.len()).collect();
     order.sort_by(|&a, &b| Path::new(&files[a].path).cmp(Path::new(&files[b].path)));
@@ -556,7 +551,7 @@ mod tests {
         fs::read_dir(dir).unwrap().count()
     }
 
-    // a tree holds its source's NAR exactly, so the store gets the bytes its address says; an
+    // a tree holds its source's NAR exactly, so the store gets the bytes its address says. an
     // edit's tree links every file the edit didn't change from the one it replaces and copies
     // only the edited one, and the replaced tree goes once nothing holds the lock beside it.
     #[test]
@@ -608,7 +603,7 @@ mod tests {
     }
 
     // a file that changed after its source was addressed is refused, naming it, and leaves no
-    // tree and nothing under a digest's name; what it was making stays for the next sweep.
+    // tree and nothing under a digest's name. what it was making stays for the next sweep.
     #[test]
     fn a_file_changed_after_its_source_was_addressed_is_refused() {
         let (checkout, caches) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -687,7 +682,7 @@ mod tests {
     }
 
     // what a build that ended part way left being made goes with the next build that holds the
-    // lock alone, with any file it stored that no tree links; a short copy it left is never
+    // lock alone, with any file it stored that no tree links. a short copy it left is never
     // taken for the file, since only a whole copy gets a digest's name.
     #[test]
     fn what_a_build_left_part_way_goes_and_is_never_reused() {

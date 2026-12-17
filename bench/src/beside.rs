@@ -1,10 +1,8 @@
-//! `bar beside`: each timed Shikumi build's long steps on its critical path, and beside each what
-//! else ran: every span of every other Shikumi process of the round that overlaps it, by process
-//! and step, with the stretch none covers as its own remainder; each of the build's lock waits in
-//! it, put on the holds of that lock that cover it; and the machine's stall on storage I/O over
-//! it, from the bar's cores record. it also gives every checkpoint in the round's traces with the
-//! timed builds it ran beside. a trace's times are put on the monotonic clock by its header's
-//! start, which every process on the machine shares.
+//! `bar beside`: each timed Shikumi build's long steps on its critical path, with what else ran
+//! beside each, and every checkpoint in the round's traces with the timed builds it ran beside.
+//!
+//! a trace's times are put on the monotonic clock by its header's start, which every process on
+//! the machine shares, so the traces of one round compare.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -12,6 +10,7 @@ use std::path::Path;
 use shikumi_parallel::rayon::prelude::*;
 use shikumi_trace::{Line, LockLine, Span, Step, WaitKind, WaitLine};
 
+use crate::ms;
 use crate::record::{Record, Stall};
 
 /// a lock wait shorter than this isn't listed: an uncontended take still costs its open and its
@@ -32,7 +31,6 @@ pub struct Traced {
 }
 
 impl Traced {
-    /// the trace `read`, as the process `label`.
     pub fn of(
         label: String,
         crate::traces::Read {
@@ -120,7 +118,12 @@ pub struct LockWait {
     pub holders: Holders,
 }
 
-/// one long step on a build's critical path.
+/// one long step on a build's critical path, and what else ran beside it:
+///
+/// - every span of every other Shikumi process of the round that overlaps it, by process and step,
+///   with the stretch none covers as its own remainder.
+/// - each of the build's lock waits in it, put on the holds of that lock that cover it.
+/// - the machine's stall on storage I/O over it, from the bar's cores record.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Long {
     pub build: String,
@@ -326,9 +329,9 @@ pub struct Beside {
 }
 
 /// every timed Shikumi build's long steps in `records`, from the traces the job kept in `traces`,
-/// each beside the round's other traces there, with the stall from `cores`, the bar's cores
-/// record, where one is given; and every checkpoint of the rounds' traces. each trace is read
-/// once, on the pool.
+/// and every checkpoint of the rounds' traces. each step is set beside the round's other traces
+/// there, with the stall from `cores`, the bar's cores record, where one is given. each trace is
+/// read once, on the pool.
 pub fn read_job(
     records: &[Record],
     traces: &Path,
@@ -428,7 +431,6 @@ fn from(started_ns: u64, at_ns: u64) -> f64 {
 /// each long step with what ran beside it, its remainder, its lock waits and its stall, then
 /// every checkpoint with the timed builds it ran beside.
 pub fn render(beside: &Beside) -> String {
-    let ms = |ns: u64| ns as f64 / 1e6;
     let mut out = format!(
         "each timed build's steps on its critical path over the threshold, its times in ms from \
          its trace's start; beside each, every other process's span over it by process and step, \
@@ -541,7 +543,7 @@ mod tests {
 
     use super::*;
 
-    const MS: u64 = 1_000_000;
+    use crate::MS;
 
     fn span(step: Step, (from, to): (u64, u64), released: serde_json::Value) -> Span {
         Span::new(

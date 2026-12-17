@@ -745,6 +745,7 @@ dependencies = [
  "sha2",
  "shikumi-action",
  "shikumi-cleanup",
+ "shikumi-closed",
  "shikumi-contract",
  "shikumi-derivation",
  "shikumi-engine",
@@ -755,6 +756,7 @@ dependencies = [
  "shikumi-registry",
  "shikumi-rust",
  "shikumi-rust-builder",
+ "shikumi-rustc-session",
  "shikumi-sandbox",
  "shikumi-state",
  "shikumi-testing",
@@ -962,6 +964,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shikumi-action",
+ "shikumi-closed",
  "shikumi-contract",
  "shikumi-derivation",
  "shikumi-descriptors",
@@ -986,6 +989,8 @@ name = "shikumi-rust-builder"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "shikumi-closed",
+ "shikumi-rustc-session",
  "shikumi-testing",
  "tempfile",
 ]

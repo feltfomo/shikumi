@@ -1,7 +1,8 @@
 //! a memory filesystem of the bench's own, for a row that has to start a build with less free
-//! there than the reserve: a holder process in a user and mount namespace of its own, a memory
-//! filesystem of the row's size mounted over /dev/shm there, which every command of the row joins
-//! before it execs. the machine's /dev/shm, and every other user of it, never sees the row.
+//! there than the reserve. a holder process runs in a user and mount namespace of its own, with a
+//! memory filesystem of the row's size mounted over /dev/shm there. every command of the row joins
+//! that namespace before it execs, so the machine's /dev/shm, and every other user of it, never
+//! sees the row.
 
 use std::fs::File;
 use std::os::fd::{AsFd, OwnedFd};
@@ -34,7 +35,8 @@ pub fn size_for(edited: u64) -> Result<u64, String> {
 }
 
 /// what the filler takes of a filesystem with `room` so the reserve fails by [`FILLER_SHORT`]
-/// and no more, leaving the edit's sessions room to grow; none where it already fails by that.
+/// and no more, leaving the edit's sessions room to grow. it takes none where the reserve already
+/// fails by that.
 pub fn filler_for(room: Room) -> u64 {
     room.free.saturating_sub(RESERVE - FILLER_SHORT)
 }
@@ -180,8 +182,9 @@ impl View {
     }
 
     /// where the bench reads what `link`, a link one of the row's commands may have made, points
-    /// to, and whether that's in the namespace's memory filesystem: through the holder's root
-    /// where it is, and `link` itself otherwise, a directory or nothing at all included.
+    /// to, and whether that's in the namespace's memory filesystem. where it is, the bench reads
+    /// through the holder's root. otherwise it reads `link` itself, a directory or nothing at all
+    /// included.
     pub fn outside(self, link: &Path) -> std::io::Result<(PathBuf, bool)> {
         match std::fs::read_link(link) {
             Ok(target) if target.starts_with(MOUNT) => Ok((self.of(&target), true)),
@@ -212,9 +215,9 @@ impl Drop for Private {
 mod tests {
     use super::*;
 
-    // the size holds the edited sessions beside the reserve, the filler leaves the reserve
-    // failed by its margin and no more, a filesystem already that far under it takes no filler,
-    // and no sessions at all are refused.
+    // the size holds the edited sessions beside the reserve. the filler leaves the reserve failed
+    // by its margin and no more. a filesystem already that far under it takes no filler. no
+    // sessions at all are refused.
     #[test]
     fn a_short_memory_row_s_size_holds_its_sessions_and_its_filler_fails_the_reserve() {
         let edited = 926_298_112;
@@ -239,7 +242,7 @@ mod tests {
     }
 
     // a command that joins the namespace sees its memory filesystem, not the machine's, and
-    // runs as root there; the room read through the holder is that filesystem's.
+    // runs as root there. the room read through the holder is that filesystem's.
     #[test]
     fn a_joined_command_sees_the_namespace_s_memory_filesystem() {
         let size = 64 << 20;

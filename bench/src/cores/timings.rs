@@ -1,6 +1,7 @@
-//! a cargo build's chain from its `--timings` report, as windows a record's CPU is read against: the
-//! units the build's end waited on, one after another, each from when the one before it released
-//! it to when it released the next, so the windows cover the build's wall once, end to end.
+//! a cargo build's chain from its `--timings` report, as windows a record's CPU is read against.
+//! the chain is the units the build's end waited on, one after another. each window runs from
+//! when the unit before released its unit to when that unit released the next, so the windows
+//! cover the build's wall once, end to end.
 
 use std::fmt::Write as _;
 
@@ -9,8 +10,9 @@ use serde::Deserialize;
 use super::breakdown::{cores, cores_text, seconds};
 use super::{Breakdown, Edge, Record};
 
-/// a unit as cargo 1.99's timing report embeds it, in the page's `UNIT_DATA` array (cargo 1.99.0,
-/// src/cargo/core/compiler/timings.rs, `UnitData`), its times in seconds from the build's start.
+/// a unit as cargo 1.99's timing report embeds it, in the page's `UNIT_DATA` array, its times in
+/// seconds from the build's start. the shape is cargo 1.99.0's `UnitData`, in
+/// src/cargo/core/compiler/timings.rs.
 #[derive(Debug, Clone, Deserialize)]
 struct Unit {
     i: usize,
@@ -22,8 +24,8 @@ struct Unit {
     unblocked_units: Vec<usize>,
     #[serde(default)]
     unblocked_rmeta_units: Vec<usize>,
-    /// a compile's frontend and codegen, each from the unit's own start; a unit cargo doesn't split
-    /// has none.
+    /// a compile's frontend and codegen, each from the unit's own start. a unit cargo doesn't
+    /// split has none.
     #[serde(default)]
     sections: Option<Vec<(String, Section)>>,
 }
@@ -38,8 +40,8 @@ impl Unit {
         self.start + self.duration
     }
 
-    /// when this unit let `next` start: its whole build's end for a unit that waits for it all,
-    /// else, for one that waits only for its metadata, its frontend's end.
+    /// when this unit let `next` start. for a `next` that waits for all of it, that's its build's
+    /// end. for one that waits only for its metadata, it's its frontend's end.
     fn released(&self, next: usize) -> Option<f64> {
         if self.unblocked_units.contains(&next) {
             return Some(self.end());
@@ -78,10 +80,10 @@ fn units(report: &str) -> Result<Vec<Unit>, String> {
     serde_json::from_str(&rest[..end]).map_err(|e| format!("reading the report's UNIT_DATA: {e}"))
 }
 
-/// the build's chain as windows on the record's clock, the report's start placed at `origin_ns`:
-/// from the last unit to end, back through whichever unit released each latest, then cut at each
-/// release. the first window runs from the build's start to the first chain unit's release, so it
-/// holds the units the chain's first one waited beside.
+/// the build's chain as windows on the record's clock, the report's start placed at `origin_ns`.
+/// the chain runs from the last unit to end, back through whichever unit released each latest,
+/// and is cut at each release. the first window runs from the build's start to the first chain
+/// unit's release, so it holds the units the chain's first one waited beside.
 pub fn chain(report: &str, origin_ns: u64) -> Result<Vec<(String, u64, u64)>, String> {
     let units = units(report)?;
     let Some(last) = units.iter().max_by(|a, b| a.end().total_cmp(&b.end())) else {
@@ -199,9 +201,8 @@ mod tests {
         )
     }
 
-    // a binary that waits for a library's whole build, which waited for another's metadata, beside
-    // a unit the chain doesn't wait on: the windows follow the chain back from the last end, cut at
-    // each release, the metadata's at its frontend's end, and cover the build's wall once.
+    // a binary waits for a library's whole build, which waited for another's metadata, beside a
+    // unit the chain doesn't wait on. the metadata's release is at its frontend's end.
     #[test]
     fn a_report_s_chain_is_cut_at_each_release() {
         let report = format!(
@@ -225,9 +226,8 @@ mod tests {
         );
     }
 
-    // the chain read against a record whose command spends 2 ticks every 100 ms, the report's start
-    // placed at the step the job marked: each unit gets the CPU of its own window, the three
-    // windows add up to the chain's, and the render says each and the whole.
+    // the record's command spends 2 ticks every 100 ms, and the report's start is placed at the
+    // step the job marked. each unit gets the CPU of its own window.
     #[test]
     fn a_record_s_cpu_is_read_along_the_chain() {
         let mut plan = Plan::new(15);

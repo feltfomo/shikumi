@@ -86,9 +86,9 @@ impl Input {
         }
     }
 
-    /// whether a read still holds on disk: a file's stat is the same, or its bytes are; a
-    /// directory's stat is the same, or its entries are; a path is still what it was. a question
-    /// input is compared whole elsewhere, so it always holds here.
+    /// whether a read still holds on disk. a file holds when its stat or its bytes are the same,
+    /// a directory when its stat or its entries are, and a path when it's still what it was. a
+    /// question input is compared whole elsewhere, so it always holds here.
     fn holds(&self) -> bool {
         match self {
             Self::Content { path, seen } => {
@@ -192,7 +192,7 @@ pub(super) enum Content {
 }
 
 impl Content {
-    /// what a path that isn't a regular file is seen as; none for a file, which has a digest.
+    /// what a path that isn't a regular file is seen as. none for a file, which has a digest.
     fn of(looked: Looked) -> Option<Self> {
         match looked {
             Looked::Missing => Some(Self::Missing),
@@ -205,8 +205,8 @@ impl Content {
         Ok(Sha256::digest(&std::fs::read(path)?))
     }
 
-    /// the file at `path`, with its bytes when it's a regular file: from `previous` when its stat
-    /// hasn't moved, so an unchanged file isn't read again.
+    /// the file at `path`, with its digest when it's a regular file. the digest is `previous`'s
+    /// when its stat hasn't moved, so an unchanged file isn't read again.
     pub(super) fn see(path: &Path, previous: Option<&Self>) -> io::Result<Self> {
         let stat = match Looked::at(path) {
             Looked::File(stat) => stat,
@@ -283,7 +283,7 @@ pub(super) enum EntryKind {
 }
 
 impl Listed {
-    /// what a path that isn't a directory is seen as; none for a directory, which has entries.
+    /// what a path that isn't a directory is seen as. none for a directory, which has entries.
     fn of(looked: Looked) -> Option<Self> {
         match looked {
             Looked::Missing => Some(Self::Missing),
@@ -394,13 +394,16 @@ enum Named {
     Exact(&'static str),
 }
 
-/// the caller's variables Cargo's planning can read, and the rustc that it and the backend run
-/// (Cargo 1.99.0 and 1.100.0: every CARGO_ variable is config, `src/context/mod.rs`; RUSTC,
-/// RUSTFLAGS, RUSTDOC and the RUSTUP_ ones by name; HOME for CARGO_HOME's default,
-/// `crates/home/src/env.rs`; PATH for the tools it names; GIT_ for git sources. rustc reads RUSTC_
-/// and RUST_ variables, and SDKROOT and the *_DEPLOYMENT_TARGET ones on Apple targets; the loader
-/// reads LD_ and DYLD_). any other variable reaches the processes too, and nothing in them reads
-/// it.
+/// the caller's variables Cargo's planning can read, and the rustc that it and the backend run.
+/// any other variable reaches the processes too, and nothing in them reads it.
+///
+/// - Cargo 1.99.0 and 1.100.0 read every CARGO_ variable as config (`src/context/mod.rs`), and
+///   RUSTC, RUSTFLAGS, RUSTDOC and the RUSTUP_ ones by name.
+/// - Cargo reads HOME for CARGO_HOME's default (`crates/home/src/env.rs`), PATH for the tools it
+///   names, and GIT_ for git sources.
+/// - rustc reads RUSTC_ and RUST_ variables, and SDKROOT and the *_DEPLOYMENT_TARGET ones on
+///   Apple targets.
+/// - the loader reads LD_ and DYLD_.
 const VARIABLES: &[Named] = &[
     Named::Prefix("CARGO"),
     Named::Prefix("__CARGO"),

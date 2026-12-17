@@ -1,8 +1,8 @@
 //! the structural reading of a job's Shikumi builds, from their records and their kept traces,
-//! their leads' and their owners': each of [`Check`]'s checks, and beside them whether an owner
-//! was at work as each led build started and each build's owners' keeps of its sessions, timed
-//! from the owners' own spans. each check reads only what a trace carries, and
-//! one a build's traces give nothing to judge by is said as not observed for it, never passed.
+//! their leads' and their owners'. it gives each of [`Check`]'s checks. beside them it says
+//! whether an owner was at work as each led build started, and what each build's owners kept of
+//! its sessions, timed from the owners' own spans. each check reads only what a trace carries. one
+//! a build's traces give nothing to judge by is said as not observed for it, never passed.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -58,13 +58,14 @@ pub struct OwnerKeeps {
     pub output_bytes: u64,
     pub kept: u32,
     /// each owner trace's window, from its first keep's start to its last one's end, summed over
-    /// the build's owner traces, and the keeps summed, in nanoseconds.
+    /// the build's owner traces, in nanoseconds.
     pub windows_ns: u64,
+    /// the keeps' own lengths summed, in nanoseconds.
     pub summed_ns: u64,
 }
 
 impl OwnerKeeps {
-    /// what an owner's trace `lines` say it kept and landed; none for a trace with no owner's
+    /// what an owner's trace `lines` say it kept and landed. none for a trace with no owner's
     /// line.
     fn of(lines: &[Line]) -> Option<Self> {
         let copied = shikumi_trace::build_line(lines)?.copied?;
@@ -117,9 +118,8 @@ struct Read {
 }
 
 impl Read {
-    /// adds what `lines`' build line says: a build's whole, or an owner's adds and roots, since an
-    /// owner sends no output bytes of the build's, holds nothing of its walk's and places no
-    /// executable.
+    /// adds what `lines`' build line says: a build's whole, or an owner's adds and roots. an owner
+    /// sends no output bytes of the build's, holds nothing of its walk's and places no executable.
     fn of(&mut self, lines: &[Line], owner: bool) {
         let Some(build) = shikumi_trace::build_line(lines) else {
             return;
@@ -153,10 +153,9 @@ fn cached_among(paths: &[String], cached: &BTreeSet<String>, what: &str) -> Verd
     }
 }
 
-/// each check of one build's traces, `cached` being every output the job's builds handed the
-/// cache, and `short`, for a short-memory row's build, whether its record says its sessions were
-/// in memory, by their link and by the memory root's record of them, as it returned and once its
-/// owner was done.
+/// each check of one build's traces. `cached` is every output the job's builds handed the cache.
+/// `short` is set only for a short-memory row's build. it says whether the build's record has its
+/// sessions all at rest on disk once its owner was done.
 fn verdicts(
     read: &Read,
     cached: &BTreeSet<String>,
@@ -196,7 +195,7 @@ fn verdicts(
         // the build line's `short` says the build worked on disk, of its run directories, its
         // runs' sessions and the copies it handed the cache alike. a handed copy's store path
         // doesn't say where its bytes were. this holds where the build worked and where its
-        // sessions rest, not how its units seeded: a unit whose key has no session, or whose seed
+        // sessions rest, not how its units seeded. a unit whose key has no session, or whose seed
         // doesn't check out, runs unseeded, and the units reader shows how each one ran.
         Check::SessionsAtRestUnderReserve => match (short, read.memory) {
             (None, _) => Verdict::NotObserved("not a short-memory row"),
@@ -261,10 +260,7 @@ fn read_build(path: &Path, lines: &[Line]) -> Result<Read, String> {
     let read_at = |at: &Path| crate::traces::read_file(at).map(|read| read.lines);
     let mut read = Read::default();
     read.of(lines, false);
-    for which in [
-        shikumi_rust::OwnerTrace::Started,
-        shikumi_rust::OwnerTrace::Waited,
-    ] {
+    for which in shikumi_rust::OwnerTrace::ALL {
         let owner = which.of(path);
         if !owner.exists() {
             continue;
@@ -675,7 +671,7 @@ mod tests {
     }
 
     // an edit-beside-owner-copy row's build holds only when its record says an owner was at work
-    // as it started; one that started with none breaks it by name, and any other row's build isn't
+    // as it started. one that started with none breaks it by name. any other row's build isn't
     // judged.
     #[test]
     fn a_beside_owner_build_holds_only_with_an_owner_at_work() {

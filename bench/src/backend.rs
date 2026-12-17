@@ -1,11 +1,9 @@
-//! the Rust backend measured through the product: `shikumi build` timed from outside as the Cargo
-//! baseline times `cargo`. it's the one path from a real build to a record: [`row`] times a
-//! [`Job`] in a [`Session`] and makes its record, which both `shikumi-bench backend` and the bar
-//! take their rows from, with [`Lineage`] following which outputs a seeded run made and
-//! [`Pending`] holding a row's record until the [`reference`] build its outputs are held to is in.
+//! the Rust backend measured through the product: `shikumi build` timed from outside, as the
+//! Cargo baseline times `cargo`. it's the one path from a real build to a record, and both
+//! `shikumi-bench backend` and the bar take their rows from [`row`].
 //!
-//! what a record says comes from what the command left: its trace for the buckets, which units
-//! ran and the bytes sent, and its state database for each unit's output.
+//! what a record says comes from what the command left. its trace gives the buckets, which units
+//! ran and the bytes sent. its state database gives each unit's output.
 
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
@@ -52,7 +50,7 @@ pub struct Shikumi {
 /// what a backend measurement runs.
 #[derive(Debug, Clone)]
 pub struct Backend {
-    /// the first iteration's seed; each later one adds its number.
+    /// the first iteration's seed. each later one adds its number.
     pub seed: u64,
     pub params: RustWorkspaceParams,
     pub executor: Executor,
@@ -70,7 +68,7 @@ pub(crate) struct Timed {
     wall_time_ns: u64,
     cpu: CpuReading,
     /// how long the worktree's ingest owner was waited for after the command, outside its wall
-    /// time; none for an executor no owner follows.
+    /// time. none for an executor no owner follows.
     owner_wait_ns: Option<u64>,
     /// the calls the build made, its ingest owner's included, when it was counted, which makes
     /// its times no measurement.
@@ -79,7 +77,7 @@ pub(crate) struct Timed {
     /// stream: the end of its report. none for a counted build, whose output isn't timed.
     said_ns: Option<u64>,
     /// the most memory the bench's cgroup held at once from the command's start to its exit, its
-    /// owner's work in that time among it; none where it can't be read.
+    /// owner's work in that time among it. none where it can't be read.
     peak_memory_bytes: Option<u64>,
     /// the machine around the command, none where it can't be read.
     conditions: Option<crate::record::Conditions>,
@@ -184,7 +182,7 @@ pub(crate) struct Short<'a> {
 }
 
 /// which units' outputs, in one worktree's builds so far, a run that started from an earlier
-/// session made, by unit name. a unit that ran says so for itself; one an index found keeps what
+/// session made, by unit name. a unit that ran says so for itself. one an index found keeps what
 /// its output was.
 #[derive(Debug, Default)]
 pub(crate) struct Lineage(std::collections::HashMap<String, bool>);
@@ -234,16 +232,15 @@ pub(crate) struct Row {
     pub(crate) added: Vec<String>,
 }
 
-/// a row's record before the digest its outputs are held to is in. it's checked as the record
-/// when it's made, with its own digest standing in for the reference, so a build whose record is
-/// refused for anything else stops its job as soon as it's timed; [`Pending::finish`] checks it
-/// again with the reference.
+/// a row's record before the digest its outputs are held to is in. [`Pending::new`] checks it
+/// with its own digest standing in for the reference, and [`Pending::finish`] checks it again
+/// with the reference's.
 #[derive(Debug)]
 pub(crate) struct Pending {
     /// the record's parts, an outcome of a build among them, whose identity [`Pending::finish`]
     /// fills.
     parts: RecordParts,
-    /// the build's action index, held to a reference; none when a seeded run made one of them.
+    /// the build's action index, held to a reference. none when a seeded run made one of them.
     outputs: Option<Side>,
     /// the executor the timed build ran under: its reference is the other's.
     executor: Executor,
@@ -309,8 +306,8 @@ impl Pending {
     }
 
     /// the record, its outputs held to `reference`, the action index a reference build of the
-    /// state it built gave, which a record that needs none has none of, beside what `marked` says
-    /// each side's state database marks.
+    /// same state gave. a record that needs no reference is given none. `marked` says what each
+    /// side's state database marks.
     pub(crate) fn finish(
         self,
         reference: Option<&Side>,
@@ -333,7 +330,6 @@ impl Pending {
         self.record(identity)
     }
 
-    /// the record with `identity`.
     fn record(&self, identity: Identity) -> Result<Record, RowError> {
         let mut parts = self.parts.clone();
         if let Outcome::Build { identity: held, .. } = &mut parts.outcome {
@@ -347,7 +343,7 @@ impl Pending {
 #[derive(Debug)]
 pub(crate) enum RowError {
     /// the build ran and its record's checks refused what it did, as for a build that ran nothing
-    /// its row has to build: a finding about the build, whose round is worth keeping.
+    /// its row has to build. it's a finding about the build, so its round is worth keeping.
     Refused(String),
     /// anything else.
     Failed(String),
@@ -587,9 +583,9 @@ pub(crate) async fn reference(
     ))
 }
 
-/// one cold record per iteration, each of a workspace new to the store and a state directory of
-/// its own, so every unit runs and no action index from another build stands in for one, held to
-/// an untimed build of the same workspace by the other executor with its own state.
+/// one cold record per iteration. each is of a workspace new to the store with a state directory
+/// of its own, so every unit runs and no action index from another build stands in for one. each
+/// is held to an untimed build of the same workspace by the other executor, with its own state.
 pub async fn measure(
     backend: &Backend,
     write: &mut dyn FnMut(&Record) -> Result<(), String>,
@@ -673,7 +669,7 @@ pub async fn measure(
             write(&row.record.finish(side.as_ref(), &marked)?)
         }
         .await;
-        // the workspace's roots keep what its builds added live; the trace and the state stay.
+        // the workspace's roots keep what its builds added live. the trace and the state stay.
         crate::store::end_job(&run_dir.join("ws"), measured, ran).await?;
     }
     session.close().await
@@ -758,9 +754,9 @@ fn families(
         .collect())
 }
 
-/// whether an owner of the worktree at `root` is at work now: a process /proc/locks lists a
-/// lock for on the worktree's running lock's inode holds that file open, as its /proc/<pid>/fd
-/// says.
+/// whether an owner of the worktree at `root` is at work now. one is when a process that
+/// /proc/locks lists as locking the inode of the worktree's running lock holds that file open, as
+/// its /proc/<pid>/fd says.
 fn owner_at_work(root: &Path) -> std::io::Result<bool> {
     let generations = shikumi_outputs::Generations::for_worktree(root, std::num::NonZeroUsize::MIN);
     let lock = shikumi_engine::running_lock(&generations);
@@ -777,7 +773,7 @@ fn owner_at_work(root: &Path) -> std::io::Result<bool> {
     ))
 }
 
-/// whether process `pid` has `file` open, by its /proc/<pid>/fd links; a process gone, or one
+/// whether process `pid` has `file` open, by its /proc/<pid>/fd links. a process gone, or one
 /// whose descriptors can't be read, doesn't.
 fn holds_open(pid: u32, file: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
@@ -814,37 +810,33 @@ async fn short_reading(sessions: &Path) -> Result<crate::record::SessionsAfter, 
 }
 
 /// the object files in the newest finished session of each crate a build kept under `sessions`,
-/// which rustc names `*.o`; none when it kept no sessions. rustc 1.99.0 keeps a crate's newest
-/// session and the one before it (`all_except_most_recent`), and 1.100.0 the newest alone, each
-/// `s-<time>-<random>-<hash>` once finished, the time in base 36
-/// (`rustc_incremental/src/persist/fs.rs` at each), so only the newest holds the work products the
-/// build left; an older one's are its own.
+/// which rustc names `*.o`. none when it kept no sessions. only a crate's newest session holds the
+/// work products the build left, and an older one's are its own.
 fn work_products(sessions: &Path) -> std::io::Result<u32> {
+    use shikumi_rustc_session::SessionName;
+    let gone = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
     let mut count = 0u32;
     let mut pending = vec![sessions.to_owned()];
     while let Some(dir) = pending.pop() {
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) if gone(&error) => continue,
             Err(error) => return Err(error),
         };
-        let mut newest: Option<(u128, String)> = None;
         for entry in entries {
             let entry = entry?;
-            let kind = entry.file_type()?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            match shikumi_rust_builder::SessionName::of(&name) {
-                shikumi_rust_builder::SessionName::Finished { time } if kind.is_dir() => {
-                    if newest.as_ref().is_none_or(|(at, _)| time > *at) {
-                        newest = Some((time, name));
-                    }
-                }
-                _ if kind.is_dir() && !name.starts_with("s-") => pending.push(entry.path()),
-                _ => {}
+            let name = entry.file_name();
+            if entry.file_type()?.is_dir()
+                && SessionName::of(&name.to_string_lossy()) == SessionName::Other
+            {
+                pending.push(entry.path());
             }
         }
-        if let Some((_, session)) = newest {
-            count += objects(&dir.join(session))?;
+        match shikumi_rust_builder::newest_finished(&dir) {
+            Ok(Some((_, session))) => count += objects(&session)?,
+            Ok(None) => {}
+            Err(error) if gone(&error) => {}
+            Err(error) => return Err(error),
         }
     }
     Ok(count)
@@ -888,8 +880,8 @@ async fn lock(cargo: PathBuf, root: PathBuf) -> Result<(), String> {
 }
 
 /// runs `shikumi build` on the workspace at `root` by `executor` with its state under `state`,
-/// timing it, with the machine's CPU time across it, when it writes its trace to `trace`; then,
-/// outside the timer, waits for its worktree's owner. both run in `namespace` when it's given.
+/// timing it, with the machine's CPU time across it, when it writes its trace to `trace`. then,
+/// outside the timer, it waits for its worktree's owner. both run in `namespace` when it's given.
 pub(crate) async fn build(
     backend: &Shikumi,
     root: &Path,
@@ -1088,7 +1080,7 @@ async fn run(
 }
 
 /// runs `command` as `Output` does, with no input, and says when its output last gave bytes, on
-/// either stream: both are read as they're written, so that moment is when the command wrote its
+/// either stream. both are read as they're written, so that moment is when the command wrote its
 /// last. its standard output closes only as its process exits, so no earlier moment of its end
 /// shows on it. `before` runs on the spawning thread just before the spawn, and what it read comes
 /// back first.
@@ -1190,7 +1182,7 @@ fn command(
 }
 
 /// the owned sandbox's build of the workspace at `root`, untimed, following each process
-/// `follow` picks, its ingest owner included; then, as [`build`] does, its owner is waited for.
+/// `follow` picks, its ingest owner included. then, as [`build`] does, its owner is waited for.
 pub(crate) async fn traced(
     backend: &Shikumi,
     root: &Path,
@@ -1219,9 +1211,9 @@ pub(crate) async fn traced(
 }
 
 /// waits, once a build's command has returned and outside its timer, until the worktree at
-/// `root` has no owner at work: its ingest owner has done what the build handed it, or, with no
-/// owner at work, the wait has done the owner's work. so no owner's work overlaps the next
-/// measurement. it gives how long that took.
+/// `root` has no owner at work. either its ingest owner has done what the build handed it, or,
+/// with no owner at work, the wait has done the owner's work. so no owner's work overlaps the
+/// next measurement. it gives how long the wait took.
 async fn wait_for_owner(
     backend: &Shikumi,
     root: &Path,
@@ -1266,9 +1258,9 @@ async fn wait_for_owner(
     Ok(waited_ns)
 }
 
-/// what the worktree's ingest owner did for the build whose trace is `trace`, from the owner's
-/// own trace and the wait's, where either did any of its work: what it added and the NAR bytes it
-/// sent, which the build's row counts as its own, and what the sessions it kept for the build
+/// what the worktree's ingest owner did for the build whose trace is `trace`, read from the
+/// owner's own trace and the wait's, wherever either did its work. the build's row counts what it
+/// added and the NAR bytes it sent as its own, and takes what the sessions it kept for the build
 /// reused.
 async fn owner_added(trace: &Path) -> Result<Owned, String> {
     let mut owned = Owned::default();
@@ -1324,7 +1316,7 @@ async fn delete_failed(trace: &Path) -> Result<(), String> {
 
 /// the command's trace, which started at `started_ns` on the monotonic clock, placed on the
 /// timer's clock, and the units an executor ran. the trace starts inside the command, after the
-/// timer, so its spans are placed that much later, never past the build's end: what the command
+/// timer, so its spans are placed that much later, never past the build's end. what the command
 /// did before its trace started is uncovered time, never time moved outside the timer.
 fn rebuild(
     (started_ns, lines): (u64, &[Line]),
@@ -1420,9 +1412,9 @@ fn waits(
 }
 
 /// when the build's trace at `path` was written, as nanoseconds after its timer started at the
-/// monotonic-clock reading `start_ns`: its last modification, which is on the realtime clock, put
-/// on the monotonic one by a reading of each taken together now. none if the file's time can't
-/// be read or falls before the timer, since then nothing can be told apart by it.
+/// monotonic-clock reading `start_ns`. it's the file's last modification, on the realtime clock,
+/// put on the monotonic one by a reading of each taken together now. none if the file's time
+/// can't be read or falls before the timer, since then nothing can be told apart by it.
 fn written(path: &Path, start_ns: u64) -> Option<u64> {
     let modified = std::fs::metadata(path).ok()?.modified().ok()?;
     let (now, now_ns) = (std::time::SystemTime::now(), shikumi_trace::monotonic_ns());
@@ -1430,7 +1422,7 @@ fn written(path: &Path, start_ns: u64) -> Option<u64> {
     now_ns.checked_sub(ago)?.checked_sub(start_ns)
 }
 
-/// how many of the workspace's packages had a unit run: a unit is named for its package, its
+/// how many of the workspace's packages had a unit run. a unit is named for its package, its
 /// version and what it makes, so a package's units begin with its prefix, `<name>-<version>-`.
 fn crates_built(prefixes: &[String], ran: &[String]) -> u32 {
     let built = prefixes
@@ -1441,8 +1433,8 @@ fn crates_built(prefixes: &[String], ran: &[String]) -> u32 {
 }
 
 /// refuses a round in which two Shikumi builds, each with its state under one of `states`,
-/// recorded an output at the same store path, naming the paths: the second build would have found
-/// the first's outputs in the store, and its rows would measure a warm store as a cold one.
+/// recorded an output at the same store path, naming the paths. the second build would have
+/// found the first's outputs in the store, and its rows would measure a warm store as a cold one.
 pub(crate) async fn distinct_outputs(states: &[PathBuf]) -> Result<(), String> {
     let states = states.to_vec();
     shikumi_parallel::start_blocking(move || {
@@ -1485,9 +1477,8 @@ fn shared(recorded: &[Vec<String>]) -> Vec<String> {
 }
 
 /// copies the state database of the build whose `XDG_STATE_HOME` is `state` to `to`, opening it
-/// read-only, with SQLite's online backup: the bench's own state crate can be newer than the
-/// candidate that wrote it, and opening a database brings its schema up to the opener's version,
-/// which the candidate would then refuse.
+/// read-only, with SQLite's online backup, so the candidate's database keeps its schema version.
+/// docs/architecture/bench.md, "A candidate's own files", says why.
 pub(crate) fn copy_state(state: &Path, to: &Path) -> Result<(), String> {
     backup_state(&StateDir::in_state_home(state).database(), to)
 }
@@ -1506,7 +1497,7 @@ fn backup_state(source: &Path, copy: &Path) -> Result<(), String> {
 }
 
 /// runs `read` on a copy of the state database of the build whose `XDG_STATE_HOME` is `state`,
-/// made as [`copy_state`] makes one, and removes the copy; the state crate opens, and migrates,
+/// made as [`copy_state`] makes one, and removes the copy. the state crate opens, and migrates,
 /// the copy beside it.
 fn state_copy<T>(
     state: &Path,
@@ -1575,7 +1566,7 @@ pub(crate) fn nominated(candidate: &Side, reference: &Side) -> Vec<shikumi_deriv
 /// sets have to be the same, or the row is refused. the build's rows are held to the reference's
 /// derivations, and a row of an earlier plan's, which the action index keeps until its output
 /// goes, is left out. with some marked, the digests also leave out each marked derivation and
-/// every derivation only one side ran; a nominated derivation the check found reproducible stays
+/// every derivation only one side ran. a nominated derivation the check found reproducible stays
 /// in, and refuses the row.
 pub(crate) fn compare(
     candidate: &Side,
@@ -1826,7 +1817,7 @@ mod tests {
         );
     }
 
-    // a wrong output outside the marked cone is still compared, and differs; a nominated
+    // a wrong output outside the marked cone is still compared, and differs. a nominated
     // derivation the check found reproducible isn't marked, so it stays in, and differs.
     #[test]
     fn a_wrong_output_outside_the_cone_and_a_reproducible_nominee_still_differ() {
@@ -1964,7 +1955,7 @@ mod tests {
         assert_eq!(left, ["state-0"], "the read's copy stayed");
     }
 
-    // outputs two builds both recorded are named, each once, whatever else either holds; builds
+    // outputs two builds both recorded are named, each once, whatever else either holds. builds
     // that share nothing pass.
     #[test]
     fn outputs_two_builds_share_are_named() {
@@ -2001,7 +1992,7 @@ mod tests {
 
     // a lock on the file is found by its inode whatever device /proc/locks names, as btrfs names
     // the filesystem's where stat gives the subvolume's, and it counts only for a process that has
-    // the file open; a lock on another file, or on the same inode for a process without the file,
+    // the file open. a lock on another file, or on the same inode for a process without the file,
     // doesn't.
     #[test]
     fn a_lock_is_found_by_its_file_and_its_holder() {
@@ -2052,7 +2043,7 @@ mod tests {
     /// a trace that started `started_ms` milliseconds into both clocks, the monotonic one as
     /// [`timed`]'s timer reads it.
     fn lines(started_ms: u64, run: &str) -> crate::traces::Read {
-        let monotonic = started_ms * 1_000_000;
+        let monotonic = started_ms * crate::MS;
         let text = format!(
             "{}{{\"kind\":\"unit\",\"unit\":\"c0001-0.1.0-codegen\",\"outcome\":{{\"kind\":\"ran\",\
              \"run\":{run},\"provenance\":\"asserted\"}}}}\n",
@@ -2076,7 +2067,7 @@ mod tests {
     fn timed(started_ms: u64, wall_time_ns: u64) -> Timed {
         Timed {
             started_at_unix_ms: started_ms,
-            start_ns: started_ms * 1_000_000,
+            start_ns: started_ms * crate::MS,
             wall_time_ns,
             cpu: CpuReading {
                 job: None,
@@ -2280,7 +2271,7 @@ mod tests {
             .is_err(),
             "an owned build whose line says it keeps no sessions passed on its owner's count"
         );
-        // a build counts the sessions it kept itself and its owner those it was handed; the row
+        // a build counts the sessions it kept itself and its owner those it was handed. the row
         // takes their sum, with none from an owner handed nothing.
         lines.pop();
         lines.push(Line::Build(shikumi_trace::BuildLine {

@@ -1,9 +1,7 @@
-//! the end of each of a job's Shikumi builds: from its last tool's exit, or for a build whose
-//! units ran no tool its last unit step's end, to the end of its last span, what each step spent
-//! inside that stretch, what no span covers by the wait lines over it, and what neither covers,
-//! printed as the remainder. a build that added its outputs in one batch at its end shows it here
-//! as an `output-add` stretch after the last tool, where adds made as each unit finished are over
-//! by then.
+//! the end of each of a job's Shikumi builds: the stretch to the end of its last span, from its
+//! last tool's exit or its last unit step's end, broken down by step and by the waits over it.
+//! a build that added its outputs in one batch at its end shows it here as an `output-add`
+//! stretch after the last tool. adds made as each unit finished are over by then.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -35,7 +33,7 @@ pub struct Tail {
     /// the stretch any span covers, every step's merged.
     pub covered_ns: u64,
     /// the stretch no span covers placed on the wait lines over it, as the trace places a late
-    /// step's stretch, by cause, the most first; what none covers is the remainder.
+    /// step's stretch, by cause, the most first. what none covers is the remainder.
     pub waits: Vec<(Cause, u64)>,
 }
 
@@ -74,7 +72,7 @@ fn merged_within(mut intervals: Vec<(u64, u64)>, from: u64, to: u64) -> u64 {
 }
 
 /// `lines`' stretch after the last tool's exit, or after its last unit step's end where no unit
-/// said when its tool ran; none when no unit ran a step either.
+/// said when its tool ran. none when no unit ran a step either.
 pub fn of_lines(lines: &[Line]) -> Option<Tail> {
     let mut last_tool_ns = None;
     let mut last_unit_ns = None;

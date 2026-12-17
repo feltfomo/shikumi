@@ -1,50 +1,35 @@
-//! the builder's command line: what the backend asks it to do, as one typed record per mode, each
-//! rendered to arguments by the backend and parsed back by the builder through the same tables.
+//! the builder's command line, what the backend asks it to do, as one typed record per mode. each
+//! is rendered to arguments by the backend and parsed back by the builder through the same tables.
 //! the program the builder runs, and its own arguments, follow [`SEPARATOR`].
 
 /// what separates the builder's arguments from the program it runs.
 pub const SEPARATOR: &str = "--";
 
-/// whether a compile stops at its `.rmeta` or finishes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Stage {
-    Metadata,
-    Full,
+shikumi_closed::closed_set! {
+    /// whether a compile stops at its `.rmeta` or finishes.
+    pub enum Stage (word: &'static str) {
+        Metadata => { word: "metadata" },
+        Full => { word: "full" },
+    }
 }
 
-/// the kind of target a compile makes, which decides the link arguments it takes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    Lib,
-    ProcMacro,
-    Bin,
-    Test,
-    BuildScript,
+shikumi_closed::closed_set! {
+    /// the kind of target a compile makes, which decides the link arguments it takes.
+    pub enum Kind (word: &'static str) {
+        Lib => { word: "lib" },
+        ProcMacro => { word: "proc-macro" },
+        Bin => { word: "bin" },
+        Test => { word: "test" },
+        BuildScript => { word: "build-script" },
+    }
 }
 
-const STAGES: [(Stage, &str); 2] = [(Stage::Metadata, "metadata"), (Stage::Full, "full")];
-const KINDS: [(Kind, &str); 5] = [
-    (Kind::Lib, "lib"),
-    (Kind::ProcMacro, "proc-macro"),
-    (Kind::Bin, "bin"),
-    (Kind::Test, "test"),
-    (Kind::BuildScript, "build-script"),
-];
-
-fn word<T: Copy + PartialEq>(table: &[(T, &'static str)], value: T) -> &'static str {
-    table
-        .iter()
-        .find(|(v, _)| *v == value)
-        .map(|(_, word)| *word)
-        .expect("every value has its word in its table")
-}
-
-fn value<T: Copy>(table: &[(T, &'static str)], word: &str, what: &str) -> Result<T, String> {
-    table
-        .iter()
-        .find(|(_, w)| *w == word)
-        .map(|(v, _)| *v)
-        .ok_or_else(|| format!("unknown {what} {word}"))
+fn value<T: shikumi_closed::ClosedSet>(
+    word_of: fn(T) -> &'static str,
+    word: &str,
+    what: &str,
+) -> Result<T, String> {
+    T::find_by(word_of, word).ok_or_else(|| format!("unknown {what} {word}"))
 }
 
 /// a rustc compile.
@@ -60,16 +45,16 @@ pub struct Compile {
     /// beside those its libraries' nodes name.
     pub link_search: Vec<String>,
     /// the package's source, which the builder links at [`SOURCE`] in its working directory so
-    /// rustc reads it at the same path whatever store path it has: an incremental session is
+    /// rustc reads it at the same path whatever store path it has. an incremental session is
     /// dropped when a source path it was made with changes.
     pub source: Option<String>,
     /// where rustc keeps its incremental session, if it keeps one.
     pub incremental: Option<String>,
     /// each library the compile reads directly, by the path rustc is given it at, named for its
-    /// unit, with the input that path shows: the owned sandbox binds it there before the builder
+    /// unit, with the input that path shows. the owned sandbox binds it there before the builder
     /// starts, and under a derivation the builder makes it a link to the input.
     pub libraries: Vec<(String, String)>,
-    /// the [`crate::Node`] of each direct library that has one, by store path: the builder
+    /// the [`crate::Node`] of each direct library that has one, by store path. the builder
     /// gives rustc every library they reach as it gives the direct ones.
     pub nodes: Vec<String>,
     /// the rpath a link takes when no build script names a library or a search directory for
@@ -80,7 +65,7 @@ pub struct Compile {
 /// the rpath the toolchain's wrapped linker gives a link that names no library of its own, and
 /// the variable that turns the wrapper's own search off. the wrapper (nixpkgs' bintools
 /// ld-wrapper) otherwise starts a `realpath -s` for every `-L` directory of every link, and keeps
-/// only the store directories holding a library the link names; with no build script's library
+/// only the store directories holding a library the link names. with no build script's library
 /// or directory in a link, those are the toolchain's own, the same for every link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rpath {
@@ -148,8 +133,8 @@ impl Command {
         };
         match self {
             Self::Compile(compile) => {
-                push(STAGE, word(&STAGES, compile.stage));
-                push(KIND, word(&KINDS, compile.kind));
+                push(STAGE, compile.stage.word());
+                push(KIND, compile.kind.word());
                 push(TARGET, &compile.target);
                 if let Some(run) = &compile.build_script {
                     push(BUILD_SCRIPT, run);
@@ -206,8 +191,8 @@ impl Command {
                 let (mut switch, mut dirs) = (None, Vec::new());
                 while let Ok(flag) = next("a flag") {
                     match flag.as_str() {
-                        STAGE => stage = Some(value(&STAGES, &next(STAGE)?, "stage")?),
-                        KIND => kind = Some(value(&KINDS, &next(KIND)?, "kind")?),
+                        STAGE => stage = Some(value(Stage::word, &next(STAGE)?, "stage")?),
+                        KIND => kind = Some(value(Kind::word, &next(KIND)?, "kind")?),
                         TARGET => target = Some(next(TARGET)?),
                         BUILD_SCRIPT => build_script = Some(next(BUILD_SCRIPT)?),
                         LINK_SEARCH => link_search.push(next(LINK_SEARCH)?),
@@ -271,8 +256,8 @@ mod tests {
             }),
             Command::Wait,
         ];
-        for (stage, _) in STAGES {
-            for (kind, _) in KINDS {
+        for &stage in Stage::ALL {
+            for &kind in Kind::ALL {
                 commands.push(Command::Compile(Compile {
                     stage,
                     kind,

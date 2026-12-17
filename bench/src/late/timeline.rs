@@ -1,8 +1,6 @@
-//! each build's timeline as `bar late` prints it, from the trace's lines alone: per stage, side by
-//! side across the job's workspaces, how many steps ran, how many were late, by how much and on
-//! what; then every late step with what its stretch from ready to start was spent on, as
-//! [`shikumi_trace::place`] places it. it's meant to be read by a person with no tool between, so
-//! it opens by saying which stage was late, by how much and on what.
+//! each build's timeline as `bar late` prints it, from the trace's lines alone, each late step's
+//! stretch placed as [`shikumi_trace::place`] places it. it's meant to be read by a person with no
+//! tool between, so it opens by saying which stage was late, by how much and on what.
 
 use std::fmt::Write as _;
 use std::num::NonZeroU32;
@@ -104,7 +102,7 @@ impl Named<'_> {
 
 /// a stretch in milliseconds, to the tenth a reader needs.
 fn ms(ns: u64) -> String {
-    format!("{:.1}", ns as f64 / 1e6)
+    format!("{:.1}", crate::ms(ns))
 }
 
 const WRITING: &str = "writing to a String can't fail";
@@ -582,7 +580,7 @@ fn render_insides(out: &mut String, builds: &[Named<'_>]) {
             .iter()
             .enumerate()
             .filter(|&(at, inside)| {
-                at == last || inside.queued.iter().any(|&(_, ns)| ns >= 1_000_000)
+                at == last || inside.queued.iter().any(|&(_, ns)| ns >= crate::MS)
             })
             .collect();
         if shown.is_empty() {
@@ -637,7 +635,7 @@ fn summed(placed: &[&Placed]) -> Vec<(Cause, u64)> {
 mod tests {
     use super::*;
 
-    const MS: u64 = 1_000_000;
+    use crate::MS;
 
     /// a trace's lines: a header, a planning span to 10 ms, a state step it releases started at
     /// `start` ms, and `waits`.
@@ -717,7 +715,7 @@ mod tests {
     }
 
     // a build's line saying its blocking pool's threads at its start and end shows both in the
-    // build's row; one that doesn't say shows neither.
+    // build's row. one that doesn't say shows neither.
     #[test]
     fn a_build_s_blocking_pool_shows_its_threads_at_its_start_and_end() {
         let mut lines = trace(20, &[]);
@@ -888,7 +886,7 @@ mod tests {
 
     // a person reads a build's cores: two compiles ready at once on two cores, the second started
     // 6 ms late, give 6 idle core-ms waiting, on the path, and 6 of the plan's shape after the
-    // first ends; the step that waited is named with its wait; a build whose record names no
+    // first ends. the step that waited is named with its wait. a build whose record names no
     // cores says so.
     #[test]
     fn a_build_s_idle_cores_read_by_why_with_the_steps_that_waited() {
@@ -954,7 +952,7 @@ mod tests {
     }
 
     // a person reads a build's gap to Cargo beside its handoffs, its direction in words: a's tool
-    // exits at 8 ms, its output is added by 10 and b starts at 13; the build took 5 ms longer
+    // exits at 8 ms, its output is added by 10 and b starts at 13. the build took 5 ms longer
     // than Cargo's, which the one handoff's 5 ms accounts for, with nothing left to place. the
     // summary says the same.
     #[test]

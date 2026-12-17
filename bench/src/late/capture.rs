@@ -13,15 +13,15 @@ use super::wakes::Wakes;
 /// a system-wide perf capture a job kept, as far as a breakdown reads it.
 #[derive(Debug, Clone)]
 pub struct Capture {
-    /// every switch of a build's workers inside the windows, as the system read keeps them,
-    /// with the CPU's sample before it, which is all a thread's stretches need of the rest; or
-    /// why the capture couldn't be read.
+    /// every switch of a build's workers inside the windows, as the system read keeps them, or why
+    /// the capture couldn't be read. each comes with the CPU's sample before it, which is all a
+    /// thread's stretches need of the rest.
     pub switches: Result<Vec<Switch>, String>,
     /// the windows the capture was read within, on its clock, merged where they meet: two read
     /// windows that overlap are one stretch of read time.
     pub decoded: Vec<(u64, u64)>,
-    /// the wakeup capture's wakeups within the windows the switch capture was read in, none when
-    /// no wakeup capture was given, or why it couldn't be read.
+    /// the wakeup capture's wakeups within the windows the switch capture was read in, or why it
+    /// couldn't be read. none when no wakeup capture was given.
     pub wakes: Option<Result<Wakes, String>>,
     pub timing: Timing,
     pub(super) system: Option<System>,

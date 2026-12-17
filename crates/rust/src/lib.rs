@@ -46,8 +46,8 @@ pub struct Toolchain {
     pub cc: StorePath,
     /// the binary tools beside it, `ar` among them, at `bin/`.
     pub bintools: StorePath,
-    /// LLVM's lld, wrapped for the store as `bin/ld.lld`, which every link uses where it's
-    /// given: Linux.
+    /// LLVM's lld, wrapped for the store as `bin/ld.lld`. every link uses it where it's given,
+    /// which is Linux.
     pub lld: Option<StorePath>,
     /// the rpath lld's wrapper gives a link that names no library of its own, from the toolchain's
     /// [`LINK_RPATH`] file, which the flake makes beside [`LLD_LINK`].
@@ -118,7 +118,7 @@ pub const LINK_RPATH: &str = "link-rpath";
 /// toolchain takes beside the linker's, one per line, as the flake's probe decided and linked with.
 pub const LINK_ARGS: &str = "link-args";
 
-/// reads a toolchain's [`LINK_ARGS`] file; none for a toolchain without one, which takes none.
+/// reads a toolchain's [`LINK_ARGS`] file. a toolchain without one takes none.
 fn link_args(path: &Path) -> Result<Vec<String>, RustError> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(text.lines().map(str::to_owned).collect()),
@@ -127,7 +127,7 @@ fn link_args(path: &Path) -> Result<Vec<String>, RustError> {
     }
 }
 
-/// reads a toolchain's [`LINK_RPATH`] file; none for a toolchain without one, whose links keep
+/// reads a toolchain's [`LINK_RPATH`] file. it's none for a toolchain without one, whose links keep
 /// the wrapper's own search. the bench reads every candidate's toolchain, one an older tree built
 /// among them.
 fn link_rpath(path: &Path) -> Result<Option<shikumi_rust_builder::Rpath>, RustError> {
@@ -359,9 +359,9 @@ pub(crate) struct Host {
 pub(crate) const VERSION_OVERRIDE: &str = "RUSTC_OVERRIDE_VERSION_STRING";
 
 impl Host {
-    /// the version string rustc hashes into every crate's id: the first line `rustc -vV` prints,
-    /// after `rustc ` (`version_at_macro_invocation`, `rustc_driver_impl/src/lib.rs`, the same at
-    /// 1.99.0 and 1.100.0), which a build of the same release by someone else prints differently.
+    /// the version string rustc hashes into every crate's id. it's the first line `rustc -vV`
+    /// prints, after `rustc ` (`version_at_macro_invocation`, `rustc_driver_impl/src/lib.rs`, the
+    /// same at 1.99.0 and 1.100.0). a build of the same release by someone else prints another.
     pub(crate) fn crate_id_version(&self) -> Result<&str, RustError> {
         self.version
             .lines()
@@ -376,11 +376,11 @@ impl Host {
     }
 
     /// what the toolchain's rustc prints for `-vV`, and for `--print cfg` with the flags `configs`
-    /// give it, for [`Host::read`] and for the plan cache to keep, with those flags. the flags and
-    /// the cfg decide each other, since a `cfg(...)` table applies by the cfg the flags print, so
-    /// they're settled as Cargo 1.99.0 and 1.100.0 settle them (`target_info.rs`,
-    /// `TargetInfo::new`): the flags without the cfg tables, the cfg they print, the flags again
-    /// with that cfg, and one more print when they changed.
+    /// give it, with those flags. [`Host::read`] reads it and the plan cache keeps it.
+    ///
+    /// a `cfg(...)` table applies by the cfg the flags print, so the flags and the cfg decide each
+    /// other. they're settled as Cargo 1.99.0 and 1.100.0 settle them (`target_info.rs`,
+    /// `TargetInfo::new`), with one more print when the cfg tables changed the flags.
     async fn probe(
         dir: &StoreDir,
         toolchain: &Toolchain,
@@ -477,12 +477,14 @@ fn cfg_of(cfg: &str) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
-/// the workspace at `manifest` as a plan of the units the selection's Cargo command would build:
-/// its graph from Cargo, or from the plan cache when nothing Cargo's planning reads has changed,
-/// and its packages' sources scanned, at the store paths they'll have once the engine adds them.
+/// the workspace at `manifest` as a plan of the units the selection's Cargo command would build.
+/// the graph comes from Cargo, or from the plan cache when nothing Cargo's planning reads has
+/// changed. its packages' sources are scanned, at the store paths they'll have once the engine
+/// adds them.
+///
 /// asking is timed in `trace` as planning, and scanning as the source scan. `choice` is the
 /// executor the plan's build asks for, which decides whether its sources are kept as trees. Cargo
-/// runs where `caller` says, with its environment. its source caches vouch for `boot`, as its
+/// runs where `caller` says, with its environment. the source caches vouch for `boot`, as the
 /// binary made it.
 pub async fn plan(
     dir: &StoreDir,
@@ -613,7 +615,7 @@ mod tests {
         assert!(error.to_string().starts_with(&missing), "{error}");
     }
 
-    // the bench reads every candidate's toolchain, and an older tree's has lld but no link-rpath:
+    // the bench reads every candidate's toolchain, and an older tree's has lld but no link-rpath.
     // it's read with none, so its links keep the wrapper's own search. a link-rpath that doesn't
     // name a variable and then absolute directories is refused, never read as no rpath.
     #[test]
@@ -637,5 +639,34 @@ mod tests {
         )
         .unwrap();
         assert!(Toolchain::from_links(root.path(), &StoreDir::default()).is_err());
+    }
+
+    // the capability page's table of selections is the users' copy of `Selection::cargo`: each
+    // row names its selection's command, so a command changed here fails until the page follows.
+    #[test]
+    fn the_capability_page_names_each_selection_s_cargo_command() {
+        let page = include_str!("../../../docs/capabilities/rust-backend.md");
+        let rows: Vec<&str> = page
+            .lines()
+            .skip_while(|line| !line.starts_with("| Selection |"))
+            .skip(2)
+            .take_while(|line| line.starts_with('|'))
+            .collect();
+        assert_eq!(rows.len(), Selection::ALL.len(), "{rows:?}");
+        for &selection in Selection::ALL {
+            let label = match selection {
+                Selection::Default => "default".to_owned(),
+                other => format!("`--{}`", other.as_str()),
+            };
+            let row = rows
+                .iter()
+                .find(|row| row.starts_with(&format!("| {label} |")))
+                .unwrap_or_else(|| panic!("no row for {label} in {rows:?}"));
+            let command = format!("`cargo {}`", selection.cargo().join(" "));
+            assert!(
+                row.contains(&command),
+                "{label}'s row doesn't name {command}: {row}"
+            );
+        }
     }
 }

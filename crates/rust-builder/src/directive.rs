@@ -1,9 +1,10 @@
 //! the instructions a build script prints, as Cargo 1.99.0 and 1.100.0 reads them
 //! (`BuildOutput::parse` in `src/compiler/custom_build.rs`), and the file a build script run
 //! records them in. one table, [`KEYS`], says what each of Cargo's keys is, and one, [`RECORDED`],
-//! what each directive is called in the file; parsing, the old syntax's reserved keys, rendering
+//! what each directive is called in the file. parsing, the old syntax's reserved keys, rendering
 //! and reading all read them.
 
+use shikumi_closed::ClosedSet;
 use std::fmt;
 
 /// which of a package's targets a link argument applies to (Cargo 1.99.0 and 1.100.0
@@ -20,7 +21,7 @@ pub enum LinkTarget {
 }
 
 /// one instruction that reaches a compile, a link or a dependent's build script, or that says
-/// what decides whether the run is done again: the backend reads a run's `rerun-if` lines back to
+/// what decides whether the run is done again. the backend reads a run's `rerun-if` lines back to
 /// know what the run depends on, as Cargo does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Directive {
@@ -79,15 +80,17 @@ enum Shape {
     RerunIfEnvChanged,
 }
 
-/// the targets a link-argument key names, without a binary's name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Target {
-    All,
-    Cdylib,
-    Bins,
-    Tests,
-    Benches,
-    Examples,
+shikumi_closed::closed_set! {
+    /// the targets a link-argument key names, without a binary's name.
+    /// `word` is what it's called in the recorded file. a binary's is `bin:` and its name.
+    enum Target (word: &'static str) {
+        All => { word: "all" },
+        Cdylib => { word: "cdylib" },
+        Bins => { word: "bins" },
+        Tests => { word: "tests" },
+        Benches => { word: "benches" },
+        Examples => { word: "examples" },
+    }
 }
 
 impl Target {
@@ -103,8 +106,8 @@ impl Target {
     }
 }
 
-/// a key Cargo reads: its name, whether the old `cargo:` syntax keeps it as itself rather than as
-/// metadata (Cargo 1.99.0 and 1.100.0 `RESERVED_PREFIXES`), and what its value is.
+/// a key Cargo reads, with its name, whether the old `cargo:` syntax keeps it as itself rather
+/// than as metadata (Cargo 1.99.0 and 1.100.0 `RESERVED_PREFIXES`), and what its value is.
 struct Key {
     name: &'static str,
     old_syntax: bool,
@@ -209,41 +212,21 @@ const KEYS: [Key; 19] = [
     },
 ];
 
-/// what each directive is called in the recorded file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Recorded {
-    Cfg,
-    CheckCfg,
-    Env,
-    LinkLib,
-    LinkSearch,
-    LinkArg,
-    Metadata,
-    RerunIfChanged,
-    RerunIfEnvChanged,
+shikumi_closed::closed_set! {
+    /// what each directive is called in the recorded file.
+    enum Recorded (word: &'static str) {
+        Cfg => { word: "cfg" },
+        CheckCfg => { word: "check-cfg" },
+        Env => { word: "env" },
+        LinkLib => { word: "link-lib" },
+        LinkSearch => { word: "link-search" },
+        LinkArg => { word: "link-arg" },
+        Metadata => { word: "metadata" },
+        RerunIfChanged => { word: "rerun-if-changed" },
+        RerunIfEnvChanged => { word: "rerun-if-env-changed" },
+    }
 }
 
-const RECORDED: [(Recorded, &str); 9] = [
-    (Recorded::Cfg, "cfg"),
-    (Recorded::CheckCfg, "check-cfg"),
-    (Recorded::Env, "env"),
-    (Recorded::LinkLib, "link-lib"),
-    (Recorded::LinkSearch, "link-search"),
-    (Recorded::LinkArg, "link-arg"),
-    (Recorded::Metadata, "metadata"),
-    (Recorded::RerunIfChanged, "rerun-if-changed"),
-    (Recorded::RerunIfEnvChanged, "rerun-if-env-changed"),
-];
-
-/// what a link target is called in the recorded file; a binary's is `bin:` and its name.
-const TARGETS: [(Target, &str); 6] = [
-    (Target::All, "all"),
-    (Target::Cdylib, "cdylib"),
-    (Target::Bins, "bins"),
-    (Target::Tests, "tests"),
-    (Target::Benches, "benches"),
-    (Target::Examples, "examples"),
-];
 const BIN: &str = "bin:";
 
 fn pair(key: &str, value: &str) -> Result<(String, String), DirectiveError> {
@@ -371,10 +354,10 @@ impl Directive {
             Self::LinkArg(target, value) => {
                 let target = match target {
                     LinkTarget::Bin(name) => format!("{BIN}{name}"),
-                    other => TARGETS
+                    other => Target::ALL
                         .iter()
-                        .find(|(t, _)| t.link_target() == *other)
-                        .map(|(_, word)| (*word).to_owned())
+                        .find(|t| t.link_target() == *other)
+                        .map(|t| t.word().to_owned())
                         .expect("every link target but a binary has a word"),
                 };
                 (Recorded::LinkArg, format!("{target}\t{value}"))
@@ -386,17 +369,13 @@ impl Directive {
     }
 }
 
-/// directives as the recorded file holds them: a word, a tab and the value, one a line. a value
+/// directives as the recorded file holds them, a word, a tab and the value, one a line. a value
 /// holds no newline, since each came from one line of the script's output.
 pub fn render(directives: &[Directive]) -> String {
     let mut out = String::new();
     for directive in directives {
         let (recorded, value) = directive.recorded();
-        let word = RECORDED
-            .iter()
-            .find(|(r, _)| *r == recorded)
-            .map(|(_, word)| *word)
-            .expect("every directive has a recorded word");
+        let word = recorded.word();
         out.push_str(word);
         out.push('\t');
         out.push_str(&value);
@@ -413,11 +392,7 @@ pub fn read(text: &str, out: &str) -> Result<Vec<Directive>, DirectiveError> {
             let line = line.replace(crate::OUT_TOKEN, out);
             let bad = || DirectiveError(format!("a recorded directive reads `{line}`"));
             let (word, value) = line.split_once('\t').ok_or_else(bad)?;
-            let recorded = RECORDED
-                .iter()
-                .find(|(_, w)| *w == word)
-                .map(|(r, _)| *r)
-                .ok_or_else(bad)?;
+            let recorded = Recorded::find_by(Recorded::word, word).ok_or_else(bad)?;
             let named = || pair(word, value).map_err(|_| bad());
             Ok(match recorded {
                 Recorded::Cfg => Directive::Cfg(value.to_owned()),
@@ -438,10 +413,8 @@ pub fn read(text: &str, out: &str) -> Result<Vec<Directive>, DirectiveError> {
                     let (target, value) = value.split_once('\t').ok_or_else(bad)?;
                     let target = match target.strip_prefix(BIN) {
                         Some(name) => LinkTarget::Bin(name.to_owned()),
-                        None => TARGETS
-                            .iter()
-                            .find(|(_, w)| *w == target)
-                            .map(|(t, _)| t.link_target())
+                        None => Target::find_by(Target::word, target)
+                            .map(|t| t.link_target())
                             .ok_or_else(bad)?,
                     };
                     Directive::LinkArg(target, value.to_owned())
@@ -498,7 +471,7 @@ mod tests {
     }
 
     // every key Cargo reads parses in the new syntax, and in the old one exactly when Cargo keeps
-    // it as itself; whatever reaches a unit is recorded and read back as it was.
+    // it as itself. whatever reaches a unit is recorded and read back as it was.
     #[test]
     fn every_key_parses_records_and_reads_back() {
         for key in &KEYS {

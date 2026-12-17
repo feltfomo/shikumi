@@ -1,8 +1,8 @@
-//! a compile's incremental session as a warm directory the engine can keep and seed from: the
-//! sessions as rustc left them, and the environment variables the compile read recorded beside
+//! a compile's incremental session as a warm directory the engine can keep and seed from. it holds
+//! the sessions as rustc left them, and the environment variables the compile read recorded beside
 //! them.
 //!
-//! rustc collects a crate's sessions itself, inside its own run, so nothing here removes one; how
+//! rustc collects a crate's sessions itself, inside its own run, so nothing here removes one. how
 //! many it leaves differs by version, as docs/architecture/rust-incremental.md says under "What a
 //! run replaces".
 
@@ -10,39 +10,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// what an entry in a crate's incremental directory is, by its name, as rustc 1.99.0 and 1.100.0
-/// name them (`rustc_incremental/src/persist/fs.rs`, `extract_timestamp_from_session_dir` and
-/// `lock_file_path`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionName {
-    /// `s-<time>-<random>-<hash>`: a finished session, its time in base 36.
-    Finished { time: u128 },
-    /// `s-<time>-<random>-working`: a session rustc is still writing.
-    Working,
-    /// `s-<time>-<random>.lock`: a session's lock file.
-    Lock,
-    /// anything else.
-    Other,
-}
-
-impl SessionName {
-    pub fn of(name: &str) -> Self {
-        let Some(rest) = name.strip_prefix("s-") else {
-            return Self::Other;
-        };
-        if name.ends_with(".lock") {
-            return Self::Lock;
-        }
-        let mut parts = rest.splitn(3, '-');
-        match (parts.next(), parts.next(), parts.next()) {
-            (Some(_), Some(_), Some("working")) => Self::Working,
-            (Some(time), Some(_), Some(_)) => {
-                u128::from_str_radix(time, 36).map_or(Self::Other, |time| Self::Finished { time })
-            }
-            _ => Self::Other,
-        }
-    }
-}
+use shikumi_rustc_session::SessionName;
 
 /// the newest finished session in the crate's incremental directory `dir`, as rustc picks it, by
 /// the time in its name, with that time.
@@ -50,7 +18,7 @@ pub fn newest_finished(dir: &Path) -> io::Result<Option<(u128, PathBuf)>> {
     let mut newest: Option<(u128, PathBuf)> = None;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        if let SessionName::Finished { time } =
+        if let SessionName::Finished { time: Some(time) } =
             SessionName::of(&entry.file_name().to_string_lossy())
             && entry.file_type()?.is_dir()
             && newest.as_ref().is_none_or(|(at, _)| time > *at)
@@ -63,8 +31,8 @@ pub fn newest_finished(dir: &Path) -> io::Result<Option<(u128, PathBuf)>> {
 
 /// the file, at the top of the incremental directory, that holds the compile's environment reads,
 /// one per line, as rustc 1.99.0's and 1.100.0's dep-info writes them after `# env-dep:`
-/// (`write_out_deps`): `NAME=value` with `\`, newline
-/// and carriage return escaped, or `NAME` alone for a variable that wasn't set.
+/// (`write_out_deps`). each is `NAME=value` with `\`, newline and carriage return escaped, or
+/// `NAME` alone for a variable that wasn't set.
 pub const READS: &str = "env-reads";
 
 const ENV_DEP: &str = "# env-dep:";
@@ -86,7 +54,7 @@ pub fn env_reads(dep_info: &str) -> String {
 }
 
 /// the first variable a session that recorded `reads` read with another value than a compile whose
-/// environment is `env` gives it, or set where it was unset; none when the session suits.
+/// environment is `env` gives it, or set where it was unset. none when the session suits.
 pub fn unsuited<'a, 'r>(reads: &'r str, env: impl Fn(&str) -> Option<&'a str>) -> Option<&'r str> {
     reads.lines().find_map(|read| {
         let (name, matches) = match read.split_once('=') {
@@ -112,8 +80,8 @@ fn escape(value: &str) -> String {
     out
 }
 
-/// moves the output `from`, in rustc's work directory, to `to` in the unit's output: renamed, or
-/// copied when it's linked anywhere else, leaving `from` for the work's removal. rustc links a
+/// moves the output `from`, in rustc's work directory, to `to` in the unit's output. it's renamed,
+/// or copied when it's linked anywhere else, leaving `from` for the work's removal. rustc links a
 /// crate's metadata into its incremental session as a work product
 /// (`rustc_interface/src/queries.rs`, at 1.99.0 and 1.100.0), and 1.100.0 gives a metadata it
 /// reuses as a link of the earlier session's file (`rustc_metadata/src/rmeta/encoder.rs`). an
@@ -141,10 +109,10 @@ mod tests {
     use super::*;
 
     // what rustc 1.99.0 wrote for `env!("SHK_A")` set to `x\y`, newline, `z=w`, `env!("SHK_C")`
-    // set empty, and `option_env!("SHK_UNSET")`; 1.100.0's `escape_dep_env` is the same.
+    // set empty, and `option_env!("SHK_UNSET")`. 1.100.0's `escape_dep_env` is the same.
     const DEP_INFO: &str = "lib.d: lib.rs\n\nlib.rs:\n\n# env-dep:SHK_A=x\\\\y\\nz=w\n# env-dep:SHK_C=\n# env-dep:SHK_UNSET\n";
 
-    // rustc links a finished crate's metadata into its session as one of its files: the output
+    // rustc links a finished crate's metadata into its session as one of its files. the output
     // that metadata goes to shares no inode with the session, so removing the output once it's
     // added leaves the kept session as keep recorded it.
     #[test]
@@ -188,22 +156,7 @@ mod tests {
     }
 
     #[test]
-    fn a_session_directory_s_entries_are_named_as_rustc_names_them() {
-        assert_eq!(
-            SessionName::of("s-ho1hxzzzzz-0kguwtp-2x8e1i0c0v5nk"),
-            SessionName::Finished {
-                time: u128::from_str_radix("ho1hxzzzzz", 36).unwrap()
-            }
-        );
-        assert_eq!(
-            SessionName::of("s-ho1hxzzzzz-0kguwtp-working"),
-            SessionName::Working
-        );
-        assert_eq!(
-            SessionName::of("s-ho1hxzzzzz-0kguwtp.lock"),
-            SessionName::Lock
-        );
-        assert_eq!(SessionName::of("query-cache.bin"), SessionName::Other);
+    fn the_newest_finished_session_is_the_one_whose_name_has_the_latest_time() {
         let directory = tempfile::tempdir().unwrap();
         for name in ["s-1-a-h", "s-2-a-h", "s-3-a-working", "s-2-a.lock"] {
             fs::create_dir(directory.path().join(name)).unwrap();
@@ -241,8 +194,8 @@ mod tests {
         );
     }
 
-    // the sessions rustc left are the session that's kept, every one of them: it collects its own,
-    // so the builder writes what the compile read beside them and leaves them as they are.
+    // the sessions rustc left are the session that's kept, every one of them. rustc collects its
+    // own, so the builder writes what the compile read beside them and leaves them as they are.
     #[test]
     fn recording_the_reads_leaves_every_session_rustc_left() {
         let dir = tempfile::tempdir().unwrap();

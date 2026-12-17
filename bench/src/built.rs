@@ -1,8 +1,5 @@
-//! what each build of a job built: for every row and round, Cargo's and each Shikumi build's
-//! built, skipped and expected units from their records, whether they built the same count, and
-//! for every Shikumi build that doesn't start from nothing, the units that ran, by name, from its
-//! kept trace. a unit that ran where nothing it reads changed is a missed cutoff, which the names
-//! show.
+//! what each build of a job built, Cargo's and each Shikumi build's, from their records and kept
+//! traces.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -22,8 +19,9 @@ pub struct Built {
     pub built: u32,
     pub skipped: u32,
     pub expected: u32,
-    /// the units that ran, by name, in the order the trace has them: none for Cargo's build, one
-    /// from nothing, or one whose trace the job didn't keep.
+    /// the units that ran, by name, in the order the trace has them. a unit that ran where nothing
+    /// it reads changed is a missed cutoff, which the names show. none for Cargo's build, one from
+    /// nothing, or one whose trace the job didn't keep.
     pub ran: Option<Vec<String>>,
 }
 

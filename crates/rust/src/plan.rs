@@ -31,10 +31,10 @@ shikumi_contract::closed_set! {
     }
 }
 
-/// where in a unit's working directory rustc keeps an incremental session: the owned sandbox binds
+/// where in a unit's working directory rustc keeps an incremental session. the owned sandbox binds
 /// the unit's session there, and under a derivation it's an empty directory that goes with the
-/// build. the working directory is fixed, since rustc 1.99.0 and 1.100.0 hash it into a session and
-/// drop one made under another (`working_dir` is a tracked option,
+/// build. the working directory is fixed, since rustc 1.99.0 and 1.100.0 hash it into a session
+/// and drop one made under another (`working_dir` is a tracked option,
 /// `rustc_session/src/options.rs`).
 fn incremental_dir() -> String {
     format!("{BUILD_DIR}/incremental")
@@ -140,13 +140,13 @@ pub(crate) struct TargetInfo {
     /// the target's root file, from the package's directory.
     pub(crate) root: String,
     pub(crate) edition: String,
-    /// whether it's an executable, a binary or an example that builds one, which Cargo names to
-    /// every compile of it with `CARGO_BIN_NAME`, as a test too: Cargo 1.99.0 and 1.100.0
+    /// whether it's an executable, a binary or an example that builds one. Cargo names it to every
+    /// compile of it with `CARGO_BIN_NAME`, a test's too. Cargo 1.99.0 and 1.100.0
     /// `fill_rustc_tool_env` (src/compiler/compilation.rs) sets it for any unit whose target
     /// `is_executable` (src/workspace/manifest.rs).
     pub(crate) executable: bool,
-    /// whether it's built for the host, a proc macro's library whether compiled or tested, which
-    /// Cargo gives `prefer-dynamic`: Cargo 1.99.0 and 1.100.0 set `for_host` from a target's
+    /// whether it's built for the host, which Cargo gives `prefer-dynamic`. that's a proc macro's
+    /// library, compiled or tested, since Cargo 1.99.0 and 1.100.0 set `for_host` from a target's
     /// `proc-macro` (`configure` in src/workspace/parser/targets.rs).
     pub(crate) for_host: bool,
     /// whether, built as a test, it's built with the test harness.
@@ -399,8 +399,9 @@ fn shape(unit: &GraphUnit) -> Result<Shape, RustError> {
 }
 
 /// the plan's refusal of a graph whose units' profiles set what Shikumi doesn't give a unit's
-/// command line, so it would build another program than Cargo's: each setting once, with the
-/// first unit that has it and how many more do. a doctest isn't built, so its profile isn't read.
+/// command line, so it would build another program than Cargo's. it names each setting once, with
+/// the first unit that has it and how many more do. a doctest isn't built, so its profile isn't
+/// read.
 fn unapplied(graph: &UnitGraph, host: &str) -> Result<(), RustError> {
     let mut found: BTreeMap<String, (&GraphUnit, usize)> = BTreeMap::new();
     for unit in graph.units.iter().filter(|unit| unit.mode != Mode::Doctest) {
@@ -519,12 +520,13 @@ impl Making<'_> {
         })
     }
 
-    /// `-C metadata` for a graph unit: its package's identity, target, mode, features and profile,
-    /// the compiler, and its dependencies' hashes, as Cargo keys its own (Cargo 1.99.0 and 1.100.0
-    /// `compute_metadata`, `src/compiler/build_runner/compilation_files.rs`). nothing in it
-    /// depends on where the workspace is checked out, so neither do the symbols it names. a
-    /// library's is the first digest of that, and then of it with a count, that puts its crate
-    /// id in its kind of package's half of the range (see [`crate::crate_id`]).
+    /// `-C metadata` for a graph unit, as Cargo keys its own (Cargo 1.99.0 and 1.100.0
+    /// `compute_metadata`, `src/compiler/build_runner/compilation_files.rs`). it hashes the
+    /// package's identity, target, mode, features and profile, the compiler, and the dependencies'
+    /// hashes. nothing in it depends on where the workspace is checked out, so neither do the
+    /// symbols it names. a library's is the first digest of that, and then of it with a count,
+    /// that puts its crate id in its kind of package's half of the range (see
+    /// [`crate::crate_id`]).
     fn hash(&self, g: usize) -> String {
         let unit = &self.graph.units[g];
         let mut deps: Vec<&str> = unit
@@ -564,11 +566,11 @@ impl Making<'_> {
         }
     }
 
-    /// the libraries a graph unit reads directly, each with the name the code calls it by, the
-    /// unit a compile reads it from, the file it reads there, and its node, when it reaches
-    /// further: its metadata when the compile doesn't link and its rlib when it does, and a proc
-    /// macro's library either way. a proc macro's node is never read, since a compile loads a
-    /// proc macro rather than reading through it.
+    /// the libraries a graph unit reads directly. each comes with the name the code calls it by,
+    /// the unit a compile reads it from, the file it reads there, and its node when it reaches
+    /// further. the file is the metadata when the compile doesn't link and the rlib when it does,
+    /// and a proc macro's library either way. a proc macro's node is never read, since a compile
+    /// loads a proc macro rather than reading through it.
     fn direct(&self, g: usize, linking: bool) -> Vec<(String, usize, String, Option<usize>)> {
         let mut direct = Vec::new();
         for dep in &self.graph.units[g].dependencies {
@@ -627,9 +629,9 @@ impl Making<'_> {
         }
     }
 
-    /// a library's two nodes, each naming what a compile reading the library needs beside it:
-    /// the library's own direct libraries and their nodes, as metadata or as rlibs, and for a
-    /// link the runs whose search paths it takes. none for a library with no library below it.
+    /// a library's two nodes, each naming what a compile reading the library needs beside it, as
+    /// docs/architecture/rust-backend.md says under Reach nodes. none for a library with no
+    /// library below it.
     fn make_nodes(&mut self, g: usize, pkg: usize) -> Nodes {
         let mut nodes = Nodes::default();
         for linking in [false, true] {
@@ -855,12 +857,12 @@ impl Making<'_> {
     }
 }
 
-/// the packages a unit runs a program of the package's own over the source of: a build script's
-/// run, and a compile that loads a proc macro, either of which may list the source's directories.
-/// a compile that loads none reads only the files its module tree and attributes name: rustc
-/// 1.99.0 and 1.100.0 probe a module's two candidate files (rustc_expand/src/module.rs) and
-/// `include!` and its kin load the one file named (`expand_include` and `load_binary_file`,
-/// rustc_builtin_macros/src/source_util.rs), and lists no source directory.
+/// the packages a unit runs a program of the package's own over the source of. that's a build
+/// script's run, and a compile that loads a proc macro, either of which may list the source's
+/// directories. a compile that loads none reads only the files its module tree and attributes
+/// name, and lists no source directory. rustc 1.99.0 and 1.100.0 probe a module's two candidate
+/// files (rustc_expand/src/module.rs). `include!` and its kin load the one file named
+/// (`expand_include` and `load_binary_file`, rustc_builtin_macros/src/source_util.rs).
 fn listing(units: &[Unit], recipes: &[Recipe]) -> BTreeSet<usize> {
     let loads_proc_macro = |unit: usize| {
         units[unit].inputs.iter().any(|&input| {
@@ -880,11 +882,9 @@ fn listing(units: &[Unit], recipes: &[Recipe]) -> BTreeSet<usize> {
 }
 
 /// the sources of the packages in `listing`, for the engine to put in the store before the first
-/// compile, with `inputs` less the tree of each one read from disk: the owned sandbox then shows
-/// it at its store path, as it does a registry crate's that its unpack unit makes, and a program
-/// listing it reads what a derivation does on every filesystem. a tree, or an unpack's copy, and
-/// the store path are two directories, so how each lists turns on the filesystem it's on; every
-/// other source keeps its tree, so an edit to it still sends the store nothing.
+/// compile, with `inputs` less the tree of each one read from disk. the owned sandbox then shows
+/// it at its store path, as it does a registry crate's that its unpack unit makes. why is in
+/// docs/architecture/rust-sources.md, under Which units see a tree.
 fn listed(
     packages: &[Pkg],
     listing: &BTreeSet<usize>,
@@ -1027,7 +1027,7 @@ impl RustPlan {
                     rel => rel,
                 });
             let origin = package.origin();
-            // what a unit's identity calls where its package comes from; a change here changes
+            // what a unit's identity calls where its package comes from. a change here changes
             // every unit's hash.
             let named = match (origin, member) {
                 (Origin::Path, true) => "path",
@@ -1076,7 +1076,7 @@ impl RustPlan {
             PkgSource::Unit(_) => None,
         });
         // a binary a test runs keeps its store path in `CARGO_BIN_EXE_<name>`, since the test
-        // runs it after the build, where no named path is bound; its session compares it by name.
+        // runs it after the build, where no named path is bound. its session compares it by name.
         let binaries = units.iter().zip(&recipes).flat_map(|(unit, recipe)| {
             unit.inputs
                 .iter()
@@ -1104,11 +1104,12 @@ impl RustPlan {
     }
 
     /// every variable a build script run of this build declared that `set` says the caller's
-    /// environment has and the run wasn't given, once each, sorted: from each run's directives in
-    /// its output, where `on_disk` says it is, with `outputs` each unit's output in plan order.
-    /// only names are asked of `set`, so no value is read, and none can reach what this returns.
+    /// environment has and the run wasn't given, once each, sorted. they're read from each run's
+    /// directives in its output, where `on_disk` says it is, with `outputs` each unit's output in
+    /// plan order. only names are asked of `set`, so no value is read, and none can reach what
+    /// this returns.
     // TODO: waits on the variables projects and toolchains declare reaching unit builds, which the
-    // shells own; once they do, a declared one is given to the run rather than named here.
+    // shells own. once they do, a declared one is given to the run rather than named here.
     pub fn host_variables(
         &self,
         outputs: &[StorePath],
@@ -1137,7 +1138,7 @@ impl RustPlan {
                     continue;
                 };
                 // the builder gives a run `OUT_DIR` and its `links` dependencies' `DEP_`
-                // variables, and an executor sets its own: none of them comes from the caller.
+                // variables, and an executor sets its own. none of them comes from the caller.
                 let given = given.contains_key(&variable)
                     || variable == "OUT_DIR"
                     || variable.starts_with("DEP_")
@@ -1335,9 +1336,9 @@ impl Plan for RustPlan {
     }
 
     // a session's reads name the source's store path when the crate read CARGO_MANIFEST_DIR, and
-    // a binary's when a test read CARGO_BIN_EXE_<name>, and an edit moves either; the value names
-    // the same source or binary either way, and rustc expands `env!` afresh in every session, so
-    // the two are compared with each such path as its name.
+    // a binary's when a test read CARGO_BIN_EXE_<name>. an edit moves either, but the value names
+    // the same source or binary. rustc expands `env!` afresh in every session, so the two are
+    // compared with each such path as its name.
     fn suits(&self, env: &BTreeMap<String, String>, reads: &str) -> Result<(), String> {
         let env: BTreeMap<&str, String> = env
             .iter()
@@ -1422,13 +1423,15 @@ fn run_flags(output: &Path) -> Option<String> {
     Some(shikumi_rust_builder::render(&flags))
 }
 
-/// what makes one incremental session unusable for another compile: rustc 1.99.0 and 1.100.0 drop a
-/// session from another compiler or with other tracked options
-/// (`rustc_incremental/src/persist/load.rs`), and a seed it drops costs more than none, so a
-/// different value for any field is a miss. the compile's environment reads aren't here: they're
-/// known only once a session exists, and are checked against its recorded ones before it's seeded.
-/// nothing here changes with an edit to the crate's own sources or a dependency's: those reach a
-/// compile as store paths, which the key names by their unit instead.
+/// what makes one incremental session unusable for another compile. rustc 1.99.0 and 1.100.0 drop
+/// a session from another compiler or with other tracked options
+/// (`rustc_incremental/src/persist/load.rs`). a seed it drops costs more than none, so a different
+/// value for any field is a miss.
+///
+/// the compile's environment reads aren't here. they're known only once a session exists, and are
+/// checked against its recorded ones before it's seeded. an edit to the crate's own sources or a
+/// dependency's reaches a compile as store paths, which the key names by their unit, so it changes
+/// nothing here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionKey {
     pub(crate) family: RustFamily,
@@ -1441,7 +1444,7 @@ pub(crate) struct SessionKey {
     /// the features the crate is built with, as Cargo resolved them.
     pub(crate) features: Vec<String>,
     /// the flags the package's build script run gives rustc, its cfgs and link directives, with
-    /// the run's path written as one name: a run that gives others has another key, and a rerun
+    /// the run's path written as one name. a run that gives others has another key, and a rerun
     /// that gives the same ones keeps it.
     pub(crate) cfgs: Option<String>,
     /// the compile's environment, with each input's store path named by its unit.
@@ -1449,11 +1452,11 @@ pub(crate) struct SessionKey {
 }
 
 impl SessionKey {
-    /// the key as the engine keys a session: each field labelled and length-prefixed, so no two
+    /// the key as the engine keys a session, each field labelled and length-prefixed, so no two
     /// keys write the same text.
     pub(crate) fn digest(&self) -> Sha256 {
-        // every field by name, with no `..`: a field added to the key fails to build here until
-        // it's digested.
+        // every field by name, with no `..`, so a field added to the key fails to build here
+        // until it's digested.
         let Self {
             family,
             toolchain,
@@ -1562,7 +1565,7 @@ impl RustPlan {
     }
 
     /// the key of the incremental session `unit` keeps, from the action made of its inputs'
-    /// outputs; none for a unit that keeps no session.
+    /// outputs. it's none for a unit that keeps no session.
     pub(crate) fn session_key(
         &self,
         unit: usize,
@@ -1578,7 +1581,7 @@ impl RustPlan {
         // each input by its unit's name, and the package's source as one name, so a new output or
         // an edit leaves the key as it was. a build script's run is keyed by the flags it gives
         // rustc, its path written as one name, so a rerun that gives the same ones keeps the
-        // session, as Cargo's does; the variables it sets are `suits`' to compare.
+        // session, as Cargo's does. the variables it sets are `suits`' to compare.
         let mut names: HashMap<&str, String> = HashMap::new();
         let mut cfgs = None;
         for (role, input) in recipe.roles.iter().zip(inputs) {
@@ -1623,15 +1626,15 @@ impl RustPlan {
         })
     }
 
-    /// `text` with every store path whose hash `names` holds written as that name, in one pass:
+    /// `text` with every store path whose hash `names` holds written as that name, in one pass.
     /// the path's whole base name goes, so a unit's new output reads as the old one did.
     fn named(&self, text: &str, names: &HashMap<&str, String>) -> String {
         self.rewrite_paths(text, |hash, _| names.get(hash).cloned())
     }
 
     /// `text` with every source's and test-run binary's store path written as its name alone,
-    /// whatever its hash: one package's source, or one binary, before and after an edit reads the
-    /// same.
+    /// whatever its hash. so one package's source, or one binary, reads the same before and after
+    /// an edit.
     fn hashless(&self, text: &str) -> String {
         self.rewrite_paths(text, |_, name| {
             self.path_names
@@ -1697,8 +1700,8 @@ impl RustPlan {
         }
     }
 
-    /// the path rustc's paths are remapped from, and to: the root of what was added, named by its
-    /// place relative to the workspace's root.
+    /// the path rustc's paths are remapped from, the root of what was added, and the place
+    /// relative to the workspace's root they're remapped to.
     fn remap(&self, recipe: &Recipe, inputs: &[StorePath]) -> (String, String) {
         let pkg = &self.packages[recipe.pkg];
         match &pkg.source {
@@ -1845,8 +1848,8 @@ impl RustPlan {
         }
         let (from, to) = self.remap(recipe, inputs);
         // on Linux rustc reads the source through a link the builder makes in its working
-        // directory, the same path under either executor and after every edit, which is what an
-        // incremental session needs to be kept: rustc 1.99.0 and 1.100.0 hash
+        // directory, the same path under either executor and after every edit. an incremental
+        // session needs that to be kept, since rustc 1.99.0 and 1.100.0 hash
         // `--remap-path-prefix`'s absolute source side into the session's options
         // (`rustc_session/src/options.rs`).
         let (link, from, read_from) = if self.fixed_paths {
@@ -1861,11 +1864,11 @@ impl RustPlan {
         } else {
             (None, from, source.clone())
         };
-        // each direct library, named for its unit, as the builder names each one their nodes reach:
-        // rustc 1.99.0 and 1.100.0 hash every dependency's path into each codegen unit of a crate
-        // that links (`used_crate_source`, read in `rustc_codegen_ssa/src/base.rs`), after
-        // canonicalizing a crate's location (`rustc_metadata/src/locator.rs`), so a rebuilt library
-        // at a new store path, or a link to it, would make every one of them again.
+        // each direct library, named for its unit, as the builder names each one their nodes
+        // reach. rustc 1.99.0 and 1.100.0 hash every dependency's path into each codegen unit of
+        // a crate that links (`used_crate_source`, read in `rustc_codegen_ssa/src/base.rs`), after
+        // canonicalizing a crate's location (`rustc_metadata/src/locator.rs`). so a rebuilt
+        // library at a new store path, or a link to it, would make every one of them again.
         let named: Vec<(StoreName, &StorePath, String)> = recipe
             .roles
             .iter()
@@ -1902,7 +1905,7 @@ impl RustPlan {
                 .flatten()
                 .map(|mut rpath| {
                     // a host target's test links std dynamically, as `prefer-dynamic` below has it,
-                    // so it runs only where it finds the sysroot's shared std: Cargo 1.99.0 and
+                    // so it runs only where it finds the sysroot's shared std. Cargo 1.99.0 and
                     // 1.100.0 put that directory on the library path of every program they run,
                     // outside `-Zbuild-std` (`fill_env`, src/compiler/compilation.rs). a test
                     // Shikumi built runs outside Cargo, so the link names it. the proc macro's own
@@ -1947,8 +1950,8 @@ impl RustPlan {
             format!("-Coverflow-checks={}", on(profile.overflow_checks)),
         ]);
         // what Cargo 1.99.0's and 1.100.0's `build_base_args` (src/compiler/mod.rs) give a unit
-        // beside the settings above: `prefer-dynamic` to a target built for the host that isn't a
-        // build script, and the profile's codegen units where it sets them, as
+        // beside the settings above. that's `prefer-dynamic` to a target built for the host that
+        // isn't a build script, and the profile's codegen units where it sets them, as
         // `[profile.dev.package."*"]` does.
         if target.for_host && kind != Kind::BuildScript {
             args.push("-Cprefer-dynamic".to_owned());
@@ -1956,7 +1959,7 @@ impl RustPlan {
         if let Some(units) = profile.codegen_units {
             args.push(format!("-Ccodegen-units={units}"));
         }
-        // the harness sets `cfg(test)` itself; a test without it gets the cfg from Cargo, after
+        // the harness sets `cfg(test)` itself. a test without it gets the cfg from Cargo, after
         // the codegen options.
         if kind == Kind::Test && !target.harness {
             args.extend(["--cfg".to_owned(), "test".to_owned()]);
@@ -1968,8 +1971,8 @@ impl RustPlan {
             "--remap-path-scope=all".to_owned(),
         ]);
         // after the codegen options and before the cfgs, where Cargo 1.99.0 and 1.100.0 put them
-        // (`build_base_args` in `src/compiler/mod.rs`): rustc takes the last of the lint flags
-        // that name a lint.
+        // (`build_base_args` in `src/compiler/mod.rs`), since rustc takes the last of the lint
+        // flags that name a lint.
         args.extend(pkg.manifest.lints.iter().cloned());
         for feature in features {
             args.push("--cfg".to_owned());
@@ -2058,7 +2061,7 @@ impl RustPlan {
         let pkg = &self.packages[recipe.pkg];
         let source = self.source_dir(recipe, inputs);
         let mut env = self.package_env(recipe, &source);
-        // the jobserver the builder hands the script bounds its parallelism; this only names a
+        // the jobserver the builder hands the script bounds its parallelism. this only names a
         // count, which the derivation fixes, so a machine's core count never reaches the bytes.
         env.insert("NUM_JOBS".to_owned(), "1".to_owned());
         env.insert("TARGET".to_owned(), self.host.triple.clone());
@@ -2076,7 +2079,7 @@ impl RustPlan {
                 .map(|(variable, value)| (variable.to_owned(), value.to_owned())),
         );
         // the one build time, which the C compiler a script runs reads for `__DATE__` and
-        // `__TIME__`: under Cargo, those are the wall clock, and the script's output differs on
+        // `__TIME__`. under Cargo those are the wall clock, and the script's output differs on
         // every build.
         env.insert(
             shikumi_action::builder::BUILD_TIME_VARIABLE.to_owned(),
@@ -2126,11 +2129,10 @@ impl RustPlan {
     }
 }
 
-/// what rustc is told to link with for `triple`: the toolchain's C compiler, and lld through it
-/// where the toolchain has lld. gcc 16.2's collect2 runs the `ld.lld` that `-fuse-ld=lld` names
-/// from the directories `-B` gives before `PATH` (`gcc/collect2.cc`). lld links on every core,
-/// and its output is the same bytes whatever its thread count, which
-/// `an_executable_links_to_the_same_bytes_on_one_thread_and_on_several` holds.
+/// what rustc is told to link with: the toolchain's C compiler, and lld through it where the
+/// toolchain has lld. gcc 16.2's collect2 runs the `ld.lld` that `-fuse-ld=lld` names from the
+/// directories `-B` gives before `PATH` (`gcc/collect2.cc`). why lld is in
+/// docs/architecture/rust-backend.md, under Linking.
 fn link_args(toolchain: &Toolchain, dir: &StoreDir) -> Vec<String> {
     let mut args = vec![format!("-Clinker={}", toolchain.cc_program(dir))];
     if let Some(lld) = &toolchain.lld {

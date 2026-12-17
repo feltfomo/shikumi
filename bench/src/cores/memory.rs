@@ -14,22 +14,22 @@ pub struct StepMemory {
     pub name: String,
     pub depth: usize,
     pub wall_ns: u64,
-    /// the samples from the last at or before the step's start to the first at or after its end
-    /// that carry the machine's memory.
+    /// how many samples carry the machine's memory, from the last at or before the step's start
+    /// to the first at or after its end.
     pub samples: usize,
     pub least_available: u64,
     pub most_shmem: u64,
     pub most_anon: u64,
     /// none where no sample could read the memory filesystem.
     pub most_filesystem_used: Option<u64>,
-    /// the stall on memory between the samples around the step, in microseconds; none where
+    /// the stall on memory between the samples around the step, in microseconds. none where
     /// either carries none.
     pub stall: Option<crate::record::Stall>,
 }
 
 /// the machine's memory over the whole run, then over each of `steps` as the breakdown paired
-/// them, so a command that marks no step still has its run's; a step no sample with the
-/// machine's memory surrounds, as in a record before 2.7, has none, and nor has the run then.
+/// them. so a command that marks no step still has its run's. a step no sample with the
+/// machine's memory surrounds has none, as in a record before 2.7, and nor has the run then.
 pub fn memory(record: &Record, steps: &[JobStep]) -> Vec<StepMemory> {
     let points: Vec<(u64, MachineMemory)> = record
         .samples
@@ -160,9 +160,7 @@ mod tests {
 
     const GIB: u64 = 1 << 30;
 
-    // a step's memory is read over the samples from the last at or before its start to the first
-    // at or after its end: the least available and the most of each use among them, and the stall's
-    // growth between the two ends. a step no sample with memory surrounds has none.
+    // a step no sample with memory surrounds has none.
     #[test]
     fn a_step_s_memory_is_read_over_the_samples_around_it() {
         let sample = |ms: u64, available: u64, shmem: u64, stall: u64| {
@@ -278,9 +276,7 @@ mod tests {
         assert!(render_memory(&read).contains(WHOLE_RUN));
     }
 
-    // several runs' whole-run memory read together: their walls and samples added, the least
-    // available of any, the most of each use, and their stalls added; a run without a stall
-    // leaves the sum unread rather than short.
+    // a run without a stall leaves the runs' summed stall unread rather than short.
     #[test]
     fn runs_memory_together_takes_the_least_and_most_and_adds_the_stalls() {
         let run = |available: u64, anon: u64, stall: Option<u64>| StepMemory {

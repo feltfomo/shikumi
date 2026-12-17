@@ -27,11 +27,12 @@ pub struct StepSyscalls {
     pub calls: BTreeMap<String, Inside>,
 }
 
-/// the system call a kernel chain, innermost frame first as perf records it, was inside: its
-/// outermost frame named for a call's entry, `__x64_sys_<name>`, `__se_sys_<name>` or
-/// `__do_sys_<name>`, with an LLVM suffix such as `.llvm.16336979630226103839` dropped. Linux
-/// 7.3.1 names unlink, rename and linkat's entries `__se_sys_*` and openat's `__x64_sys_openat`,
-/// as `perf script` showed them on a real capture.
+/// the system call a kernel chain was inside, its frames innermost first as perf records them.
+/// that's its outermost frame named for a call's entry: `__x64_sys_<name>`, `__se_sys_<name>` or
+/// `__do_sys_<name>`. an LLVM suffix such as `.llvm.16336979630226103839` is dropped.
+///
+/// Linux 7.3.1 names unlink, rename and linkat's entries `__se_sys_*`, and openat's
+/// `__x64_sys_openat`, as `perf script` showed them on a real capture.
 pub fn call_of<'a>(frames: impl DoubleEndedIterator<Item = &'a str>) -> Option<&'a str> {
     frames.rev().find_map(|frame| {
         let name = ["__x64_sys_", "__se_sys_", "__do_sys_"]
@@ -53,9 +54,9 @@ fn programs(comms: &[Comm], program: &str) -> HashSet<i64> {
         .collect()
 }
 
-/// `samples` of `program`'s processes inside each of `steps`, put on their calls in `calls`, one
-/// map a step: each counts `each` into what [`Inside`] it adds to, a call's name kept once, as
-/// the first sample in it finds it. a sample in no call is passed over.
+/// puts the `samples` of `program`'s processes inside each of `steps` on their calls, in the map
+/// `calls` holds for that step. `each` counts a sample into its call's [`Inside`]. a call's name
+/// is kept once, as the first sample in it finds it. a sample in no call is passed over.
 fn tally(
     (steps, calls): (&[JobStep], &mut [BTreeMap<String, Inside>]),
     (samples, comms): (&[Sample], &[Comm]),
@@ -90,9 +91,9 @@ pub fn syscalls(
     kallsyms: &Path,
     program: &str,
 ) -> Result<Vec<StepSyscalls>, String> {
-    // a process's COMM is its name cut to the kernel's limit (15 bytes on Linux 7.3.7, as a
-    // `PR_SET_NAME` of 26 bytes read back from /proc/self/comm showed), so a longer name would
-    // match nothing and the reading would say nothing of why.
+    // a process's COMM is its name cut to the kernel's limit, so a longer name would match
+    // nothing and the reading would say nothing of why. the limit is 15 bytes on Linux 7.3.7, as
+    // a `PR_SET_NAME` of 26 bytes read back from /proc/self/comm showed.
     if program.len() > COMM_BYTES {
         return Err(format!(
             "{program:?} is {} bytes, past the {COMM_BYTES} the kernel keeps of a process's name, \
@@ -144,7 +145,7 @@ pub fn syscalls(
 }
 
 /// `steps` as a table: per step, each call the program was inside, its time on a CPU there in
-/// milliseconds and how often it switched out there, most time first; a step with none is left
+/// milliseconds and how often it switched out there, most time first. a step with none is left
 /// out.
 pub fn render_syscalls(program: &str, steps: &[StepSyscalls]) -> String {
     let mut out = format!(
@@ -167,7 +168,7 @@ pub fn render_syscalls(program: &str, steps: &[StepSyscalls]) -> String {
                 out,
                 "{}  {:>10.3} ms {:>8} switched  {call}",
                 "  ".repeat(step.depth),
-                inside.on_cpu_ns as f64 / 1e6,
+                crate::ms(inside.on_cpu_ns),
                 inside.switched
             )
             .unwrap();
@@ -181,7 +182,7 @@ mod tests {
     use super::*;
 
     // a program name past what the kernel keeps of one is refused before any capture is read,
-    // naming the limit; one at the limit goes on to read.
+    // naming the limit. one at the limit goes on to read.
     #[test]
     fn a_program_name_past_the_kernel_s_limit_is_refused() {
         let missing = Path::new("/nonexistent/capture");
@@ -194,9 +195,8 @@ mod tests {
         assert!(!at_limit.contains("past the"), "{at_limit}");
     }
 
-    // the frames as `perf script` named them on a real capture of creates, links, renames and
-    // unlinks under Linux 7.3.1: the outermost entry frame names the call, with its LLVM
-    // suffix dropped, whatever lies under it; a chain with no entry frame is in none.
+    // the frames are as `perf script` named them on a real capture of creates, links, renames
+    // and unlinks under Linux 7.3.1. a chain with no entry frame is in no call.
     #[test]
     fn a_chain_is_put_on_its_outermost_entry_frame() {
         let inner_first = |frames: &[&'static str]| call_of(frames.iter().copied());
@@ -235,10 +235,10 @@ mod tests {
         );
     }
 
-    // a step's calls hold only its program's samples inside it, each put on its call; another
-    // program's, and its own outside the step or in no call, are passed over. the samples are
-    // planted as a `cpu-clock` capture with kernel chains records them (`perf evlist -v` of the
-    // real capture: sample_type IP|TID|TIME|CALLCHAIN|CPU|IDENTIFIER, exclude_callchain_user).
+    // a step's calls hold only its program's samples inside it. another program's, and its own
+    // outside the step or in no call, are passed over. the samples are planted as a `cpu-clock`
+    // capture with kernel chains records them. `perf evlist -v` of a real capture gave
+    // sample_type IP|TID|TIME|CALLCHAIN|CPU|IDENTIFIER, with exclude_callchain_user.
     #[test]
     fn a_step_s_calls_are_its_program_s_samples_inside_it() {
         let symbols = Symbols::of(

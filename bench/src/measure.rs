@@ -24,28 +24,30 @@ pub struct Measurement {
     /// the whole machine's over the same window, from [`machine_cpu`].
     pub machine: CpuTime,
     /// the most memory the measuring process's cgroup held at once over the build, from
-    /// [`PeakMemory`]; none where it can't be read.
+    /// [`PeakMemory`]. none where it can't be read.
     pub peak_memory_bytes: Option<u64>,
-    /// the machine around the build, from [`ConditionsReading`]; none where it can't be read.
+    /// the machine around the build, from [`ConditionsReading`]. none where it can't be read.
     pub conditions: Option<Conditions>,
 }
 
-/// the most memory the cgroup this process is in held at once, from its `memory.peak`, which
-/// the kernel keeps as a high-water mark, so no peak falls between two readings. a write resets
+/// the most memory the cgroup this process is in held at once, from its `memory.peak`. the
+/// kernel keeps it as a high-water mark, so no peak falls between two readings. a write resets
 /// the mark for the file it was opened as, which Linux allows from 6.12 (`memory_peak_write` in
 /// `mm/memcontrol.c`, documented under `memory.peak` in
-/// `Documentation/admin-guide/cgroup-v2.rst`), so a measurement opens it as a build starts and
-/// reads it once the build has exited. it counts every process
-/// in the cgroup, the build's own descendants among them, and the page cache and memory
-/// filesystem pages they made; a daemon's work for the build is in the daemon's cgroup, not
-/// here. run alone in a cgroup of its own, as a queued measurement is, it's the build's.
+/// `Documentation/admin-guide/cgroup-v2.rst`). so a measurement opens it as a build starts and
+/// reads it once the build has exited.
+///
+/// it counts every process in the cgroup, the build's own descendants among them, and the page
+/// cache and memory filesystem pages they made. a daemon's work for the build is in the daemon's
+/// cgroup, not here. run alone in a cgroup of its own, as a queued measurement is, it's the
+/// build's.
 #[derive(Debug)]
 pub struct PeakMemory(std::fs::File);
 
-/// the cgroups a measurement charges, as `/proc/self/cgroup` lists them: under a recorder, the
-/// job's cgroup it names in [`crate::cores::JOB_CGROUP_VAR`], since a counted step runs the
-/// measured build in a child cgroup of the job's, which has no `memory.peak` and holds none of the
-/// rest of the job; else this process's own.
+/// the cgroups a measurement charges, as `/proc/self/cgroup` lists them. under a recorder that's
+/// the job's cgroup it names in [`crate::cores::JOB_CGROUP_VAR`], and else this process's own. a
+/// counted step runs the measured build in a child cgroup of the job's, which has no
+/// `memory.peak` and holds none of the rest of the job.
 fn measured_cgroups(job: Option<String>, own: impl FnOnce() -> String) -> String {
     match job {
         Some(job) if !job.is_empty() => format!("0::{job}\n"),
@@ -60,7 +62,7 @@ fn this_measurement_s_cgroups() -> String {
 }
 
 impl PeakMemory {
-    /// the mark, reset now; none where the measured cgroup has no `memory.peak` that a write
+    /// the mark, reset now. none where the measured cgroup has no `memory.peak` that a write
     /// resets.
     pub fn start() -> Option<Self> {
         use std::io::Write;
@@ -101,13 +103,12 @@ impl PeakMemory {
 static DAEMON_CGROUP: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 /// names the daemon's cgroup, whose CPU every measurement from now on charges to the job beside
-/// the job's own. a daemon's work for a build runs in the daemon's cgroup, never the client's,
-/// and how it's placed is the host's: one service, or a slice of one per connection. the cgroup
-/// is charged whole, every other client's work in it too, so the figure is the build's alone
-/// only while nothing else uses the daemon. two readings can't pick out the build's own
-/// connections: one service has none to pick, and a connection that closes inside the window
-/// takes its unit's cgroup with it before the second reading; `cores record` samples the units
-/// for that.
+/// the job's own. a daemon's work for a build runs in the daemon's cgroup, never the client's.
+/// how it's placed is the host's: one service, or a slice of one per connection. the cgroup is
+/// charged whole, every other client's work in it too, as docs/bench/fixtures.md says under
+/// "CPU". two readings can't pick out the build's own connections. one service has none to pick,
+/// and a connection that closes inside the window takes its unit's cgroup with it before the
+/// second reading. `cores record` samples the units for that.
 pub fn charge_daemon(cgroup: std::path::PathBuf) {
     let _ = DAEMON_CGROUP.set(cgroup);
 }
@@ -159,7 +160,7 @@ impl CpuReading {
 }
 
 /// the CPU the cgroup `cgroups` names as this process's, and `daemon`, spent in all, from each
-/// `cpu.stat` under `root`; none if either can't be read or the daemon's is the job's own or
+/// `cpu.stat` under `root`. none if either can't be read, or if the daemon's is the job's own or
 /// inside it, where its work would count twice.
 fn job_cpu(
     root: &std::path::Path,
@@ -260,8 +261,8 @@ struct MemoryReading {
 }
 
 impl ConditionsReading {
-    /// the machine now; none where /proc/meminfo or /proc/vmstat can't be read.
-    /// a kernel without pressure files gives stalls of none.
+    /// the machine now. none where /proc/meminfo or /proc/vmstat can't be read. a kernel without
+    /// pressure files gives stalls of none.
     pub fn now() -> Option<Self> {
         let read = |path: &str| std::fs::read_to_string(path).ok();
         Some(Self {
@@ -379,7 +380,7 @@ impl LeastAvailable {
         }
     }
 
-    /// the least read, once the thread has taken its last reading; none if nothing could be.
+    /// the least read, once the thread has taken its last reading. none if nothing could be.
     pub fn stop(mut self) -> Option<u64> {
         self.end()
     }
@@ -448,8 +449,8 @@ pub(crate) fn pressure(text: &str) -> Option<Stall> {
     })
 }
 
-/// runs `command` to completion and measures it, and counts its calls when `counted`, which
-/// slows each call it counts, so a counted run's times are never a measurement. CPU time comes
+/// runs `command` to completion and measures it. `counted` also counts its calls, which slows
+/// each call it counts, so a counted run's times are never a measurement. CPU time comes
 /// from the difference in `RUSAGE_CHILDREN` across the run, which counts the child and every
 /// descendant it waited for, so rustc processes under Cargo are included. the difference is only
 /// this child's while no other thread in the process reaps a child during the run, so callers
@@ -499,8 +500,8 @@ fn children_rusage() -> io::Result<CpuTime> {
 /// `getrusage(who)`'s user and system time.
 pub(crate) fn rusage(who: libc::c_int) -> io::Result<CpuTime> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
-    // SAFETY: getrusage writes a complete rusage into the pointer it's given and reads nothing from
-    // it; the buffer is zeroed, properly aligned and lives for the call.
+    // SAFETY: getrusage writes a complete rusage into the pointer it's given and reads nothing
+    // from it. the buffer is zeroed, properly aligned and lives for the call.
     let status = unsafe { libc::getrusage(who, usage.as_mut_ptr()) };
     if status != 0 {
         return Err(io::Error::last_os_error());
@@ -550,7 +551,7 @@ fn hostname() -> io::Result<String> {
     Ok(String::from_utf8_lossy(&buffer[..end]).into_owned())
 }
 
-/// Linux reports the model in /proc/cpuinfo; elsewhere the field is null rather than a guess.
+/// Linux reports the model in /proc/cpuinfo. elsewhere the field is null rather than a guess.
 fn cpu_model() -> Option<Text> {
     let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").ok()?;
     cpuinfo
@@ -575,9 +576,9 @@ fn sync() {
     unsafe { libc::sync() }
 }
 
-/// how many bytes of /proc/meminfo a writeback reading takes. the whole file was 1.7 KB on a
-/// Linux 7.3 host, with `Dirty` and `Writeback` its 19th and 20th lines, about 530 bytes in, so a
-/// file that outgrows this still has them inside it.
+/// how many bytes of /proc/meminfo a writeback reading takes. under Linux 7.3 `Dirty` and
+/// `Writeback` are the file's 19th and 20th lines, so they stay inside this bound even as the
+/// file outgrows it.
 const MEMINFO_BYTES: usize = 4096;
 
 /// what the kernel has yet to write, from one read of /proc/meminfo into a buffer on the stack.
@@ -746,7 +747,7 @@ mod tests {
     }
 
     // under a recorder, a build measured inside its step's cgroup charges the job's cgroup, which
-    // has the job's memory.peak and cpu.stat; with no recorder, or one with no job cgroup, it's
+    // has the job's memory.peak and cpu.stat. with no recorder, or one with no job cgroup, it's
     // the process's own.
     #[test]
     fn a_measurement_inside_a_counted_step_reads_the_job_s_cgroup() {
@@ -778,7 +779,7 @@ mod tests {
 
     // a build is charged the job's CPU, its own cgroup's and the daemon's. a hog outside both, here
     // this test's own spinning thread and another cgroup's counter growing, moves the machine's
-    // figure and leaves the job's where it was; a daemon cgroup inside the job's would count its
+    // figure and leaves the job's where it was. a daemon cgroup inside the job's would count its
     // work twice, so no job's figure is read at all.
     #[test]
     fn a_hog_outside_the_job_moves_the_machine_s_cpu_and_not_the_job_s() {
@@ -895,7 +896,7 @@ mod tests {
 
     #[test]
     fn counts_cpu_time_of_the_child() {
-        // a busy loop in a child shell; its CPU time must show up even though this process idles.
+        // a busy loop in a child shell. its CPU time must show up even though this process idles.
         let mut command = Command::new("sh");
         command.args(["-c", "i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done"]);
         let (measurement, output, _) = run_measured(&mut command, false).unwrap();
@@ -905,8 +906,8 @@ mod tests {
         assert!(measurement.wall_time_ns > 0);
     }
 
-    // the fields `machine_cpu` charges: user and nice as user time; system, irq and softirq as
-    // system time; idle, iowait and steal left out.
+    // the fields `machine_cpu` charges. user and nice are user time. system, irq and softirq are
+    // system time. idle, iowait and steal are left out.
     #[test]
     fn cpu_times_sum_the_user_and_system_fields() {
         let stat = "cpu  10 2 30 400 50 6 7 80 0 0\ncpu0 1 1 1 1 1 1 1 1 0 0\n";

@@ -12,7 +12,7 @@
       "$ref": "#/$defs/Commit"
     },
     "critical_path": {
-      "description": "the path, summed by what it was spent on, in the trace's terms:\n- rustc's runs are the compile tool's;\n- a unit's wait between what let it start and its start, at an instant every job ran a\n  rustc, is the job slots held by those rustc runs;\n- the rest of that wait, and the wait before the first unit, is unrecorded, which the\n  report doesn't name: Cargo's own work, or a slot it hadn't given yet;\n- the time outside the report's clock, before it started and after the last unit, is\n  the end, which the report can't split.",
+      "description": "the path, summed by what it was spent on, in the trace's terms:\n- rustc's runs are the compile tool's.\n- a unit's wait between what let it start and its start, at an instant every job ran a\n  rustc, is the job slots held by those rustc runs.\n- the rest of that wait, and the wait before the first unit, is unrecorded. the report\n  doesn't name it: it's Cargo's own work, or a slot it hadn't given yet.\n- the time outside the report's clock, before it started and after the last unit, is\n  the end, which the report can't split.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/Stretch"
@@ -55,7 +55,7 @@
       "$ref": "#/$defs/Selection"
     },
     "wall_time_ns": {
-      "description": "the untimed build's wall time, from its command's start to its exit, which its path sums\nto: never the timed build's, which its row reports.",
+      "description": "the untimed build's wall time, from its command's start to its exit, which its path sums\nto. it's never the timed build's, which its row reports.",
       "type": "integer",
       "format": "uint64",
       "minimum": 0
@@ -86,7 +86,7 @@
           "const": "empty-output"
         },
         {
-          "description": "create an output file of `bytes` bytes: the unit's own program, a static binary, copied end\nto end as often as it takes and cut there. it's for what an executor pays to hash, scan and\nadd an output the size of a library or a linked test, so the bytes are a real binary's:\nzeros are the reference scanner's cheapest input and a sparse file on disk. the program\nnames its own store path, so each output refers to one path its unit declares, as a linked\nbinary refers to its libraries.",
+          "description": "create an output file of `bytes` bytes. it's the unit's own program, a static binary,\ncopied end to end as often as it takes and cut there. it's for what an executor pays to\nhash, scan and add an output the size of a library or a linked test. so the bytes are a\nreal binary's, since zeros are the reference scanner's cheapest input and a sparse file on\ndisk. the program names its own store path, so each output refers to one path its unit\ndeclares, as a linked binary refers to its libraries.",
           "type": "object",
           "properties": {
             "repeated-program": {
@@ -216,7 +216,7 @@
           ]
         },
         {
-          "description": "a step's own run: for a compile or a link whose program said when its tool ran, the\nprogram's work around the tool.",
+          "description": "a step's own run. for a compile or a link whose program said when its tool ran, it's the\nprogram's work around the tool.",
           "type": "object",
           "properties": {
             "kind": {
@@ -234,7 +234,7 @@
           ]
         },
         {
-          "description": "the tool a compile or link runs, such as rustc, from its start to its exit as its program\nsaid: the only time on the path nothing Shikumi does around it can make shorter.",
+          "description": "the tool a compile or link runs, such as rustc, from its start to its exit as its program\nsaid. it's the only time on the path nothing Shikumi does around it can make shorter.",
           "type": "object",
           "properties": {
             "kind": {
@@ -270,7 +270,7 @@
           ]
         },
         {
-          "description": "a bounded resource that was full, by what its holders were doing: each instant of the wait\nis shared evenly among the holders then, and each holder's share goes to its activity.",
+          "description": "a bounded resource that was full, by what its holders were doing. each instant of the wait\nis shared evenly among the holders then, and each holder's share goes to its activity.",
           "type": "object",
           "properties": {
             "activity": {
@@ -310,7 +310,7 @@
           ]
         },
         {
-          "description": "after what released a step, or one of its waits for a resource was granted, before it asked\nfor the next resource it waited on: no queue holds that time, so it isn't any resource's.",
+          "description": "after what released a step, or one of its waits for a resource was granted, before it asked\nfor the next resource it waited on. no queue holds that time, so it isn't any resource's.",
           "type": "object",
           "properties": {
             "kind": {
@@ -338,7 +338,7 @@
           ]
         },
         {
-          "description": "between what released a step and its start, past [`SCHEDULING_BOUND_NS`], where a wait line\nof the step's task, or of a task that awaited it, covers it: the wait the line names.",
+          "description": "between what released a step and its start, past [`SCHEDULING_BOUND_NS`], where a wait line\nof the step's task, or of a task that awaited it, covers it. it counts as the wait the line\nnames.",
           "type": "object",
           "properties": {
             "kind": {
@@ -356,7 +356,7 @@
           ]
         },
         {
-          "description": "between what released a step and its start, past [`SCHEDULING_BOUND_NS`], where a busy\npoll's line covers it past what its readings show its own work ran: its worker ran it or\nwas off its CPU, and the trace can't say which, so it's never the poll's own work.",
+          "description": "between what released a step and its start, past [`SCHEDULING_BOUND_NS`], where a busy\npoll's line covers it past what its readings show its own work ran. its worker ran it or\nwas off its CPU, and the trace can't say which, so it's never the poll's own work.",
           "type": "object",
           "properties": {
             "kind": {
@@ -445,7 +445,7 @@
       "description": "a scenario's change to a workspace's source, by the name a checkout's edits directory and\na record call it. each edit rewrites exactly one file, and the same edit always produces\nthe same bytes.",
       "oneOf": [
         {
-          "description": "in a generated workspace, the body of a private function in a leaf: the large crate\nwhen there is one, otherwise the last crate of the top layer.",
+          "description": "in a generated workspace, the body of a private function in a leaf. the leaf is the\nlarge crate when there is one, otherwise the last crate of the top layer.",
           "type": "string",
           "const": "one-function"
         },
@@ -455,12 +455,12 @@
           "const": "public-signature"
         },
         {
-          "description": "in a generated workspace, a public function added to the hub. the hub's interface\nchanges, so everything that depends on it has to be checked again, but nothing it\nalready had changes: not one generic is instantiated differently, so which upstream\ncrate supplies a shared generic can't turn on this edit as it can on the one above.",
+          "description": "in a generated workspace, a public function added to the hub. the hub's interface\nchanges, so everything that depends on it has to be checked again. nothing it already\nhad changes, and not one generic is instantiated differently. so which upstream crate\nsupplies a shared generic can't turn on this edit as it can on the one above.",
           "type": "string",
           "const": "public-item"
         },
         {
-          "description": "in a generated workspace, the notes file in the hub's crate directory, which rustc never\nreads, so no unit that reads its package's source for what rustc read rebuilds. it's the\nonly edit that can't change an rlib from an empty start: rustc 1.99.0 and 1.100.0 write\na content hash of each source file the crate's spans name into its metadata, so changing\na read file, even a comment of the same length, changes it.",
+          "description": "in a generated workspace, the notes file in the hub's crate directory, which rustc never\nreads, so no unit that reads its package's source for what rustc read rebuilds. it's the\nonly edit that can't change an rlib from an empty start. rustc 1.99.0 and 1.100.0 write\na content hash of each source file the crate's spans name into its metadata, so changing\na read file, even a comment of the same length, changes it.",
           "type": "string",
           "const": "identical-output"
         }
@@ -548,7 +548,7 @@
               "$ref": "#/$defs/Sha256"
             },
             "edits": {
-              "description": "the edits measured on it, in the order the scenarios name them, each at most once; a\nbar names every edit.",
+              "description": "the edits measured on it, in the order the scenarios name them, each at most once. a\nbar names every edit.",
               "type": "array",
               "items": {
                 "$ref": "#/$defs/CheckoutEdit"
@@ -603,7 +603,7 @@
       "type": "object",
       "properties": {
         "dependencies": {
-          "description": "how many of the other crates it depends on directly; at most `crates`.",
+          "description": "how many of the other crates it depends on directly, at most `crates`.",
           "type": "integer",
           "format": "uint32",
           "minimum": 1
@@ -686,12 +686,12 @@
           "const": "write-lock"
         },
         {
-          "description": "one of the engine's build slots, which bound how many units' processes run at once: a\nslot is held only for its process's run.",
+          "description": "one of the engine's build slots, which bound how many units' processes run at once. a\nslot is held only for its process's run.",
           "type": "string",
           "const": "build-slot"
         },
         {
-          "description": "the engine's room for units' work around their processes' runs, outside any build slot:\nseeding, setting up, waiting for inputs and addressing and queueing outputs.",
+          "description": "the engine's room for units' work around their processes' runs, outside any build slot.\nthat's seeding, setting up, waiting for inputs and addressing and queueing outputs.",
           "type": "string",
           "const": "unit-work"
         },
@@ -701,12 +701,12 @@
           "const": "admission"
         },
         {
-          "description": "an admission held on one of the lead places, which go only to a unit more urgent than\nthe least urgent holder of an open place; a step queues for it as for an admission,\nand a hold says which kind of place it was.",
+          "description": "an admission held on one of the lead places, which go only to a unit more urgent than\nthe least urgent holder of an open place. a step queues for it as for an admission, and\na hold says which kind of place it was.",
           "type": "string",
           "const": "lead-admission"
         },
         {
-          "description": "the build's quiet: while any of its units' processes runs, Shikumi does no file work of\nits own that can wait, so such work queues for the last one to end.",
+          "description": "the build's quiet. while any of its units' processes runs, Shikumi does no file work of\nits own that can wait, so such work queues for the last one to end.",
           "type": "string",
           "const": "quiet"
         },
@@ -716,7 +716,7 @@
           "const": "session-lock"
         },
         {
-          "description": "the worktree's ingest lock, which one writer of its generations at a time holds: a build\nwriting its own, or an owner writing one a build named for it.",
+          "description": "the worktree's ingest lock, which one writer of its generations at a time holds. that's\na build writing its own, or an owner writing one a build named for it.",
           "type": "string",
           "const": "ingest"
         },
@@ -803,7 +803,7 @@
       ]
     },
     "RustWorkspaceParams": {
-      "description": "the shape of a generated workspace. the types hold each count above zero; [`Self::validate`]\nholds the rules between counts, and a record checks them when it's read.",
+      "description": "the shape of a generated workspace. the types hold each count above zero. [`Self::validate`]\nholds the rules between counts, and a record checks them when it's read.",
       "type": "object",
       "properties": {
         "crates": {
@@ -834,7 +834,7 @@
           "$ref": "#/$defs/Percent"
         },
         "large_crate": {
-          "description": "one crate much larger than the rest, for work below the crate; null for none.",
+          "description": "one crate much larger than the rest, for work below the crate. null for none.",
           "anyOf": [
             {
               "$ref": "#/$defs/LargeCrateParams"
@@ -1002,7 +1002,7 @@
           "const": "chain"
         },
         {
-          "description": "each unit takes the units 1, 2, 4, 8 and so on before it, so it reaches every earlier\nunit through a few direct inputs, as a crate reaches the libraries below it: for a unit's\ncost against its reach.",
+          "description": "each unit takes the units 1, 2, 4, 8 and so on before it, so it reaches every earlier\nunit through a few direct inputs, as a crate reaches the libraries below it. it's for\na unit's cost against its reach.",
           "type": "string",
           "const": "fan-in"
         }
@@ -1202,7 +1202,7 @@
           "const": "keep-commit"
         },
         {
-          "description": "SQLite checkpointing the WAL into the database inside that commit, at its hook. the\ncommitter never checkpoints, so no writer makes this step; a reader takes it from the\ntraces of minors before 15.7, which split the commit around it.",
+          "description": "SQLite checkpointing the WAL into the database inside that commit, at its hook. the\ncommitter never checkpoints, so no writer makes this step. a reader takes it from the\ntraces of minors before 15.7, which split the commit around it.",
           "type": "string",
           "const": "keep-checkpoint"
         },

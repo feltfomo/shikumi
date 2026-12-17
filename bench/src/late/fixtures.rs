@@ -8,7 +8,7 @@ use super::script::Switch;
 use super::thread::Thread;
 use crate::perf_data::Losses;
 
-pub(super) const MS: u64 = 1_000_000;
+pub(super) use crate::MS;
 
 /// a cold build of candidate `c` in round 0 whose trace ran from `start_ns` to `end_ns` with
 /// `late` its late steps, and nothing else: no lines and no held polls.

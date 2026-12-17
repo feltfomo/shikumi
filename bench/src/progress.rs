@@ -5,8 +5,9 @@ use std::io::Write;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// how long a read runs before it says anything, and how often it says it after.
+/// how long a read runs before it says anything.
 const QUIET: Duration = Duration::from_secs(1);
+/// how often it says it after that.
 const EVERY: Duration = Duration::from_secs(1);
 
 /// runs `read`, saying on stderr what it's reading while it runs past a second.
@@ -79,8 +80,8 @@ mod tests {
         }
     }
 
-    // a read that runs past the quiet spell says so on the progress sink, again each spell while
-    // it runs and never after it returns; what it read, the report's text, carries none of it.
+    // a read that runs past the quiet spell says so on the progress sink. it says it again each
+    // spell while it runs, and never after it returns. the report's text carries none of it.
     #[test]
     fn a_slow_read_says_it_s_reading_on_its_own_sink_only() {
         let said = Said::default();

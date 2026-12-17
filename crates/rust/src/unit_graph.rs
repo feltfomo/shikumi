@@ -1,8 +1,6 @@
 //! the units Cargo would build for a selection's command, such as `cargo build --workspace`, from
 //! its unit graph (`--unit-graph -Z unstable-options`, Cargo 1.99.0 and 1.100.0
-//! `src/compiler/unit_graph.rs`): each unit's package, target, mode, profile, features and
-//! dependencies, with the host and target feature sets and the dev-dependency rules Cargo's own
-//! resolver applies. Cargo is asked only to plan.
+//! `src/compiler/unit_graph.rs`). Cargo is asked only to plan.
 //!
 //! the graph is an unstable Cargo output, read as a contract at version 1: any other version, or a
 //! field missing, fails planning.
@@ -35,7 +33,7 @@ pub(crate) struct GraphUnit {
     pub(crate) dependencies: Vec<GraphDep>,
 }
 
-/// what a unit does. Cargo has more modes than a test build plans; any other is refused.
+/// what a unit does. Cargo has more modes than a test build plans. any other is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Mode {
@@ -44,7 +42,7 @@ pub(crate) enum Mode {
     /// a bench target compiled with the test harness, as `--all-targets` builds one.
     Bench,
     RunCustomBuild,
-    /// rustdoc runs a crate's doctests; it isn't a compile Shikumi makes.
+    /// rustdoc runs a crate's doctests. it isn't a compile Shikumi makes.
     Doctest,
     #[serde(other)]
     Other,
@@ -53,16 +51,16 @@ pub(crate) enum Mode {
 #[derive(Debug, Deserialize)]
 pub(crate) struct GraphTarget {
     pub(crate) kind: Vec<TargetKind>,
-    /// what rustc makes of it, `bin` for an executable: an example's kind is `example` whether it's
-    /// an executable or a library (Cargo 1.99.0's and 1.100.0's `TargetKind` `Serialize`,
-    /// src/workspace/manifest.rs).
+    /// what rustc makes of it, `bin` for an executable. it's read beside `kind` because an
+    /// example's kind is `example` whether it's an executable or a library (Cargo 1.99.0's and
+    /// 1.100.0's `TargetKind` `Serialize`, src/workspace/manifest.rs).
     pub(crate) crate_types: Vec<String>,
     pub(crate) name: String,
     pub(crate) src_path: std::path::PathBuf,
     pub(crate) edition: String,
 }
 
-/// a target's kind as Cargo names it; one Cargo adds later is `Other`, and refused where it
+/// a target's kind as Cargo names it. one Cargo adds later is `Other`, and refused where it
 /// matters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -79,10 +77,10 @@ pub(crate) enum TargetKind {
     Other,
 }
 
-/// a unit's profile, every setting Cargo 1.99.0 and 1.100.0 write of it (`Profile` in
-/// src/workspace/profiles.rs, the same fields at both) but its name and `incremental`: those a
-/// unit's command line takes, and those it doesn't, which [`Profile::unapplied`] names where they
-/// aren't Cargo's default.
+/// a unit's profile: every setting Cargo 1.99.0 and 1.100.0 write of it but its name and
+/// `incremental` (`Profile` in src/workspace/profiles.rs, the same fields at both). the public
+/// fields are what a unit's command line takes. [`Profile::unapplied`] names each of the others
+/// that isn't at Cargo's default.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct Profile {
     pub(crate) opt_level: String,
@@ -134,10 +132,11 @@ enum StripInner {
 
 impl Profile {
     /// each setting this profile has that a unit's command line doesn't take, as `key = value` in
-    /// the manifest's spelling: any but Cargo's default, which gives rustc no flag. on a host whose
-    /// triple names Apple, Cargo 1.99.0 and 1.100.0 default `split-debuginfo` to `"unpacked"` where
-    /// debug info is on (`get_profile` in src/workspace/profiles.rs), so that value is its default
-    /// there.
+    /// the manifest's spelling. Cargo's default gives rustc no flag, so it's left out.
+    ///
+    /// on a host whose triple names Apple, Cargo 1.99.0 and 1.100.0 default `split-debuginfo` to
+    /// `"unpacked"` where debug info is on (`get_profile` in src/workspace/profiles.rs). so that
+    /// value is its default there.
     pub(crate) fn unapplied(&self, host: &str) -> Vec<String> {
         let mut unapplied = Vec::new();
         if self.lto != "false" {
@@ -177,10 +176,10 @@ impl Profile {
         unapplied
     }
 
-    /// what Cargo tells a build script it runs of the unit's trimming, for the trimming a plan
-    /// takes, none: Cargo 1.99.0 says the scope only where the profile names trimming, and
-    /// 1.100.0 says the scope and an empty remap for every unit (`build_work` in
-    /// src/compiler/custom_build.rs, and `TomlTrimPaths`'s display, at each).
+    /// what Cargo tells a build script it runs of the unit's trimming, for no trimming, the only
+    /// kind a plan takes. Cargo 1.99.0 says the scope only where the profile names trimming.
+    /// 1.100.0 says the scope and an empty remap for every unit. both are `build_work` in
+    /// src/compiler/custom_build.rs, and `TomlTrimPaths`'s display, at each.
     pub(crate) fn trim_paths_env(&self) -> Vec<(&'static str, &'static str)> {
         match &self.trim_paths {
             TrimPaths::Unset | TrimPaths::Set(_) => Vec::new(),
@@ -193,9 +192,9 @@ impl Profile {
     }
 }
 
-/// a unit's trimming as Cargo writes it in the unit graph: Cargo 1.99.0 writes it only where a
-/// profile sets it, `[]` for none, and 1.100.0 writes it for every unit, `"none"` by default
-/// (`TomlTrimPaths`, crates/cargo-util-schemas/src/manifest/mod.rs, at each).
+/// a unit's trimming as Cargo writes it in the unit graph (`TomlTrimPaths`,
+/// crates/cargo-util-schemas/src/manifest/mod.rs, at each). Cargo 1.99.0 writes it only where a
+/// profile sets it, `[]` for none. 1.100.0 writes it for every unit, `"none"` by default.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(from = "Option<serde_json::Value>")]
 enum TrimPaths {
@@ -237,8 +236,8 @@ impl GraphTarget {
     }
 }
 
-/// the name rustc gives the crate of a target Cargo names `target`, which its id is computed
-/// from, its dependents name it by and its file is named for: each `-` as `_`.
+/// the name rustc gives the crate of a target Cargo names `target`, with each `-` as `_`. its id
+/// is computed from it, its dependents name it by it, and its file is named for it.
 pub(crate) fn crate_name(target: &str) -> String {
     target.replace('-', "_")
 }
@@ -473,7 +472,7 @@ mod tests {
         );
     }
 
-    // Cargo's defaults give rustc no flag, so they're applied; every other value of a setting a
+    // Cargo's defaults give rustc no flag, so they're applied. every other value of a setting a
     // unit's command line doesn't take is named. `split-debuginfo = "unpacked"` is Cargo's own
     // default on an Apple host where debug info is on, and only there.
     #[test]
@@ -532,11 +531,8 @@ mod tests {
             .build()
             .unwrap();
         let toolchain = toolchain();
-        for (selection, named) in [
-            (Selection::Default, " build --unit-graph: "),
-            (Selection::Tests, " test --no-run --unit-graph: "),
-            (Selection::AllTargets, " build --all-targets --unit-graph: "),
-        ] {
+        for &selection in Selection::ALL {
+            let named = format!(" {} --unit-graph: ", selection.cargo().join(" "));
             let failed = runtime
                 .block_on(run(
                     &toolchain,
@@ -547,7 +543,7 @@ mod tests {
                 ))
                 .expect_err("a manifest that doesn't parse planned")
                 .to_string();
-            assert!(failed.contains(named), "{selection:?} failed as {failed}");
+            assert!(failed.contains(&named), "{selection:?} failed as {failed}");
         }
     }
 }

@@ -1,7 +1,7 @@
 //! the build's runtime, as `shikumi build` makes it, records its workers' parks into the trace of
 //! the build it runs, and tells a park a worker blocked in from one it didn't. each test reads
 //! the written trace back through the trace's own reader. only Linux counts a thread's voluntary
-//! switches, which tell the two apart; elsewhere every wake is "unmeasured".
+//! switches, which tell the two apart. elsewhere every wake is "unmeasured".
 #![cfg(target_os = "linux")]
 
 use std::sync::{Arc, Condvar, Mutex};
@@ -35,7 +35,7 @@ fn wakes(trace: Arc<Trace>) -> Vec<(WakeSource, u64)> {
         .collect()
 }
 
-// a task waiting on a send from another thread parks the runtime's thread until the send: that park
+// a task waiting on a send from another thread parks the runtime's thread until the send. that park
 // blocks, so the thread's coming back is a "woke" between the send and the task going on. the send
 // waits for the park hook and then for the thread to sleep, which after the hook is only the park's
 // epoll wait, so it never comes before the thread blocks, however long the park takes to start.
@@ -96,9 +96,10 @@ fn a_park_the_thread_blocks_in_comes_back_as_woke() {
 // the rounds run past tokio 1.54.1's `event_interval`, 61 ticks (runtime/builder.rs,
 // `new_multi_thread`), so they meet the worker's maintenance, which polls the driver with a zero
 // timeout and no hooks (runtime/scheduler/multi_thread/worker.rs, `Context::maintenance`). a round
-// whose data that poll finds never parks, and writes no line: no park happened, and the late rule
-// reads neither a step's worker nor its wait for a CPU from park lines, only from the thread's own
-// counters. so most rounds park, and none comes back as "woke" or leaves a park unended.
+// whose data that poll finds never parks, and writes no line. that's right, since no park
+// happened, and the late rule reads a step's worker and its wait for a CPU from the thread's own
+// counters, never from park lines. so most rounds park, and none comes back as "woke" or leaves a
+// park unended.
 #[test]
 fn a_park_that_doesn_t_block_comes_back_as_ready() {
     use std::io::Write;

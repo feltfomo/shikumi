@@ -1,8 +1,5 @@
-//! each wait for admission on a build's critical path: whether a build slot sat free while the
-//! unit the path runs through, its data there, waited to be admitted, and what it waited behind:
-//! who held the admissions, how urgent each was against it, and each turn of a slot that let one
-//! go; and, against the queue's rules, each grant to a shorter unit while a lead place was free,
-//! each lead place's line, and each holder's setups.
+//! each wait for admission on a build's critical path, and what it waited behind, read from the
+//! build's trace. docs/bench/admission.md says what each reading means.
 
 use std::collections::{BTreeMap, HashMap, HashSet, btree_map};
 
@@ -12,11 +9,11 @@ use shikumi_trace::{Line, Release, Resource, Span};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Holder {
     pub unit: String,
-    /// the height its claims were ordered by; none in a trace before 15.3.
+    /// the height its claims were ordered by. none in a trace before 15.3.
     pub height: Option<u32>,
     pub from_ns: u64,
     pub to_ns: u64,
-    /// when it took its place for unit work under this admission, and so began to set up; none
+    /// when it took its place for unit work under this admission, and so began to set up. none
     /// if it gave the admission back without one.
     pub placed_ns: Option<u64>,
     /// how much of the wait it held its admission still waiting for its place, set up in nothing.
@@ -27,7 +24,7 @@ pub struct Holder {
     pub set_up_ns: u64,
     /// how much of the wait it held its admission in its slot.
     pub in_slot_ns: u64,
-    /// its whole setup, from its place to its ask for a slot; none if it never asked.
+    /// its whole setup, from its place to its ask for a slot. none if it never asked.
     pub setup_ns: Option<u64>,
     pub place: Place,
     /// how many of its admissions over the whole build it set up under: one by the design, since
@@ -59,7 +56,7 @@ pub enum LineAt {
 
 impl LineAt {
     /// whether a unit `height` tall breaks the rule that a lead place goes only to a unit strictly
-    /// above the line; none where the trace can't say.
+    /// above the line. none where the trace can't say.
     pub fn at_or_below(self, height: Option<u32>) -> Option<bool> {
         match (self, height) {
             (Self::Height(line), Some(height)) => Some(height <= line),
@@ -81,20 +78,15 @@ pub struct ShorterGrant {
 }
 
 impl ShorterGrant {
-    /// whether the waiter, `waiter` tall, was strictly above the line; none where the trace can't
+    /// whether the waiter, `waiter` tall, was strictly above the line. none where the trace can't
     /// say.
     pub fn waiter_above(&self, waiter: u32) -> Option<bool> {
         self.line.at_or_below(Some(waiter)).map(|below| !below)
     }
 }
 
-/// a wait for admission split by what it waited behind. the queue grants an open place first, and a
-/// lead place only to a waiter strictly above the line, so an instant with every open place held
-/// is shared evenly among the holders of the places the waiter could take: the open places', and
-/// the lead places' too where it's above the line and they're all held. each share goes to its
-/// holder's state then and its height against the waiter's. a stretch with a place it could take
-/// free waited behind no holder: it's handed on where it ends in another unit's grant, and the
-/// remainder otherwise. the parts and the remainder add up to the wait.
+/// a wait for admission split by what it waited behind, as docs/bench/admission.md, under what it
+/// waited behind, says. the parts and the remainder add up to the wait.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Parts {
     /// behind holders set up and waiting for a slot, shorter than the waiter.
@@ -144,7 +136,7 @@ pub struct Granted {
 /// next.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Turnover {
-    /// the unit whose build slot was given back last at or before the admission was, and when;
+    /// the unit whose build slot was given back last at or before the admission was, and when.
     /// none if no slot was given back before it.
     pub slot_freed: Option<(String, u64)>,
     pub gave_back: String,
@@ -486,7 +478,7 @@ pub fn behind(lines: &[Line], waits: &[AdmissionWait]) -> Vec<Behind> {
 }
 
 /// the build slots in `holds`, (granted, given back, unit) in grant order, granted inside `wait`
-/// to a unit shorter than the waiter, `tall` high; none where the waiter's height isn't recorded.
+/// to a unit shorter than the waiter, `tall` high. none where the waiter's height isn't recorded.
 fn shorter_slots(
     holds: &[(u64, u64, &str)],
     tall: Option<u32>,
@@ -574,7 +566,7 @@ fn held_over(holds: &[(u64, u64, Option<u32>)]) -> Vec<(u64, Placed)> {
 }
 
 /// each stretch of `timeline` from `from` to `to`, with what was held over it: the first from
-/// `from`, the rest from each change inside, the last to `to`; none where the wait is empty.
+/// `from`, the rest from each change inside, the last to `to`. none where the wait is empty.
 fn stretches_over(
     timeline: &[(u64, Placed)],
     from: u64,
@@ -600,7 +592,7 @@ fn push_at<T>(out: &mut Vec<(u64, T)>, at: u64, value: T) {
     }
 }
 
-/// what `timeline`, in time order, says at `at`, once every change there is made; none before its
+/// what `timeline`, in time order, says at `at`, once every change there is made. none before its
 /// first.
 fn at_instant<T: Copy>(timeline: &[(u64, T)], at: u64) -> Option<T> {
     timeline[..timeline.partition_point(|&(from, _)| from <= at)]
@@ -718,7 +710,7 @@ fn split(
                 .filter(|(_, lead, _)| !lead)
                 .map(|&(tall, _, state)| (tall, state))
                 .collect(),
-            // every lead place held too; a lead place free above the line was counted free.
+            // every lead place held too. a lead place free above the line was counted free.
             _ => here.iter().map(|&(tall, _, state)| (tall, state)).collect(),
         };
         let held = u64::try_from(behind.len()).unwrap_or(u64::MAX);
@@ -865,7 +857,7 @@ fn over(
 mod tests {
     use super::*;
 
-    const MS: u64 = 1_000_000;
+    use crate::MS;
 
     fn lines(text: &str) -> Vec<Line> {
         let header = crate::trace_text::trace(1, &[]);
@@ -896,36 +888,38 @@ mod tests {
     // another resource on it, aren't admission waits on the path.
     #[test]
     fn a_slot_free_over_an_admission_wait_on_the_path_is_counted() {
-        let ms = |n: u64| n * MS;
         let text = format!(
             "{}\n{}\n{}\n{}\n{}\n{}\n",
-            compile("a", (0, ms(10)), vec![Release::Start]),
+            compile("a", (0, crate::ms_ns(10)), vec![Release::Start]),
             compile(
                 "b",
-                (ms(45), ms(90)),
+                (crate::ms_ns(45), crate::ms_ns(90)),
                 vec![
                     crate::trace_text::after(0),
-                    queued(Resource::Admission, ms(5), ms(40)),
-                    queued(Resource::BuildSlot, ms(40), ms(45)),
+                    queued(Resource::Admission, crate::ms_ns(5), crate::ms_ns(40)),
+                    queued(Resource::BuildSlot, crate::ms_ns(40), crate::ms_ns(45)),
                 ],
             ),
             compile(
                 "c",
-                (ms(30), ms(50)),
-                vec![Release::Start, queued(Resource::Admission, 0, ms(30))],
+                (crate::ms_ns(30), crate::ms_ns(50)),
+                vec![
+                    Release::Start,
+                    queued(Resource::Admission, 0, crate::ms_ns(30))
+                ],
             ),
             format_args!(
                 r#"{{"kind":"unit","unit":"x","outcome":{{"kind":"written"}},"holds":[{{"resource":"build-slot","start_ns":0,"end_ns":{},"thread":null}}]}}"#,
-                ms(20)
+                crate::ms_ns(20)
             ),
             format_args!(
                 r#"{{"kind":"unit","unit":"y","outcome":{{"kind":"written"}},"holds":[{{"resource":"build-slot","start_ns":0,"end_ns":{},"thread":null}}]}}"#,
-                ms(60)
+                crate::ms_ns(60)
             ),
             format_args!(
                 r#"{{"kind":"unit","unit":"b","outcome":{{"kind":"written"}},"holds":[{{"resource":"build-slot","start_ns":{},"end_ns":{},"thread":null}}]}}"#,
-                ms(60),
-                ms(90)
+                crate::ms_ns(60),
+                crate::ms_ns(90)
             ),
         );
         let admission = admission(&lines(&text));
@@ -934,30 +928,29 @@ mod tests {
             admission.waits,
             [AdmissionWait {
                 unit: Some("b".to_owned()),
-                from_ns: ms(10),
-                to_ns: ms(40),
-                free_ns: ms(20),
-                longest_free_ns: ms(20),
-                free_slot_ns: ms(20),
+                from_ns: crate::ms_ns(10),
+                to_ns: crate::ms_ns(40),
+                free_ns: crate::ms_ns(20),
+                longest_free_ns: crate::ms_ns(20),
+                free_slot_ns: crate::ms_ns(20),
                 fewest_held: 1,
             }]
         );
     }
 
     // w, height 10, waits for admission on the path from 10 ms to 40 ms. h1, taller, holds one
-    // until its slot at 25 ms, freed by x at 24 ms; s, shorter, asked at 12 ms, is granted that
+    // until its slot at 25 ms, freed by x at 24 ms. s, shorter, asked at 12 ms, is granted that
     // one at 25 ms and gives it back at its slot, 38 ms, freed by y at 37 ms, and w is granted it
-    // at 40 ms; h2, shorter, holds one from 5 ms still waiting for its place until 30 ms, and gives
+    // at 40 ms. h2, shorter, holds one from 5 ms still waiting for its place until 30 ms, and gives
     // it back at its slot, 40 ms, freed by z at 39 ms, with no grant after it. the reading names
     // each holder with its height and its time unplaced over the wait, s's grant, and each turn.
     #[test]
     fn a_wait_names_its_holders_their_heights_and_each_turn_of_a_slot() {
-        let ms = |n: u64| n * MS;
         let hold = |resource: &str, from: u64, to: u64| {
             format!(
                 r#"{{"resource":"{resource}","start_ns":{},"end_ns":{},"thread":null}}"#,
-                ms(from),
-                ms(to)
+                crate::ms_ns(from),
+                crate::ms_ns(to)
             )
         };
         let unit = |name: &str, height: u32, holds: &[String]| {
@@ -967,20 +960,23 @@ mod tests {
             )
         };
         let text = [
-            compile("a", (0, ms(10)), vec![Release::Start]),
+            compile("a", (0, crate::ms_ns(10)), vec![Release::Start]),
             compile(
                 "w",
-                (ms(45), ms(90)),
+                (crate::ms_ns(45), crate::ms_ns(90)),
                 vec![
                     crate::trace_text::after(0),
-                    queued(Resource::Admission, ms(10), ms(40)),
-                    queued(Resource::BuildSlot, ms(40), ms(45)),
+                    queued(Resource::Admission, crate::ms_ns(10), crate::ms_ns(40)),
+                    queued(Resource::BuildSlot, crate::ms_ns(40), crate::ms_ns(45)),
                 ],
             ),
             compile(
                 "s",
-                (ms(38), ms(50)),
-                vec![Release::Start, queued(Resource::Admission, ms(12), ms(25))],
+                (crate::ms_ns(38), crate::ms_ns(50)),
+                vec![
+                    Release::Start,
+                    queued(Resource::Admission, crate::ms_ns(12), crate::ms_ns(25)),
+                ],
             ),
             unit(
                 "w",
@@ -1026,18 +1022,18 @@ mod tests {
         let holder = |unit: &str, height, (from, to), placed, (unplaced, setting_up)| Holder {
             unit: unit.to_owned(),
             height: Some(height),
-            from_ns: ms(from),
-            to_ns: ms(to),
-            placed_ns: Some(ms(placed)),
-            unplaced_ns: ms(unplaced),
-            setting_up_ns: ms(setting_up),
+            from_ns: crate::ms_ns(from),
+            to_ns: crate::ms_ns(to),
+            placed_ns: Some(crate::ms_ns(placed)),
+            unplaced_ns: crate::ms_ns(unplaced),
+            setting_up_ns: crate::ms_ns(setting_up),
             set_up_ns: 0,
             in_slot_ns: 0,
             setup_ns: None,
             place: Place::Open,
             setups: 1,
         };
-        let named = |unit: &str, at| Some((unit.to_owned(), ms(at)));
+        let named = |unit: &str, at| Some((unit.to_owned(), crate::ms_ns(at)));
         // both open places were held until 38 ms, but w, 10 tall, was above the line, 3, with both
         // lead places free: a place it could take was free the whole wait, so all of it is the
         // remainder, and s's grant is the defect that shows.
@@ -1045,10 +1041,10 @@ mod tests {
             behind,
             Behind {
                 height: Some(10),
-                asked_ns: Some(ms(10)),
+                asked_ns: Some(crate::ms_ns(10)),
                 bound: 2,
                 parts: Parts {
-                    remainder_ns: ms(30),
+                    remainder_ns: crate::ms_ns(30),
                     ..Parts::default()
                 },
                 holders: vec![
@@ -1059,41 +1055,41 @@ mod tests {
                 granted: vec![Granted {
                     unit: "s".to_owned(),
                     height: Some(4),
-                    asked_ns: Some(ms(12)),
-                    granted_ns: ms(25),
+                    asked_ns: Some(crate::ms_ns(12)),
+                    granted_ns: crate::ms_ns(25),
                 }],
                 // the build holds no lead place, so s's grant came with each of them free, h1's
                 // open place given back at that instant and h2, 3 tall, the line.
                 shorter_with_lead_free: vec![ShorterGrant {
                     unit: "s".to_owned(),
                     height: 4,
-                    granted_ns: ms(25),
+                    granted_ns: crate::ms_ns(25),
                     line: LineAt::Height(3),
                 }],
                 turnovers: vec![
                     Turnover {
                         slot_freed: named("x", 24),
                         gave_back: "h1".to_owned(),
-                        gave_back_ns: ms(25),
+                        gave_back_ns: crate::ms_ns(25),
                         next: named("s", 25),
                     },
                     Turnover {
                         slot_freed: named("y", 37),
                         gave_back: "s".to_owned(),
-                        gave_back_ns: ms(38),
+                        gave_back_ns: crate::ms_ns(38),
                         next: named("w", 40),
                     },
                     Turnover {
                         slot_freed: named("z", 39),
                         gave_back: "h2".to_owned(),
-                        gave_back_ns: ms(40),
+                        gave_back_ns: crate::ms_ns(40),
                         next: None,
                     },
                 ],
-                // s, 4 tall, took its slot at 38 ms; no instant had every slot held by a unit
+                // s, 4 tall, took its slot at 38 ms. no instant had every slot held by a unit
                 // at least 10 tall.
-                shorter_slots: vec![("s".to_owned(), ms(38))],
-                to_slot_ns: Some(ms(5)),
+                shorter_slots: vec![("s".to_owned(), crate::ms_ns(38))],
+                to_slot_ns: Some(crate::ms_ns(5)),
                 saturated_ns: 0,
             }
         );
@@ -1102,19 +1098,18 @@ mod tests {
     // w, height 10, waits for admission from 10 to 30 ms, two open places and two lead places in
     // all, the lead places held by l1 and l2, 30 tall, setting up throughout, so w waits behind
     // all four holders. a, height 5, is set up and waiting for its slot from 5 ms to its slot at
-    // 20 ms; b, height 15, from 2 ms to 30 ms; c, height 1, admitted at 20 ms, sets up until it
-    // asks at 22 ms and has its slot at 25 ms. each instant is shared among its four holders: 10
-    // to 20 ms a's and b's set up and l1's and l2's setting up, 20 to 22 ms b's set up and c's,
-    // l1's and l2's setting up, 22 to 25 ms b's and c's set up and l1's and l2's setting up; from
+    // 20 ms. b, height 15, waits from 2 ms to 30 ms. c, height 1, admitted at 20 ms, sets up until
+    // it asks at 22 ms and has its slot at 25 ms. each instant is shared among its four holders:
+    // 10 to 20 ms a's and b's set up and l1's and l2's setting up, 20 to 22 ms b's set up and c's,
+    // l1's and l2's setting up, 22 to 25 ms b's and c's set up and l1's and l2's setting up. from
     // 25 ms an open place is free, so the rest of the wait is the remainder.
     #[test]
     fn a_wait_is_split_by_its_holders_state_and_height() {
-        let ms = |n: u64| n * MS;
         let hold = |resource: &str, from: u64, to: u64| {
             format!(
                 r#"{{"resource":"{resource}","start_ns":{},"end_ns":{},"thread":null}}"#,
-                ms(from),
-                ms(to)
+                crate::ms_ns(from),
+                crate::ms_ns(to)
             )
         };
         let unit = |name: &str, height: u32, holds: &[String]| {
@@ -1124,17 +1119,25 @@ mod tests {
             )
         };
         let slotted = |name: &str, (start, end): (u64, u64), asked: u64| {
-            let slot = queued(Resource::BuildSlot, ms(asked), ms(start));
-            compile(name, (ms(start), ms(end)), vec![Release::Start, slot])
+            let slot = queued(
+                Resource::BuildSlot,
+                crate::ms_ns(asked),
+                crate::ms_ns(start),
+            );
+            compile(
+                name,
+                (crate::ms_ns(start), crate::ms_ns(end)),
+                vec![Release::Start, slot],
+            )
         };
         let text = [
-            compile("x", (0, ms(10)), vec![Release::Start]),
+            compile("x", (0, crate::ms_ns(10)), vec![Release::Start]),
             compile(
                 "w",
-                (ms(30), ms(40)),
+                (crate::ms_ns(30), crate::ms_ns(40)),
                 vec![
                     crate::trace_text::after(0),
-                    queued(Resource::Admission, ms(10), ms(30)),
+                    queued(Resource::Admission, crate::ms_ns(10), crate::ms_ns(30)),
                 ],
             ),
             slotted("a", (20, 35), 5),
@@ -1194,8 +1197,8 @@ mod tests {
             Parts {
                 shorter_set_up_ns: us(3_250),
                 taller_set_up_ns: us(3_750),
-                setting_up_ns: ms(8),
-                remainder_ns: ms(5),
+                setting_up_ns: crate::ms_ns(8),
+                remainder_ns: crate::ms_ns(5),
                 ..Parts::default()
             }
         );
@@ -1217,17 +1220,26 @@ mod tests {
         assert_eq!(
             states,
             [
-                ("a", [0, 0, ms(10), 0]),
-                ("b", [0, 0, ms(20), 0]),
-                ("l1", [0, ms(20), 0, 0]),
-                ("l2", [0, ms(20), 0, 0]),
-                ("c", [0, ms(2), ms(3), 0]),
+                ("a", [0, 0, crate::ms_ns(10), 0]),
+                ("b", [0, 0, crate::ms_ns(20), 0]),
+                ("l1", [0, crate::ms_ns(20), 0, 0]),
+                ("l2", [0, crate::ms_ns(20), 0, 0]),
+                ("c", [0, crate::ms_ns(2), crate::ms_ns(3), 0]),
             ]
         );
         // each holder's whole setup, place to slot ask, whatever of it the wait saw: a's 5 ms,
-        // b's 2 ms and c's 2 ms; l1 and l2 never asked.
+        // b's 2 ms and c's 2 ms. l1 and l2 never asked.
         let setups: Vec<Option<u64>> = behind.holders.iter().map(|h| h.setup_ns).collect();
-        assert_eq!(setups, [Some(ms(5)), Some(ms(2)), None, None, Some(ms(2))]);
+        assert_eq!(
+            setups,
+            [
+                Some(crate::ms_ns(5)),
+                Some(crate::ms_ns(2)),
+                None,
+                None,
+                Some(crate::ms_ns(2))
+            ]
+        );
     }
 
     // a wait over which every slot stays held has no free time, whatever the holds' edges.
@@ -1256,16 +1268,15 @@ mod tests {
     /// a trace of `units`, each a unit line of its name, height and holds, after a chain whose
     /// last unit, w, waits for admission from 10 to 40 ms and for its slot from 40 to 45 ms.
     fn waited_on(units: &[(&str, u32, Holds<'_>)]) -> Vec<Line> {
-        let ms = |n: u64| n * MS;
         let mut text = vec![
-            compile("a", (0, ms(10)), vec![Release::Start]),
+            compile("a", (0, crate::ms_ns(10)), vec![Release::Start]),
             compile(
                 "w",
-                (ms(45), ms(90)),
+                (crate::ms_ns(45), crate::ms_ns(90)),
                 vec![
                     crate::trace_text::after(0),
-                    queued(Resource::Admission, ms(10), ms(40)),
-                    queued(Resource::BuildSlot, ms(40), ms(45)),
+                    queued(Resource::Admission, crate::ms_ns(10), crate::ms_ns(40)),
+                    queued(Resource::BuildSlot, crate::ms_ns(40), crate::ms_ns(45)),
                 ],
             ),
         ];
@@ -1275,8 +1286,8 @@ mod tests {
                 .map(|(resource, from, to)| {
                     format!(
                         r#"{{"resource":"{resource}","start_ns":{},"end_ns":{},"thread":null}}"#,
-                        ms(*from),
-                        ms(*to)
+                        crate::ms_ns(*from),
+                        crate::ms_ns(*to)
                     )
                 })
                 .collect();
@@ -1343,10 +1354,11 @@ mod tests {
 
     // a build of two build slots, so two lead places. w, 10 tall, waits from 10 to 40 ms. o, 3
     // tall, holds an open place throughout, and d, 2 tall, holds one to 12 ms and another from
-    // 12 ms, setting up under both. l, 20 tall, holds a lead place throughout; r, 2 tall, holds
-    // one from 5 to 15 ms, granted against the line 2, at it; q, 5 tall, one from 30 ms against the
-    // line 2, above it. s, 4 tall, is granted an open place at 20 ms with only l on a lead place,
-    // so one free, while w, above the line, waited: a grant the queue would have paired with w's.
+    // 12 ms, setting up under both. l, 20 tall, holds a lead place throughout. r, 2 tall, holds
+    // one from 5 to 15 ms, granted against the line 2, at it. q, 5 tall, holds one from 30 ms
+    // against the line 2, above it. s, 4 tall, is granted an open place at 20 ms with only l on a
+    // lead place, so one free, while w, above the line, waited: a grant the queue would have
+    // paired with w's.
     // d's grant at 12 ms came with both lead places held.
     #[test]
     fn a_wait_is_judged_against_the_queue_s_rules() {
@@ -1418,7 +1430,7 @@ mod tests {
 
     // two open places and as many lead places, l holding a lead place before the wait. w waits
     // from 10 to 40 ms with both open places held by o1 and o2, 5 and 6 tall, setting up, and
-    // both lead places free; o1 gives its place back at 40 ms, as w takes it. 3 tall, w is at or
+    // both lead places free. o1 gives its place back at 40 ms, as w takes it. 3 tall, w is at or
     // below the line, 5, so a lead place isn't one it can take: it waits behind o1 and o2 the
     // whole wait. 10 tall, above the line, it could have had a free lead place, and the whole wait
     // is the remainder.

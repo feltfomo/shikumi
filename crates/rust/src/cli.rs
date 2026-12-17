@@ -1,8 +1,5 @@
-//! `shikumi build`, which builds a Cargo workspace's units and roots them in the workspace. by
-//! default it builds what `cargo build` builds; `--tests` and `--all-targets` select as Cargo's
-//! flags of those names do. `shikumi ingest`, hidden, is the worktree's ingest owner a build
-//! starts to keep its runs' sessions and write the generation it left, and with `--wait` what
-//! waits for that; its last work is the user's memory root's upkeep and the cache's eviction.
+//! `shikumi build`, which builds a Cargo workspace's units and roots them in the workspace, and
+//! `shikumi ingest`, hidden, the worktree's ingest owner a build starts.
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -194,14 +191,11 @@ impl IngestArgs {
     }
 }
 
-/// the worktree's ingest owner: it takes what the worktree has pending into its keeping, with
-/// what the build that started it handed it across its exec, keeps the sessions of the runs that
-/// build handed it, saying on `out` how many work products they reused, then adds every pending
-/// path, writes the generation the last build named, and says on `err` what it couldn't do. last,
-/// with the worktree's ingest lock let go, it removes what the worktree's builds set aside, which
-/// is all an owner started with `--set-aside-only` does.
-/// `more` is upkeep of other caches the command that started this owner composes in, run in the
-/// same lane after the owner's own, its lines said on `err`: the backend names none of them.
+/// the worktree's ingest owner, whose work docs/architecture/execution.md lists under The owner's
+/// work. it says on `out` how many work products the sessions it kept reused, and on `err` what it
+/// couldn't do. `more` is upkeep of other caches the command that
+/// started this owner composes in, run in the same lane after the owner's own, its lines said on
+/// `err`. the backend names none of them.
 pub fn ingest(
     args: IngestArgs,
     host: &shikumi_stat::Machine,
@@ -310,9 +304,9 @@ pub fn ingest(
             .into_iter()
             .map(|work| work.handed)
             .collect();
-    // what eviction lets go is chosen first, asking the store which it holds; the upkeep then
+    // what eviction lets go is chosen first, asking the store which it holds. the upkeep then
     // lets each go in its lane, last. a plan that fails costs this owner its eviction, never the
-    // landing that follows: a later owner plans again.
+    // landing that follows, and a later owner plans again.
     let (evicting, past_bound) = match runtime.block_on(shikumi_engine::plan_eviction(
         &*store, &database, &cache, None,
     )) {
@@ -334,7 +328,7 @@ pub fn ingest(
     let landed_bytes = keep_memory(memory, Some((caching, &trace)), err)?;
     say_upkeep(more, err)?;
     // the owner leaves the WAL copied into the database as far as readers allow, so it doesn't
-    // grow across builds; a passive checkpoint waits for no reader, and the next one carries on.
+    // grow across builds. a passive checkpoint waits for no reader, and the next one carries on.
     match database.checkpoint() {
         Ok(done) => {
             let pages = |pages: u64| Some(u32::try_from(pages).unwrap_or(u32::MAX));
@@ -384,8 +378,8 @@ pub fn ingest(
 }
 
 /// what the build that started this owner handed it across its exec, each at the descriptor its
-/// arguments name: the runs' keeps, with their keys' locks, and the connections that hold the
-/// build's temporary roots.
+/// arguments name. that's the runs' keeps, with their keys' locks, and the connections that hold
+/// the build's temporary roots.
 fn inherited(
     args: &IngestArgs,
 ) -> Result<(Vec<shikumi_engine::HandedKeep>, Vec<std::os::fd::OwnedFd>), RustError> {
@@ -422,11 +416,12 @@ fn inherited(
 }
 
 /// the runs' keeps a build hands the owner it starts, in an in-memory file rather than on the
-/// owner's command line, which Linux bounds at a quarter of the stack limit, 2 MiB under an 8 MiB
-/// one (Linux v7.3.1, fs/exec.c, `bprm_stack_limits`): a keep's values hold two paths, and a
-/// build of thousands of crates hands thousands of keeps. each value is ended by a NUL, which no
-/// path or other value holds, in the order [`shikumi_engine::HandedKeep::args`] gives them, keep
-/// after keep. the file is closed on exec,
+/// owner's command line. Linux bounds a command line at a quarter of the stack limit, 2 MiB under
+/// an 8 MiB one (Linux v7.3.1, fs/exec.c, `bprm_stack_limits`). a keep's values hold two paths,
+/// and a build of thousands of crates hands thousands of keeps.
+///
+/// each value is ended by a NUL, which no path or other value holds, in the order
+/// [`shikumi_engine::HandedKeep::args`] gives them, keep after keep. the file is closed on exec,
 /// as the build's other descriptors are, until the owner's start clears that on it.
 pub(crate) fn keeps_file(values: &[OsString]) -> io::Result<std::os::fd::OwnedFd> {
     use std::os::unix::ffi::OsStrExt;
@@ -462,7 +457,7 @@ pub(crate) fn read_keeps(mut file: std::fs::File) -> io::Result<Vec<OsString>> {
         .collect())
 }
 
-/// runs `more`, the composed upkeep, and says each line it gives on `err`; it fails nothing.
+/// runs `more`, the composed upkeep, and says each line it gives on `err`. it fails nothing.
 fn say_upkeep(more: &dyn Fn() -> Vec<String>, err: &mut impl Write) -> Result<(), RustError> {
     for line in more() {
         writeln!(err, "{line}").map_err(RustError::Print)?;
@@ -470,10 +465,10 @@ fn say_upkeep(more: &dyn Fn() -> Vec<String>, err: &mut impl Write) -> Result<()
     Ok(())
 }
 
-/// keeps the user's memory root `memory`, and lands and sweeps `caching`'s cache, as an owner's
-/// last work, while it still holds its worktree's running lock, so a wait for the worktree's
-/// owners waits for it too; what went wrong goes to `err` and fails nothing, and each part is a
-/// span of `trace`'s where there's one to write. returns the NAR bytes it landed.
+/// keeps the user's memory root `memory`, and lands and sweeps `caching`'s cache, giving the NAR
+/// bytes it landed. it's an owner's last work, while it still holds its worktree's running lock,
+/// so a wait for the worktree's owners waits for it too. what went wrong goes to `err` and fails
+/// nothing. each part is a span of `trace`'s where there's one to write.
 fn keep_memory(
     memory: Option<shikumi_state::memory::Root>,
     caching: Option<(shikumi_engine::Caching<'_>, &shikumi_trace::Trace)>,
@@ -492,7 +487,7 @@ fn keep_memory(
     Ok(landed)
 }
 
-/// removes what builds set aside in each of `parents`, saying on `err` what went wrong: a tree
+/// removes what builds set aside in each of `parents`, saying on `err` what went wrong. a tree
 /// left there costs disk until the next remover, never a build.
 fn remove_set_aside(parents: &[std::path::PathBuf], err: &mut impl Write) -> Result<(), RustError> {
     for parent in parents {
@@ -618,8 +613,8 @@ impl Room {
     }
 }
 
-/// what a failed build says: Ctrl-C's stop as an interruption, and one whose own system call ran
-/// out of descriptors with the limit it ran at, which a program that ran out doesn't count as.
+/// what a failed build says. Ctrl-C's stop is an interruption. a build whose own system call ran
+/// out of descriptors says the limit it ran at, and a program that ran out doesn't count as one.
 fn failed(error: RustError) -> RustError {
     match error {
         RustError::Engine(shikumi_engine::EngineError::Interrupted) => RustError::Interrupted,
@@ -631,9 +626,9 @@ fn failed(error: RustError) -> RustError {
     }
 }
 
-/// what a build does before anything else, in the order it has to: the room for its descriptors,
-/// while the process has its one thread; only then does the data-parallel pool start, as limiting
-/// it starts its threads at once, and then the async runtime.
+/// what a build does before anything else. the room for its descriptors is made while the
+/// process has its one thread. only then does the data-parallel pool start, since limiting it
+/// starts its threads at once, and the async runtime after it.
 fn begin(cores: NonZeroUsize) -> Result<Room, RustError> {
     let room = Room::make();
     shikumi_parallel::limit(cores)
@@ -641,10 +636,9 @@ fn begin(cores: NonZeroUsize) -> Result<Room, RustError> {
     Ok(room)
 }
 
-/// builds the workspace, printing each binary and test executable to `out` as
-/// `bin|test <package> <target> <path> <package directory>`, tab-separated, and what happened to
-/// `err`.
-/// `shikumi build`, its readers given `host`, the machine its binary made.
+/// `shikumi build`, its readers given `host`, the machine its binary made. it prints each binary
+/// and test executable to `out` as `bin|test <package> <target> <path> <package directory>`,
+/// tab-separated, and what happened to `err`.
 pub fn run(
     args: BuildArgs,
     host: &shikumi_stat::Machine,
@@ -674,7 +668,7 @@ pub fn run(
         keep: args.keep,
         trace: args.trace,
         rust_project: args.rust_project,
-        // the command starts the worktree's owner as itself; one that can't find itself waits
+        // the command starts the worktree's owner as itself. one that can't find itself waits
         // for its adds.
         owner: std::env::current_exe().ok(),
         interrupt: None,
@@ -698,10 +692,10 @@ pub fn run(
     said
 }
 
-/// the runtime a build runs on: a worker for each of the `cores` the build is given, whose parks
-/// and unparks, and what woke each, go into the trace of the build it's running, through the
-/// hooks [`shikumi_trace::watch_wakes`] sets, and a blocking pool whose threads
-/// [`shikumi_parallel::runtime`] starts before the build does.
+/// the runtime a build runs on, with a worker for each of the `cores` the build is given. each
+/// worker's parks and unparks, and what woke each, go into the trace of the build it's running,
+/// through the hooks [`shikumi_trace::watch_wakes`] sets. [`shikumi_parallel::runtime`] starts
+/// its blocking pool's threads before the build does.
 pub fn runtime(cores: NonZeroUsize) -> Result<tokio::runtime::Runtime, RustError> {
     runtime_then(cores, || {})
 }
@@ -718,7 +712,7 @@ pub fn runtime_then(
     .map_err(|error| RustError::Start(format!("the async runtime: {error}")))
 }
 
-/// runs `work` to its end as a task on `runtime`'s workers: `block_on` would poll it on the
+/// runs `work` to its end as a task on `runtime`'s workers. `block_on` would poll it on the
 /// calling thread, which no worker steals from, so every step the build's own future takes would
 /// wait for that one thread. a panic in it goes on unwinding here.
 pub fn on_workers<F>(runtime: &tokio::runtime::Runtime, work: F) -> F::Output
@@ -881,7 +875,7 @@ mod tests {
         );
     }
 
-    // a build whose own system call ran out of descriptors says the limit it ran at; one whose
+    // a build whose own system call ran out of descriptors says the limit it ran at. one whose
     // program ran out, and said so in its log, is the program's failure, and says nothing of the
     // build's limit.
     #[test]
@@ -911,7 +905,7 @@ mod tests {
     }
 
     // a transport's own system call that ran out of descriptors is the build's running out, named
-    // with its limit, through the engine or not; a command the transport ran that said so in its
+    // with its limit, through the engine or not. a command the transport ran that said so in its
     // stderr is that command's failure.
     #[test]
     fn a_transport_running_out_of_descriptors_is_blamed_on_the_build_s_limit() {
@@ -949,8 +943,8 @@ mod tests {
     // and executor has to come back from the parser as it was written.
     #[test]
     fn an_invocation_parses_back_as_it_was_written() {
-        for selection in [Selection::Default, Selection::Tests, Selection::AllTargets] {
-            for executor in [Executor::OwnedSandbox, Executor::Derivation] {
+        for &selection in Selection::ALL {
+            for &executor in Executor::ALL {
                 let invocation = Invocation {
                     manifest_path: PathBuf::from("/w/Cargo.toml"),
                     selection,
@@ -1087,7 +1081,7 @@ mod tests {
     }
 
     // a unit whose derivation gives different bytes from one build to the next is named beside
-    // the build's result, with why it got no cutoff or cache hit; a build with none says nothing
+    // the build's result, with why it got no cutoff or cache hit. a build with none says nothing
     // of it.
     #[test]
     fn a_unit_whose_output_differs_per_run_is_named_beside_the_result() {

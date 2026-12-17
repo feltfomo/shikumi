@@ -118,7 +118,7 @@ impl Parks {
 }
 
 /// how soon after an unpark the gatherer has to take an input for the wake to be named by it.
-const WAKE_NAMED_NS: u64 = 1_000_000;
+const WAKE_NAMED_NS: u64 = crate::MS;
 
 fn gatherer(source: WakeSource) -> bool {
     match source {
@@ -265,7 +265,7 @@ mod tests {
         );
     }
 
-    // a park a thread's wake ended is named by the site the thread named itself at; one from a
+    // a park a thread's wake ended is named by the site the thread named itself at. one from a
     // thread that named none is a remainder of its own, as a blocking job's unsited wake is.
     #[test]
     fn a_thread_s_park_is_named_by_its_site_or_is_a_remainder() {
@@ -305,7 +305,7 @@ mod tests {
     }
 
     // a park a blocking-pool job's wake ended is named by the site its job started at, or by a
-    // lock wait over it; one neither names, in epoll's wait or with no switch records, is a
+    // lock wait over it. one neither names, in epoll's wait or with no switch records, is a
     // remainder of its own, kept out of every part and out of the remainder no record covers. a
     // wait off its CPU on another kernel path is named by that chain whatever ended the park.
     #[test]

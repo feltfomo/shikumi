@@ -1,8 +1,6 @@
-//! what the measured checkout builds: its flake's `shikumi` package and the toolchain package a
-//! run builds with, the toolchain's builder among them, and the tree they're built from. it's the
-//! one definition the bench refuses a mismatched `--shikumi` or `--toolchain` by, and the identity
-//! every record of a measurement carries, so a row can't measure a binary or a builder the
-//! checkout doesn't make.
+//! what the measured checkout builds, the one definition the bench refuses a mismatched
+//! `--shikumi` or `--toolchain` by. it's also the identity every record of a measurement carries,
+//! so a row can't measure a binary or a builder the checkout doesn't make.
 
 use std::path::{Path, PathBuf};
 
@@ -48,7 +46,7 @@ pub struct Built {
 
 impl Built {
     /// what the checkout at `checkout` builds, with whichever of its `toolchain` packages is
-    /// `given`, building it where the store lacks it; a `given` that's none of them is refused,
+    /// `given`, building it where the store lacks it. a `given` that's none of them is refused,
     /// naming each. the checkout is fetched as Git tracks it, never as a plain path.
     pub fn of(checkout: &Path, toolchain: Toolchain, given: &Path) -> Result<Self, String> {
         let checkout = checkout
@@ -175,7 +173,7 @@ fn nix_eval(installable: &str, apply: &str) -> Result<Vec<u8>, String> {
 }
 
 /// the name of the package among `offered`, each a name and its store path, whose path is
-/// `given`'s store path, `at`; refused, naming every offered path, when none is.
+/// `given`'s store path, `at`. refused, naming every offered path, when none is.
 fn pick<'a>(
     offered: &'a [(String, PathBuf)],
     at: Option<&Path>,
@@ -199,7 +197,7 @@ fn pick<'a>(
 }
 
 /// the store path `path` is in, every link followed, such as `/nix/store/<hash>-shikumi` for its
-/// `bin/shikumi`; none for a path outside the store.
+/// `bin/shikumi`. none for a path outside the store.
 fn store_path(path: &Path) -> Option<PathBuf> {
     let path = path.canonicalize().ok()?;
     let mut parts = path.components();
@@ -268,7 +266,7 @@ mod tests {
     }
 
     // a binary or toolchain that isn't the one the checkout builds is refused, naming both,
-    // however it's reached; the ones it builds pass. the store's paths stand in for real ones by
+    // however it's reached. the ones it builds pass. the store's paths stand in for real ones by
     // being whatever the test's store directory holds.
     #[test]
     fn a_toolchain_or_binary_the_checkout_doesn_t_build_is_refused() {

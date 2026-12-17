@@ -1,3 +1,6 @@
+//! the `shikumi-bench` command. it parses each subcommand's arguments into the library's types,
+//! then prints what the library reads or appends the records it measures.
+
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufWriter, Write};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
@@ -26,7 +29,7 @@ struct Cli {
     #[command(subcommand)]
     command: Command,
     /// the daemon's cgroup, by its path in the unified hierarchy, such as
-    /// `/system.slice/nix-daemon.service`: every measurement charges its CPU to the job with the
+    /// `/system.slice/nix-daemon.service`. every measurement charges its CPU to the job beside the
     /// job's own cgroup's, since a daemon's work for a build runs in the daemon's cgroup.
     #[arg(long, global = true)]
     daemon_cgroup: Option<PathBuf>,
@@ -194,7 +197,7 @@ enum Command {
         write: Option<PathBuf>,
     },
     #[command(
-        about = "The store paths a build's additions journal names, one a line, as the store recorder takes an --added list; a journal left behind is a build ended before it wrote its trace"
+        about = "The store paths a build's additions journal names, one a line. A journal left behind is a build ended before it wrote its trace"
     )]
     Journal {
         #[arg(help = "The journal, the build's trace path with .added after it")]
@@ -1195,7 +1198,7 @@ struct SecondArgs {
 
 impl SecondArgs {
     /// the second build, as `first` is but for what its own checkout builds and where it's
-    /// placed; none without either.
+    /// placed. none without either.
     fn shikumi(
         self,
         first: &shikumi_bench::backend::Shikumi,
@@ -1408,7 +1411,7 @@ struct WorkspaceArgs {
 }
 
 /// the large crate's options, all three or none. each is optional on its own, so leaving the
-/// group out gives `None`; naming any one of them makes the group present, and the group then
+/// group out gives `None`. naming any one of them makes the group present, and the group then
 /// requires the other two (clap_derive 4.6.7, src/derives/args.rs, `gen_constructor`;
 /// clap_builder 4.6.7, src/parser/validator.rs, `Validator::gather_requires`).
 #[derive(Debug, Args)]
@@ -1582,7 +1585,7 @@ fn cores(command: CoresCommand) -> Result<ExitCode, String> {
                 recorded.wall_ns as f64 / 1e9,
                 cpu as f64 / recorded.wall_ns.max(1) as f64
             );
-            // the record's end line keeps the command's exact exit; this process fails with it.
+            // the record's end line keeps the command's exact exit. this process fails with it.
             match recorded.exit.code() {
                 0 => Ok(ExitCode::SUCCESS),
                 code => Err(format!(
@@ -1601,7 +1604,7 @@ fn cores(command: CoresCommand) -> Result<ExitCode, String> {
         } => {
             let parsed = read_record(&record)?;
             let bucket_ns = bucket_ms
-                .checked_mul(NonZeroU64::new(1_000_000).expect("a million isn't zero"))
+                .checked_mul(NonZeroU64::new(shikumi_bench::MS).expect("a millisecond isn't zero"))
                 .ok_or("--bucket-ms is too long")?;
             println!("{}", cores::TimeSplit::of(&parsed));
             println!("{}", cores::RestSplit::of(&parsed));
@@ -1686,7 +1689,7 @@ fn cores(command: CoresCommand) -> Result<ExitCode, String> {
             let parsed = read_record(&record)?;
             let broken = cores::breakdown(
                 &parsed,
-                NonZeroU64::new(1_000_000).expect("a million isn't zero"),
+                NonZeroU64::new(shikumi_bench::MS).expect("a millisecond isn't zero"),
             );
             let steps = cores::syscalls(
                 &broken.job_steps,
@@ -2223,9 +2226,9 @@ fn memory() -> PathBuf {
     PathBuf::from(shikumi_state::memory::MOUNT)
 }
 
-/// the bar's setup part, started once a measured run is known to be measurable: the bar judges
-/// each build by the job's CPU, so one whose job can't be read is refused before it measures
-/// anything, never recorded without it.
+/// the bar's setup part, started once a measured run is known to be measurable. the bar judges
+/// each build by the job's CPU, so a run whose job's CPU can't be read is refused before it
+/// measures anything, never recorded without it.
 fn measurable() -> Result<shikumi_bench::cores::Marked, String> {
     let setup = shikumi_bench::bar::BarPart::Setup.mark();
     if measure::CpuReading::now()
@@ -2312,7 +2315,7 @@ fn bar(command: BarCommand) -> Result<(), String> {
             cores,
         } => {
             let over_ns = over_ms
-                .checked_mul(1_000_000)
+                .checked_mul(shikumi_bench::MS)
                 .ok_or_else(|| format!("--over-ms {over_ms} is past what nanoseconds hold"))?;
             let beside = shikumi_bench::beside::read_job(
                 &job.records()?,

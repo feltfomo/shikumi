@@ -1,7 +1,7 @@
-//! the late-step readers: this file reads each build's trace, finds each late step's worker, by
-//! the trace crate's own rule, [`shikumi_trace::late`], and hands what's known of it to the
-//! breakdowns its submodules make. how each reads a step is in docs/architecture/bench.md, under
-//! "A build's timeline" and "Breaking a late step down".
+//! the late-step readers. this file reads each build's trace and finds each late step's worker by
+//! the trace crate's own rule, [`shikumi_trace::late`]. it hands what's known of the worker to the
+//! breakdowns its submodules make. docs/architecture/bench.md, under "A build's timeline" and
+//! "Breaking a late step down", says how each reads a step.
 
 mod admission;
 mod breakdown;
@@ -61,8 +61,8 @@ pub struct Build {
     pub admission: Admission,
     /// its steps by stage, and each late stretch placed on the waits its trace recorded.
     pub timeline: Timeline,
-    /// what each late step's worker ran over it, from a cpu-clock capture; none when the
-    /// job gave none, or why it couldn't be read for this build.
+    /// what each late step's worker ran over it, from a cpu-clock capture, or why it couldn't be
+    /// read for this build. none when the job gave no capture.
     pub on_cpu: Option<Result<Vec<Ran>, String>>,
     /// each poll that held its worker past the late bound, broken down over that worker as a late
     /// step is.
@@ -100,12 +100,14 @@ struct Traced {
     timeline: Timeline,
 }
 
-/// every Shikumi record of `records` whose trace the job kept in `traces`, its late steps broken
-/// down over its trace and, when `files` names one, the capture, and what each one's worker ran
-/// over it from the cpu-clock capture `cpu`, when there's one, the captures' kernel frames named
-/// from `kallsyms`. the traces are read first, since their late steps say which windows of the
-/// captures the breakdown needs; every trace, every file and every build is read on the pool, and
-/// the builds come back in `records`' order.
+/// every Shikumi record of `records` whose trace the job kept in `traces`, with its late steps
+/// broken down. each is read over its trace and, when `files` names one, the capture. what each
+/// step's worker ran over it comes from the cpu-clock capture `cpu`, when there's one. the
+/// captures' kernel frames are named from `kallsyms`.
+///
+/// the traces are read first, since their late steps say which windows of the captures the
+/// breakdown needs. every trace, every file and every build is read on the pool, and the builds
+/// come back in `records`' order.
 pub fn read_job(
     records: &[Record],
     traces: &Path,
@@ -467,7 +469,7 @@ mod tests {
     }
 
     // a poll that held its worker is named from the trace's lines alone, with where its task was
-    // spawned and what it was doing, though no capture was given; a job with no step past the
+    // spawned and what it was doing, though no capture was given. a job with no step past the
     // bound and no poll held has nothing to break down.
     #[test]
     fn a_held_poll_is_named_without_a_capture() {

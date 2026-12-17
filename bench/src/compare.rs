@@ -1,9 +1,8 @@
-//! one crate's rustc under Cargo and under `shikumi build`, side by side: the workspace built cold
-//! by each, an edit made in both, and the edit's build of each followed by the call counter, which
-//! records the crate's rustc process: its arguments, environment and working directory, what it
-//! saw mounted, and every file it created, renamed or removed. rustc does the same work given the
-//! same inputs, so whatever differs between the two is what each tool gave it, and the comparison
-//! names every difference.
+//! one crate's rustc under Cargo and under `shikumi build`, side by side, as the call counter
+//! follows it through an edit's build of each.
+//!
+//! rustc does the same work given the same inputs. so whatever differs between the two is what
+//! each tool gave it, and the comparison names every difference.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -162,7 +161,9 @@ fn picks(args: &[String], name: &str) -> bool {
 /// path is in.
 type Touched = (String, Operation, String);
 
-/// what's compared of one side: every followed process of the crate, together.
+/// what's compared of one side: every followed process of the crate, together. that's its
+/// arguments, environment and working directory, what it saw mounted, and every file it created,
+/// renamed or removed.
 #[derive(Debug, Default)]
 struct Side {
     args: BTreeSet<String>,

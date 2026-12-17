@@ -56,7 +56,7 @@
           "$ref": "#/$defs/Text"
         },
         "session": {
-          "description": "the rustc session the file is in, by its directory's name; null for a file of the slot's\nsession outside every one, such as what the builder records beside them.",
+          "description": "the rustc session the file is in, by its directory's name. null for a file of the slot's\nsession outside every one, such as what the builder records beside them.",
           "anyOf": [
             {
               "$ref": "#/$defs/Text"

@@ -1,8 +1,10 @@
-//! tool time by how each unit ran: every kept Shikumi build of a job, its units' tool intervals
-//! summed by the executor that ran them, by the work its program did and, in the owned sandbox, by
-//! whether a unit's process was its pair's and whether it started from a session an earlier build
-//! left, beside the build's memory word. a unit's line names no kind, so how it ran and the step
-//! its spans time its program as, which the trace does type, are the key.
+//! tool time by how each unit ran. for every kept Shikumi build of a job, its units' tool
+//! intervals are summed by the executor that ran them and by the work its program did. in the
+//! owned sandbox they're also split by whether a unit's process was its pair's, and by whether it
+//! started from a session an earlier build left. the build's memory word goes beside them.
+//!
+//! a unit's line names no kind. the key is how it ran and the step its spans time its program as,
+//! which the trace does type.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;

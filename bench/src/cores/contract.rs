@@ -42,7 +42,7 @@ pub enum Line {
     /// a job step started or ended, as a process in the command's tree marked it.
     Step(StepLine),
     /// a line of the command's stderr other than a step mark, as it came. a record before 2.4
-    /// has none, which is why it's additive: no reading rests on them.
+    /// has none, which is why it's additive. no reading rests on them.
     Stderr(StderrLine),
     /// the last line, and only the last.
     End(End),
@@ -72,10 +72,10 @@ pub struct Header {
     /// where the Nix daemon's connections' CPU comes from, or why it isn't recorded.
     pub daemon: DaemonSource,
     /// whether the kernel kept each task's wait on block I/O as the record started, from
-    /// /proc/sys/kernel/task_delayacct: the one count that would split a step's stall between
-    /// the processes in its cgroup, such as a build and its owner. the record doesn't read the
-    /// count itself; a reading says it wasn't split. null where the file can't be read, and in a
-    /// record before 2.8, which is why it's additive.
+    /// /proc/sys/kernel/task_delayacct. that's the one count that would split a step's stall
+    /// between the processes in its cgroup, such as a build and its owner. the record doesn't
+    /// read the count itself, so a reading says it wasn't split. null where the file can't be
+    /// read, and in a record before 2.8, which is why it's additive.
     #[serde(default)]
     pub delay_accounting: Option<bool>,
 }
@@ -91,10 +91,10 @@ pub enum RunTimeSource {
     Unavailable { why: Text },
 }
 
-/// where a record's exact total for the job comes from: the cgroup v2 the command started in.
-/// a job runs in a cgroup of its own, such as the scope a run queue or `systemd-run --scope`
-/// gives it, and the cgroup's cpu.stat counts every task in it, however short-lived, so the
-/// sampled rows inside it miss only what its remainder holds.
+/// where a record's exact total for the job comes from, the cgroup v2 the command started in.
+/// a job runs in a cgroup of its own, such as the scope `systemd-run --scope` gives it, and the
+/// cgroup's cpu.stat counts every task in it, however short-lived, so the sampled rows inside it
+/// miss only what its remainder holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "source", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum JobCgroupSource {
@@ -105,7 +105,7 @@ pub enum JobCgroupSource {
     Unavailable { why: Text },
 }
 
-/// where a record's Nix daemon connections come from: the slice their units run in.
+/// where a record's Nix daemon connections come from, the slice their units run in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "source", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum DaemonSource {
@@ -115,16 +115,16 @@ pub enum DaemonSource {
     Unavailable { why: Text },
 }
 
-/// one sample. a process is listed when it's first seen and again whenever its CPU time, storage
-/// I/O, parent, user or name changed since it was last listed, and a daemon unit when it's first
-/// seen and again whenever its CPU changed, so an idle machine's thousands of sleeping processes
-/// cost a record nothing after the first sample.
+/// one sample. a process is listed when it's first seen, and again whenever its CPU time,
+/// storage I/O, parent, user or name changed since it was last listed. a daemon unit is listed
+/// when it's first seen, and again whenever its CPU changed. so an idle machine's thousands of
+/// sleeping processes cost a record nothing after the first sample.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Sample {
     pub at_ns: u64,
     pub cpus: Vec<CpuBusy>,
-    /// the job's cgroup's `usage_usec`; null when the header's job cgroup is unavailable. a
+    /// the job's cgroup's `usage_usec`. null when the header's job cgroup is unavailable. a
     /// record at 2.0 leaves it and the step cgroups out, which is why they're additive.
     #[serde(default)]
     pub cgroup_usec: Option<u64>,
@@ -135,7 +135,7 @@ pub struct Sample {
     pub units: Vec<UnitUsage>,
     /// the units listed before that have closed since the sample before this one.
     pub units_gone: Vec<Text>,
-    /// the job's step cgroups, listed as the units are; always empty without a job cgroup.
+    /// the job's step cgroups, listed as the units are. always empty without a job cgroup.
     #[serde(default)]
     pub steps: Vec<StepUsage>,
     /// the step cgroups listed before that have been removed since the sample before this one.
@@ -151,9 +151,9 @@ pub struct Sample {
     /// keeps no pressure, and in a record before 2.5, which is why it's additive.
     #[serde(default)]
     pub io_pressure: Option<crate::record::Stall>,
-    /// the machine's stall on CPU since boot, from /proc/pressure/cpu: how long its runnable
-    /// tasks waited for a CPU. null where the kernel keeps no pressure, and in a record before
-    /// 2.10, which is why it's additive.
+    /// the machine's stall on CPU since boot, from /proc/pressure/cpu. that's how long its
+    /// runnable tasks waited for a CPU. null where the kernel keeps no pressure, and in a record
+    /// before 2.10, which is why it's additive.
     #[serde(default)]
     pub cpu_pressure: Option<crate::record::Stall>,
     /// the machine's memory, so a build's pages can be followed through its time. null where
@@ -207,7 +207,7 @@ impl Swapped {
 pub struct MachineMemory {
     /// /proc/meminfo's `MemAvailable`, what the engine's reserve reads.
     pub available: u64,
-    /// /proc/meminfo's `Shmem`: every memory filesystem's pages and shared memory's, a memfd's
+    /// /proc/meminfo's `Shmem`, every memory filesystem's pages and shared memory's, a memfd's
     /// among them.
     pub shmem: u64,
     /// /proc/meminfo's `AnonPages`, the processes' own memory.
@@ -216,17 +216,18 @@ pub struct MachineMemory {
     /// and a memfd's, such as a near-reserve row's load, aren't. null where it can't be read.
     #[serde(default)]
     pub filesystem_used: Option<u64>,
-    /// the machine's stall on memory since boot, from /proc/pressure/memory; null where the
+    /// the machine's stall on memory since boot, from /proc/pressure/memory. null where the
     /// kernel keeps none.
     #[serde(default)]
     pub pressure: Option<crate::record::Stall>,
-    /// /proc/meminfo's `Dirty`, `Writeback` and `Cached`: pages waiting to be written, pages
-    /// being written, and the page cache. each is null where meminfo lacks its line, and in a
-    /// record before 2.8, which is why they're additive.
+    /// /proc/meminfo's `Dirty`, the pages waiting to be written. null where meminfo lacks the
+    /// line, and in a record before 2.8, which is why it's additive.
     #[serde(default)]
     pub dirty: Option<u64>,
+    /// /proc/meminfo's `Writeback`, the pages being written, read as `dirty` is.
     #[serde(default)]
     pub writeback: Option<u64>,
+    /// /proc/meminfo's `Cached`, the page cache, read as `dirty` is.
     #[serde(default)]
     pub cached: Option<u64>,
 }
@@ -234,25 +235,26 @@ pub struct MachineMemory {
 /// what one process did for its storage and its calls from its start, from /proc/<pid>/io.
 /// `read_bytes` is what it had the block layer read, `write_bytes` what it dirtied for writeback,
 /// and `cancelled_write_bytes` what it truncated away before writeback. a write is charged to
-/// the task that dirtied the page, whichever thread writes it back (Linux v7.3.1,
-/// mm/page-writeback.c, `folio_account_dirtied`).
+/// the task that dirtied the page, whichever thread writes it back, in Linux v7.3.1's
+/// mm/page-writeback.c `folio_account_dirtied`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessIo {
     pub read_bytes: u64,
     pub write_bytes: u64,
     pub cancelled_write_bytes: u64,
-    /// `rchar` and `wchar`: the bytes it passed through read and write calls, to files, pipes,
-    /// sockets and terminals alike, counted on any filesystem. an upper bound beside the block
-    /// bytes that says nothing of where the bytes went. null where the line lacks them, and in a
-    /// record before 2.8, which is why they're additive.
+    /// `rchar`, the bytes it passed through read calls, from files, pipes, sockets and terminals
+    /// alike, counted on any filesystem. it's an upper bound beside the block bytes that says
+    /// nothing of where the bytes came from. null where the file lacks the line, and in a record
+    /// before 2.8, which is why it's additive.
     #[serde(default)]
     pub read_call_bytes: Option<u64>,
+    /// `wchar`, the bytes it passed through write calls, counted as `read_call_bytes` is.
     #[serde(default)]
     pub write_call_bytes: Option<u64>,
 }
 
-/// none of anything: the counts of a process that hasn't started.
+/// the counts of a process that hasn't started.
 impl Default for ProcessIo {
     fn default() -> Self {
         Self {
@@ -266,7 +268,7 @@ impl Default for ProcessIo {
 }
 
 impl ProcessIo {
-    /// what grew from `earlier` to this reading, none of it below zero; a call count either
+    /// what grew from `earlier` to this reading, none of it below zero. a call count either
     /// reading lacks is none.
     pub fn since(self, earlier: Self) -> Self {
         let calls = |now: Option<u64>, then: Option<u64>| Some(now?.saturating_sub(then?));
@@ -281,7 +283,7 @@ impl ProcessIo {
         }
     }
 
-    /// `other` added in; a call count either lacks is none, so a sum never passes for whole.
+    /// `other` added in. a call count either lacks is none, so a sum never passes for whole.
     pub fn add(&mut self, other: Self) {
         let calls = |sum: Option<u64>, more: Option<u64>| Some(sum? + more?);
         self.read_bytes += other.read_bytes;
@@ -303,9 +305,9 @@ impl ProcessIo {
 }
 
 shikumi_contract::closed_set! {
-    /// a memory compaction counter of /proc/vmstat, by its name there (mm/vmstat.c's
-    /// `vmstat_text` at linux-7.3): direct compaction by tasks that allocate, kcompactd's own,
-    /// and the page migrations both make.
+    /// a memory compaction counter of /proc/vmstat, by its name there, as mm/vmstat.c's
+    /// `vmstat_text` has it at linux-7.3. the counters cover direct compaction by tasks that
+    /// allocate, kcompactd's own, and the page migrations both make.
     Compaction {
         CompactStall = "compact_stall": "times a task allocating stalled to compact memory itself",
         CompactFail = "compact_fail": "direct compactions that didn't free the pages asked for",
@@ -333,7 +335,7 @@ pub struct StepUsage {
     /// additive.
     #[serde(default)]
     pub io_pressure: Option<crate::record::Stall>,
-    /// the cgroup's swap and page-cache counts from its memory.stat; null where it has none, and
+    /// the cgroup's swap and page-cache counts from its memory.stat. null where it has none, and
     /// in a record before 2.8, which is why it's additive.
     #[serde(default)]
     pub memory: Option<CgroupMemory>,
@@ -345,19 +347,19 @@ pub struct StepUsage {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CgroupMemory {
-    /// `pswpin` and `pswpout`, the cgroup's pages swapped in and out.
+    /// the cgroup's pages swapped in.
     #[serde(default)]
     pub pswpin: Option<u64>,
+    /// the cgroup's pages swapped out.
     #[serde(default)]
     pub pswpout: Option<u64>,
-    /// `file_dirty` and `file_writeback`, its page cache waiting to be written and being
-    /// written.
+    /// its page cache waiting to be written.
     #[serde(default)]
     pub file_dirty: Option<u64>,
+    /// its page cache being written.
     #[serde(default)]
     pub file_writeback: Option<u64>,
-    /// `workingset_refault_anon`, its anonymous pages read back from swap after reclaim took
-    /// them.
+    /// its anonymous pages read back from swap after reclaim took them.
     #[serde(default)]
     pub workingset_refault_anon: Option<u64>,
 }
@@ -376,11 +378,11 @@ pub struct CpuBusy {
     pub cpu: u32,
     /// user, nice, system, irq and softirq ticks since boot.
     pub busy_ticks: u64,
-    /// the nanoseconds tasks have run on this CPU since boot, from /proc/schedstat; null when the
+    /// the nanoseconds tasks have run on this CPU since boot, from /proc/schedstat. null when the
     /// header's run time is unavailable.
     #[serde(default)]
     pub run_ns: Option<u64>,
-    /// the irq and softirq ticks of `busy_ticks`, which the kernel samples at its timer tick;
+    /// the irq and softirq ticks of `busy_ticks`, which the kernel samples at its timer tick.
     /// null in a record from before samples said.
     #[serde(default)]
     #[schemars(extend("default" = null))]
@@ -400,13 +402,13 @@ pub struct Process {
     pub user_ticks: u64,
     pub system_ticks: u64,
     /// the user and system ticks of every child it has waited for, and of what they waited for,
-    /// proc(5)'s `cutime` and `cstime`: how a child that starts and ends between two samples is
-    /// counted. null in a record before 2.6, which is why it's additive.
+    /// proc(5)'s `cutime` and `cstime`. it's how a child that starts and ends between two samples
+    /// is counted. null in a record before 2.6, which is why it's additive.
     #[serde(default)]
     pub reaped_ticks: Option<u64>,
     /// the cgroup the process was in when it was listed.
     pub cgroup: Placement,
-    /// its storage I/O so far; null where /proc/<pid>/io can't be read, as another user's can't,
+    /// its storage I/O so far. null where /proc/<pid>/io can't be read, as another user's can't,
     /// and in a record before 2.5, which is why it's additive.
     #[serde(default)]
     pub io: Option<ProcessIo>,
@@ -443,7 +445,7 @@ pub struct ProcessKey {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BuildStart {
-    /// when the recorder received the line: Lix's internal-json lines carry no time.
+    /// when the recorder received the line, since Lix's internal-json lines carry no time.
     pub at_ns: u64,
     pub id: u64,
     pub derivation: Text,
@@ -456,19 +458,19 @@ pub struct BuildStop {
     pub id: u64,
 }
 
-/// what [`StepMark::PREFIX`] begins on a line of stderr: a job step starting or ending, written by
-/// any process in the recorded command's tree, by [`super::Marked`] in Shikumi's own. steps are
-/// named intervals that may nest and overlap; an end closes the latest start of the same name
-/// still open.
+/// what [`StepMark::PREFIX`] begins on a line of stderr, a job step starting or ending. any
+/// process in the recorded command's tree may write one, and [`super::Marked`] writes Shikumi's
+/// own. steps are named intervals that may nest and overlap. an end closes the latest start of
+/// the same name still open.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StepMark {
     pub edge: Edge,
     pub name: Text,
-    /// the cgroup of its own a counted step runs in; null for a mark that counts nothing.
+    /// the cgroup of its own a counted step runs in. null for a mark that counts nothing.
     #[serde(default)]
     pub cgroup: Option<StepCgroup>,
-    /// what the kernel had yet to write as a flush step started, read just before its flush;
+    /// what the kernel had yet to write as a flush step started, read just before its flush.
     /// null on every other mark, and in a record before 2.3, which is why it's additive.
     #[serde(default)]
     pub writeback: Option<Writeback>,
@@ -488,7 +490,7 @@ pub enum Writeback {
 }
 
 /// what a counted step's mark says of its cgroup. a step's start says where it runs, or why it
-/// runs uncounted; its end carries the cgroup's final read, taken once the cgroup was emptied and
+/// runs uncounted. its end carries the cgroup's final read, taken once the cgroup was emptied and
 /// before it was removed, or why there's none. the directory name ties the two together and to
 /// the samples' reads, since a step's name may repeat.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -498,8 +500,8 @@ pub enum StepCgroup {
     Made { dir: Text },
     /// `dir`'s `usage_usec` once nothing was left in it.
     Read { dir: Text, usage_usec: u64 },
-    /// no row holds the step's CPU, for the reason given: on a start the step ran where its
-    /// process was, and on an end, `dir` names the cgroup it ran in.
+    /// no row holds the step's CPU, for the reason given. on a start the step ran where its
+    /// process was. on an end, `dir` names the cgroup it ran in.
     Uncounted {
         #[serde(default)]
         dir: Option<Text>,
@@ -507,8 +509,8 @@ pub enum StepCgroup {
     },
 }
 
-/// why a step's CPU isn't on a row of its own: the host fact, or the step's own failure, that
-/// kept it from a cgroup of its own or from its final read.
+/// why a step's CPU isn't on a row of its own. it's the host fact, or the step's own failure,
+/// that kept it from a cgroup of its own or from its final read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "why", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Uncounted {
@@ -516,7 +518,7 @@ pub enum Uncounted {
     NoJobCgroup,
     /// the job's cgroup is the root, which every process on the machine shares.
     JobIsRoot,
-    /// the step's process is in the cgroup `at`, not the job's cgroup itself: inside another
+    /// the step's process is in the cgroup `at`, not the job's cgroup itself. it's inside another
     /// step's, or somewhere the command moved it.
     OutsideJob { at: Text },
     /// the cgroup filesystem is mounted read-only.
@@ -622,7 +624,7 @@ pub struct StepLine {
 pub struct StderrLine {
     /// when the recorder received the line.
     pub at_ns: u64,
-    /// the line without its newline. a byte that isn't UTF-8 is replaced with U+FFFD; Nix's
+    /// the line without its newline. a byte that isn't UTF-8 is replaced with U+FFFD. Nix's
     /// internal-json is UTF-8 throughout, so its lines come through byte for byte.
     pub text: String,
 }
@@ -643,12 +645,12 @@ pub struct End {
     pub at_ns: u64,
     pub exit: Exit,
     /// the recorder's own CPU over the run, every thread of it, from `RUSAGE_SELF`. what the
-    /// process used before the run is left out: `cargo run` execs the recorder in its own
+    /// process used before the run is left out, since `cargo run` execs the recorder in its own
     /// process, whose resolving and fingerprinting would otherwise be charged to it.
     pub recorder_cpu: CpuTime,
 }
 
-/// how the command ended: an exit code, or the signal that ended it.
+/// how the command ended, by an exit code or the signal that ended it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = shikumi_contract::require_all_properties)]
@@ -768,9 +770,9 @@ pub struct Record {
 }
 
 impl Record {
-    /// the record `lines` make, checked: one header, first; one end, last; and samples in the
-    /// order they were taken. activity lines are written as they arrive, between samples that may
-    /// have been timed earlier, so only the samples' own order is held.
+    /// the record `lines` make, checked. it has one header, first, one end, last, and samples in
+    /// the order they were taken. activity lines are written as they arrive, between samples that
+    /// may have been timed earlier, so only the samples' own order is held.
     pub fn from_lines(lines: impl IntoIterator<Item = Line>) -> Result<Self, String> {
         let mut lines = lines.into_iter();
         let Some(Line::Header(header)) = lines.next() else {
@@ -919,12 +921,7 @@ mod tests {
         assert_eq!(older.map(|mark| mark.writeback), Some(None));
     }
 
-    // a record at 2.0, which has no step cgroups, at 2.1, which has no compaction counters, at
-    // 2.2, whose flush marks carry no writeback, at 2.3, which keeps no stderr, at 2.4, whose
-    // processes and samples carry no I/O, at 2.5, whose processes carry no reaped ticks, at 2.6,
-    // whose samples carry no machine memory, at 2.7, whose samples carry no swap and whose step
-    // cgroups carry no stall, at 2.8, whose samples carry no block devices, at 2.9, whose samples
-    // carry no CPU pressure, or at 2.10 reads, and
+    // a record at any minor from 2.0 to 2.10 reads, each without the fields later minors added.
     // one at 1.x, whose processes carry reaped ticks and no cgroup, or at a later minor is
     // refused, naming the version.
     #[test]
@@ -956,9 +953,8 @@ mod tests {
             read(&format!("{header}\n{sample}\n{}", text(&lines[1..])))
         };
         const BARE: &str = r#"{"kind":"sample","at_ns":1,"cpus":[],"processes":[],"gone":[],"units":[],"units_gone":[]}"#;
-        // each minor's sample lacks what the next minor added, and reads it as none: CPU pressure
-        // at 2.9, block devices at 2.8, machine memory at 2.6; a 2.0 sample has neither step
-        // cgroups nor, without a job cgroup, its usage.
+        // each minor's sample lacks what the next minor added, and reads it as none. a 2.0 sample
+        // has neither step cgroups nor, without a job cgroup, its usage.
         type Lacks = fn(&Sample) -> bool;
         let lacking: [(u32, Lacks); 4] = [
             (9, |sample| sample.cpu_pressure.is_none()),
@@ -1000,7 +996,7 @@ mod tests {
             .collect()
     }
 
-    // a record reads back as it was written; an unknown field anywhere in a line, or another
+    // a record reads back as it was written. an unknown field anywhere in a line, or another
     // version, is refused.
     #[test]
     fn a_record_round_trips_and_refuses_unknown_fields_and_versions() {
@@ -1075,8 +1071,8 @@ mod tests {
         );
     }
 
-    // every kind of line carries each property its variant of the published schema requires, so
-    // the schema never refuses a line the recorder writes; the empty and absent cases included.
+    // every kind of line carries each property its variant of the published schema requires, the
+    // empty and absent cases included, so the schema never refuses a line the recorder writes.
     #[test]
     fn every_line_carries_each_property_its_schema_requires() {
         let schema = serde_json::to_value(cores_schema()).unwrap();

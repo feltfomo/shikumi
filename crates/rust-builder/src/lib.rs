@@ -1,8 +1,7 @@
 //! what the Rust builder program and the backend that writes its command lines share.
 //!
 //! the builder is an input of every Rust unit's action, so its bytes are part of every unit's
-//! identity: it depends on nothing of Shikumi's but this file, and changes only when what it does
-//! changes.
+//! identity. nix/rust-builder/default.nix says what it's built from.
 
 mod command;
 mod directive;
@@ -18,40 +17,42 @@ pub use reads::{
     SOURCE_READS, normalize, read_source_reads, relative, relative_within, source_reads,
 };
 pub use rlib::{RlibError, canonicalize, canonicalize_file};
-pub use session::{
-    READS, SessionName, env_reads, newest_finished, place_output, record_env_reads, unsuited,
-};
+pub use session::{READS, env_reads, newest_finished, place_output, record_env_reads, unsuited};
 
-/// when set, the builder stands in for the rustc it names: it runs that rustc with the same
-/// arguments and without RUSTC_BOOTSTRAP. a planning cargo that needs RUSTC_BOOTSTRAP for its own
+use shikumi_closed::ClosedSet;
+
+/// when set, the builder stands in for the rustc it names, running it with the same arguments and
+/// without RUSTC_BOOTSTRAP. a planning cargo that needs RUSTC_BOOTSTRAP for its own
 /// unstable flags runs its rustc probes through it, so they report the cfg a stable build sees
 /// rather than the unstable names a bootstrapped rustc adds.
 pub const AS_RUSTC: &str = "SHIKUMI_RUST_BUILDER_RUSTC";
 
-/// where rustc works: inside the session for a full compile with one, and in the run's working
-/// directory for a compile that stops at its metadata, which goes with the run under either
-/// executor. rustc stopped part way leaves whatever temporaries it had open, its metadata's and its
-/// link's among them (`encode_and_write_metadata` in compiler/rustc_metadata/src/fs.rs and
-/// `link_binary` in compiler/rustc_codegen_ssa/src/back/link.rs, at 1.99.0 and 1.100.0), so nothing
-/// of it may reach an output; docs/architecture/rust-incremental.md, "A stopped compile", says
-/// who removes it.
+/// where rustc works. that's inside the session for a full compile with one, and in the run's
+/// working directory for a compile that stops at its metadata, which goes with the run under
+/// either executor. rustc stopped part way leaves whatever temporaries it had open, its metadata's
+/// and its link's among them (`encode_and_write_metadata` in compiler/rustc_metadata/src/fs.rs and
+/// `link_binary` in compiler/rustc_codegen_ssa/src/back/link.rs, at 1.99.0 and 1.100.0). so
+/// nothing of it may reach an output. docs/architecture/rust-incremental.md, "A stopped compile",
+/// says who removes it.
 pub const RUSTC_WORK: &str = ".rustc-work";
 
 /// the variable whose presence starts a full compile with a session as a run that places what an
-/// earlier run's rustc finished in the session's work, and starts no rustc; when it's set is
-/// docs/architecture/memory-root.md, "A filesystem that fills".
+/// earlier run's rustc finished in the session's work, and starts no rustc.
+/// docs/architecture/memory-root.md, "A filesystem that fills", says when it's set.
 pub const PLACE: &str = "SHIKUMI_RUST_BUILDER_PLACE";
 
 /// the whole line the builder writes, on its own, once a full compile's `.rmeta` is in its output.
 pub const RELEASED: &str = "shikumi-rust-builder: metadata released";
 
 /// what starts the line the builder writes as a run of its tool ends, rustc for a compile and the
-/// script for a build script's run, followed by the tool's start and exit as two decimal readings
-/// of the monotonic clock in nanoseconds, separated by spaces: the clock every process on the
-/// machine shares, which the engine's trace reads too. after them come the builder's own steps
-/// around the tool, each `name=<end>` on the same clock, which a measurement reads and the trace
-/// doesn't, for a run that released a fused pair's metadata, `[`RELEASE`]=<read>:<released>`, and
-/// for a tool that exited with success, [`FINISHED`] alone.
+/// script for a build script's run. the line goes on, separated by spaces, with:
+///
+/// - the tool's start and exit, as two decimal readings of the monotonic clock in nanoseconds,
+///   the clock every process on the machine shares, which the engine's trace reads too;
+/// - the builder's own steps around the tool, each `name=<end>` on the same clock, which a
+///   measurement reads and the trace doesn't;
+/// - for a run that released a fused pair's metadata, [`RELEASE`]`=<read>:<released>`;
+/// - for a tool that exited with success, [`FINISHED`] alone.
 pub const TOOL_RAN: &str = "shikumi-rust-builder: tool ran";
 
 /// the word a [`TOOL_RAN`] line ends with when its tool exited with success.
@@ -74,46 +75,28 @@ pub fn monotonic_ns() -> u64 {
     u64::try_from(now.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(now.tv_nsec).unwrap_or(0)
 }
 
-/// declares [`BuilderStep`] once: the enum, [`BuilderStep::ALL`] and [`BuilderStep::name`].
-macro_rules! builder_steps {
-    ($($(#[doc = $doc:literal])* $step:ident = $name:literal,)*) => {
-        /// a step of the builder's own work around rustc, by the name its [`TOOL_RAN`] line gives
-        /// it, in the order a compile takes them.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub enum BuilderStep {
-            $($(#[doc = $doc])* $step,)*
-        }
-
-        impl BuilderStep {
-            pub const ALL: &'static [BuilderStep] = &[$(BuilderStep::$step,)*];
-
-            pub const fn name(self) -> &'static str {
-                match self {
-                    $(Self::$step => $name,)*
-                }
-            }
-        }
-    };
+shikumi_closed::closed_set! {
+    /// a step of the builder's own work around rustc, by the name its [`TOOL_RAN`] line gives it,
+    /// in the order a compile takes them.
+    pub enum BuilderStep (name: &'static str) {
+        /// from the builder's exec to its compile.
+        Start => { name: "start" },
+        WorkDirs => { name: "work-dirs" },
+        SourceLink => { name: "source-link" },
+        Reach => { name: "reach" },
+        LibraryLinks => { name: "library-links" },
+        Command => { name: "command" },
+        Token => { name: "token" },
+        MoveOutputs => { name: "move-outputs" },
+        Reads => { name: "reads" },
+        WorkRemoval => { name: "work-removal" },
+        EnvReads => { name: "env-reads" },
+        NamedLink => { name: "named-link" },
+    }
 }
 
-builder_steps! {
-    /// from the builder's exec to its compile.
-    Start = "start",
-    WorkDirs = "work-dirs",
-    SourceLink = "source-link",
-    Reach = "reach",
-    LibraryLinks = "library-links",
-    Command = "command",
-    Token = "token",
-    MoveOutputs = "move-outputs",
-    Reads = "reads",
-    WorkRemoval = "work-removal",
-    EnvReads = "env-reads",
-    NamedLink = "named-link",
-}
-
-/// a [`TOOL_RAN`] line read back: the tool's start and exit, and when each of the builder's steps
-/// ended, in the order it took them.
+/// a [`TOOL_RAN`] line read back, with the tool's start and exit, and when each of the builder's
+/// steps ended, in the order it took them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolLine {
     pub start_ns: u64,
@@ -145,8 +128,8 @@ pub fn tool_ran(line: &str) -> Option<ToolLine> {
             release = Some((read.parse().ok()?, released.parse().ok()?));
             continue;
         }
-        let step = BuilderStep::ALL.iter().find(|step| step.name() == name)?;
-        steps.push((*step, at.parse().ok()?));
+        let step = BuilderStep::find_by(BuilderStep::name, name)?;
+        steps.push((step, at.parse().ok()?));
     }
     Some(ToolLine {
         start_ns,
@@ -159,7 +142,7 @@ pub fn tool_ran(line: &str) -> Option<ToolLine> {
 
 /// stands for a build script run's own output path in what it records. the path is the
 /// derivation's output path, which re-addressing replaces with the content-addressed one, and an
-/// output can't name its own path anyway; a reader puts back the path it found the output at.
+/// output can't name its own path anyway. a reader puts back the path it found the output at.
 pub const OUT_TOKEN: &str = "@shikumi-build-script-out@";
 
 /// the file a build script run's output records its directives in, one per line.
@@ -216,7 +199,7 @@ pub fn envify(name: &str) -> String {
 
 /// the value of the last `"field":"..."` string in one line of JSON, unescaped. rustc writes each
 /// diagnostic as one line whose children carry `"rendered":null` before the message's own, which
-/// comes last; the builder reads only that and the artifact notices, so a JSON parser would be a
+/// comes last. the builder reads only that and the artifact notices, so a JSON parser would be a
 /// dependency every unit's identity carries for two fields.
 pub fn last_string(line: &str, field: &str) -> Option<String> {
     let key = format!("\"{field}\":\"");
@@ -235,7 +218,7 @@ pub fn last_string(line: &str, field: &str) -> Option<String> {
                 'u' => {
                     let code: String = chars.by_ref().take(4).collect();
                     let unit = u32::from_str_radix(&code, 16).ok()?;
-                    // a surrogate pair is two escapes; rustc's output is UTF-8 and escapes only
+                    // a surrogate pair is two escapes. rustc's output is UTF-8 and escapes only
                     // control characters, so one that isn't a whole character is replaced.
                     out.push(char::from_u32(unit).unwrap_or('\u{fffd}'));
                 }
@@ -265,7 +248,7 @@ mod tests {
     }
 
     // the line the builder writes once rustc exits reads back as its two readings, and nothing
-    // else reads as one: another line, a line cut short, or one with more after it.
+    // else reads as one, such as another line, a line cut short, or one with more after it.
     #[test]
     fn rustc_s_run_reads_back_from_its_line_and_from_nothing_else() {
         let (start, end) = (monotonic_ns(), monotonic_ns());

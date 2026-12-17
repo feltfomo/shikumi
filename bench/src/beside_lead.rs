@@ -1,7 +1,5 @@
-//! `bar beside-lead`: a second worktree's timed build set beside its lead's, unit by unit:
-//! whether the two made the unit into the same derivation, what the second's lookup found, and
-//! whether the lead's records had committed before the second looked, with the gap, from a job's
-//! kept traces.
+//! `bar beside-lead`: a second worktree's timed build set beside its lead's, unit by unit, from a
+//! job's kept traces.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -23,16 +21,18 @@ pub struct Beside {
     pub units: Vec<UnitBeside>,
 }
 
-/// one unit of a second build, beside the lead's line for it.
+/// one unit of a second build, beside the lead's line for it: whether the two made it into the
+/// same derivation, what the second's lookup found, and whether the lead's records had committed
+/// before the second looked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnitBeside {
     pub unit: String,
     pub ran: bool,
     pub derivation: Derivation,
-    /// what the second's last lookup of it found; none where nothing looked it up.
+    /// what the second's last lookup of it found. none where nothing looked it up.
     pub found: Option<LookupFound>,
     /// the second's last lookup's start less the lead's commit's end, so a lookup that began
-    /// before the lead's records committed is negative; none where either isn't known.
+    /// before the lead's records committed is negative. none where either isn't known.
     pub gap_ns: Option<i64>,
 }
 
@@ -114,7 +114,7 @@ fn signed(ns: u64) -> i64 {
 }
 
 /// every second-worktree row's timed build in `records` beside its lead, from the traces the job
-/// kept in `traces`; a row whose trace or lead's trace wasn't kept is passed over.
+/// kept in `traces`. a row whose trace or lead's trace wasn't kept is passed over.
 pub fn read_job(records: &[Record], traces: &Path) -> Result<Vec<Beside>, String> {
     let second: Vec<&Record> = records
         .iter()
@@ -208,7 +208,7 @@ mod tests {
 
     use super::*;
 
-    const MS: u64 = 1_000_000;
+    use crate::MS;
 
     fn header(monotonic_ms: u64) -> Line {
         Line::Header(Header {
@@ -264,9 +264,9 @@ mod tests {
 
     // the lead's trace starts at 1000 ms on the machine's clock and commits its records from 400
     // to 500 ms in, so they're visible from 1500. the second's starts at 2000: unit a, made into
-    // the lead's derivation, looks it up at 100 ms in, 600 ms after the commit, and finds it; b
-    // is made into another derivation than the lead's and misses at 0 ms in, 500 after; c is the
-    // second's alone, and nothing looked it up; d is made into the lead's derivation and misses
+    // the lead's derivation, looks it up at 100 ms in, 600 ms after the commit, and finds it. b
+    // is made into another derivation than the lead's and misses at 0 ms in, 500 after. c is the
+    // second's alone, and nothing looked it up. d is made into the lead's derivation and misses
     // all the same. a lead that committed after the second looked gives a negative gap, and one
     // whose trace says no commit gives none.
     #[test]

@@ -2,7 +2,7 @@
 //! use this type, so comparing a candidate with the Cargo baseline is a join on these fields.
 //!
 //! a record carries its own proof that it measured what it's named for. its buckets have to cover
-//! every step its mechanism pays in its scenario, inside the timer; its outcome has to show the
+//! every step its mechanism pays in its scenario, inside the timer. its outcome has to show the
 //! work the fixture's model predicts, and, where there's a reference, outputs identical to it. a
 //! record that fails any of these can't be made, by a writer or by a reader, so a records file
 //! that validates holds only rows that are what they say.
@@ -26,7 +26,7 @@ contract_version!(RecordVersion, 18, 6);
 
 shikumi_contract::closed_set! {
     /// a record's version the bench reads, named `major.minor` as its `schema_version` has it.
-    /// they share one shape; what differs is what a critical path's waits mean, and a record
+    /// they share one shape. what differs is what a critical path's waits mean, and a record
     /// before 17.0 may name steps and a resource the trace no longer has, [`crate::retired`]'s.
     ReadRecord {
         Fourteen = "14.0": "each wait for queued resources on the critical path is charged whole, from what released its step, to the resource granted last",
@@ -84,7 +84,7 @@ pub struct Record {
     read: ReadRecord,
 }
 
-/// what a writer fills to make a record. the unit count and graph depth aren't here: they come
+/// what a writer fills to make a record. the unit count and graph depth aren't here. they come
 /// from the fixture, so a record built in code can't claim a different graph than it names.
 #[derive(Debug, Clone)]
 pub struct RecordParts {
@@ -126,7 +126,7 @@ struct RawRecord {
     /// when the measured build started, in milliseconds since the Unix epoch.
     started_at_unix_ms: u64,
     machine: Machine,
-    /// the Nix implementation the candidate ran against; null when no Nix is in play, as for the
+    /// the Nix implementation the candidate ran against. null when no Nix is in play, as for the
     /// Cargo baseline.
     #[serde(deserialize_with = "Option::deserialize")]
     nix: Option<NixImplementation>,
@@ -134,18 +134,18 @@ struct RawRecord {
     /// the Shikumi commit whose code took the measurement: the candidate's, or the harness's own
     /// for a baseline it ran.
     commit: Commit,
-    /// how work and outputs move between the candidate and the store; null when the candidate
+    /// how work and outputs move between the candidate and the store. null when the candidate
     /// has no store transport.
     #[serde(deserialize_with = "Option::deserialize")]
     transport: Option<Transport>,
     fixture: Fixture,
     scenario: Scenario,
     /// which of the workspace's targets the build made, by the name `shikumi build` and Cargo
-    /// select them by; null for a scenario that builds no workspace. a baseline row ran Cargo's
+    /// select them by. null for a scenario that builds no workspace. a baseline row ran Cargo's
     /// command for the same selection, so rows compare only within one.
     #[serde(deserialize_with = "Option::deserialize")]
     selection: Option<Selection>,
-    /// whether rustc's incremental compilation was on; null for fixtures that run no compiler.
+    /// whether rustc's incremental compilation was on. null for fixtures that run no compiler.
     #[serde(deserialize_with = "Option::deserialize")]
     incremental: Option<bool>,
     /// the units the fixture holds: crates for a Rust workspace, units for an overhead graph. it
@@ -159,7 +159,7 @@ struct RawRecord {
     repetition: u32,
     /// which build of the scenario this is within its run, from 0.
     iteration: u32,
-    /// how many units the candidate let run at once; null for a candidate without build slots,
+    /// how many units the candidate let run at once. null for a candidate without build slots,
     /// which Cargo and the store's own operations are.
     #[serde(deserialize_with = "Option::deserialize")]
     slots: Option<NonZeroU32>,
@@ -169,15 +169,15 @@ struct RawRecord {
     /// where the wall time went, one bucket per kind of step, in step order. every step the
     /// candidate's mechanism pays in the scenario has a bucket.
     buckets: Vec<Bucket>,
-    /// the wall time at least one bucket's run covered, in nanoseconds; the rest went to work no
+    /// the wall time at least one bucket's run covered, in nanoseconds. the rest went to work no
     /// bucket names, such as scheduling and waiting.
     covered_ns: u64,
     outcome: Outcome,
-    /// how many valid paths the store held when the build started; null when it wasn't read.
+    /// how many valid paths the store held when the build started. null when it wasn't read.
     #[serde(deserialize_with = "Option::deserialize")]
     store_valid_paths: Option<u64>,
     /// the most memory the measuring process's cgroup held at once over the build, the build's
-    /// own processes and the page cache and memory filesystem pages they made, in bytes; null
+    /// own processes and the page cache and memory filesystem pages they made, in bytes. null
     /// where the cgroup's `memory.peak` can't be read and reset.
     #[serde(deserialize_with = "Option::deserialize")]
     peak_memory_bytes: Option<u64>,
@@ -187,7 +187,7 @@ struct RawRecord {
     /// absent from every record written before it was recorded, which is why it's additive.
     #[serde(default)]
     built: Option<crate::identity::Built>,
-    /// where a diagnostic run placed Shikumi's own directories, by the directory each was given;
+    /// where a diagnostic run placed Shikumi's own directories, by the directory each was given.
     /// null for the layout Shikumi makes, which every campaign measures, and absent from every
     /// record written before it was recorded, which is why it's additive. the verdict shows a row
     /// of a placed run only as a diagnostic.
@@ -234,7 +234,7 @@ pub struct Conditions {
     /// pages swapped in and out over the build, /proc/vmstat's `pswpin` and `pswpout`.
     pub swapped_in_pages: u64,
     pub swapped_out_pages: u64,
-    /// the machine's stall on memory over the build, from /proc/pressure/memory; null where the
+    /// the machine's stall on memory over the build, from /proc/pressure/memory. null where the
     /// kernel keeps no pressure.
     #[serde(deserialize_with = "Option::deserialize")]
     pub memory_stall: Option<Stall>,
@@ -405,7 +405,7 @@ fn refuse(scenario: Scenario, detail: impl fmt::Display) -> ContractError {
 }
 
 /// each step at most once, every one inside the timer, and every step the mechanism pays in the
-/// scenario present: a missing bucket is a step the record's timer didn't measure.
+/// scenario present. a missing bucket is a step the record's timer didn't measure.
 fn check_buckets(raw: &RawRecord) -> Result<(), ContractError> {
     // a step's index is a bit, so a record's buckets are checked without allocating.
     const _: () = assert!(crate::retired::RecordedStep::COUNT <= u64::BITS as usize);
@@ -450,7 +450,7 @@ fn check_buckets(raw: &RawRecord) -> Result<(), ContractError> {
 pub struct Machine {
     /// the host's name, or the name given on the command line.
     pub name: Text,
-    /// the CPU model string; null where the platform doesn't report one.
+    /// the CPU model string. null where the platform doesn't report one.
     #[serde(deserialize_with = "Option::deserialize")]
     pub cpu_model: Option<Text>,
     pub logical_cpus: u32,
@@ -503,7 +503,7 @@ pub struct NixSettings {
     /// whether builds run in their own cgroups.
     pub use_cgroups: Setting<bool>,
     pub max_jobs: Setting<u32>,
-    /// cores offered to each build; 0 is Nix's own value for all of them.
+    /// cores offered to each build. 0 is Nix's own value for all of them.
     pub cores: Setting<u32>,
 }
 
@@ -545,21 +545,21 @@ impl Candidate {
     }
 }
 
-/// which code took a measurement, and which run of its campaign it is: what every record of a run
-/// shares, which its writer is given once.
+/// which code took a measurement, and which run of its campaign it is. every record of a run
+/// shares it, and its writer is given it once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunIdentity {
     pub commit: Commit,
     pub repetition: u32,
-    /// what the measured checkout builds, for a run of the shikumi it builds; none for a run
+    /// what the measured checkout builds, for a run of the shikumi it builds. none for a run
     /// that measures no shikumi of a checkout's.
     pub built: Option<crate::identity::Built>,
-    /// where a diagnostic run placed Shikumi's own directories; none for the layout Shikumi makes.
+    /// where a diagnostic run placed Shikumi's own directories. none for the layout Shikumi makes.
     pub placement: Option<crate::placement::Placement>,
 }
 
-/// a Git commit's full hash, 40 lowercase hex digits: the code a record measured with, so records
-/// taken months apart still say what they compare.
+/// a Git commit's full hash, 40 lowercase hex digits. it names the code a record measured with, so
+/// records taken months apart still say what they compare.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Commit(String);
@@ -630,12 +630,12 @@ pub enum Mechanism {
     Store,
 }
 
-/// the steps every Rust build under either executor pays, a no-op's included: its action index
-/// read, its plan, from the plan cache or from Cargo and rustc, the workspace's sources scanned
-/// and each unit's derivation. a build that finds every unit by its reads, after no edit or an
-/// edit to a file no unit read, needs no source sent, no hold and no new root, so it may stop
-/// there; one whose guards don't all hold also connects, holds or roots, and those buckets are
-/// then extra rather than missing.
+/// the steps every Rust build under either executor pays, a no-op's included. they're its action
+/// index read, its plan, from the plan cache or from Cargo and rustc, the workspace's sources
+/// scanned and each unit's derivation. a build that finds every unit by its reads, after no edit
+/// or an edit to a file no unit read, needs no source sent, no hold and no new root, so it may
+/// stop there. one whose guards don't all hold also connects, holds or roots, and those buckets
+/// are then extra rather than missing.
 const BACKEND_NO_OP: [Step; 4] = [
     Step::State,
     Step::Planning,
@@ -643,7 +643,7 @@ const BACKEND_NO_OP: [Step; 4] = [
     Step::DrvSynthesis,
 ];
 
-/// after an edit to a file a unit read: the build connects, holds what it reads, and adds the
+/// after an edit to a file a unit read, the build connects, holds what it reads, and adds the
 /// changed source before its units run, under either executor, since an output can name it.
 const BACKEND_EDITED: [Step; 7] = and(BACKEND_NO_OP, [Step::Connect, Step::Hold, Step::SourceAdd]);
 
@@ -654,7 +654,7 @@ const BACKEND_DERIVATIONS: [Step; 11] = and(
 );
 
 /// the owned sandbox also queries its inputs' closures, which a derivation leaves to the daemon.
-/// a unit's run is a compile or, for a binary, a link, so neither is required on its own: the
+/// a unit's run is a compile or, for a binary, a link, so neither is required on its own. the
 /// record's count of compiles and links together holds that every crate built ran. what it made
 /// is the cache's, so its generation is files alone or its owner's to write, and a store rooting
 /// isn't required.
@@ -688,7 +688,7 @@ const fn and<const A: usize, const B: usize, const N: usize>(
 }
 
 impl Mechanism {
-    /// the steps the mechanism pays for in the scenario, each of which needs a bucket; `None`
+    /// the steps the mechanism pays for in the scenario, each of which needs a bucket, `None`
     /// when the mechanism has no such scenario. it matches every pair, so a new mechanism or
     /// scenario doesn't build until it's placed here.
     pub(crate) fn required_steps(self, scenario: Scenario) -> Option<&'static [Step]> {
@@ -859,7 +859,7 @@ pub enum Fixture {
         units: NonZeroU32,
         /// the longest chain of normal and build dependencies among them, in edges.
         depth: u32,
-        /// the edits measured on it, in the order the scenarios name them, each at most once; a
+        /// the edits measured on it, in the order the scenarios name them, each at most once. a
         /// bar names every edit.
         edits: Vec<CheckoutEdit>,
     },
@@ -958,7 +958,7 @@ enum FixtureKey {
 
 impl Fixture {
     /// the fixture's model. a Rust workspace's depth depends on where the seed puts the large
-    /// crate, so its model is generated, without rendering a file; generating it also checks the
+    /// crate, so its model is generated, without rendering a file. generating it also checks the
     /// parameters' rules.
     pub fn model(&self) -> Result<Arc<FixtureModel>, ContractError> {
         match self {
@@ -1034,7 +1034,7 @@ impl Fixture {
 }
 
 /// a generated fixture's model, made by `make` once per key and shared after. it's made outside
-/// the lock, so a slow workspace doesn't hold up another fixture's record; two threads making the
+/// the lock, so a slow workspace doesn't hold up another fixture's record. two threads making the
 /// same one at once keep the first.
 fn cached(
     key: FixtureKey,
@@ -1058,7 +1058,7 @@ fn cached(
 
 /// a checkout's count for each edit it names, the identical-output edit rebuilding nothing and the
 /// others at least the package they edit. the edits come in [`Edit::ALL`]'s order, each at most
-/// once: a bar names every one, and a record of a bar that measured fewer stays readable, since
+/// once. a bar names every one, and a record of a bar that measured fewer stays readable, since
 /// its rows are compared on the edits both sides have.
 fn checkout_counts(
     units: NonZeroU32,
@@ -1230,14 +1230,6 @@ enum Change {
     SecondWorktree,
 }
 
-/// which scenario measures a do-nothing graph of which shape: the one definition both directions
-/// read, so a shape added without its scenario fails a test.
-const DO_NOTHING: [(Shape, Scenario); 3] = [
-    (Shape::Wide, Scenario::UnitOverhead),
-    (Shape::Chain, Scenario::LatencyFloor),
-    (Shape::FanIn, Scenario::ReachOverhead),
-];
-
 impl Scenario {
     /// the scenario's name, as a record writes it, which is also how the bar names its files.
     pub fn name(self) -> String {
@@ -1249,11 +1241,11 @@ impl Scenario {
 
     /// the scenario a build of every unit of a do-nothing graph of `shape` measures.
     pub fn do_nothing(shape: Shape) -> Self {
-        DO_NOTHING
-            .iter()
-            .find(|(of, _)| *of == shape)
-            .map(|(_, scenario)| *scenario)
-            .expect("every shape has its scenario, which a test holds")
+        match shape {
+            Shape::Wide => Self::UnitOverhead,
+            Shape::Chain => Self::LatencyFloor,
+            Shape::FanIn => Self::ReachOverhead,
+        }
     }
 
     fn kind(self) -> Kind {
@@ -1287,11 +1279,11 @@ impl Scenario {
                 Kind::OwnCopy(OwnShape::NearReserve(Some(Edit::PublicSignature)))
             }
             Self::UnitOverhead | Self::LatencyFloor | Self::ReachOverhead => Kind::DoNothing(
-                DO_NOTHING
+                Shape::ALL
                     .iter()
-                    .find(|(_, scenario)| *scenario == self)
-                    .map(|(shape, _)| *shape)
-                    .expect("a do-nothing scenario has its shape in the table"),
+                    .copied()
+                    .find(|&shape| Self::do_nothing(shape) == self)
+                    .expect("each do-nothing scenario is one shape's"),
             ),
             Self::Substitution => Kind::Substitution,
             Self::GarbageCollection | Self::CandidateDeletion => Kind::Collection,
@@ -1373,7 +1365,7 @@ impl Scenario {
         }
     }
 
-    /// the row a row in a copy of its own is held beside: the same build with nothing of an
+    /// the row a row in a copy of its own is held beside. it's the same build with nothing of an
     /// earlier build's still at work, or with the store and memory as the bar's rows have them.
     pub fn control(self) -> Option<Self> {
         match self {
@@ -1413,7 +1405,7 @@ impl Scenario {
     }
 
     /// whether every output an executor builds in this scenario is new, so the build has to send
-    /// output bytes; `Some(false)` when nothing new can be produced, so it has to send none.
+    /// output bytes. `Some(false)` when nothing new can be produced, so it has to send none.
     fn new_outputs(self) -> Option<bool> {
         match (self.change(), self.kind()) {
             (
@@ -1454,7 +1446,7 @@ impl Scenario {
     }
 
     /// how many units a build in this scenario must compile by `mechanism`, by the fixture's
-    /// model; `None` when the scenario isn't a build. a second worktree's cold build is Cargo's
+    /// model, `None` when the scenario isn't a build. a second worktree's cold build is Cargo's
     /// whole fixture, since its target directory is the worktree's, and an executor's nothing,
     /// since every unit's output is the user's from the first worktree's build.
     pub fn expected_built(self, model: &FixtureModel, mechanism: Mechanism) -> Option<u32> {
@@ -1479,7 +1471,7 @@ impl Scenario {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = shikumi_contract::require_all_properties)]
 pub struct HeldPoll {
-    /// where the polled task was spawned; null where the trace couldn't name it.
+    /// where the polled task was spawned. null where the trace couldn't name it.
     #[serde(deserialize_with = "Option::deserialize")]
     pub site: Option<shikumi_trace::WakeSite>,
     /// when the poll began, in nanoseconds after the build's trace started.
@@ -1487,7 +1479,7 @@ pub struct HeldPoll {
     /// how long the poll held its worker, in nanoseconds.
     pub held_ns: u64,
     /// how long its worker waited for a CPU across it, as the readings either side of it bound
-    /// it; null where its worker had no reading before it, and absent from a record written
+    /// it. null where its worker had no reading before it, and absent from a record written
     /// before polls said, whose polls are judged whole.
     #[serde(default)]
     pub cpu_wait: Option<shikumi_trace::CpuWait>,
@@ -1503,7 +1495,7 @@ impl HeldPoll {
         }
     }
 
-    /// whether it's past the bound for sure, by the trace's rule; none for a poll its wait for a
+    /// whether it's past the bound for sure, by the trace's rule. none for a poll its wait for a
     /// CPU brings under, which no record written since held lines carried that wait lists.
     pub fn holding(&self) -> Option<shikumi_trace::Holding> {
         shikumi_trace::holding(self.held_ns, self.cpu_wait)
@@ -1519,14 +1511,14 @@ impl HeldPoll {
 pub struct LateStep {
     /// a step of a record before 17.0 can be one the trace no longer has.
     pub step: crate::retired::RecordedStep,
-    /// the unit the step was for; null for a step of the whole build.
+    /// the unit the step was for. null for a step of the whole build.
     #[serde(deserialize_with = "Option::deserialize")]
     pub unit: Option<Text>,
     pub what: shikumi_trace::Lateness,
     /// how long after its reasons allowed it started, or asked, in nanoseconds.
     pub by_ns: u64,
     /// the least of the step's worker's time runnable and waiting for a CPU across that stretch
-    /// that its readings either side allow, which the late rule takes off, in nanoseconds; null
+    /// that its readings either side allow, which the late rule takes off, in nanoseconds. null
     /// where its trace read no counters at both its ends, and absent from a record written
     /// before steps said, whose steps are judged whole.
     #[serde(default)]
@@ -1596,7 +1588,7 @@ pub enum Outcome {
         output_bytes_sent: u64,
         /// what every unit's output after the build is held to.
         identity: Identity,
-        /// what an executor's incremental units started from; null when its units compile
+        /// what an executor's incremental units started from. null when its units compile
         /// without incremental state, and for Cargo, whose session is its own target directory.
         #[serde(deserialize_with = "Option::deserialize")]
         warm: Option<Warm>,
@@ -1626,8 +1618,9 @@ pub enum Outcome {
         critical_path: Option<Vec<Stretch>>,
         /// how long the harness waited, once the build's command had returned and outside its
         /// wall time, for the worktree's ingest owner to add what the build handed it, so no add
-        /// overlaps the next measurement; reported beside the wall time, never in it. null for a
-        /// build no owner follows, as Cargo's and a derivation's, and absent as `late` can be.
+        /// overlaps the next measurement. it's reported beside the wall time, never in it. null
+        /// for a build no owner follows, as Cargo's and a derivation's, and absent as `late` can
+        /// be.
         #[serde(default)]
         owner_wait_ns: Option<u64>,
         /// the version of the build's trace the bench read the record from, which says what its
@@ -1704,7 +1697,7 @@ pub enum Identity {
 /// how much of a build's actions its outputs digest held to the reference's. the digests leave
 /// out each derivation both builds' state databases mark as giving different bytes from one
 /// build to the next, and everything built on one, which the two builds give different
-/// derivations of; every other action both ran is compared.
+/// derivations of. every other action both ran is compared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Coverage {
@@ -1742,7 +1735,7 @@ impl Outcome {
                 output_bytes_sent,
                 identity,
                 warm,
-                // a late step fails its row, not the record: the build did what it claims, and its
+                // a late step fails its row, not the record. the build did what it claims, and its
                 // critical path is what its trace says.
                 late,
                 held: _,
@@ -1784,7 +1777,7 @@ impl Outcome {
                 }
                 let mechanism = raw.candidate.mechanism;
                 let executor = mechanism != Mechanism::Cargo;
-                // what a build sends says what it built: a no-op and a cutoff move no output bytes,
+                // what a build sends says what it built. a no-op and a cutoff move no output bytes,
                 // and a derivation per unit whose every output is new and sent none found them in
                 // the store, a warm store standing in for a cold one. the owned sandbox keeps what
                 // it makes in Shikumi's cache, and Cargo in its target directory, so neither sends
@@ -1827,7 +1820,7 @@ impl Outcome {
                     );
                 }
                 // an executor's outputs are held to a build from an empty start unless a unit was
-                // seeded, which is the one reason they can't be: a skipped check isn't a reason.
+                // seeded, which is the one reason they can't be. a skipped check isn't a reason.
                 if let Some(warm) = warm
                     && warm.seeded_outputs < warm.seeded
                 {
@@ -1853,8 +1846,8 @@ impl Outcome {
                         );
                     }
                 }
-                // a build that has to add sources sends some: a cold one, or one after an edit to a
-                // file a unit read, never one whose every unit its reads found.
+                // a build that has to add sources sends some. that's a cold build, or one after an
+                // edit to a file a unit read, never one whose every unit its reads found.
                 let adds_sources = mechanism
                     .required_steps(scenario)
                     .is_some_and(|steps| steps.contains(&Step::SourceAdd));
@@ -1921,7 +1914,7 @@ impl Outcome {
     }
 }
 
-/// each unit an executor built ran its own step: a derivation per unit is one build request per
+/// each unit an executor built ran its own step. a derivation per unit is one build request per
 /// unit, a batch is one request for one or more, and the owned sandbox compiles each unit once.
 fn check_runs(raw: &RawRecord, built: u32) -> Result<(), ContractError> {
     let count = |step: Step| {
@@ -1953,9 +1946,10 @@ fn check_runs(raw: &RawRecord, built: u32) -> Result<(), ContractError> {
     }
 }
 
-/// what a mechanism's records say about where they ran: Cargo has no Nix, no transport and a
-/// process-tree CPU scope, and incremental is set; an executor has all three of the others, and
-/// says whether its units were incremental whenever it compiles.
+/// what a mechanism's records say about where they ran. Cargo's name no build slots, Nix or
+/// transport, count a process tree's CPU and say whether incremental was on. an executor's name
+/// all three, count the job's CPU, and say whether its units were incremental exactly when it
+/// compiles.
 fn check_context(raw: &RawRecord) -> Result<(), ContractError> {
     let mechanism = raw.candidate.mechanism;
     let fail = |detail: &str| {
@@ -2176,7 +2170,7 @@ impl Record {
         self.raw.beside_owner
     }
 
-    /// how many units the candidate let run at once, the cores its build was given; none for a
+    /// how many units the candidate let run at once, the cores its build was given. none for a
     /// candidate without build slots.
     pub fn slots(&self) -> Option<NonZeroU32> {
         self.raw.slots
@@ -2571,7 +2565,7 @@ pub(crate) mod tests {
     }
 
     // a record before 17.0 that names a step and a resource the trace doesn't have, such as
-    // output-wait, eviction and output-room, reads with those names as written and round-trips;
+    // output-wait, eviction and output-room, reads with those names as written and round-trips.
     // the same record at the current version is refused, naming one.
     #[test]
     fn retired_names_read_in_an_older_record_and_are_refused_in_a_current_one() {
@@ -2878,7 +2872,7 @@ pub(crate) mod tests {
 
     #[test]
     fn rejects_a_missing_nullable_field() {
-        // null is the explicit "doesn't apply"; leaving the field out is a malformed record.
+        // null is the explicit "doesn't apply". leaving the field out is a malformed record.
         rejects(
             |v| drop(v.as_object_mut().unwrap().remove("transport")),
             "transport",
@@ -3260,7 +3254,7 @@ pub(crate) mod tests {
     }
 
     // a crate that's only a binary builds as one unit whose run is a link, so an edit to it is a
-    // row with links and no compile; what proves a crate ran is the compiles and links together.
+    // row with links and no compile. what proves a crate ran is the compiles and links together.
     #[test]
     fn an_edit_to_a_binary_crate_is_measured_by_its_link() {
         let mut edit = owned_row();
@@ -3312,7 +3306,7 @@ pub(crate) mod tests {
     }
 
     // the owned sandbox keeps its outputs in Shikumi's cache, so its cold build sends the store no
-    // output bytes and its record reads; one derivation per unit adds every new output, so its
+    // output bytes and its record reads. one derivation per unit adds every new output, so its
     // cold build that sent none is refused as a warm store standing in for a cold one.
     #[test]
     fn only_a_derivation_per_unit_has_to_send_its_new_outputs() {
@@ -3395,7 +3389,7 @@ pub(crate) mod tests {
 
     // a no-op whose local guards all hold decides from the action index, the plan cache and a
     // scan of the sources, opening no daemon connection, so it has no connection, hold or root to
-    // measure; a row of one is what the build did, and a row missing its scan isn't.
+    // measure. a row of one is what the build did, and a row missing its scan isn't.
     #[test]
     fn an_executor_s_rust_no_op_pays_only_the_index_the_plan_and_the_scan() {
         let mut no_op = owned_row();
@@ -3448,7 +3442,7 @@ pub(crate) mod tests {
     }
 
     // an edit to a file a unit read connects, holds and sends the changed source under either
-    // executor; a build of derivations roots what it made through the store, while the owned
+    // executor. a build of derivations roots what it made through the store, while the owned
     // sandbox keeps what it made in the cache, so its row may root nothing through the store.
     #[test]
     fn an_executor_s_edit_pays_the_connection_the_hold_and_the_source_and_derivations_the_root() {

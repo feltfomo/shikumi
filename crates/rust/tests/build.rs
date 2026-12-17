@@ -1,6 +1,6 @@
 //! the Rust backend's plan for a workspace written for it: a library with a build script, a proc
 //! macro, and a member with a binary and an integration test, planned with the real toolchain.
-//! planning needs no store; building the plan needs its sources on disk in a real store.
+//! planning needs no store. building the plan needs its sources on disk in a real store.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -143,7 +143,7 @@ impl World {
 }
 
 // planning's program starts, its reading of what Cargo printed and its read set's cover each run
-// off the runtime's thread, each a job from its own call: the reading and the cover are made once,
+// off the runtime's thread, each a job from its own call. the reading and the cover are made once,
 // so a plan's trace has at most one job from each. the starts, each through shikumi-parallel's
 // process helper, are one job a program, as many as planning runs.
 #[test]
@@ -238,7 +238,7 @@ fn the_plan_pairs_only_a_library_s_metadata_and_codegen() {
 
 // a build selects targets as Cargo does: by default what `cargo build` builds, with no test
 // harness, and with `--tests` what `cargo test --no-run` builds besides. the libraries are the
-// same either way; only harnesses join.
+// same either way, and only harnesses join.
 #[test]
 fn the_default_selection_builds_no_test_harness_and_tests_add_only_harnesses() {
     let world = World::new();
@@ -273,7 +273,7 @@ fn the_default_selection_builds_no_test_harness_and_tests_add_only_harnesses() {
 }
 
 // a compile weighs its package's source files, here every file the fixture writes in the
-// package's directory; a node, which nothing runs, and a build script's run, the unit Cargo gives
+// package's directory. a node, which nothing runs, and a build script's run, the unit Cargo gives
 // the build-script variable HOST, weigh one.
 #[test]
 fn a_compile_weighs_its_package_s_files_and_a_run_or_node_weighs_one() {
@@ -455,7 +455,7 @@ fn a_members_units_carry_the_workspace_lints_and_a_changed_lint_plans_again() {
                 continue;
             }
             let args = plan.action(unit, &built(plan, unit)).unwrap().args("/out");
-            // a compile names its crate; a build script's run runs no rustc.
+            // a compile names its crate. a build script's run runs no rustc.
             if !args.iter().any(|arg| arg == "--crate-name") {
                 continue;
             }
@@ -493,9 +493,9 @@ fn a_members_units_carry_the_workspace_lints_and_a_changed_lint_plans_again() {
 type Profiled = BTreeMap<(String, bool), Vec<String>>;
 
 /// what's profiled of `args`, one rustc command line, Cargo's spelling (`-C x`) or Shikumi's
-/// (`-Cx`): none for a command that names no crate. Cargo leaves out a setting that's rustc's
-/// default, so each is written as rustc takes it: opt-level and debuginfo 0 left out, and the two
-/// checks always given, debug assertions on at opt-level 0 and overflow checks following them.
+/// (`-Cx`), or none for a command that names no crate. Cargo leaves out a setting that's rustc's
+/// default, so each is written as rustc takes it. opt-level and debuginfo 0 are left out, and the
+/// two checks always given, debug assertions on at opt-level 0 and overflow checks following them.
 fn profiled(args: &[String]) -> Option<((String, bool), Vec<String>)> {
     let mut args = args.iter().map(String::as_str);
     let (mut name, mut test, mut flags) = (None, false, Vec::new());
@@ -858,10 +858,8 @@ fn a_proc_macro_s_test_finds_the_standard_library_it_links() {
     assert!(!app.is_empty() && !sysroot(&app), "{app:?}");
 }
 
-// RUSTC_BOOTSTRAP may reach the cargo that plans a build, never a unit: no action the plan makes
-// sets it, in its environment or as an argument.
 // the workspace's own config gives every unit's rustc its rustflags, last, as Cargo does, and
-// tells each build script's run of them; the flags are the unit's arguments, so they key it.
+// tells each build script's run of them. the flags are the unit's arguments, so they key it.
 #[test]
 fn a_workspace_config_s_rustflags_reach_every_unit() {
     let world = World::new();
@@ -933,6 +931,8 @@ fn rustflags_in_a_config_above_the_repository_are_refused_by_name() {
     );
 }
 
+// RUSTC_BOOTSTRAP may reach the cargo that plans a build, never a unit. no action the plan makes
+// sets it, in its environment or as an argument.
 #[test]
 fn no_unit_is_given_rustc_bootstrap() {
     let world = World::new();
@@ -957,12 +957,10 @@ fn no_unit_is_given_rustc_bootstrap() {
     }
 }
 
-// rust-project.json names every library and the member's binary, with a member's roots on disk,
-// a build script's cfg, variables and OUT_DIR from what its run recorded, a proc macro's library
-// from its unit's output, and each crate's direct dependencies by the names the code uses.
 // a proc macro whose copy is on a filesystem that runs no programs, as a memory root mounted
-// `noexec` is, is named in the model at a copy of its dylib under the worktree, said by name, since
-// an editor loads it as code; one whose filesystem runs programs is named at its stable name.
+// `noexec` is, is named in the model at a copy of its dylib under the worktree, said by name,
+// since an editor loads it as code. one whose filesystem runs programs is named at its stable
+// name.
 #[test]
 fn a_proc_macro_where_programs_dont_run_is_modelled_at_a_copy() {
     let world = World::new();
@@ -1014,6 +1012,9 @@ fn a_proc_macro_where_programs_dont_run_is_modelled_at_a_copy() {
     );
 }
 
+// rust-project.json names every library and the member's binary, with a member's roots on disk,
+// a build script's cfg, variables and OUT_DIR from what its run recorded, a proc macro's library
+// from its unit's output, and each crate's direct dependencies by the names the code uses.
 #[test]
 fn rust_project_json_carries_each_crate_s_build_facts() {
     let world = World::new();
@@ -1118,7 +1119,7 @@ fn key(plan: &RustPlan, unit: usize) -> Option<Sha256> {
 }
 
 // a package's source holds its README and its tests, so an edit to either moves the source and
-// every unit's action; a unit is found again by what it read, which for the library is neither,
+// every unit's action. a unit is found again by what it read, which for the library is neither,
 // and for the integration test is its own file, as Cargo rebuilds only the test.
 #[test]
 fn a_readme_or_tests_edit_leaves_the_library_found_by_what_it_read() {
@@ -1175,7 +1176,7 @@ fn ran_with(directives: &str) -> tempfile::TempDir {
 
 // a build script that runs again and gives its crate what it gave before, at another store path,
 // leaves the crate's session key as it was, so the session the last build kept is found, as
-// Cargo's incremental session outlives a script's rerun; a run that gives another cfg keys
+// Cargo's incremental session outlives a script's rerun. a run that gives another cfg keys
 // another session.
 #[test]
 fn a_session_key_holds_across_a_build_script_s_rerun_with_the_same_result() {
@@ -1391,7 +1392,7 @@ fn a_build_in_the_environment_its_parent_set() {
 }
 
 // an integration test reads its binary at the binary's store path, which a rebuild of the binary
-// moves, since the test runs it after the build; a session that read the path through `env!`
+// moves, since the test runs it after the build. a session that read the path through `env!`
 // still suits the next compile, which rustc redoes the reads of, so a rebuilt binary seeds its
 // tests' sessions.
 #[test]
@@ -1425,7 +1426,7 @@ fn a_session_that_read_its_binary_s_path_suits_the_binary_s_rebuild() {
 
 // a compile's `CARGO_MANIFEST_DIR` is its package's source in the store, which holds the package's
 // tracked files, so a test that reads a file of its package at run time through it finds it, as
-// it does under Cargo; and a session that read it through `env!` suits the next edit's compile,
+// it does under Cargo. a session that read it through `env!` suits the next edit's compile,
 // whose source has another store path.
 #[test]
 fn the_manifest_dir_holds_the_package_and_a_session_that_read_it_suits_the_next_edit() {

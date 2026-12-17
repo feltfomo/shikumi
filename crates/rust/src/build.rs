@@ -1,11 +1,7 @@
-//! a workspace built from start to finish, which `shikumi build` runs: planned, built by the
-//! engine, which hands what its units made to Shikumi's cache, then handed back to the caller,
-//! its executables placed and its project model written at their outputs' stable names, and its
-//! runs' keeps and any generation that asks the store left to the worktree's ingest owner, with
-//! the hold that keeps the store's part of it until the owner roots it. what the command does
-//! while it connects, when it connects at all, what it hands the owner and where its work is
-//! placed are in docs/architecture/, in rust-backend.md, execution.md, cache.md and
-//! memory-root.md.
+//! a workspace built from start to finish, which `shikumi build` runs, and what it hands back to
+//! the caller and to the worktree's ingest owner. what the command does while it connects, when it
+//! connects at all, what it hands the owner and where its work is placed are in
+//! docs/architecture/, in rust-backend.md, execution.md, cache.md and memory-root.md.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
@@ -46,7 +42,7 @@ pub struct Request {
     /// where to write rust-project.json for the finished build, if anywhere.
     pub rust_project: Option<PathBuf>,
     /// the `shikumi` program a build starts the worktree's ingest owner with, `shikumi ingest`,
-    /// to hand it the adds that hadn't landed when the units were done; without one, the build
+    /// to hand it the adds that hadn't landed when the units were done. without one, the build
     /// waits for them.
     pub owner: Option<PathBuf>,
     /// set once the build is asked to stop and save what it finished, as a first Ctrl-C does.
@@ -64,13 +60,13 @@ pub struct Report {
     pub executor: Executor,
     pub planning: Planned,
     pub units: usize,
-    /// the units an executor ran; the rest were reused.
+    /// the units an executor ran. the rest were reused.
     pub ran: usize,
     /// NAR bytes of the workspace's sources sent to the store.
     pub source_bytes: u64,
     /// NAR bytes of the units' outputs sent to the store.
     pub output_bytes: u64,
-    /// the generation that roots the build's outputs; none for a build that named one for the
+    /// the generation that roots the build's outputs. none for a build that named one for the
     /// owner it started to write through the store.
     pub generation: Option<Generation>,
     /// how many outputs the build handed the cache.
@@ -99,7 +95,7 @@ pub struct Report {
     /// what each unit's program printed when it ran and succeeded, such as rustc's warnings, by
     /// the unit's name, in plan order.
     pub printed: Vec<(String, String)>,
-    /// each unit that ran though nothing it reads changed, by its name, in plan order: its
+    /// each unit that ran though nothing it reads changed, by its name, in plan order. its
     /// derivation gives different bytes from one build to the next, so it gets no cutoff or cache
     /// hit.
     pub irreproducible: Vec<(String, shikumi_state::Evidence)>,
@@ -148,7 +144,7 @@ pub struct Built {
     pub directory: PathBuf,
 }
 
-/// the incremental sessions of the worktree at `root`, in `cache`: a directory of the
+/// the incremental sessions of the worktree at `root`, in `cache`. they're a directory of the
 /// worktree's own among every worktree's, named for its roots directory, whose absence says the
 /// worktree is gone.
 pub fn sessions_of(cache: &shikumi_state::CacheDir, root: &Path) -> shikumi_engine::Sessions {
@@ -342,7 +338,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         made.wait_for(opened);
     }
     // the user's build lock comes first, past a chunk of the upkeep if one holds it, which is a
-    // wait of its own: in the memory root where there is one, else in the cache.
+    // wait of its own. it's in the memory root where there is one, else in the cache.
     let cache = shikumi_state::CacheDir::for_user().map_err(RustError::State)?;
     let asked = trace.now();
     let building = shikumi_parallel::blocking({
@@ -361,7 +357,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         })
     })?;
     made.queued(Resource::MemoryUpkeep, asked, trace.now());
-    // the one read of the user's memory root a build makes: everything after its placement is
+    // the one read of the user's memory root a build makes. everything after its placement is
     // given this, so a test that gives a build its parts reads nothing of the machine's.
     let memory = building.0.clone();
     let sessions = sessions_of(&cache, plan.root());
@@ -541,7 +537,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         .iter()
         .any(|parent| shikumi_engine::has_set_aside(parent))
     {
-        // an owner removes what builds set aside once it's done; a build that started none
+        // an owner removes what builds set aside once it's done. a build that started none
         // starts one that only removes.
         let owner = request.owner.as_deref();
         let remover = start_remover(
@@ -599,9 +595,9 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         executables,
     };
     // what the build made and what made it, megabytes of maps, the engine's sandbox and the
-    // connections, are let go on a blocking thread: dropped here they'd hold the runtime's thread
-    // for milliseconds as the build returns. they go in the order they'd drop in here, the
-    // build's hold after the owner holds what it kept.
+    // connections, are let go on a blocking thread. dropped here they'd hold the runtime's thread
+    // as the build returns. they go in the order they'd drop in here, the build's hold after the
+    // owner holds what it kept.
     let leftovers = (
         std::mem::take(&mut built.units),
         cached,
@@ -625,7 +621,7 @@ struct Summed {
     outputs: Vec<StorePath>,
 }
 
-/// sums `units` and names what of `cached` the build handed the cache, on the pool: each is a pass
+/// sums `units` and names what of `cached` the build handed the cache, on the pool. each is a pass
 /// over every unit or cached row, which on the runtime's thread would hold every task there as a
 /// large build ends.
 async fn summed(
@@ -656,7 +652,7 @@ async fn summed(
     summing.await
 }
 
-/// lets go of `value` on a blocking thread, named by the call that hands it over: what a build
+/// lets go of `value` on a blocking thread, named by the call that hands it over. what a build
 /// holds at its end, maps of thousands of entries, lock descriptors and connections, takes
 /// milliseconds to free, which on the runtime's thread would hold every task there.
 #[track_caller]
@@ -670,7 +666,7 @@ struct Made<'a> {
     dir: &'a StoreDir,
     outputs: Vec<StorePath>,
     /// the cache's rows of the outputs it's home to, which are read where the cache holds them
-    /// and named by their stable names; shared, so the jobs that read every row take no copy.
+    /// and named by their stable names. it's shared, so the jobs that read every row take no copy.
     cached: Arc<BTreeMap<StorePath, shikumi_state::Cached>>,
     /// the cache the engine filled, which says the tier each row's copy is in.
     cache: &'a shikumi_engine::Cache,
@@ -712,7 +708,7 @@ async fn hand_back(made: Made<'_>, (trace, chain): (&Trace, &mut Chain)) -> Hand
     } = made;
     let outputs = Arc::new(outputs);
     // the rows of the outputs a person or an editor is given, the executables' and every one
-    // where the project model names them, and where every cached output's bytes are: each grows
+    // where the project model names them, and where every cached output's bytes are. each grows
     // with the build, so it's worked out on the pool.
     let preparing = shikumi_parallel::run({
         let (plan, outputs, cached, cache) =
@@ -759,8 +755,8 @@ async fn hand_back(made: Made<'_>, (trace, chain): (&Trace, &mut Chain)) -> Hand
         }
     }
     let names = Arc::new(names);
-    // what a step reads of an output is read where its bytes are: the cache's copy for one the
-    // cache is home to, the store otherwise.
+    // what a step reads of an output is read where its bytes are. that's the cache's copy for one
+    // the cache is home to, the store otherwise.
     let copies = Arc::new(copies);
     let on_disk = {
         let (copies, dir) = (copies.clone(), dir.clone());
@@ -774,7 +770,7 @@ async fn hand_back(made: Made<'_>, (trace, chain): (&Trace, &mut Chain)) -> Hand
             Err(error) => std::panic::resume_unwind(error.into_panic()),
         };
         // a front copy outside the build's handed sides is a tier of its own, which nothing read
-        // beside the build: only such a tier is read here, on a blocking thread.
+        // beside the build. only such a tier is read here, on a blocking thread.
         let unread = unread_tiers(plan.executables(), (&outputs, &tiers), &read);
         if !unread.is_empty() {
             let stray = shikumi_parallel::blocking(move || {
@@ -840,7 +836,7 @@ async fn hand_back(made: Made<'_>, (trace, chain): (&Trace, &mut Chain)) -> Hand
             }
             None => Ok(Vec::new()),
         };
-        // the plan reads each run's directives off disk, small files read one at a time; the
+        // the plan reads each run's directives off disk, small files read one at a time. the
         // caller's environment is asked only whether a name is set, so a value that isn't UTF-8
         // is no error.
         let naming = shikumi_parallel::start_blocking({
@@ -918,15 +914,15 @@ pub(crate) fn copied(at: &Path) -> String {
     )
 }
 
-/// where a worktree's executables are, by package: each a link to the stable name of its output
-/// in the cache, which the build replaces by rename only where it names another output, so a
-/// program running from here keeps the file it started from.
+/// where a worktree's executables are, by package. each is a link to the stable name of its
+/// output in the cache, which the build replaces by rename only where it names another output, so
+/// a program running from here keeps the file it started from.
 pub(crate) fn bin_dir(root: &Path) -> PathBuf {
     shikumi_outputs::worktree_dir(root).join("bin")
 }
 
-/// where `path` is on disk: under the cache's copy for a path in an output the cache is home to,
-/// and at itself otherwise.
+/// where `path` is on disk. that's under the cache's copy for a path in an output the cache is
+/// home to, and at itself otherwise.
 fn located(dir: &StoreDir, copies: &BTreeMap<StorePath, PathBuf>, path: &Path) -> PathBuf {
     let Ok(inside) = path.strip_prefix(dir.as_str()) else {
         return path.to_owned();
@@ -944,17 +940,15 @@ fn located(dir: &StoreDir, copies: &BTreeMap<StorePath, PathBuf>, path: &Path) -
     }
 }
 
-/// puts each executable of `installing` at its place under the worktree's `bin`, `width` at once:
-/// a link to its file under its output's stable name, unless the place is that link already, or a
-/// copy where the copy behind the name is on a filesystem that runs no programs, said by name. it
-/// gives the places it filled, each with how, and what went wrong, its warnings in `installing`'s
-/// order, which leaves an executable at its stable name and fails nothing. it prunes nothing: a
-/// place is only ever replaced, by a rename.
+/// puts each executable of `installing` at its place under the worktree's `bin`, `width` at once,
+/// as [`install`] does. it gives the places it filled, each with how, and its warnings in
+/// `installing`'s order. a copy is said by name. an executable that failed is left at its stable
+/// name, and fails nothing. it prunes nothing, since a place is only ever replaced, by a rename.
 async fn install_all(
     installing: Vec<(PathBuf, PathBuf, bool)>,
     width: NonZeroUsize,
 ) -> (BTreeMap<PathBuf, Placed>, Vec<String>) {
-    // each package's directory is made once, before its executables go in side by side: made by
+    // each package's directory is made once, before its executables go in side by side. made by
     // each install, every one's mkdir takes the parent directory's lock before it finds the
     // directory there, and the installs queue on that lock.
     let dirs: BTreeSet<PathBuf> = installing
@@ -1034,8 +1028,8 @@ fn installed_line(
 }
 
 /// each of `executables` whose output is named, with where its installed path goes under `bin`
-/// and whether it can run from its copy: an output the cache is home to runs where its tier's
-/// filesystem runs programs, read once a tier through `runs`, and any other runs from the store.
+/// and whether it can run from its copy. an output the cache is home to runs where its tier's
+/// filesystem runs programs, read once a tier through `runs`. any other runs from the store.
 fn listed<'p>(
     executables: impl Iterator<Item = crate::plan::Executable<'p>>,
     (outputs, names, tiers): (
@@ -1062,8 +1056,8 @@ fn listed<'p>(
         .collect()
 }
 
-/// whether each tier `cache` hands copies to runs programs: the stable names, and each side of
-/// the front tier. one statfs each, so it's called on a blocking thread.
+/// whether each tier `cache` hands copies to runs programs, the stable names and each side of the
+/// front tier. it's one statfs each, so it's called on a blocking thread.
 fn tiers_run(cache: &shikumi_engine::Cache) -> BTreeMap<PathBuf, bool> {
     std::iter::once(cache.dir.names())
         .chain(std::iter::once(cache.handed.dir.clone()))
@@ -1088,17 +1082,17 @@ fn unread_tiers<'p>(
         .collect()
 }
 
-/// how many executables go in at once: the process's limit on its cores, `--cores`. each link or
+/// how many executables go in at once, the process's limit on its cores, `--cores`. each link or
 /// copy is the kernel's work, waiting on nothing of the others'.
 fn install_width() -> NonZeroUsize {
     NonZeroUsize::new(shikumi_parallel::threads()).unwrap_or(NonZeroUsize::MIN)
 }
 
-/// puts the executable `named`, a file under its output's stable name, at `at`: a link to it, or,
-/// where `runs` says the filesystem behind the name runs no programs, a copy of it, made under a
-/// temporary name beside it and renamed over whatever an earlier build left there, never written
-/// in place. a place that's already the link to `named`, or the copy of it an earlier build made
-/// and nothing has changed since, is left as it is.
+/// puts the executable `named`, a file under its output's stable name, at `at`. it's a link to
+/// it, or a copy where `runs` says the filesystem behind the name runs no programs. either is made
+/// under a temporary name beside it and renamed over whatever an earlier build left there, never
+/// written in place. a place that's already the link to `named`, or the copy of it an earlier
+/// build made and nothing has changed since, is left as it is.
 pub(crate) fn install(named: &Path, at: &Path, runs: bool) -> std::io::Result<Placed> {
     if runs && std::fs::read_link(at).is_ok_and(|target| target == named) {
         return Ok(Placed::Kept);
@@ -1130,9 +1124,9 @@ pub(crate) fn install(named: &Path, at: &Path, runs: bool) -> std::io::Result<Pl
     Ok(Placed::Copied)
 }
 
-/// beside a copied place, which stable name it was copied from and how the place statted once
-/// copied: a stable name is its output's content address, so a place that still stats as its
-/// copy did holds that output's bytes.
+/// the record beside a copied place of which stable name it was copied from and how the place
+/// statted once copied. a stable name is its output's content address, so a place that still
+/// stats as its copy did holds that output's bytes.
 fn copy_record(at: &Path) -> PathBuf {
     let file = at
         .file_name()
@@ -1141,7 +1135,7 @@ fn copy_record(at: &Path) -> PathBuf {
     package_dir(at).join(format!(".{file}.copied"))
 }
 
-/// how a place stats, as its copy's record keeps it: any write or replacement moves one of these.
+/// how a place stats, as its copy's record keeps it. any write or replacement moves one of these.
 fn place_stats(at: &Path) -> std::io::Result<String> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::symlink_metadata(at)?;
@@ -1191,11 +1185,13 @@ struct Handing<'a> {
 }
 
 /// hands the worktree's ingest owner what the build left it, the paths it left pending and its
-/// runs' keeps, and returns without waiting for it: starts `shikumi ingest` for the worktree
+/// runs' keeps, and returns without waiting for it. it starts `shikumi ingest` for the worktree
 /// detached, handing it across its exec everything the build holds for it, so nothing the build
-/// held is let go before the owner holds it. where it can't hand all of that over, as over
-/// `ssh-ng`, whose connections aren't sockets to hand on, or can't start it, the build does the
-/// owner's work itself and waits for it, which keeps the same promise, slower.
+/// held is let go before the owner holds it.
+///
+/// where it can't hand all of that over, as over `ssh-ng`, whose connections aren't sockets to
+/// hand on, or can't start the owner, the build does the owner's work itself and waits for it.
+/// that keeps the same promise, slower.
 async fn hand_to_owner(
     request: &Request,
     handing: Handing<'_>,
@@ -1235,7 +1231,7 @@ async fn hand_to_owner(
         };
         match started {
             // the owner holds each key's lock and each connection through its own copies now.
-            // the build's own copies of the keys' locks close on a blocking thread: a close each,
+            // the build's own copies of the keys' locks close on a blocking thread, a close each,
             // hundreds at a large build's end.
             Ok(()) => {
                 let_go(keeps).await;
@@ -1284,8 +1280,8 @@ async fn hand_to_owner(
 enum Owned {
     /// the owner started, and does its work after the build returns.
     Started,
-    /// the build did the owner's work itself: what went wrong, the work products the sessions it
-    /// kept for its runs reused, and the generation it wrote.
+    /// the build did the owner's work itself. `reused` counts the work products the sessions it
+    /// kept for its runs reused.
     Here {
         warning: Option<String>,
         reused: usize,
@@ -1293,9 +1289,9 @@ enum Owned {
     },
 }
 
-/// what a build hands the owner it starts across its exec: the worktree's running lock, which
-/// becomes its stdin, each run's keep with its key's lock, and the connections that hold the
-/// build's temporary roots.
+/// what a build hands the owner it starts across its exec. `running` is the worktree's running
+/// lock, which becomes its stdin, and `sockets` the connections that hold the build's temporary
+/// roots.
 struct Handed<'a> {
     running: std::fs::File,
     keeps: &'a [shikumi_engine::HandedKeep],
@@ -1303,12 +1299,13 @@ struct Handed<'a> {
 }
 
 /// starts the owner in a session of its own, so the terminal's Ctrl-C to the build doesn't reach
-/// it, with its output going to `log`, and goes on without waiting for it. `handed` reaches it
-/// at the descriptors it has here, which its arguments name, the keeps' locks through the file of
-/// keeps its arguments name: the child clears close-on-exec on
-/// exactly those and moves none, so nothing std opened to spawn it, such as the pipe a failed
-/// exec is reported on, is ever overwritten. the start is on the build's path, so it's a step of
-/// the build's on `chain`.
+/// it, with its output going to `log`, and goes on without waiting for it. the start is on the
+/// build's path, so it's a step of the build's on `chain`.
+///
+/// `handed` reaches it at the descriptors it has here, which its arguments name, with the keeps'
+/// locks named through the file of keeps. the child clears close-on-exec on exactly those and
+/// moves none, so nothing std opened to spawn it, such as the pipe a failed exec is reported on,
+/// is ever overwritten.
 async fn start_owner(
     program: &Path,
     args: crate::cli::IngestArgs,
@@ -1422,7 +1419,7 @@ async fn start_remover(
         keeps: None,
         hold_sockets: Vec::new(),
     };
-    // the remover holds the worktree's running lock from before the build returns: the build
+    // the remover holds the worktree's running lock from before the build returns. the build
     // takes the share and hands the open lock to the child as its stdin, so a wait for the owners
     // can't slip in before the child would have taken it itself.
     let running = match shikumi_engine::running(generations).await {
@@ -1431,7 +1428,7 @@ async fn start_remover(
     };
     let opened = owner_log(generations.dir());
     let started = match shikumi_parallel::blocking(move || open_log(&opened)).await {
-        // the child goes on alone; the runtime reaps it once it ends, or init does once the build
+        // the child goes on alone. the runtime reaps it once it ends, or init does once the build
         // has exited.
         Ok(log) => {
             let mut remover = shikumi_descriptors::setting_its_own_limit(
@@ -1457,7 +1454,7 @@ async fn start_remover(
     }
 }
 
-/// removes what builds of the worktree at `root` set aside, in this process: what a build that
+/// removes what builds of the worktree at `root` set aside, in this process, as a build that
 /// can't hand it to an owner does. what it couldn't remove waits for the next remover, and comes
 /// back as a warning.
 async fn remove_here(root: &Path, memory: Option<&shikumi_state::memory::Root>) -> Option<String> {
@@ -1479,11 +1476,13 @@ async fn remove_here(root: &Path, memory: Option<&shikumi_state::memory::Root>) 
     .await
 }
 
-/// every directory a build of the worktree at `root` sets trees aside in for a remover: its
-/// sessions directory in the user's cache, where a seed or a bound sets aside a slot it refuses
-/// or lets go, its roots directory, where it sets aside a sessions directory it finds there,
-/// and each engine work directory under the user's state, on disk and in the memory root
-/// `memory`, where a build that returned sets its run directories aside.
+/// every directory a build of the worktree at `root` sets trees aside in for a remover:
+///
+/// - its sessions directory in the user's cache, where a seed or a bound sets aside a slot it
+///   refuses or lets go;
+/// - its roots directory, where it sets aside a sessions directory it finds there;
+/// - each engine work directory under the user's state, on disk and in the memory root `memory`,
+///   where a build that returned sets its run directories aside.
 pub(crate) fn set_aside_in(
     root: &Path,
     memory: Option<&shikumi_state::memory::Root>,
@@ -1546,9 +1545,9 @@ fn work_place(
     }
 }
 
-/// where a build's work was, and why, for its trace: where it was placed, and whether it stopped
-/// placing runs in memory during it, or else the memory filesystem filled. a drained build has
-/// filled too, so that's read first.
+/// where a build's work was, and why, for its trace. that's where it was placed, and whether it
+/// stopped placing runs in memory during it, or else the memory filesystem filled. a drained build
+/// has filled too, so that's read first.
 fn memory_of(
     work: &shikumi_state::memory::Work,
     (filled, drained): (bool, Option<shikumi_engine::Drained>),
@@ -1568,7 +1567,7 @@ fn memory_of(
 }
 
 /// the build line's reading of the daemon processes that served `store`'s connections, a step of
-/// `chain`'s own, for a trace its process keeps; none for one it doesn't, which reads nothing of
+/// `chain`'s own, for a trace its process keeps. none for one it doesn't, which reads nothing of
 /// /proc.
 pub(crate) async fn daemon_line(
     trace: &Trace,
@@ -1637,13 +1636,14 @@ pub fn owner_log(generations: &Path) -> PathBuf {
 /// past this, the log starts again, its last lines kept beside it as `ingest.log.1`.
 const OWNER_LOG_BYTES: u64 = 1 << 20;
 
-/// the run a trace of an ingest owner's work comes from, which names it beside the build's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OwnerTrace {
-    /// the owner a build started, `.ingest` after the build's trace.
-    Started,
-    /// a wait for the owner, which does its work if none is at it, `.wait` after the build's.
-    Waited,
+shikumi_closed::closed_set! {
+    /// the run a trace of an ingest owner's work comes from, which names it beside the build's.
+    pub enum OwnerTrace {
+        /// the owner a build started, `.ingest` after the build's trace.
+        Started,
+        /// a wait for the owner, which does its work if none is at it, `.wait` after the build's.
+        Waited,
+    }
 }
 
 impl OwnerTrace {
@@ -1673,8 +1673,8 @@ fn open_log(log: &Path) -> std::io::Result<std::fs::File> {
 
 /// the store's connections, opening from a build's start in a task the build owns, timed as the
 /// connect step from that start. the store keeps one open for every caller, so a step that asks
-/// the store waits on this one rather than opening again. dropping it ends the task where it is:
-/// a greet still unanswered is cut off and its connection closed.
+/// the store waits on this one rather than opening again. dropping it ends the task where it is,
+/// so a greet still unanswered is cut off and its connection closed.
 struct Opening(tokio::task::JoinHandle<()>);
 
 impl Opening {
@@ -1695,7 +1695,7 @@ impl Drop for Opening {
 }
 
 /// runs `building`, the build's setup and its engine's build, beside `register`, the worktree's
-/// registration, which the engine's roots wait for on their own: planning never waits for the
+/// registration, which the engine's roots wait for on their own. planning never waits for the
 /// registration's commit.
 async fn beside_registration<T>(
     register: impl Future<Output = Result<(), RustError>>,
@@ -1911,7 +1911,7 @@ mod tests {
             let trace = Arc::new(Trace::start());
             let _opening = Opening::start(store.clone(), trace.clone());
             // the three a build takes first, two for operations, one of which its hold keeps, and
-            // one for its NAR reads; the rest of the pool opens only once those are answered.
+            // one for its NAR reads. the rest of the pool opens only once those are answered.
             let opens = 3;
             let planned = tokio::time::timeout(HANG, async {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2099,7 +2099,8 @@ mod tests {
             rust_project: Option<&'a Path>,
         ) -> Made<'a> {
             let cached = Arc::new(cached.clone());
-            // the build starts its tiers' reading as it's placed; here, as the build is handed.
+            // the build starts its tiers' reading as it's placed. here it starts as the build is
+            // handed.
             let _entered = self.runtime.enter();
             let tiers_read = shikumi_parallel::start_blocking({
                 let cache = self.cache.clone();
@@ -2148,8 +2149,8 @@ mod tests {
 
     // between the engine's return and the hand-over to the owner, each stretch of the build's own
     // work is a span on its chain: the model and the caller's variables one after the other, the
-    // install beside them, and the results after all of them; for a build that writes the project
-    // model and installs an executable from the cache, and for one that does neither.
+    // install beside them, and the results after all of them. that holds for a build that writes
+    // the project model and installs an executable from the cache, and for one that does neither.
     #[test]
     fn a_build_s_work_after_the_engine_returns_is_spans_in_order() {
         let directory = tempfile::tempdir().unwrap();
@@ -2292,7 +2293,7 @@ mod tests {
     }
 
     // where the memory filesystem runs no programs, a place that holds the copy an earlier build
-    // made of the same stable name is kept, so a no-op copies nothing; a place changed since, or
+    // made of the same stable name is kept, so a no-op copies nothing. a place changed since, or
     // copied from another name, is copied again.
     #[test]
     fn a_copy_of_the_same_stable_name_is_kept_and_a_changed_one_copied_again() {
@@ -2872,7 +2873,7 @@ mod tests {
     }
 
     // an executable that can't be put in the worktree stays at its store path and fails nothing,
-    // since the build's outputs are handed over whatever happens here; one whose place is the
+    // since the build's outputs are handed over whatever happens here. one whose place is the
     // link it would make already is left as it is, and nothing an earlier build left is pruned.
     #[test]
     fn installing_places_only_what_changed_and_a_failure_fails_nothing() {
@@ -2921,7 +2922,7 @@ mod tests {
     }
 
     // an executable whose output is on a filesystem that runs no programs, as a memory root
-    // mounted `noexec` is, is placed by copy, and the build says so by name; one whose output's
+    // mounted `noexec` is, is placed by copy, and the build says so by name. one whose output's
     // filesystem runs programs is a link to its stable name.
     #[test]
     fn installing_where_programs_dont_run_copies_and_says_so() {

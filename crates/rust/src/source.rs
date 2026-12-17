@@ -1,17 +1,11 @@
 //! each package's source in the store. a registry crate is a fixed-output derivation that
 //! downloads its `.crate` by the checksum `Cargo.lock` holds, unpacked later by a unit of the
 //! plan. every other package, the workspace's own, a path dependency or a git one Cargo has
-//! checked out, is read from disk and added by content, so two checkouts of the same files give
-//! the same path whatever directory they're in.
+//! checked out, is read from disk and added by content.
 //!
-//! a package's source holds what its compiles and build scripts may read, and nothing else Git
-//! doesn't track: the package's files Git tracks, less `target`, hidden entries and nested
-//! packages, and every existing file rustc can reach from the package's crate roots, wherever it
-//! is (see [`crate::scan`]), so a new module, included file or crate root is built before it's
-//! tracked. a directory Git doesn't know is listed whole, by the same rule. which of these files a
-//! unit actually read decides when it's built again, not the source's store path; how, and what
-//! hashing a source costs, is in docs/architecture/rust-sources.md. for a build that may run in
-//! the owned sandbox, each source read from disk is also kept as a tree, which [`trees`] owns.
+//! what a source read from disk holds, which of its files decide a unit's reuse, and what hashing
+//! it costs is in docs/architecture/rust-sources.md. for a build that may run in the owned
+//! sandbox, each source read from disk is also kept as a tree, which [`trees`] owns.
 
 mod trees;
 
@@ -106,11 +100,11 @@ struct Wanted {
     id: String,
     name: String,
     package: PathBuf,
-    /// where its source is laid out from, before anything it names outside it widens that: the
-    /// workspace's root for a package inside it, its own directory otherwise. laid out from the
-    /// workspace's root, a package holds only its own files at their places there, so a path a
-    /// crate builds from `CARGO_MANIFEST_DIR`, such as a test's `../..`, lands where it does in the
-    /// checkout rather than above the store path.
+    /// where its source is laid out from, before anything it names outside it widens that. it's
+    /// the workspace's root for a package inside it, its own directory otherwise. laid out from
+    /// the workspace's root, a package holds only its own files at their places there. so a path
+    /// a crate builds from `CARGO_MANIFEST_DIR`, such as a test's `../..`, lands where it does in
+    /// the checkout rather than above the store path.
     base: PathBuf,
     /// the package's files, by their paths from the workspace's root.
     listed: Vec<String>,
@@ -205,8 +199,8 @@ pub(crate) struct Sources {
     addressed: Vec<(Arc<Laid>, Nar, SourceAddress, Option<Tree>)>,
 }
 
-/// what a build wants of its sources: the packages, by id, and whether each one read from disk
-/// is kept as a tree, which only a build that may run in the owned sandbox reads.
+/// what a build wants of its sources. `trees` says whether each one read from disk is kept as a
+/// tree, which only a build that may run in the owned sandbox reads.
 #[derive(Debug)]
 pub(crate) struct Wants<'a> {
     pub(crate) packages: BTreeSet<&'a str>,
@@ -220,10 +214,10 @@ pub(crate) struct Told<'a> {
     pub(crate) boot: &'a Boot,
 }
 
-/// scans every package `wanted` names: its files hashed where their stat changed and its
-/// source's address computed, and each registry crate's download written in memory. timed in
-/// `trace` as the source scan, in two runs: the look at every file, released by `released`, and
-/// the rest, whose span comes back with the sources.
+/// scans every package `wanted` names. its files are hashed where their stat changed and its
+/// source's address computed, and each registry crate's download is written in memory. it's
+/// timed in `trace` as the source scan, in two spans. the look at every file is released by
+/// `released`, and the rest's span comes back with the sources.
 pub(crate) async fn scan(
     dir: &StoreDir,
     toolchain: &Toolchain,
@@ -404,10 +398,10 @@ impl Sources {
     }
 
     /// what the engine puts in the store when it needs to: each source read from disk, and each
-    /// registry crate's download. a source kept as a tree is streamed from it, since its files
-    /// were held to the digests its address was computed from as they were copied there, and
-    /// it's what the owned sandbox shows in its place; any other is streamed from the checkout,
-    /// and the store refuses it if a file changed since it was addressed.
+    /// registry crate's download. a source kept as a tree is streamed from it. its files were held
+    /// to the digests its address was computed from as they were copied there, and it's what the
+    /// owned sandbox shows in its place. any other is streamed from the checkout, and the store
+    /// refuses it if a file changed since it was addressed.
     pub(crate) fn inputs(&self) -> Vec<Input> {
         let added = self.addressed.iter().map(|(laid, nar, address, tree)| {
             let produce: Arc<dyn Fn() -> shikumi_transport::NarReader + Send + Sync> = match tree {
@@ -538,10 +532,10 @@ async fn listings(root: &Path, on_disk: &[OnDisk]) -> Result<Listings, RustError
 /// whole" rather than an error: Git's own wording, with its messages kept in English.
 const NOT_A_REPOSITORY: &str = "not a git repository";
 
-/// every file Git tracks under `directory`, submodules' included, relative to it and sorted;
-/// none when `directory` isn't in a Git repository or Git tracks nothing in it. any other failure of Git's, such as a
-/// repository it won't read for its owner or a corrupt index, is an error naming what Git said,
-/// since listing the directory instead would take files Git doesn't track.
+/// every file Git tracks under `directory`, submodules' included, relative to it and sorted. none
+/// when `directory` isn't in a Git repository or Git tracks nothing in it. any other failure of
+/// Git's, such as a repository it won't read for its owner or a corrupt index, is an error naming
+/// what Git said, since listing the directory instead would take files Git doesn't track.
 async fn tracked(directory: &Path) -> Result<Option<Vec<String>>, RustError> {
     let mut listing = shikumi_descriptors::command("git");
     listing
@@ -579,7 +573,7 @@ async fn tracked(directory: &Path) -> Result<Option<Vec<String>>, RustError> {
 }
 
 /// reads `git ls-files -z` output, sorted. a tracked file whose name isn't UTF-8 is an error, not
-/// a skip: a source left without a file it holds on disk would fail its compile for a reason no
+/// a skip. a source left without a file it holds on disk would fail its compile for a reason no
 /// message names.
 fn from_listing(listing: &[u8]) -> Result<Vec<String>, String> {
     let mut files = listing
@@ -626,7 +620,7 @@ fn walk(directory: &Path) -> Result<Vec<String>, RustError> {
 
 /// each package's own files from the listing its directory is in, by their paths from the
 /// workspace's root. a listing is sorted, so a package's files are one range of it, found by a
-/// binary search: the whole is linear in the listings and the packages.
+/// binary search, and the whole is linear in the listings and the packages.
 fn wanted_of(
     root: &Path,
     on_disk: Vec<OnDisk>,
@@ -677,11 +671,14 @@ fn wanted_of(
         .collect()
 }
 
-/// the files of `listing` that belong to the package at `inside`, a directory relative to the
-/// listing's: those under it, less what Cargo leaves out of a package (Cargo 1.99.0 and 1.100.0
-/// `list_files`, `src/sources/path.rs`), its top-level `target` and every directory under it
-/// holding a `Cargo.toml` of its own, a package nested inside it; and less hidden entries, which
-/// Cargo keeps when Git tracks them, since they hold tools' state rather than what a compile reads.
+/// the files of `listing` under the package at `inside`, a directory relative to the listing's,
+/// less:
+///
+/// - what Cargo leaves out of a package (Cargo 1.99.0 and 1.100.0 `list_files`,
+///   `src/sources/path.rs`), its top-level `target` and every package nested inside it, a
+///   directory under it holding a `Cargo.toml` of its own;
+/// - hidden entries, which Cargo keeps when Git tracks them, since they hold tools' state rather
+///   than what a compile reads.
 fn owned<'a>(listing: &'a [String], inside: &str) -> impl Iterator<Item = &'a str> {
     let prefix = if inside.is_empty() {
         String::new()
@@ -737,15 +734,12 @@ enum Reading {
     Included,
 }
 
-/// each package's source: its listed files and, round by round, every existing file rustc can
-/// reach from the package's crate roots: the modules each reached file declares, read the way
-/// rustc reached it, and the files each includes, all seen through the stat cache, which hashes
-/// and scans only files whose stat changed. a file rustc can't reach, a scratch `src/tls.rs`
-/// beside the `src/net/tls.rs` that `src/net.rs` declares, say, stays out unless Git tracks it.
-/// a tracked symlink whose target is a path Git tracks inside the workspace, `tracked` the
-/// workspace root's listing, brings what Git tracks under that path, as [`link_through`] places
-/// it; any other symlink is held as itself, so a link to a file outside the workspace, a secret
-/// say, never brings the file with it. returns what the cache should keep fresh.
+/// each package's source, by the rules docs/architecture/rust-sources.md gives under Sources, and
+/// what the stat cache should keep fresh. a source holds its listed files and every existing file
+/// rustc can reach from the package's crate roots, found round by round. each round reads the
+/// modules each reached file declares, the way rustc reached it, and the files each includes.
+/// every file is seen through the stat cache, which hashes and scans only files whose stat
+/// changed. `tracked` is the workspace root's listing, which [`link_through`] places symlinks by.
 fn lay_out(
     root: &Path,
     tracked: &[String],
@@ -912,10 +906,10 @@ fn lay_out(
 }
 
 /// each package's `members` by their places in its source, each with the file it's read from, by
-/// their paths from the workspace's root. a member is at its own place, but a tracked symlink
-/// whose target resolves inside the workspace to a path in its listing, `tracked`, is replaced by
-/// every file listed under that path, less hidden ones, at the link's place, as a checkout shows
-/// them through the link; a file it brings that's a link too is followed the same way.
+/// their paths from the workspace's root. a member is at its own place. a tracked symlink whose
+/// target resolves inside the workspace to a path in its listing, `tracked`, is replaced by every
+/// file listed under that path, less hidden ones, at the link's place, as a checkout shows them
+/// through the link. a file it brings that's a link too is followed the same way.
 ///
 /// a link to a path outside the workspace, or to one the listing doesn't hold, is held as itself.
 /// it's refused, naming it, when one of `named`, the paths rustc reads, is the link or a file under
@@ -1222,7 +1216,7 @@ fn default_roots(package: &Path) -> Vec<PathBuf> {
     roots
 }
 
-/// a path no stat cache is at, so loading one there starts empty; loading marks it used beside
+/// a path no stat cache is at, so loading one there starts empty. loading marks it used beside
 /// it, which goes nowhere for a directory that doesn't exist.
 fn nowhere(root: &Path) -> PathBuf {
     caches(root).join("none").join("stat.json")
@@ -1343,7 +1337,7 @@ mod tests {
     }
 
     // a file Git doesn't track and no source names, such as an editor's backup or a credential,
-    // never enters the source, so its address is what it would be without them; a file Git
+    // never enters the source, so its address is what it would be without them. a file Git
     // doesn't track that a source does name, a new module or an included file, is in it, so the
     // compile that reads it finds it, as under Cargo.
     #[test]
@@ -1406,7 +1400,7 @@ mod tests {
 
     // a module is in the source where rustc would look for it from the file that declares it,
     // read the way rustc reached that file: `src/net.rs` is a `foo.rs`, so its `mod tls;` is
-    // `src/net/tls.rs`, and a scratch `src/tls.rs` beside it stays out; an integration test is a
+    // `src/net/tls.rs`, and a scratch `src/tls.rs` beside it stays out. an integration test is a
     // crate root, so its `mod common;` is `tests/common.rs`, never `tests/it/common.rs`.
     #[test]
     fn a_module_is_in_the_source_only_where_rustc_would_look_for_it() {
@@ -1642,9 +1636,9 @@ mod tests {
         assert_eq!(paths(&listed), paths(&walked));
     }
 
-    // a package in a directory its repository ignores is one Git doesn't know, so it's listed whole,
-    // as outside every repository: `git ls-files` there succeeds and lists nothing, which would
-    // leave the package's source without its files.
+    // a package in a directory its repository ignores is one Git doesn't know, so it's listed
+    // whole, as outside every repository. `git ls-files` there succeeds and lists nothing, which
+    // would leave the package's source without its files.
     #[test]
     fn a_package_its_repository_ignores_is_listed_whole() {
         let directory = tempfile::tempdir().unwrap();
@@ -1749,7 +1743,7 @@ mod tests {
     }
 
     // a package can name a file outside its directory, as one that embeds its workspace's schemas
-    // does; the source holds that file at the same place relative to the package, so the include
+    // does. the source holds that file at the same place relative to the package, so the include
     // resolves inside the store as it does on disk. a directory Git doesn't know is listed whole,
     // less `target`, hidden entries and nested packages.
     #[test]

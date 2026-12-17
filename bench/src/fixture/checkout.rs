@@ -1,7 +1,7 @@
 //! a checkout fixture: one commit of a real Git repository, built the way a developer's checkout
-//! of it is. it can't be regenerated from a seed, so a record names the commit, a digest of the
-//! tree it built and, for each edit, the file it rewrote, a digest of the new contents and how
-//! many packages it rebuilt; `validate` checks the digests against the repository.
+//! of it is. it can't be regenerated from a seed, so a record names the commit and a digest of
+//! the tree it built. for each edit it names the file it rewrote, a digest of the new contents and
+//! how many packages it rebuilt. `validate` checks the digests against the repository.
 //!
 //! each round of a measurement builds the commit afresh, salted as [`Snapshot::salted`] says.
 
@@ -38,11 +38,15 @@ impl fmt::Display for CheckoutError {
 
 impl std::error::Error for CheckoutError {}
 
-/// a checkout fixture's directory: `repository`, a Git repository with the commit, and, for every
-/// edit as [`Edit`] names it, `edits/<edit>/path`, the file it rewrites from the repository's root,
-/// and `edits/<edit>/contents`, the file's whole contents after it. a round applies the edits in
-/// the order the scenarios run them, so an edit of a file an earlier edit rewrote holds that edit's
-/// change too, as a developer's next edit to the same file does.
+/// a checkout fixture's directory. it holds:
+///
+/// - `repository`, a Git repository with the commit;
+/// - for every edit as [`Edit`] names it, `edits/<edit>/path`, the file it rewrites from the
+///   repository's root;
+/// - and `edits/<edit>/contents`, the file's whole contents after it.
+///
+/// a round applies the edits in the order the scenarios run them. so an edit of a file an earlier
+/// edit rewrote holds that edit's change too, as a developer's next edit to the same file does.
 #[derive(Debug, Clone)]
 pub struct Checkout {
     dir: PathBuf,
@@ -57,8 +61,9 @@ impl Checkout {
         self.dir.join("repository")
     }
 
-    /// the files `commit` tracks, read from the repository's objects, so what's on disk in the
-    /// repository's own worktree doesn't matter, as a round building `manifest` writes them.
+    /// the files `commit` tracks, as a round building `manifest` writes them. they're read from
+    /// the repository's objects, so what's on disk in the repository's own worktree doesn't
+    /// matter.
     pub fn snapshot(&self, commit: &str, manifest: &str) -> Result<Snapshot, CheckoutError> {
         let mut snapshot = Snapshot::read(&self.repository(), commit)?;
         snapshot.own_workspace = snapshot
@@ -67,7 +72,7 @@ impl Checkout {
         Ok(snapshot)
     }
 
-    /// every edit, in [`Edit`]'s order, each checked against `snapshot`: it rewrites a file the
+    /// every edit, in [`Edit`]'s order, each checked against `snapshot`. each rewrites a file the
     /// commit tracks to other bytes than the file holds before it, after the edits ahead of it.
     pub fn edits(&self, snapshot: &Snapshot) -> Result<Vec<EditFile>, CheckoutError> {
         let dir = self.dir.join("edits");
@@ -151,18 +156,18 @@ pub struct Snapshot {
     roots: BTreeMap<String, String>,
     /// the manifest a round gives an empty `[workspace]` table, where no tracked manifest from its
     /// directory up to the repository's root declares a workspace. Cargo 1.99.0 and 1.100.0 look
-    /// (`find_root`) for a workspace above a package that declares none, and a round's copy is
+    /// for a workspace above a package that declares none, in `find_root`. a round's copy is
     /// written under the bench's work directory, which can be inside another workspace, as a
-    /// worktree's `.runtime/` is; the table ends the search at the copy's root, where a developer's
-    /// own checkout ends it.
+    /// worktree's `.runtime/` is. the table ends the search at the copy's root, where a
+    /// developer's own checkout ends it.
     own_workspace: Option<String>,
 }
 
 /// the table a lone package's manifest is given, so the copy is a workspace of its own.
 const OWN_WORKSPACE: &[u8] = b"\n[workspace]\n";
 
-/// whether `manifest`, a `Cargo.toml`'s bytes, declares a workspace: a `[workspace]` table or one
-/// of its subtables.
+/// whether `manifest`, a `Cargo.toml`'s bytes, declares a `[workspace]` table or one of its
+/// subtables.
 fn declares_workspace(manifest: &[u8]) -> bool {
     manifest.split(|&b| b == b'\n').any(|line| {
         let line = line.trim_ascii();
@@ -266,12 +271,11 @@ impl Snapshot {
     }
 
     /// `bytes`, the contents of `path`, as a round salted with `salt` writes them. a round whose
-    /// sources and outputs the store already holds measures a warm store, which a record refuses,
-    /// so each round's salt is a `#[used]` static every package's crate root ends with. a comment
-    /// wouldn't do: it changes a library's metadata but not a linked binary, while a used static
-    /// stays in every output that links the crate. it adds no dependency edge, so what each edit
-    /// rebuilds is the same in every round. which files are crate roots is decided from the tree
-    /// alone, so a record's digest regenerates from the repository and the salt, without Cargo.
+    /// sources and outputs the store already holds measures a warm store, which a record refuses.
+    /// so every package's crate root ends with the round's [`super::salt`]. the salt adds no
+    /// dependency edge, so what each edit rebuilds is the same in every round. which files are
+    /// crate roots is decided from the tree alone, so a record's digest regenerates from the
+    /// repository and the salt, without Cargo.
     pub fn salted<'a>(&self, path: &str, bytes: &'a [u8], salt: u64) -> Cow<'a, [u8]> {
         if self.is_root(path) {
             let mut salted = bytes.to_vec();
@@ -340,12 +344,13 @@ impl Snapshot {
 }
 
 /// the crate roots of every package a tracked `Cargo.toml` declares, each with its package's
-/// directory: its library's root and its binaries', where the manifest names them, and otherwise
-/// where Cargo finds them, `src/lib.rs`, `src/main.rs`, `src/bin/*.rs` and `src/bin/*/main.rs`
-/// unless `autolib` or `autobins` is off (Cargo 1.99.0 and 1.100.0,
-/// src/workspace/parser/targets.rs). only a file the commit tracks is a root. a manifest that
-/// doesn't parse as TOML declares nothing here: Cargo can't build it either, and a workspace member
-/// left with no root is refused by the graph.
+/// directory. they're its library's root and its binaries', where the manifest names them.
+/// otherwise they're where Cargo finds them: `src/lib.rs`, `src/main.rs`, `src/bin/*.rs` and
+/// `src/bin/*/main.rs`, unless `autolib` or `autobins` is off. that's Cargo 1.99.0 and 1.100.0's
+/// src/workspace/parser/targets.rs. only a file the commit tracks is a root.
+///
+/// a manifest that doesn't parse as TOML declares nothing here. Cargo can't build it either, and
+/// a workspace member left with no root is refused by the graph.
 fn roots(entries: &BTreeMap<String, Entry>) -> BTreeMap<String, String> {
     let mut roots = BTreeMap::new();
     for (path, entry) in entries {
@@ -560,8 +565,8 @@ fn cat_blobs<'a>(
         }
     });
     // a read that stopped early leaves git writing into a pipe nobody reads, so it's ended
-    // rather than waited for. the kill can't fail: git isn't reaped until the wait below, so at
-    // worst it signals a zombie.
+    // rather than waited for. git isn't reaped until the wait below, so the kill at worst signals
+    // a zombie.
     if read.is_err() {
         let _ = child.kill();
     }
@@ -580,8 +585,8 @@ fn io_error(path: &Path) -> impl Fn(io::Error) -> CheckoutError + '_ {
     move |e| CheckoutError::new(format!("{}: {e}", path.display()))
 }
 
-/// one edit of a checkout: the file it rewrites, from the repository's root, and the file's whole
-/// contents after it, before any salt.
+/// one edit of a checkout. `path` is from the repository's root, and `contents` are the file's
+/// whole contents after the edit, before any salt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditFile {
     pub edit: Edit,
@@ -679,15 +684,17 @@ impl Checkouts {
     }
 }
 
-/// what a selection of a checkout builds: the packages Cargo's own plan for the selection's command
-/// compiles, and how many of them each edit rebuilds. `cargo metadata`'s resolve (Cargo 1.99.0 and
-/// 1.100.0, `build_resolve_graph`) isn't enough, since it unifies features across every target and
-/// so names optional dependencies the selection never compiles.
+/// what a selection of a checkout builds. that's the packages Cargo's own plan for the
+/// selection's command compiles, and how many of them each edit rebuilds. `cargo metadata`'s
+/// resolve isn't enough, since it unifies features across every target and so names optional
+/// dependencies the selection never compiles. that's `build_resolve_graph` in Cargo 1.99.0 and
+/// 1.100.0.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Graph {
     pub units: u32,
     /// the longest chain of units of different packages, in edges. the unit graph has no
-    /// cycles, where packages can: a test's dev-dependency may depend on the package it tests.
+    /// cycles, where packages can, since a test's dev-dependency may depend on the package it
+    /// tests.
     pub depth: u32,
     /// each package's units' names begin with this, `<name>-<version>-`, as the backend names
     /// them.
@@ -696,8 +703,8 @@ pub struct Graph {
 }
 
 impl Graph {
-    /// how many packages a build after `edit` compiles: the edited package and every package
-    /// with a unit that depends on one of its units, or none for a file rustc never reads.
+    /// how many packages a build after `edit` compiles. that's the edited package and every
+    /// package with a unit that depends on one of its units, or none for a file rustc never reads.
     pub fn rebuilt(&self, edit: Edit) -> u32 {
         self.rebuilt
             .iter()
@@ -707,8 +714,7 @@ impl Graph {
     }
 }
 
-/// the parts of `cargo metadata --format-version 1` the graph reads: what each package is called
-/// and where it is, and which are the workspace's members.
+/// the parts of `cargo metadata --format-version 1` the graph reads.
 #[derive(Debug, Deserialize)]
 struct Metadata {
     packages: Vec<Package>,
@@ -723,8 +729,7 @@ struct Package {
     manifest_path: PathBuf,
 }
 
-/// the parts of Cargo's unit graph the graph reads: which package each unit builds, and which
-/// units it needs first.
+/// the parts of Cargo's unit graph the graph reads.
 #[derive(Debug, Deserialize)]
 struct UnitGraph {
     units: Vec<Unit>,
@@ -1124,10 +1129,10 @@ mod tests {
         assert!(read.is_err(), "a missing object read as a blob");
     }
 
-    // a lone package's copy, written under a directory another workspace holds as a bench's work
-    // directory inside a worktree is, is a workspace of its own: Cargo 1.99.0 and 1.100.0 read it
-    // there (`find_root`), and the digest is of what's written. a package a workspace above it in
-    // the repository holds keeps its manifest as tracked.
+    // a lone package's copy is a workspace of its own when it's written under a directory another
+    // workspace holds, as a bench's work directory inside a worktree is. Cargo 1.99.0 and 1.100.0
+    // read it there, in `find_root`, and the digest is of what's written. a package a workspace
+    // above it in the repository holds keeps its manifest as tracked.
     #[test]
     fn a_lone_package_s_copy_is_a_workspace_of_its_own_under_another() {
         let dir = tempfile::tempdir().unwrap();
@@ -1188,11 +1193,11 @@ mod tests {
         );
     }
 
-    // a package's crate roots are where its manifest puts them, as tree-sitter v0.27.2's core crate
-    // puts its library in binding_rust/lib.rs, and otherwise where Cargo 1.99.0 and 1.100.0 find
-    // them (`inferred_lib`, `inferred_bins`): a library at its own path leaves no root at
-    // src/lib.rs, binaries come from `[[bin]]` and src/bin/, and a package with `autobins` off gets
-    // none Cargo would have found. its build script is no root.
+    // a package's crate roots are where its manifest puts them, as tree-sitter v0.27.2's core
+    // crate puts its library in binding_rust/lib.rs. otherwise they're where Cargo 1.99.0 and
+    // 1.100.0's `inferred_lib` and `inferred_bins` find them. a library at its own path leaves no
+    // root at src/lib.rs. binaries come from `[[bin]]` and src/bin/. a package with `autobins` off
+    // gets none Cargo would have found, and a build script is no root.
     #[test]
     fn a_package_s_crate_roots_are_where_its_manifest_puts_them() {
         let dir = tempfile::tempdir().unwrap();
@@ -1273,8 +1278,8 @@ mod tests {
         assert_ne!(snapshot.digest(50_000), snapshot.digest(50_001));
     }
 
-    // validate holds a record to the repository: the digest of the commit with the record's salt,
-    // and each edit's path and contents. any of them wrong, or no repository, is refused.
+    // validate holds a record's digest of the commit with its salt, and each edit's path and
+    // contents, to the repository. any of them wrong, or no repository, is refused.
     #[test]
     fn a_digest_or_an_edit_the_repository_does_not_give_is_refused() {
         let fixture = Fixture::new();
@@ -1433,9 +1438,9 @@ mod tests {
         ("hub 0.1.0", &[0, 3]),
     ];
 
-    // a selection builds the packages Cargo plans for it and no others, an optional dependency
-    // the metadata names included; an edit rebuilds its package and every package with a unit
-    // that depends on one of its units; the chain counts units across packages.
+    // a selection builds the packages Cargo plans for it and no others, even an optional
+    // dependency the metadata names. an edit rebuilds its package and every package with a unit
+    // that depends on one of its units. the chain counts units across packages.
     #[test]
     fn a_selection_s_graph_counts_what_each_edit_rebuilds() {
         let fixture = Fixture::new();

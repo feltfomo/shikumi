@@ -1,6 +1,6 @@
-//! what the machine's kernel spent beside each job step: its tasks' wait for a CPU, from
-//! /proc/pressure/cpu, and the CPU its kworker threads used, the kernel's deferred work such as
-//! writing dirty pages back, each between the samples around the step.
+//! what the machine's kernel spent beside each job step, between the samples around the step.
+//! that's its tasks' wait for a CPU, from /proc/pressure/cpu, and the CPU its kworker threads
+//! used. kworkers run the kernel's deferred work, such as writing dirty pages back.
 
 use std::fmt::Write as _;
 
@@ -13,16 +13,16 @@ pub struct StepKernel {
     pub name: String,
     pub depth: usize,
     pub wall_ns: u64,
-    /// the machine's stall on CPU over the step; none where either sample has no pressure, as
+    /// the machine's stall on CPU over the step. none where either sample has no pressure, as
     /// one from a record before 2.10 has none.
     pub cpu: Option<Stall>,
     /// the CPU every kworker thread used over the step, in nanoseconds.
     pub kworker_ns: u64,
 }
 
-/// the CPU every thread whose name starts with `prefix` had used by each sample, in clock ticks,
-/// a thread's ticks carried forward from its last listing, since a sample lists a process only
-/// when it changed. a thread first listed partway counts from its first listing.
+/// the CPU every thread whose name starts with `prefix` had used by each sample, in clock ticks.
+/// a sample lists a process only when it changed, so a thread's ticks carry forward from its
+/// last listing. a thread first listed partway counts from that listing.
 pub(super) fn threads_ticks(record: &Record, prefix: &str) -> Vec<u64> {
     let mut ticks: std::collections::HashMap<ProcessKey, u64> = std::collections::HashMap::new();
     let mut total = 0u64;
@@ -43,7 +43,7 @@ pub(super) fn threads_ticks(record: &Record, prefix: &str) -> Vec<u64> {
 }
 
 /// each of `steps`, as the breakdown paired them, with the kernel's work between the last sample
-/// at or before its start and the first at or after its end; a step outside the samples has none.
+/// at or before its start and the first at or after its end. a step outside the samples has none.
 pub fn kernel(record: &Record, steps: &[JobStep]) -> Vec<StepKernel> {
     let kworker = threads_ticks(record, "kworker");
     let tick_ns = NS_PER_SECOND / record.header.ticks_per_second.get();
@@ -88,7 +88,7 @@ pub fn render_kernel(steps: &[StepKernel]) -> String {
             "{:>9.2} {:>13} {:>12.3}  {}{}",
             step.wall_ns as f64 / 1e9,
             stall,
-            step.kworker_ns as f64 / 1e6,
+            crate::ms(step.kworker_ns),
             "  ".repeat(step.depth),
             step.name
         )
@@ -104,7 +104,7 @@ mod tests {
 
     // a step's kworker CPU is the growth of every kworker thread's ticks between the samples
     // around it, a thread listed only when it changed carried forward, and other threads left
-    // out; its CPU stall is the pressure's growth over the same samples.
+    // out. its CPU stall is the pressure's growth over the same samples.
     #[test]
     fn a_step_s_kernel_work_is_what_grew_between_its_samples() {
         let stall = |some_us| Stall {
@@ -147,7 +147,7 @@ mod tests {
             panic!("one step: {steps:?}");
         };
         // from the sample at 0 to the one at 300: kworker/3:1 grew 4, kworker/u32:0 grew 4 from
-        // its first listing; rustc's 83 aren't a kworker's.
+        // its first listing. rustc's 83 aren't a kworker's.
         assert_eq!(step.kworker_ns, 8 * TICK_NS);
         assert_eq!(step.cpu, Some(stall(900)));
         let table = render_kernel(std::slice::from_ref(step));

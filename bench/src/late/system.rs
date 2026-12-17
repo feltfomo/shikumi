@@ -31,8 +31,8 @@ pub(super) struct System {
 const LEAD_NS: u64 = 100_000_000;
 
 /// the system-wide capture's switches within `windows`, each named by its task's command and its
-/// kernel frames by `kallsyms`, this boot's symbols, kept as [`Kept`] keeps them; and the capture
-/// as read, to read more of.
+/// kernel frames by `kallsyms`, this boot's symbols, kept as [`Kept`] keeps them. the capture as
+/// read comes back beside them, to read more of.
 pub(super) fn system_switches(
     file: &Path,
     windows: &[(u64, u64)],
@@ -89,12 +89,15 @@ pub(super) fn switches_of(
     kept.done(symbols, user)
 }
 
-/// the samples of a system-wide capture a breakdown keeps, decided as they're read: every switch
-/// of a thread a trace names, as a step started off the workers names its thread; of every thread
-/// of a build's runtime, its workers and its blocking pool's, named
-/// [`shikumi_parallel::RUNTIME_THREAD`], or, in a build from before workers, a `shikumi` process's
-/// main thread; and the CPU's sample before each, which says when it came
-/// on. only what's kept is made into a switch.
+/// the samples of a system-wide capture a breakdown keeps, decided as they're read. only what's
+/// kept is made into a switch. it keeps every switch of:
+///
+/// - a thread a trace names, as a step started off the workers names its thread.
+/// - every thread of a build's runtime, its workers and its blocking pool's, named
+///   [`shikumi_parallel::RUNTIME_THREAD`].
+/// - in a build from before workers, a `shikumi` process's main thread.
+///
+/// with each it keeps the CPU's sample before it, which says when the thread came on.
 #[derive(Debug)]
 struct Kept<'a> {
     threads: &'a BTreeSet<i64>,
@@ -129,7 +132,8 @@ impl<'a> Kept<'a> {
 
     fn done(mut self, symbols: &Symbols, user: &UserSymbols) -> Vec<Switch> {
         // a main thread's switch is kept with its frames, and again without them as the next
-        // switch's sample before it on that CPU: one sample, so the copy with its frames stays.
+        // switch's sample before it on that CPU. it's one sample, so the copy with its frames
+        // stays.
         self.kept
             .sort_by_key(|(sample, _, framed)| (sample.at_ns, sample.tid, sample.cpu, !framed));
         self.kept.dedup_by(|(later, ..), (kept, ..)| {
@@ -219,14 +223,12 @@ fn window(build: &Traced, (lo, hi): (u64, u64)) -> (u64, u64) {
     )
 }
 
-/// how far past a step's window its first widening reads; each widening after reads twice as far.
+/// how far past a step's window its first widening reads. each widening after reads twice as far.
 const WIDEN_NS: u64 = 10_000_000;
 
-/// reads more of the system-wide capture around each late step whose worker's stretches
-/// don't cover its start or its end, until they do or the step's build is read to its ends. a
-/// switch-out only says when its thread came on its CPU through the CPU's sample before it, and
-/// only says how long it was off through its next switch-out, so a thread's state at a moment is
-/// in the capture only as far as its next switch, which can lie any distance past a window. each
+/// reads more of the system-wide capture around each late step whose worker's stretches don't
+/// cover its start or its end, until they do or the step's build is read to its ends.
+/// docs/architecture/bench.md, under "Widening the read", says why a window can fall short. each
 /// read walks only the rounds that hold the new stretch of time.
 fn widen(traced: &[Traced], capture: &mut Capture) -> Result<(), String> {
     let Some(mut system) = capture.system.take() else {
@@ -395,7 +397,7 @@ mod tests {
         use crate::perf_data::tests::{file, named, round, switch as raw};
         let mut records = vec![named(7, 0, "shikumi"), named(9, 0, "other")];
         for k in 0..300u64 {
-            let at = 1_000_000 * k;
+            let at = crate::MS * k;
             records.push(raw(9, (k % 3) as u32, at, &[]));
             records.push(raw(
                 7,
@@ -649,7 +651,7 @@ mod tests {
     // `marker`, and worker 8 of the same process switched out inside `marker` too, in a thread
     // spawn's `kernel_clone`, not waiting itself, over the same stretch. the report names thread 8
     // as the holder, inside `marker`, in `kernel_clone`, with the user frames it was called from,
-    // which say whose call it was; thread 9, another process's, in no lock, isn't named. worker 7
+    // which say whose call it was. thread 9, another process's, in no lock, isn't named. worker 7
     // waits in `marker` again later, where no thread switches out inside it, and the report says
     // it looked and found none.
     #[test]
@@ -894,7 +896,7 @@ mod tests {
     }
 
     // a running stretch over records its CPU's ring buffer lost isn't drawn, since a lost record
-    // could be the thread's switch-out, so its time is the remainder; a stretch the loss lies
+    // could be the thread's switch-out, so its time is the remainder. a stretch the loss lies
     // outside of is still drawn.
     #[test]
     fn a_stretch_over_lost_records_is_the_remainder_not_running() {

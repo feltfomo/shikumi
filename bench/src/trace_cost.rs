@@ -1,9 +1,6 @@
 //! what the build trace's recording costs a build, measured on the recording path itself rather
-//! than by a switch in the product to turn it off: the nanoseconds one wait line costs to record
-//! and to write, the nanoseconds a watched poll adds to a bare one, and the nanoseconds the
-//! additions journal adds to recording one store path. a build's share is these times its line
-//! and poll counts, which `bar late` prints for each build it reads, and its additions, which its
-//! build line lists.
+//! than by a switch in the product to turn it off. docs/bench/readings.md, under "What the
+//! timeline costs", says how a build's share is read from these costs.
 
 use std::panic::Location;
 use std::time::Instant;
@@ -22,11 +19,11 @@ pub struct Costs {
     pub line_ns: f64,
     /// the line's size in memory, which making and appending it each move.
     pub line_bytes: usize,
-    /// the trace's finish over the waits recorded into it, a wait: where each kept wait's line is
-    /// built.
+    /// the trace's finish over the waits recorded into it, per wait. the finish is where each kept
+    /// wait's line is built.
     pub finish: shikumi_trace::cost::Spent,
-    /// the finish's wait log take, which merges the parts and builds each line as it goes, a
-    /// wait, read on a trace of the same waits.
+    /// the finish's wait log take, per wait, read on a trace of the same waits. the take merges
+    /// the parts and builds each line as it goes.
     pub finish_take: shikumi_trace::cost::Spent,
     /// writing one wait line of a finished trace out as JSON.
     pub write_ns: f64,
@@ -153,9 +150,9 @@ pub fn measure(count: u32, journal_dir: &std::path::Path) -> Result<Costs, Strin
 /// how many times the hooked and bare runtimes are measured in turn.
 const PAIRS: usize = 7;
 
-/// the nanoseconds one poll of a task takes on a one-worker runtime, built as a build's is, with
-/// the trace's poll hooks and under its waking guard where `hooked` says, over `count` polls: a
-/// task that yields `count` times is polled once for each.
+/// the nanoseconds one poll of a task takes on a one-worker runtime, built as a build's is, over
+/// `count` polls. `hooked` adds the trace's poll hooks and its waking guard. a task that yields
+/// `count` times is polled once for each.
 fn task_polled(count: u32, hooked: bool) -> Result<f64, String> {
     let runtime = shikumi_parallel::runtime(std::num::NonZeroUsize::MIN, |builder| {
         if hooked {
@@ -194,9 +191,9 @@ fn per(started: Instant, count: u32) -> f64 {
 mod tests {
     use super::*;
 
-    // every cost is measured over the repetitions asked for, a wait line can't cost nothing to
-    // record or write, and a journal's append, a write to a file each time, costs more than the
-    // addition alone; the journal is gone afterwards.
+    // every cost is measured over the repetitions asked for. a wait line can't cost nothing to
+    // record or write. a journal's append, a write to a file each time, costs more than the
+    // addition alone. the journal is gone afterwards.
     #[test]
     fn each_cost_is_measured_over_its_repetitions() {
         let directory = tempfile::tempdir().unwrap();

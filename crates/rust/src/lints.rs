@@ -73,10 +73,10 @@ impl Lint {
 }
 
 /// the lint flags of a member whose manifest at `manifest` has the table `own`, in the workspace
-/// whose root manifest at `root` defines `inherited`. they're each level as `--<level>=<lint>`, a
-/// tool's lint as `<tool>::<lint>`, by priority, then by lint name from the end of the alphabet,
-/// then by flag, and after them each `check-cfg` that `rust.unexpected_cfgs` names. Cargo's own
-/// lints aren't rustc's, and are left out.
+/// whose root manifest at `root` defines `inherited`. each level is `--<level>=<lint>`, with a
+/// tool's lint as `<tool>::<lint>`. they're ordered by priority, then by lint name from the end of
+/// the alphabet, then by flag. each `check-cfg` that `rust.unexpected_cfgs` names comes after
+/// them. Cargo's own lints aren't rustc's, and are left out.
 pub(crate) fn flags(
     own: &Inheritable,
     inherited: Option<&Lints>,

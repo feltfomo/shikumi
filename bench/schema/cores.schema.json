@@ -30,7 +30,7 @@
           "$ref": "#/$defs/DaemonSource"
         },
         "delay_accounting": {
-          "description": "whether the kernel kept each task's wait on block I/O as the record started, from\n/proc/sys/kernel/task_delayacct: the one count that would split a step's stall between\nthe processes in its cgroup, such as a build and its owner. the record doesn't read the\ncount itself; a reading says it wasn't split. null where the file can't be read, and in a\nrecord before 2.8, which is why it's additive.",
+          "description": "whether the kernel kept each task's wait on block I/O as the record started, from\n/proc/sys/kernel/task_delayacct. that's the one count that would split a step's stall\nbetween the processes in its cgroup, such as a build and its owner. the record doesn't\nread the count itself, so a reading says it wasn't split. null where the file can't be\nread, and in a record before 2.8, which is why it's additive.",
           "type": [
             "boolean",
             "null"
@@ -103,7 +103,7 @@
           "minimum": 0
         },
         "cgroup_usec": {
-          "description": "the job's cgroup's `usage_usec`; null when the header's job cgroup is unavailable. a\nrecord at 2.0 leaves it and the step cgroups out, which is why they're additive.",
+          "description": "the job's cgroup's `usage_usec`. null when the header's job cgroup is unavailable. a\nrecord at 2.0 leaves it and the step cgroups out, which is why they're additive.",
           "type": [
             "integer",
             "null"
@@ -179,7 +179,7 @@
           "default": null
         },
         "cpu_pressure": {
-          "description": "the machine's stall on CPU since boot, from /proc/pressure/cpu: how long its runnable\ntasks waited for a CPU. null where the kernel keeps no pressure, and in a record before\n2.10, which is why it's additive.",
+          "description": "the machine's stall on CPU since boot, from /proc/pressure/cpu. that's how long its\nrunnable tasks waited for a CPU. null where the kernel keeps no pressure, and in a record\nbefore 2.10, which is why it's additive.",
           "anyOf": [
             {
               "$ref": "#/$defs/Stall"
@@ -249,7 +249,7 @@
           }
         },
         "steps": {
-          "description": "the job's step cgroups, listed as the units are; always empty without a job cgroup.",
+          "description": "the job's step cgroups, listed as the units are. always empty without a job cgroup.",
           "type": "array",
           "default": [],
           "items": {
@@ -307,7 +307,7 @@
       "type": "object",
       "properties": {
         "at_ns": {
-          "description": "when the recorder received the line: Lix's internal-json lines carry no time.",
+          "description": "when the recorder received the line, since Lix's internal-json lines carry no time.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0
@@ -385,7 +385,7 @@
       ]
     },
     {
-      "description": "a line of the command's stderr other than a step mark, as it came. a record before 2.4\nhas none, which is why it's additive: no reading rests on them.",
+      "description": "a line of the command's stderr other than a step mark, as it came. a record before 2.4\nhas none, which is why it's additive. no reading rests on them.",
       "type": "object",
       "properties": {
         "at_ns": {
@@ -399,7 +399,7 @@
           "const": "stderr"
         },
         "text": {
-          "description": "the line without its newline. a byte that isn't UTF-8 is replaced with U+FFFD; Nix's\ninternal-json is UTF-8 throughout, so its lines come through byte for byte.",
+          "description": "the line without its newline. a byte that isn't UTF-8 is replaced with U+FFFD. Nix's\ninternal-json is UTF-8 throughout, so its lines come through byte for byte.",
           "type": "string"
         }
       },
@@ -427,7 +427,7 @@
           "const": "end"
         },
         "recorder_cpu": {
-          "description": "the recorder's own CPU over the run, every thread of it, from `RUSAGE_SELF`. what the\nprocess used before the run is left out: `cargo run` execs the recorder in its own\nprocess, whose resolving and fingerprinting would otherwise be charged to it.",
+          "description": "the recorder's own CPU over the run, every thread of it, from `RUSAGE_SELF`. what the\nprocess used before the run is left out, since `cargo run` execs the recorder in its own\nprocess, whose resolving and fingerprinting would otherwise be charged to it.",
           "$ref": "#/$defs/CpuTime"
         }
       },
@@ -446,7 +446,7 @@
       "type": "object",
       "properties": {
         "file_dirty": {
-          "description": "`file_dirty` and `file_writeback`, its page cache waiting to be written and being\nwritten.",
+          "description": "its page cache waiting to be written.",
           "type": [
             "integer",
             "null"
@@ -456,6 +456,7 @@
           "minimum": 0
         },
         "file_writeback": {
+          "description": "its page cache being written.",
           "type": [
             "integer",
             "null"
@@ -465,7 +466,7 @@
           "minimum": 0
         },
         "pswpin": {
-          "description": "`pswpin` and `pswpout`, the cgroup's pages swapped in and out.",
+          "description": "the cgroup's pages swapped in.",
           "type": [
             "integer",
             "null"
@@ -475,6 +476,7 @@
           "minimum": 0
         },
         "pswpout": {
+          "description": "the cgroup's pages swapped out.",
           "type": [
             "integer",
             "null"
@@ -484,7 +486,7 @@
           "minimum": 0
         },
         "workingset_refault_anon": {
-          "description": "`workingset_refault_anon`, its anonymous pages read back from swap after reclaim took\nthem.",
+          "description": "its anonymous pages read back from swap after reclaim took them.",
           "type": [
             "integer",
             "null"
@@ -534,7 +536,7 @@
           "minimum": 0
         },
         "interrupt_ticks": {
-          "description": "the irq and softirq ticks of `busy_ticks`, which the kernel samples at its timer tick;\nnull in a record from before samples said.",
+          "description": "the irq and softirq ticks of `busy_ticks`, which the kernel samples at its timer tick.\nnull in a record from before samples said.",
           "type": [
             "integer",
             "null"
@@ -544,7 +546,7 @@
           "minimum": 0
         },
         "run_ns": {
-          "description": "the nanoseconds tasks have run on this CPU since boot, from /proc/schedstat; null when the\nheader's run time is unavailable.",
+          "description": "the nanoseconds tasks have run on this CPU since boot, from /proc/schedstat. null when the\nheader's run time is unavailable.",
           "type": [
             "integer",
             "null"
@@ -582,7 +584,7 @@
       ]
     },
     "DaemonSource": {
-      "description": "where a record's Nix daemon connections come from: the slice their units run in.",
+      "description": "where a record's Nix daemon connections come from, the slice their units run in.",
       "oneOf": [
         {
           "description": "the slice at `slice` under the cgroup v2 mount, every unit of which each sample reads.",
@@ -650,7 +652,7 @@
       ]
     },
     "Exit": {
-      "description": "how the command ended: an exit code, or the signal that ended it.",
+      "description": "how the command ended, by an exit code or the signal that ended it.",
       "type": "object",
       "properties": {
         "code": {
@@ -675,7 +677,7 @@
       ]
     },
     "JobCgroupSource": {
-      "description": "where a record's exact total for the job comes from: the cgroup v2 the command started in.\na job runs in a cgroup of its own, such as the scope a run queue or `systemd-run --scope`\ngives it, and the cgroup's cpu.stat counts every task in it, however short-lived, so the\nsampled rows inside it miss only what its remainder holds.",
+      "description": "where a record's exact total for the job comes from, the cgroup v2 the command started in.\na job runs in a cgroup of its own, such as the scope `systemd-run --scope` gives it, and the\ncgroup's cpu.stat counts every task in it, however short-lived, so the sampled rows inside it\nmiss only what its remainder holds.",
       "oneOf": [
         {
           "description": "the cgroup at `path` under the cgroup v2 mount, whose cpu.stat every sample reads.",
@@ -732,6 +734,7 @@
           "minimum": 0
         },
         "cached": {
+          "description": "/proc/meminfo's `Cached`, the page cache, read as `dirty` is.",
           "type": [
             "integer",
             "null"
@@ -741,7 +744,7 @@
           "minimum": 0
         },
         "dirty": {
-          "description": "/proc/meminfo's `Dirty`, `Writeback` and `Cached`: pages waiting to be written, pages\nbeing written, and the page cache. each is null where meminfo lacks its line, and in a\nrecord before 2.8, which is why they're additive.",
+          "description": "/proc/meminfo's `Dirty`, the pages waiting to be written. null where meminfo lacks the\nline, and in a record before 2.8, which is why it's additive.",
           "type": [
             "integer",
             "null"
@@ -761,7 +764,7 @@
           "minimum": 0
         },
         "pressure": {
-          "description": "the machine's stall on memory since boot, from /proc/pressure/memory; null where the\nkernel keeps none.",
+          "description": "the machine's stall on memory since boot, from /proc/pressure/memory. null where the\nkernel keeps none.",
           "anyOf": [
             {
               "$ref": "#/$defs/Stall"
@@ -773,12 +776,13 @@
           "default": null
         },
         "shmem": {
-          "description": "/proc/meminfo's `Shmem`: every memory filesystem's pages and shared memory's, a memfd's\namong them.",
+          "description": "/proc/meminfo's `Shmem`, every memory filesystem's pages and shared memory's, a memfd's\namong them.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0
         },
         "writeback": {
+          "description": "/proc/meminfo's `Writeback`, the pages being written, read as `dirty` is.",
           "type": [
             "integer",
             "null"
@@ -816,7 +820,7 @@
           "$ref": "#/$defs/Comm"
         },
         "io": {
-          "description": "its storage I/O so far; null where /proc/<pid>/io can't be read, as another user's can't,\nand in a record before 2.5, which is why it's additive.",
+          "description": "its storage I/O so far. null where /proc/<pid>/io can't be read, as another user's can't,\nand in a record before 2.5, which is why it's additive.",
           "anyOf": [
             {
               "$ref": "#/$defs/ProcessIo"
@@ -838,7 +842,7 @@
           "minimum": 0
         },
         "reaped_ticks": {
-          "description": "the user and system ticks of every child it has waited for, and of what they waited for,\nproc(5)'s `cutime` and `cstime`: how a child that starts and ends between two samples is\ncounted. null in a record before 2.6, which is why it's additive.",
+          "description": "the user and system ticks of every child it has waited for, and of what they waited for,\nproc(5)'s `cutime` and `cstime`. it's how a child that starts and ends between two samples\nis counted. null in a record before 2.6, which is why it's additive.",
           "type": [
             "integer",
             "null"
@@ -883,7 +887,7 @@
       ]
     },
     "ProcessIo": {
-      "description": "what one process did for its storage and its calls from its start, from /proc/<pid>/io.\n`read_bytes` is what it had the block layer read, `write_bytes` what it dirtied for writeback,\nand `cancelled_write_bytes` what it truncated away before writeback. a write is charged to\nthe task that dirtied the page, whichever thread writes it back (Linux v7.3.1,\nmm/page-writeback.c, `folio_account_dirtied`).",
+      "description": "what one process did for its storage and its calls from its start, from /proc/<pid>/io.\n`read_bytes` is what it had the block layer read, `write_bytes` what it dirtied for writeback,\nand `cancelled_write_bytes` what it truncated away before writeback. a write is charged to\nthe task that dirtied the page, whichever thread writes it back, in Linux v7.3.1's\nmm/page-writeback.c `folio_account_dirtied`.",
       "type": "object",
       "properties": {
         "cancelled_write_bytes": {
@@ -897,7 +901,7 @@
           "minimum": 0
         },
         "read_call_bytes": {
-          "description": "`rchar` and `wchar`: the bytes it passed through read and write calls, to files, pipes,\nsockets and terminals alike, counted on any filesystem. an upper bound beside the block\nbytes that says nothing of where the bytes went. null where the line lacks them, and in a\nrecord before 2.8, which is why they're additive.",
+          "description": "`rchar`, the bytes it passed through read calls, from files, pipes, sockets and terminals\nalike, counted on any filesystem. it's an upper bound beside the block bytes that says\nnothing of where the bytes came from. null where the file lacks the line, and in a record\nbefore 2.8, which is why it's additive.",
           "type": [
             "integer",
             "null"
@@ -912,6 +916,7 @@
           "minimum": 0
         },
         "write_call_bytes": {
+          "description": "`wchar`, the bytes it passed through write calls, counted as `read_call_bytes` is.",
           "type": [
             "integer",
             "null"
@@ -1013,7 +1018,7 @@
       ]
     },
     "StepCgroup": {
-      "description": "what a counted step's mark says of its cgroup. a step's start says where it runs, or why it\nruns uncounted; its end carries the cgroup's final read, taken once the cgroup was emptied and\nbefore it was removed, or why there's none. the directory name ties the two together and to\nthe samples' reads, since a step's name may repeat.",
+      "description": "what a counted step's mark says of its cgroup. a step's start says where it runs, or why it\nruns uncounted. its end carries the cgroup's final read, taken once the cgroup was emptied and\nbefore it was removed, or why there's none. the directory name ties the two together and to\nthe samples' reads, since a step's name may repeat.",
       "oneOf": [
         {
           "description": "the step runs in the job cgroup's child `dir`.",
@@ -1058,7 +1063,7 @@
           ]
         },
         {
-          "description": "no row holds the step's CPU, for the reason given: on a start the step ran where its\nprocess was, and on an end, `dir` names the cgroup it ran in.",
+          "description": "no row holds the step's CPU, for the reason given. on a start the step ran where its\nprocess was. on an end, `dir` names the cgroup it ran in.",
           "type": "object",
           "properties": {
             "dir": {
@@ -1089,11 +1094,11 @@
       ]
     },
     "StepMark": {
-      "description": "what [`StepMark::PREFIX`] begins on a line of stderr: a job step starting or ending, written by\nany process in the recorded command's tree, by [`super::Marked`] in Shikumi's own. steps are\nnamed intervals that may nest and overlap; an end closes the latest start of the same name\nstill open.",
+      "description": "what [`StepMark::PREFIX`] begins on a line of stderr, a job step starting or ending. any\nprocess in the recorded command's tree may write one, and [`super::Marked`] writes Shikumi's\nown. steps are named intervals that may nest and overlap. an end closes the latest start of\nthe same name still open.",
       "type": "object",
       "properties": {
         "cgroup": {
-          "description": "the cgroup of its own a counted step runs in; null for a mark that counts nothing.",
+          "description": "the cgroup of its own a counted step runs in. null for a mark that counts nothing.",
           "anyOf": [
             {
               "$ref": "#/$defs/StepCgroup"
@@ -1111,7 +1116,7 @@
           "$ref": "#/$defs/Text"
         },
         "writeback": {
-          "description": "what the kernel had yet to write as a flush step started, read just before its flush;\nnull on every other mark, and in a record before 2.3, which is why it's additive.",
+          "description": "what the kernel had yet to write as a flush step started, read just before its flush.\nnull on every other mark, and in a record before 2.3, which is why it's additive.",
           "anyOf": [
             {
               "$ref": "#/$defs/Writeback"
@@ -1149,7 +1154,7 @@
           "default": null
         },
         "memory": {
-          "description": "the cgroup's swap and page-cache counts from its memory.stat; null where it has none, and\nin a record before 2.8, which is why it's additive.",
+          "description": "the cgroup's swap and page-cache counts from its memory.stat. null where it has none, and\nin a record before 2.8, which is why it's additive.",
           "anyOf": [
             {
               "$ref": "#/$defs/CgroupMemory"
@@ -1199,7 +1204,7 @@
       "pattern": "\\S"
     },
     "Uncounted": {
-      "description": "why a step's CPU isn't on a row of its own: the host fact, or the step's own failure, that\nkept it from a cgroup of its own or from its final read.",
+      "description": "why a step's CPU isn't on a row of its own. it's the host fact, or the step's own failure,\nthat kept it from a cgroup of its own or from its final read.",
       "oneOf": [
         {
           "description": "the recorder has no job cgroup to make the step's cgroup in.",
@@ -1230,7 +1235,7 @@
           ]
         },
         {
-          "description": "the step's process is in the cgroup `at`, not the job's cgroup itself: inside another\nstep's, or somewhere the command moved it.",
+          "description": "the step's process is in the cgroup `at`, not the job's cgroup itself. it's inside another\nstep's, or somewhere the command moved it.",
           "type": "object",
           "properties": {
             "at": {

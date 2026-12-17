@@ -11,7 +11,7 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Flush {
     pub name: String,
-    /// the step directly enclosing it; none for a flush outside every step.
+    /// the step directly enclosing it. none for a flush outside every step.
     pub within: Option<String>,
     pub wall_ns: u64,
     pub ended: bool,

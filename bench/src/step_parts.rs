@@ -1,20 +1,23 @@
-//! `bar step-parts`: each timed Shikumi build's spans of one step of the build's own, each run from
-//! its start to its end placed on what the build's trace says it waited on meanwhile, as `bar late`
-//! places a late step's stretch, beside whether the build held anything in the store.
+//! `bar step-parts`: each timed Shikumi build's spans of one step of the build's own. each run,
+//! from its start to its end, is placed on what the build's trace says it waited on meanwhile, as
+//! `bar late` places a late step's stretch. beside it goes whether the build held anything in the
+//! store.
 
 use std::path::Path;
 
 use shikumi_trace::{Line, Step};
 
+use crate::ms;
 use crate::record::Record;
 
-/// one span of the step, in its trace's time, with its run's parts in nanoseconds, the most first
-/// and the unaccounted time last; they add up to the span.
+/// one span of the step, in its trace's time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepRun {
     pub build: String,
     pub from_ns: u64,
     pub to_ns: u64,
+    /// the run's parts in nanoseconds, the most first and the unaccounted time last. they add up
+    /// to the span.
     pub parts: Vec<(String, u64)>,
     /// whether the build ran a hold of its own, which it does only once a guard missed.
     pub held: bool,
@@ -54,7 +57,6 @@ pub fn read_job(records: &[Record], traces: &Path, step: Step) -> Result<Vec<Ste
 
 /// each span with its parts, one line a span and one a part.
 pub fn render(runs: &[StepRun], step: Step) -> String {
-    let ms = |ns: u64| ns as f64 / 1e6;
     let mut out = String::new();
     for run in runs {
         out.push_str(&format!(
@@ -83,7 +85,7 @@ mod tests {
 
     use super::*;
 
-    const MS: u64 = 1_000_000;
+    use crate::MS;
 
     // a guard-held build's state step from 10 to 50 ms, its job running from 10 to 45 and taking
     // the worktree's roots lock from 15 to 35: the run comes back as the lock's 20 ms, the job's

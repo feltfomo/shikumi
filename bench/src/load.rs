@@ -1,9 +1,11 @@
 //! the load a row holds on the machine's memory so its Shikumi build starts near the reserve and
-//! the build's own growth drains it: one memfd's pages, sized from one reading of the machine's
-//! available memory, written in full, held across the build's timer and given back on every path.
-//! the kernel frees a memfd's pages with its last descriptor, which only the bench holds, so a
-//! bench that ends however it ends gives them back (Linux v7.3.1, mm/memfd.c,
-//! `memfd_alloc_file`; mm/shmem.c, `shmem_evict_inode`).
+//! the build's own growth drains it. it's one memfd's pages, sized from one reading of the
+//! machine's available memory, written in full, held across the build's timer and given back on
+//! every path.
+//!
+//! the kernel frees a memfd's pages with its last descriptor, which only the bench holds. so a
+//! bench that ends however it ends gives them back (Linux v7.3.1, mm/memfd.c, `memfd_alloc_file`,
+//! and mm/shmem.c, `shmem_evict_inode`).
 
 use std::os::fd::OwnedFd;
 use std::path::Path;
@@ -39,7 +41,7 @@ pub struct Program {
 pub enum Released {
     /// at its row's end, after the build's timer stopped.
     End,
-    /// early, as a reading fell under the reserve: the engine hadn't drained in time, so the
+    /// early, as a reading fell under the reserve. the engine hadn't drained in time, so the
     /// bench gave its load back rather than press on the machine.
     UnderReserve,
 }
@@ -59,11 +61,11 @@ pub struct HeldLoad {
     /// `MemAvailable` just after the load was held.
     pub available_after_bytes: u64,
     pub released: Released,
-    /// for a load given back early, how long after it was held, in nanoseconds; null for one
+    /// for a load given back early, how long after it was held, in nanoseconds. null for one
     /// held to its row's end.
     #[serde(deserialize_with = "Option::deserialize")]
     pub released_after_ns: Option<u64>,
-    /// the programs holding the most resident memory as the load was sized, the most first: a
+    /// the programs holding the most resident memory as the load was sized, the most first, so a
     /// drain another session's programs caused is told apart from one the load caused.
     pub programs: Vec<Program>,
 }
@@ -77,10 +79,10 @@ pub struct Sized {
     pub programs: Vec<Program>,
 }
 
-/// the available memory a load leaves for a build of `slots`: the engine's own line, the reserve,
-/// the margin above it a reading drains at and a run's charge for each slot, so the first runs
-/// place in memory and the build's growth past them drains it while the machine is still over the
-/// reserve.
+/// the available memory a load leaves for a build of `slots`. that's the engine's own line: the
+/// reserve, the margin above it a reading drains at, and a run's charge for each slot. so the
+/// first runs place in memory, and the build's growth past them drains it while the machine is
+/// still over the reserve.
 pub fn target(slots: usize) -> u64 {
     shikumi_engine::near_reserve(slots)
 }
@@ -275,7 +277,7 @@ mod tests {
     }
 
     // a load is the reading less the target, and the target is the engine's reserve, margin and
-    // a run's charge for each slot; a reading at the target or under it refuses the row.
+    // a run's charge for each slot. a reading at the target or under it refuses the row.
     #[test]
     fn a_load_leaves_the_engine_s_drain_line_and_a_low_reading_refuses_the_row() {
         let directory = tempfile::tempdir().unwrap();
@@ -351,7 +353,7 @@ mod tests {
     }
 
     // a load whose machine reads under the reserve while it's held is given back early, and says
-    // so; one released at its row's end says that.
+    // so. one released at its row's end says that.
     #[test]
     fn a_reading_under_the_reserve_gives_the_load_back_early() {
         let directory = tempfile::tempdir().unwrap();

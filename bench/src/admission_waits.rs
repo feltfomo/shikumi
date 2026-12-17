@@ -1,7 +1,9 @@
-//! `bar admission`: each timed Shikumi build's waits for admission on its critical path, each with
-//! what it waited behind as [`crate::late::behind`] reads it from the build's trace, beside the
-//! machine's stall over it from the job's cores record, each judged against the queue's rules;
-//! each row's waits added up; and each build's units set up more than once.
+//! `bar admission`: each timed Shikumi build's waits for admission on its critical path.
+//!
+//! each wait comes with what it waited behind, as [`crate::late::behind`] reads it from the build's
+//! trace, and the machine's stall over it from the job's cores record. each is judged against the
+//! queue's rules. the reading also adds up each row's waits and names each build's units set up
+//! more than once.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -11,6 +13,7 @@ use shikumi_parallel::rayon::prelude::*;
 use crate::cores::Sample;
 use crate::late::{AdmissionWait, Behind, Holder, LineAt, Parts, Place, ShorterGrant};
 use crate::record::{Record, Scenario, Stall};
+use crate::{MS, ms};
 
 /// the machine's stall over a wait: from the last of the cores record's samples at or before
 /// the wait's start to the first at or after its end, so the stretch it covers holds the wait.
@@ -20,7 +23,7 @@ pub struct Stalled {
     /// before the trace's start below zero.
     pub from_ns: i64,
     pub to_ns: i64,
-    /// each stall the samples both read; none where either has none.
+    /// each stall the samples both read. none where either has none.
     pub io: Option<Stall>,
     pub cpu: Option<Stall>,
     pub memory: Option<Stall>,
@@ -133,8 +136,6 @@ pub fn render_set_up_again(builds: &[SetUpAgain]) -> String {
     out
 }
 
-const MS: u64 = 1_000_000;
-
 /// one row's critical-path waits for admission added up, over one round or, with no round, all of
 /// them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,10 +168,13 @@ fn shorter_set_up(behind: &Behind) -> impl Iterator<Item = (&Holder, u64)> {
         .filter_map(|holder| Some((holder, holder.setup_ns?)))
 }
 
-/// a wait, or a row's waits, judged against what the queue promises: no admission goes to a unit
-/// shorter than a waiter above the line while a lead place is free, no lead place goes to a unit at
-/// or below its line, and no unit sets up twice. each count with what the trace can't judge beside
-/// it.
+/// a wait, or a row's waits, judged against what the queue promises:
+///
+/// - no admission goes to a unit shorter than a waiter above the line while a lead place is free.
+/// - no lead place goes to a unit at or below its line.
+/// - no unit sets up twice.
+///
+/// each count has what the trace can't judge beside it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Judged {
     /// admissions granted to a unit shorter than the waiter while a lead place was free.
@@ -249,7 +253,6 @@ fn judge_holder(judged: &mut Judged, holder: &Holder) {
     }
 }
 
-/// `behind`'s wait judged against the queue's rules.
 fn judged(behind: &Behind) -> Judged {
     let mut judged = Judged::default();
     for grant in &behind.shorter_with_lead_free {
@@ -261,7 +264,6 @@ fn judged(behind: &Behind) -> Judged {
     judged
 }
 
-/// a line as it's printed.
 fn line_text(line: LineAt) -> String {
     match line {
         LineAt::Height(height) => format!("the line {height}"),
@@ -333,7 +335,6 @@ pub fn totals<'a>(waits: &'a [Waited]) -> Vec<Total> {
 
 /// a wait's parts as a line's words, in [`Parts`]' order, the remainder last.
 fn parts_text(parts: &Parts) -> String {
-    let ms = |ns: u64| ns as f64 / 1e6;
     format!(
         "set up and shorter {:.3} ms, set up and as tall or taller {:.3} ms, set up with a height \
          unrecorded {:.3} ms, waiting for a place or setting up {:.3} ms, in a slot {:.3} ms, a \
@@ -350,9 +351,7 @@ fn parts_text(parts: &Parts) -> String {
     )
 }
 
-/// each total as a line.
 pub fn render_totals(totals: &[Total]) -> String {
-    let ms = |ns: u64| ns as f64 / 1e6;
     let mut out = String::new();
     for total in totals {
         let parts = &total.parts;
@@ -425,7 +424,6 @@ pub(crate) fn stalled_over(
 
 /// each wait, what it waited behind, and the stall beside it.
 pub fn render(waits: &[Waited]) -> String {
-    let ms = |ns: u64| ns as f64 / 1e6;
     let height = |height: Option<u32>| height.map_or("unrecorded".to_owned(), |h| h.to_string());
     // a unit's height against the waiter's, where both were recorded.
     let against = |unit: Option<u32>, waiter: Option<u32>| match (unit, waiter) {
@@ -627,11 +625,10 @@ mod tests {
 
     // a wait from 60 to 180 ms of a build whose trace started at 50 ms is read from the last
     // sample at or before it, at 100 ms, to the first at or after it, at 300 ms, on the build's
-    // clock 50 to 250 ms; a stall one sample lacks is unread, and a wait past the last sample has
+    // clock 50 to 250 ms. a stall one sample lacks is unread, and a wait past the last sample has
     // none.
     #[test]
     fn a_wait_s_stall_is_read_over_the_samples_around_it() {
-        let ms = |n: u64| n * MS;
         let stall = |us| {
             Some(Stall {
                 some_us: us,
@@ -639,7 +636,7 @@ mod tests {
             })
         };
         let sample = |at, io| Sample {
-            at_ns: ms(at),
+            at_ns: crate::ms_ns(at),
             io_pressure: io,
             cpu_pressure: stall(at),
             ..Sample::default()
@@ -652,18 +649,18 @@ mod tests {
         ];
         let wait = |from, to| AdmissionWait {
             unit: None,
-            from_ns: ms(from),
-            to_ns: ms(to),
+            from_ns: crate::ms_ns(from),
+            to_ns: crate::ms_ns(to),
             free_ns: 0,
             longest_free_ns: 0,
             free_slot_ns: 0,
             fewest_held: 0,
         };
         assert_eq!(
-            stalled(&samples, ms(50), &wait(60, 180)),
+            stalled(&samples, crate::ms_ns(50), &wait(60, 180)),
             Some(Stalled {
-                from_ns: ms(50) as i64,
-                to_ns: ms(250) as i64,
+                from_ns: crate::ms_ns(50) as i64,
+                to_ns: crate::ms_ns(250) as i64,
                 io: stall(8_000),
                 cpu: stall(200),
                 memory: None,
@@ -671,27 +668,31 @@ mod tests {
         );
         let mut unread = samples.clone();
         unread[3].io_pressure = None;
-        assert_eq!(stalled(&unread, ms(50), &wait(60, 180)).unwrap().io, None);
-        assert_eq!(stalled(&samples, ms(50), &wait(60, 300)), None);
+        assert_eq!(
+            stalled(&unread, crate::ms_ns(50), &wait(60, 180))
+                .unwrap()
+                .io,
+            None
+        );
+        assert_eq!(stalled(&samples, crate::ms_ns(50), &wait(60, 300)), None);
     }
 
     // one holder 2 tall, set up with a 3 ms setup, sits behind two waiters 5 tall in round 0, so
-    // its setup counts once in the row's total however many waits list it; a taller holder set up
+    // its setup counts once in the row's total however many waits list it. a taller holder set up
     // over both counts none, and round 1's holder of the same name is another hold.
     #[test]
     fn a_shorter_holder_behind_two_waits_counts_its_setup_once() {
-        let ms = |n: u64| n * MS;
         let holder = |unit: &str, height, from| Holder {
             unit: unit.to_owned(),
             height: Some(height),
-            from_ns: ms(from),
-            to_ns: ms(from + 100),
-            placed_ns: Some(ms(from)),
+            from_ns: crate::ms_ns(from),
+            to_ns: crate::ms_ns(from + 100),
+            placed_ns: Some(crate::ms_ns(from)),
             unplaced_ns: 0,
             setting_up_ns: 0,
-            set_up_ns: ms(10),
+            set_up_ns: crate::ms_ns(10),
             in_slot_ns: 0,
-            setup_ns: Some(ms(3)),
+            setup_ns: Some(crate::ms_ns(3)),
             place: Place::Open,
             setups: 1,
         };
@@ -702,8 +703,8 @@ mod tests {
             slots: 2,
             wait: AdmissionWait {
                 unit: Some(unit.to_owned()),
-                from_ns: ms(from),
-                to_ns: ms(from + 20),
+                from_ns: crate::ms_ns(from),
+                to_ns: crate::ms_ns(from + 20),
                 free_ns: 0,
                 longest_free_ns: 0,
                 free_slot_ns: 0,
@@ -713,8 +714,8 @@ mod tests {
                 height: Some(5),
                 bound: 2,
                 parts: Parts {
-                    shorter_set_up_ns: ms(10),
-                    taller_set_up_ns: ms(10),
+                    shorter_set_up_ns: crate::ms_ns(10),
+                    taller_set_up_ns: crate::ms_ns(10),
                     ..Parts::default()
                 },
                 holders,
@@ -740,44 +741,49 @@ mod tests {
         let totals = totals(&waits);
         let all = &totals[0];
         assert_eq!((all.row, all.round), (Scenario::ColdNearReserve, None));
-        assert_eq!((all.waits, all.waited_ns), (3, ms(60)));
-        assert_eq!(all.parts.shorter_set_up_ns, ms(30));
-        assert_eq!(all.parts.taller_set_up_ns, ms(30));
-        assert_eq!((all.shorter_holders, all.shorter_setup_ns), (2, ms(6)));
+        assert_eq!((all.waits, all.waited_ns), (3, crate::ms_ns(60)));
+        assert_eq!(all.parts.shorter_set_up_ns, crate::ms_ns(30));
+        assert_eq!(all.parts.taller_set_up_ns, crate::ms_ns(30));
+        assert_eq!(
+            (all.shorter_holders, all.shorter_setup_ns),
+            (2, crate::ms_ns(6))
+        );
         let round = &totals[1];
         assert_eq!(round.round, Some(0));
-        assert_eq!((round.waits, round.waited_ns), (2, ms(40)));
-        assert_eq!((round.shorter_holders, round.shorter_setup_ns), (1, ms(3)));
+        assert_eq!((round.waits, round.waited_ns), (2, crate::ms_ns(40)));
+        assert_eq!(
+            (round.shorter_holders, round.shorter_setup_ns),
+            (1, crate::ms_ns(3))
+        );
         assert_eq!(totals[2].round, Some(1));
         assert_eq!(totals.len(), 3);
     }
 
-    // two waits of one round, 10 tall, behind the same holds: a lead place granted at its line, one
-    // whose line the trace can't give, and a unit set up twice, each counted once in the round's
-    // total and named a defect under each wait; a grant to a shorter unit with a lead place free,
-    // the waiter above its line, counted for each wait it fell in, and one with the waiter at its
-    // line, which is no defect.
+    // two waits of one round, 10 tall, sit behind the same holds. a lead place granted at its
+    // line, one whose line the trace can't give, and a unit set up twice are each counted once in
+    // the round's total and named a defect under each wait. a grant to a shorter unit with a lead
+    // place free and the waiter above its line is counted for each wait it fell in. one with the
+    // waiter at its line is no defect.
     #[test]
     fn each_wait_names_what_breaks_the_queue_s_rules_and_the_total_counts_it() {
-        let ms = |n: u64| n * MS;
         let holder = |unit: &str, height, place, setups| Holder {
             unit: unit.to_owned(),
             height: Some(height),
             from_ns: 0,
-            to_ns: ms(100),
+            to_ns: crate::ms_ns(100),
             placed_ns: Some(0),
             unplaced_ns: 0,
             setting_up_ns: 0,
-            set_up_ns: ms(10),
+            set_up_ns: crate::ms_ns(10),
             in_slot_ns: 0,
-            setup_ns: Some(ms(1)),
+            setup_ns: Some(crate::ms_ns(1)),
             place,
             setups,
         };
         let grant = |unit: &str, at, line| ShorterGrant {
             unit: unit.to_owned(),
             height: 4,
-            granted_ns: ms(at),
+            granted_ns: crate::ms_ns(at),
             line,
         };
         let waited = |unit: &str, from| Waited {
@@ -787,8 +793,8 @@ mod tests {
             slots: 2,
             wait: AdmissionWait {
                 unit: Some(unit.to_owned()),
-                from_ns: ms(from),
-                to_ns: ms(from + 20),
+                from_ns: crate::ms_ns(from),
+                to_ns: crate::ms_ns(from + 20),
                 free_ns: 0,
                 longest_free_ns: 0,
                 free_slot_ns: 0,
@@ -838,7 +844,7 @@ mod tests {
         );
     }
 
-    // a build that set up a unit twice is named with it; one that set up none twice says so.
+    // a build that set up a unit twice is named with it. one that set up none twice says so.
     #[test]
     fn a_build_s_units_set_up_more_than_once_are_named() {
         let build = |units: Vec<(String, usize)>| SetUpAgain {

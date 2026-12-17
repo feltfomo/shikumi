@@ -55,6 +55,20 @@ pub(crate) fn mib(bytes: u64) -> f64 {
     bytes as f64 / f64::from(1u32 << 20)
 }
 
+/// `ns` in milliseconds, as every reading prints a time.
+pub(crate) fn ms(ns: u64) -> f64 {
+    ns as f64 / 1e6
+}
+
+/// a millisecond, in the nanoseconds every trace and record keeps its times in.
+pub const MS: u64 = 1_000_000;
+
+/// `n` milliseconds in nanoseconds, the unit the tests write a trace's times in.
+#[cfg(test)]
+pub(crate) fn ms_ns(n: u64) -> u64 {
+    n * MS
+}
+
 /// the benchmark contracts' schemas, by the path each is tracked under from the repository's
 /// root.
 pub fn schemas() -> [(&'static str, schemars::Schema); 6] {
@@ -553,7 +567,7 @@ mod tests {
 
     // a field a definition leaves out of `required` is one a document may leave out, so its
     // schema says what the reader takes in its place, a default. the walk above drops only the
-    // fields its documents hold; this one reads every definition. a definition with no `required`
+    // fields its documents hold. this one reads every definition. a definition with no `required`
     // list is a map, each of whose keys is optional.
     #[test]
     fn every_field_a_schema_lets_a_document_leave_out_has_its_default() {
@@ -581,7 +595,7 @@ mod tests {
         assert!(unsaid.is_empty(), "{}", unsaid.join("\n"));
     }
 
-    // the tracked benchmark schemas are generated from the types; this fails when one drifts, and
+    // the tracked benchmark schemas are generated from the types. this fails when one drifts, and
     // `shikumi-bench schema --write .` from the repository's root regenerates them.
     #[test]
     fn tracked_schemas_match_the_types() {

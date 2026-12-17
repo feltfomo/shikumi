@@ -51,7 +51,7 @@
       "default": null
     },
     "covered_ns": {
-      "description": "the wall time at least one bucket's run covered, in nanoseconds; the rest went to work no\nbucket names, such as scheduling and waiting.",
+      "description": "the wall time at least one bucket's run covered, in nanoseconds. the rest went to work no\nbucket names, such as scheduling and waiting.",
       "type": "integer",
       "format": "uint64",
       "minimum": 0
@@ -69,7 +69,7 @@
       "minimum": 0
     },
     "incremental": {
-      "description": "whether rustc's incremental compilation was on; null for fixtures that run no compiler.",
+      "description": "whether rustc's incremental compilation was on. null for fixtures that run no compiler.",
       "type": [
         "boolean",
         "null"
@@ -97,7 +97,7 @@
       "$ref": "#/$defs/Machine"
     },
     "nix": {
-      "description": "the Nix implementation the candidate ran against; null when no Nix is in play, as for the\nCargo baseline.",
+      "description": "the Nix implementation the candidate ran against. null when no Nix is in play, as for the\nCargo baseline.",
       "anyOf": [
         {
           "$ref": "#/$defs/NixImplementation"
@@ -111,7 +111,7 @@
       "$ref": "#/$defs/Outcome"
     },
     "peak_memory_bytes": {
-      "description": "the most memory the measuring process's cgroup held at once over the build, the build's\nown processes and the page cache and memory filesystem pages they made, in bytes; null\nwhere the cgroup's `memory.peak` can't be read and reset.",
+      "description": "the most memory the measuring process's cgroup held at once over the build, the build's\nown processes and the page cache and memory filesystem pages they made, in bytes. null\nwhere the cgroup's `memory.peak` can't be read and reset.",
       "type": [
         "integer",
         "null"
@@ -120,7 +120,7 @@
       "minimum": 0
     },
     "placement": {
-      "description": "where a diagnostic run placed Shikumi's own directories, by the directory each was given;\nnull for the layout Shikumi makes, which every campaign measures, and absent from every\nrecord written before it was recorded, which is why it's additive. the verdict shows a row\nof a placed run only as a diagnostic.",
+      "description": "where a diagnostic run placed Shikumi's own directories, by the directory each was given.\nnull for the layout Shikumi makes, which every campaign measures, and absent from every\nrecord written before it was recorded, which is why it's additive. the verdict shows a row\nof a placed run only as a diagnostic.",
       "anyOf": [
         {
           "$ref": "#/$defs/Placement"
@@ -144,7 +144,7 @@
       "$ref": "#/$defs/RecordVersion"
     },
     "selection": {
-      "description": "which of the workspace's targets the build made, by the name `shikumi build` and Cargo\nselect them by; null for a scenario that builds no workspace. a baseline row ran Cargo's\ncommand for the same selection, so rows compare only within one.",
+      "description": "which of the workspace's targets the build made, by the name `shikumi build` and Cargo\nselect them by. null for a scenario that builds no workspace. a baseline row ran Cargo's\ncommand for the same selection, so rows compare only within one.",
       "anyOf": [
         {
           "$ref": "#/$defs/Selection"
@@ -167,7 +167,7 @@
       "default": null
     },
     "slots": {
-      "description": "how many units the candidate let run at once; null for a candidate without build slots,\nwhich Cargo and the store's own operations are.",
+      "description": "how many units the candidate let run at once. null for a candidate without build slots,\nwhich Cargo and the store's own operations are.",
       "type": [
         "integer",
         "null"
@@ -182,7 +182,7 @@
       "minimum": 0
     },
     "store_valid_paths": {
-      "description": "how many valid paths the store held when the build started; null when it wasn't read.",
+      "description": "how many valid paths the store held when the build started. null when it wasn't read.",
       "type": [
         "integer",
         "null"
@@ -191,7 +191,7 @@
       "minimum": 0
     },
     "transport": {
-      "description": "how work and outputs move between the candidate and the store; null when the candidate\nhas no store transport.",
+      "description": "how work and outputs move between the candidate and the store. null when the candidate\nhas no store transport.",
       "anyOf": [
         {
           "$ref": "#/$defs/Transport"
@@ -250,7 +250,7 @@
           "const": "empty-output"
         },
         {
-          "description": "create an output file of `bytes` bytes: the unit's own program, a static binary, copied end\nto end as often as it takes and cut there. it's for what an executor pays to hash, scan and\nadd an output the size of a library or a linked test, so the bytes are a real binary's:\nzeros are the reference scanner's cheapest input and a sparse file on disk. the program\nnames its own store path, so each output refers to one path its unit declares, as a linked\nbinary refers to its libraries.",
+          "description": "create an output file of `bytes` bytes. it's the unit's own program, a static binary,\ncopied end to end as often as it takes and cut there. it's for what an executor pays to\nhash, scan and add an output the size of a library or a linked test. so the bytes are a\nreal binary's, since zeros are the reference scanner's cheapest input and a sparse file on\ndisk. the program names its own store path, so each output refers to one path its unit\ndeclares, as a linked binary refers to its libraries.",
           "type": "object",
           "properties": {
             "repeated-program": {
@@ -311,7 +311,7 @@
       ]
     },
     "Bucket": {
-      "description": "the time one kind of step took inside a measured build. offsets are from the instant the\nbuild's timer started; when steps ran concurrently, `total_ns` sums them and can exceed the\nspan they cover.",
+      "description": "the time one kind of step took inside a measured build. offsets are from the instant the\nbuild's timer started. when steps ran concurrently, `total_ns` sums them and can exceed the\nspan they cover.",
       "type": "object",
       "properties": {
         "count": {
@@ -475,7 +475,7 @@
           "minimum": 0
         },
         "memory_stall": {
-          "description": "the machine's stall on memory over the build, from /proc/pressure/memory; null where the\nkernel keeps no pressure.",
+          "description": "the machine's stall on memory over the build, from /proc/pressure/memory. null where the\nkernel keeps no pressure.",
           "anyOf": [
             {
               "$ref": "#/$defs/Stall"
@@ -521,7 +521,7 @@
       ]
     },
     "Coverage": {
-      "description": "how much of a build's actions its outputs digest held to the reference's. the digests leave\nout each derivation both builds' state databases mark as giving different bytes from one\nbuild to the next, and everything built on one, which the two builds give different\nderivations of; every other action both ran is compared.",
+      "description": "how much of a build's actions its outputs digest held to the reference's. the digests leave\nout each derivation both builds' state databases mark as giving different bytes from one\nbuild to the next, and everything built on one, which the two builds give different\nderivations of. every other action both ran is compared.",
       "type": "object",
       "properties": {
         "actions": {
@@ -656,7 +656,7 @@
           ]
         },
         {
-          "description": "a step's own run: for a compile or a link whose program said when its tool ran, the\nprogram's work around the tool.",
+          "description": "a step's own run. for a compile or a link whose program said when its tool ran, it's the\nprogram's work around the tool.",
           "type": "object",
           "properties": {
             "kind": {
@@ -674,7 +674,7 @@
           ]
         },
         {
-          "description": "the tool a compile or link runs, such as rustc, from its start to its exit as its program\nsaid: the only time on the path nothing Shikumi does around it can make shorter.",
+          "description": "the tool a compile or link runs, such as rustc, from its start to its exit as its program\nsaid. it's the only time on the path nothing Shikumi does around it can make shorter.",
           "type": "object",
           "properties": {
             "kind": {
@@ -710,7 +710,7 @@
           ]
         },
         {
-          "description": "a bounded resource that was full, by what its holders were doing: each instant of the wait\nis shared evenly among the holders then, and each holder's share goes to its activity.",
+          "description": "a bounded resource that was full, by what its holders were doing. each instant of the wait\nis shared evenly among the holders then, and each holder's share goes to its activity.",
           "type": "object",
           "properties": {
             "activity": {
@@ -750,7 +750,7 @@
           ]
         },
         {
-          "description": "after what released a step, or one of its waits for a resource was granted, before it asked\nfor the next resource it waited on: no queue holds that time, so it isn't any resource's.",
+          "description": "after what released a step, or one of its waits for a resource was granted, before it asked\nfor the next resource it waited on. no queue holds that time, so it isn't any resource's.",
           "type": "object",
           "properties": {
             "kind": {
@@ -778,7 +778,7 @@
           ]
         },
         {
-          "description": "between what released a step and its start, past [`SCHEDULING_BOUND_NS`], where a wait line\nof the step's task, or of a task that awaited it, covers it: the wait the line names.",
+          "description": "between what released a step and its start, past [`SCHEDULING_BOUND_NS`], where a wait line\nof the step's task, or of a task that awaited it, covers it. it counts as the wait the line\nnames.",
           "type": "object",
           "properties": {
             "kind": {
@@ -796,7 +796,7 @@
           ]
         },
         {
-          "description": "between what released a step and its start, past [`SCHEDULING_BOUND_NS`], where a busy\npoll's line covers it past what its readings show its own work ran: its worker ran it or\nwas off its CPU, and the trace can't say which, so it's never the poll's own work.",
+          "description": "between what released a step and its start, past [`SCHEDULING_BOUND_NS`], where a busy\npoll's line covers it past what its readings show its own work ran. its worker ran it or\nwas off its CPU, and the trace can't say which, so it's never the poll's own work.",
           "type": "object",
           "properties": {
             "kind": {
@@ -885,7 +885,7 @@
       "description": "a scenario's change to a workspace's source, by the name a checkout's edits directory and\na record call it. each edit rewrites exactly one file, and the same edit always produces\nthe same bytes.",
       "oneOf": [
         {
-          "description": "in a generated workspace, the body of a private function in a leaf: the large crate\nwhen there is one, otherwise the last crate of the top layer.",
+          "description": "in a generated workspace, the body of a private function in a leaf. the leaf is the\nlarge crate when there is one, otherwise the last crate of the top layer.",
           "type": "string",
           "const": "one-function"
         },
@@ -895,12 +895,12 @@
           "const": "public-signature"
         },
         {
-          "description": "in a generated workspace, a public function added to the hub. the hub's interface\nchanges, so everything that depends on it has to be checked again, but nothing it\nalready had changes: not one generic is instantiated differently, so which upstream\ncrate supplies a shared generic can't turn on this edit as it can on the one above.",
+          "description": "in a generated workspace, a public function added to the hub. the hub's interface\nchanges, so everything that depends on it has to be checked again. nothing it already\nhad changes, and not one generic is instantiated differently. so which upstream crate\nsupplies a shared generic can't turn on this edit as it can on the one above.",
           "type": "string",
           "const": "public-item"
         },
         {
-          "description": "in a generated workspace, the notes file in the hub's crate directory, which rustc never\nreads, so no unit that reads its package's source for what rustc read rebuilds. it's the\nonly edit that can't change an rlib from an empty start: rustc 1.99.0 and 1.100.0 write\na content hash of each source file the crate's spans name into its metadata, so changing\na read file, even a comment of the same length, changes it.",
+          "description": "in a generated workspace, the notes file in the hub's crate directory, which rustc never\nreads, so no unit that reads its package's source for what rustc read rebuilds. it's the\nonly edit that can't change an rlib from an empty start. rustc 1.99.0 and 1.100.0 write\na content hash of each source file the crate's spans name into its metadata, so changing\na read file, even a comment of the same length, changes it.",
           "type": "string",
           "const": "identical-output"
         }
@@ -988,7 +988,7 @@
               "$ref": "#/$defs/Sha256"
             },
             "edits": {
-              "description": "the edits measured on it, in the order the scenarios name them, each at most once; a\nbar names every edit.",
+              "description": "the edits measured on it, in the order the scenarios name them, each at most once. a\nbar names every edit.",
               "type": "array",
               "items": {
                 "$ref": "#/$defs/CheckoutEdit"
@@ -1057,7 +1057,7 @@
           "minimum": 0
         },
         "programs": {
-          "description": "the programs holding the most resident memory as the load was sized, the most first: a\ndrain another session's programs caused is told apart from one the load caused.",
+          "description": "the programs holding the most resident memory as the load was sized, the most first, so a\ndrain another session's programs caused is told apart from one the load caused.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/Program"
@@ -1067,7 +1067,7 @@
           "$ref": "#/$defs/Released"
         },
         "released_after_ns": {
-          "description": "for a load given back early, how long after it was held, in nanoseconds; null for one\nheld to its row's end.",
+          "description": "for a load given back early, how long after it was held, in nanoseconds. null for one\nheld to its row's end.",
           "type": [
             "integer",
             "null"
@@ -1104,7 +1104,7 @@
           "minimum": 0
         },
         "cpu_wait": {
-          "description": "how long its worker waited for a CPU across it, as the readings either side of it bound\nit; null where its worker had no reading before it, and absent from a record written\nbefore polls said, whose polls are judged whole.",
+          "description": "how long its worker waited for a CPU across it, as the readings either side of it bound\nit. null where its worker had no reading before it, and absent from a record written\nbefore polls said, whose polls are judged whole.",
           "anyOf": [
             {
               "$ref": "#/$defs/Bound"
@@ -1122,7 +1122,7 @@
           "minimum": 0
         },
         "site": {
-          "description": "where the polled task was spawned; null where the trace couldn't name it.",
+          "description": "where the polled task was spawned. null where the trace couldn't name it.",
           "anyOf": [
             {
               "$ref": "#/$defs/WakeSite"
@@ -1216,7 +1216,7 @@
       "type": "object",
       "properties": {
         "dependencies": {
-          "description": "how many of the other crates it depends on directly; at most `crates`.",
+          "description": "how many of the other crates it depends on directly, at most `crates`.",
           "type": "integer",
           "format": "uint32",
           "minimum": 1
@@ -1250,7 +1250,7 @@
           "minimum": 0
         },
         "cpu_wait_ns": {
-          "description": "the least of the step's worker's time runnable and waiting for a CPU across that stretch\nthat its readings either side allow, which the late rule takes off, in nanoseconds; null\nwhere its trace read no counters at both its ends, and absent from a record written\nbefore steps said, whose steps are judged whole.",
+          "description": "the least of the step's worker's time runnable and waiting for a CPU across that stretch\nthat its readings either side allow, which the late rule takes off, in nanoseconds. null\nwhere its trace read no counters at both its ends, and absent from a record written\nbefore steps said, whose steps are judged whole.",
           "type": [
             "integer",
             "null"
@@ -1264,7 +1264,7 @@
           "$ref": "#/$defs/RecordedStep"
         },
         "unit": {
-          "description": "the unit the step was for; null for a step of the whole build.",
+          "description": "the unit the step was for. null for a step of the whole build.",
           "anyOf": [
             {
               "$ref": "#/$defs/Text"
@@ -1309,7 +1309,7 @@
           "$ref": "#/$defs/Text"
         },
         "cpu_model": {
-          "description": "the CPU model string; null where the platform doesn't report one.",
+          "description": "the CPU model string. null where the platform doesn't report one.",
           "anyOf": [
             {
               "$ref": "#/$defs/Text"
@@ -1430,7 +1430,7 @@
       "type": "object",
       "properties": {
         "cores": {
-          "description": "cores offered to each build; 0 is Nix's own value for all of them.",
+          "description": "cores offered to each build. 0 is Nix's own value for all of them.",
           "$ref": "#/$defs/Setting_uint32"
         },
         "max_jobs": {
@@ -1529,7 +1529,7 @@
               "minimum": 0
             },
             "owner_wait_ns": {
-              "description": "how long the harness waited, once the build's command had returned and outside its\nwall time, for the worktree's ingest owner to add what the build handed it, so no add\noverlaps the next measurement; reported beside the wall time, never in it. null for a\nbuild no owner follows, as Cargo's and a derivation's, and absent as `late` can be.",
+              "description": "how long the harness waited, once the build's command had returned and outside its\nwall time, for the worktree's ingest owner to add what the build handed it, so no add\noverlaps the next measurement. it's reported beside the wall time, never in it. null\nfor a build no owner follows, as Cargo's and a derivation's, and absent as `late` can\nbe.",
               "type": [
                 "integer",
                 "null"
@@ -1562,7 +1562,7 @@
               ]
             },
             "warm": {
-              "description": "what an executor's incremental units started from; null when its units compile\nwithout incremental state, and for Cargo, whose session is its own target directory.",
+              "description": "what an executor's incremental units started from. null when its units compile\nwithout incremental state, and for Cargo, whose session is its own target directory.",
               "anyOf": [
                 {
                   "$ref": "#/$defs/Warm"
@@ -1736,7 +1736,7 @@
       ]
     },
     "ReadVersion": {
-      "description": "a released build trace version, named `major.minor` as its header has it: a version a\nrecord may carry as the one its trace was read at; [`ReadVersion::reads`] says which the\nbench reads.",
+      "description": "a released build trace version, named `major.minor` as its header has it. a record may\ncarry it as the one its trace was read at. [`ReadVersion::reads`] says which the bench\nreads.",
       "type": "string",
       "enum": [
         "6.0",
@@ -1812,7 +1812,7 @@
           "const": "end"
         },
         {
-          "description": "early, as a reading fell under the reserve: the engine hadn't drained in time, so the\nbench gave its load back rather than press on the machine.",
+          "description": "early, as a reading fell under the reserve. the engine hadn't drained in time, so the\nbench gave its load back rather than press on the machine.",
           "type": "string",
           "const": "under-reserve"
         }
@@ -1837,12 +1837,12 @@
           "const": "write-lock"
         },
         {
-          "description": "one of the engine's build slots, which bound how many units' processes run at once: a\nslot is held only for its process's run.",
+          "description": "one of the engine's build slots, which bound how many units' processes run at once. a\nslot is held only for its process's run.",
           "type": "string",
           "const": "build-slot"
         },
         {
-          "description": "the engine's room for units' work around their processes' runs, outside any build slot:\nseeding, setting up, waiting for inputs and addressing and queueing outputs.",
+          "description": "the engine's room for units' work around their processes' runs, outside any build slot.\nthat's seeding, setting up, waiting for inputs and addressing and queueing outputs.",
           "type": "string",
           "const": "unit-work"
         },
@@ -1852,12 +1852,12 @@
           "const": "admission"
         },
         {
-          "description": "an admission held on one of the lead places, which go only to a unit more urgent than\nthe least urgent holder of an open place; a step queues for it as for an admission,\nand a hold says which kind of place it was.",
+          "description": "an admission held on one of the lead places, which go only to a unit more urgent than\nthe least urgent holder of an open place. a step queues for it as for an admission, and\na hold says which kind of place it was.",
           "type": "string",
           "const": "lead-admission"
         },
         {
-          "description": "the build's quiet: while any of its units' processes runs, Shikumi does no file work of\nits own that can wait, so such work queues for the last one to end.",
+          "description": "the build's quiet. while any of its units' processes runs, Shikumi does no file work of\nits own that can wait, so such work queues for the last one to end.",
           "type": "string",
           "const": "quiet"
         },
@@ -1867,7 +1867,7 @@
           "const": "session-lock"
         },
         {
-          "description": "the worktree's ingest lock, which one writer of its generations at a time holds: a build\nwriting its own, or an owner writing one a build named for it.",
+          "description": "the worktree's ingest lock, which one writer of its generations at a time holds. that's\na build writing its own, or an owner writing one a build named for it.",
           "type": "string",
           "const": "ingest"
         },
@@ -1954,7 +1954,7 @@
       ]
     },
     "RustWorkspaceParams": {
-      "description": "the shape of a generated workspace. the types hold each count above zero; [`Self::validate`]\nholds the rules between counts, and a record checks them when it's read.",
+      "description": "the shape of a generated workspace. the types hold each count above zero. [`Self::validate`]\nholds the rules between counts, and a record checks them when it's read.",
       "type": "object",
       "properties": {
         "crates": {
@@ -1985,7 +1985,7 @@
           "$ref": "#/$defs/Percent"
         },
         "large_crate": {
-          "description": "one crate much larger than the rest, for work below the crate; null for none.",
+          "description": "one crate much larger than the rest, for work below the crate. null for none.",
           "anyOf": [
             {
               "$ref": "#/$defs/LargeCrateParams"
@@ -2291,7 +2291,7 @@
           "const": "chain"
         },
         {
-          "description": "each unit takes the units 1, 2, 4, 8 and so on before it, so it reaches every earlier\nunit through a few direct inputs, as a crate reaches the libraries below it: for a unit's\ncost against its reach.",
+          "description": "each unit takes the units 1, 2, 4, 8 and so on before it, so it reaches every earlier\nunit through a few direct inputs, as a crate reaches the libraries below it. it's for\na unit's cost against its reach.",
           "type": "string",
           "const": "fan-in"
         }
@@ -2558,7 +2558,7 @@
           "const": "keep-commit"
         },
         {
-          "description": "SQLite checkpointing the WAL into the database inside that commit, at its hook. the\ncommitter never checkpoints, so no writer makes this step; a reader takes it from the\ntraces of minors before 15.7, which split the commit around it.",
+          "description": "SQLite checkpointing the WAL into the database inside that commit, at its hook. the\ncommitter never checkpoints, so no writer makes this step. a reader takes it from the\ntraces of minors before 15.7, which split the commit around it.",
           "type": "string",
           "const": "keep-checkpoint"
         },
@@ -2705,7 +2705,7 @@
       ]
     },
     "Trust": {
-      "description": "whether the daemon treats a client as trusted. Shikumi is built to work untrusted; a trusted\nclient may override settings per connection, so a record says which kind it was.",
+      "description": "whether the daemon treats a client as trusted. Shikumi is built to work untrusted. a trusted\nclient may override settings per connection, so a record says which kind it was.",
       "oneOf": [
         {
           "type": "string",

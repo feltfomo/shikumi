@@ -1,7 +1,7 @@
 //! asking Cargo and rustc what a workspace's plan is, and the plan cache that answers in their
-//! place when nothing they'd read has changed: an entry keeps what they printed beside the key it
-//! holds for (`key`), built from the read set (`discover`). where an entry lives, why a hit is
-//! sound and what one costs are in docs/architecture/rust-backend.md, under The plan cache.
+//! place when nothing they'd read has changed. an entry keeps what they printed beside the key it
+//! holds for, which `key` makes from the read set `discover` finds. where an entry lives, why a
+//! hit is sound and what one costs are in docs/architecture/rust-backend.md, under The plan cache.
 
 mod discover;
 mod key;
@@ -19,8 +19,8 @@ use crate::{Host, RustError, Selection, Toolchain, lock, metadata, unit_graph};
 
 pub use key::{InputKind, Unkeyed};
 
-/// where and with what environment a build runs, which every process planning runs gets, and
-/// which the key holds: the one input planning reads the caller's environment from.
+/// where and with what environment a build runs. every process planning runs gets it, and the key
+/// holds it. it's the one input planning reads the caller's environment from.
 #[derive(Debug, Clone)]
 pub struct Caller {
     cwd: PathBuf,
@@ -117,14 +117,14 @@ impl std::fmt::Display for Missed {
     }
 }
 
-/// the entry's format, which only this one reads: any change to what an entry holds or how its
+/// the entry's format, which only this one reads. any change to what an entry holds or how its
 /// key is made changes it.
 const FORMAT: u32 = 5;
 
-/// an entry's first line: its format, and how many bytes each section after the line holds, the
-/// key, what was [`Told`], the metadata and the unit graph, in that order. an entry is that large
-/// a workspace's metadata and graph, so they're kept apart, as Cargo printed them, and each is
-/// read without scanning the others.
+/// an entry's first line: its format, and how many bytes each section after the line holds. the
+/// sections are the key, what was [`Told`], the metadata and the unit graph, in that order. an
+/// entry is about as large as a workspace's metadata and graph, so they're kept apart, as Cargo
+/// printed them, and each is read without scanning the others.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Header {
@@ -221,8 +221,8 @@ fn entry_path(manifest: &Path, selection: Selection) -> PathBuf {
         .join(format!("{selection}.json"))
 }
 
-/// the plan of `manifest` for `selection`: from the cache when its key holds, otherwise asked of
-/// Cargo and rustc and kept when it can be keyed. checking the cache is one planning span in
+/// the plan of `manifest` for `selection`. it's from the cache when its key holds, otherwise asked
+/// of Cargo and rustc and kept when it can be keyed. checking the cache is one planning span in
 /// `trace`, released by the command's start, and asking Cargo another, released by the check. the
 /// span that ended planning comes back with the plan.
 pub(crate) async fn ask(
@@ -372,7 +372,7 @@ fn begin(path: &Path) -> Result<i128, Unkeyed> {
 }
 
 /// writes the entry, if every read held while the processes ran and covers what they planned
-/// from; otherwise removes any entry there, since its key no longer holds either.
+/// from. otherwise it removes any entry there, since its key no longer holds either.
 fn keep(
     path: &Path,
     began: i128,
@@ -409,8 +409,8 @@ fn keep(
 }
 
 /// asks the toolchain's rustc about the host, and Cargo for the workspace's packages and the
-/// selection's units, and reads its lock: what they printed, and the plan read from it as a
-/// cached one is.
+/// selection's units, and reads its lock. it gives what they printed, and the plan read from it
+/// as a cached one is.
 async fn fresh(
     dir: &StoreDir,
     toolchain: &Toolchain,

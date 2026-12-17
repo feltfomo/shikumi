@@ -1,6 +1,5 @@
 //! `shikumi-bench cores`: a command's run broken down by step, from a record of what every CPU,
-//! process and cgroup the run touched used while it ran, each submodule owning one part: the
-//! record's lines, recording, counting a step, the breakdown and each reading set beside it.
+//! process and cgroup the run touched used while it ran. each submodule owns one part of it.
 
 mod breakdown;
 mod compaction;

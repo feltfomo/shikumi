@@ -13,9 +13,9 @@ use toml::{Table, Value};
 
 use crate::RustError;
 
-/// a variable of the caller's that sets rustflags, by what it applies to: Cargo's own two take the
-/// place of every config's, and the config keys' variable forms are those keys
-/// (`src/context/mod.rs`, `get_env`: every `CARGO_<KEY>` is the config key `<key>`).
+/// a variable of the caller's that sets rustflags, by what it applies to. Cargo's own two take the
+/// place of every config's. the others are the config keys' variable forms, since every
+/// `CARGO_<KEY>` is the config key `<key>` (`src/context/mod.rs`, `get_env`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Variable {
     Every,
@@ -61,9 +61,9 @@ enum Flags {
     Split(Vec<String>),
 }
 
-/// the rustflags of every config Cargo reads, in the order Cargo merges their lists: the file it
-/// reads last first (`src/context/config_value.rs`, `merge_helper`, which puts a later file's list
-/// before what it merges into). a config outside `repository`, or a variable of the caller's, is
+/// the rustflags of every config Cargo reads, in the order Cargo merges their lists, the file it
+/// reads last first. `merge_helper` in `src/context/config_value.rs` puts a later file's list
+/// before what it merges into. a config outside `repository`, or a variable of the caller's, is
 /// kept to be refused once a build would take flags from it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Configs {
@@ -88,8 +88,8 @@ fn config_in(directory: &Path) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-/// the directory a repository's configs have to be under: the nearest of `root`'s ancestors that
-/// holds `.git`, a directory or a worktree's file, else `root`, the workspace's own.
+/// the directory a repository's configs have to be under. it's the nearest of `root`'s ancestors
+/// that holds `.git`, a directory or a worktree's file, else `root`, the workspace's own.
 pub(crate) fn repository(root: &Path) -> PathBuf {
     root.ancestors()
         .find(|directory| directory.join(".git").exists())
@@ -159,11 +159,11 @@ impl Configs {
         }
     }
 
-    /// the flags every unit takes on `triple` whose `rustc --print cfg` is `cfg`, or none yet:
-    /// the matching `[target]` tables' joined, the triple's then each `cfg(...)` key's in key
-    /// order, else `build.rustflags` (Cargo's `extra_args`, and `src/context/target.rs`,
-    /// `load_target_cfgs`, which sorts the keys). a value from outside the repository is refused
-    /// by name where Cargo would apply it, and only there.
+    /// the flags every unit takes on `triple` whose `rustc --print cfg` is `cfg`, or none yet.
+    /// they're the matching `[target]` tables' joined, the triple's then each `cfg(...)` key's in
+    /// key order, else `build.rustflags`. that's Cargo's `extra_args`, with the keys sorted by
+    /// `load_target_cfgs` in `src/context/target.rs`. a value from outside the repository is
+    /// refused by name where Cargo would apply it, and only there.
     pub(crate) fn flags(
         &self,
         triple: &str,
@@ -198,8 +198,8 @@ impl Configs {
         Ok(flags)
     }
 
-    /// one key's value across the files, as Cargo merges it: lists joined in merge order, and a
-    /// string split, which Cargo merges with nothing else. a file outside the repository that
+    /// one key's value across the files, as Cargo merges it. lists are joined in merge order. a
+    /// string is split, and Cargo merges it with nothing else. a file outside the repository that
     /// sets it is refused, since this build would take its flags.
     fn joined(
         &self,
@@ -266,7 +266,7 @@ fn read_file(path: &Path) -> Result<File, RustError> {
 
 /// walks the configs a Cargo config `table`, read from `path`, includes, and theirs in turn, as
 /// Cargo 1.99.0 and 1.100.0 load them (`src/context/mod.rs`, `load_includes`, `include_paths`,
-/// `ConfigInclude`): each a string or a table's `path`, relative to the including config's
+/// `ConfigInclude`). each is a string or a table's `path`, relative to the including config's
 /// directory. `each` reads one and gives back its table to walk on, or none to stop there.
 pub(crate) fn follow_includes<E>(
     path: &Path,
@@ -352,7 +352,8 @@ enum Expr {
 }
 
 impl Expr {
-    /// the predicate of a `cfg(...)` key; none for a key Cargo can't parse, which never matches.
+    /// the predicate of a `cfg(...)` key. it's none for a key Cargo can't parse, which never
+    /// matches.
     fn of_key(key: &str) -> Option<Self> {
         let inner = key.strip_prefix("cfg(")?.strip_suffix(')')?;
         let mut parser = Parser { rest: inner };

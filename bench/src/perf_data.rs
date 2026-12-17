@@ -1,16 +1,16 @@
-//! reads perf.data files for the late-step and fault breakdowns: a capture's samples inside
-//! given windows, context switches with their kernel chains, faults with their addresses and
-//! scheduler wakeups, its tasks' COMM records, every region its processes mapped, its kernel map
-//! and where its ring buffers lost records, the data section's pieces walked side by side on the
-//! pool; a capture's records counted by type; and the kernel symbols that name a sample's
-//! addresses. why the bench decodes captures itself rather than through `perf script` is in
+//! reads perf.data files for the late-step and fault breakdowns. it keeps what a capture holds
+//! inside given windows, as [`Read`] lists it, walking the data section's pieces side by side on
+//! the pool. it also counts a capture's records by type, and names a sample's kernel addresses
+//! from the kernel's symbols.
+//!
+//! why the bench decodes captures itself rather than through `perf script` is in
 //! docs/architecture/bench.md, under "Reading perf.data". the maintained reader, linux-perf-data
 //! 0.13.0, walks one cursor in time order (src/file_reader.rs, `PerfRecordIter::next_record`),
 //! so it would read on one core as perf does.
 //!
 //! the format is perf's own, as tools/perf/util/header.h and include/uapi/linux/perf_event.h have
-//! it at linux-7.3: a file header naming the attribute and data sections, then the data section's
-//! records, each led by an 8-byte header with its type and size.
+//! it at linux-7.3. a file header names the attribute and data sections. the data section's
+//! records follow, each led by an 8-byte header with its type and size.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -19,87 +19,75 @@ use std::path::Path;
 
 use shikumi_parallel::rayon::prelude::*;
 
-/// declares [`Kind`] from one list, each record type with its number and perf's name for it,
-/// so the number a walk matches and the name a count prints can't drift apart.
-macro_rules! kinds {
-    ($($variant:ident = $number:literal => $name:literal,)*) => {
-        /// a record type, by its number in include/uapi/linux/perf_event.h and
-        /// tools/lib/perf/include/perf/event.h at linux-7.3, with its name as `perf_event__names`
-        /// in tools/perf/util/event.c has it. a type with no entry here is counted under its
-        /// number.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        enum Kind {
-            $($variant = $number,)*
-        }
-
-        impl Kind {
-            fn of(number: u32) -> Option<Self> {
-                match number {
-                    $($number => Some(Self::$variant),)*
-                    _ => None,
-                }
-            }
-
-            fn name(self) -> &'static str {
-                match self {
-                    $(Self::$variant => $name,)*
-                }
-            }
-        }
-    };
+shikumi_closed::closed_set! {
+    /// a record type, by its number in include/uapi/linux/perf_event.h and
+    /// tools/lib/perf/include/perf/event.h at linux-7.3, with its name as `perf_event__names` in
+    /// tools/perf/util/event.c has it. a type with no entry here is counted under its number.
+    enum Kind (number: u32, name: &'static str) {
+        Mmap => { number: 1, name: "MMAP" },
+        Lost => { number: 2, name: "LOST" },
+        Comm => { number: 3, name: "COMM" },
+        Exit => { number: 4, name: "EXIT" },
+        Throttle => { number: 5, name: "THROTTLE" },
+        Unthrottle => { number: 6, name: "UNTHROTTLE" },
+        Fork => { number: 7, name: "FORK" },
+        Read => { number: 8, name: "READ" },
+        Sample => { number: 9, name: "SAMPLE" },
+        Mmap2 => { number: 10, name: "MMAP2" },
+        Aux => { number: 11, name: "AUX" },
+        ItraceStart => { number: 12, name: "ITRACE_START" },
+        LostSamples => { number: 13, name: "LOST_SAMPLES" },
+        Switch => { number: 14, name: "SWITCH" },
+        SwitchCpuWide => { number: 15, name: "SWITCH_CPU_WIDE" },
+        Namespaces => { number: 16, name: "NAMESPACES" },
+        Ksymbol => { number: 17, name: "KSYMBOL" },
+        BpfEvent => { number: 18, name: "BPF_EVENT" },
+        Cgroup => { number: 19, name: "CGROUP" },
+        TextPoke => { number: 20, name: "TEXT_POKE" },
+        AuxOutputHwId => { number: 21, name: "AUX_OUTPUT_HW_ID" },
+        CallchainDeferred => { number: 22, name: "CALLCHAIN_DEFERRED" },
+        Attr => { number: 64, name: "ATTR" },
+        EventType => { number: 65, name: "EVENT_TYPE" },
+        TracingData => { number: 66, name: "TRACING_DATA" },
+        BuildId => { number: 67, name: "BUILD_ID" },
+        FinishedRound => { number: 68, name: "FINISHED_ROUND" },
+        IdIndex => { number: 69, name: "ID_INDEX" },
+        AuxtraceInfo => { number: 70, name: "AUXTRACE_INFO" },
+        Auxtrace => { number: 71, name: "AUXTRACE" },
+        AuxtraceError => { number: 72, name: "AUXTRACE_ERROR" },
+        ThreadMap => { number: 73, name: "THREAD_MAP" },
+        CpuMap => { number: 74, name: "CPU_MAP" },
+        StatConfig => { number: 75, name: "STAT_CONFIG" },
+        Stat => { number: 76, name: "STAT" },
+        StatRound => { number: 77, name: "STAT_ROUND" },
+        EventUpdate => { number: 78, name: "EVENT_UPDATE" },
+        TimeConv => { number: 79, name: "TIME_CONV" },
+        Feature => { number: 80, name: "FEATURE" },
+        Compressed => { number: 81, name: "COMPRESSED" },
+        FinishedInit => { number: 82, name: "FINISHED_INIT" },
+        Compressed2 => { number: 83, name: "COMPRESSED2" },
+        BpfMetadata => { number: 84, name: "BPF_METADATA" },
+        SchedstatCpu => { number: 85, name: "SCHEDSTAT_CPU" },
+        SchedstatDomain => { number: 86, name: "SCHEDSTAT_DOMAIN" },
+    }
 }
 
-kinds! {
-    Mmap = 1 => "MMAP",
-    Lost = 2 => "LOST",
-    Comm = 3 => "COMM",
-    Exit = 4 => "EXIT",
-    Throttle = 5 => "THROTTLE",
-    Unthrottle = 6 => "UNTHROTTLE",
-    Fork = 7 => "FORK",
-    Read = 8 => "READ",
-    Sample = 9 => "SAMPLE",
-    Mmap2 = 10 => "MMAP2",
-    Aux = 11 => "AUX",
-    ItraceStart = 12 => "ITRACE_START",
-    LostSamples = 13 => "LOST_SAMPLES",
-    Switch = 14 => "SWITCH",
-    SwitchCpuWide = 15 => "SWITCH_CPU_WIDE",
-    Namespaces = 16 => "NAMESPACES",
-    Ksymbol = 17 => "KSYMBOL",
-    BpfEvent = 18 => "BPF_EVENT",
-    Cgroup = 19 => "CGROUP",
-    TextPoke = 20 => "TEXT_POKE",
-    AuxOutputHwId = 21 => "AUX_OUTPUT_HW_ID",
-    CallchainDeferred = 22 => "CALLCHAIN_DEFERRED",
-    Attr = 64 => "ATTR",
-    EventType = 65 => "EVENT_TYPE",
-    TracingData = 66 => "TRACING_DATA",
-    BuildId = 67 => "BUILD_ID",
-    FinishedRound = 68 => "FINISHED_ROUND",
-    IdIndex = 69 => "ID_INDEX",
-    AuxtraceInfo = 70 => "AUXTRACE_INFO",
-    Auxtrace = 71 => "AUXTRACE",
-    AuxtraceError = 72 => "AUXTRACE_ERROR",
-    ThreadMap = 73 => "THREAD_MAP",
-    CpuMap = 74 => "CPU_MAP",
-    StatConfig = 75 => "STAT_CONFIG",
-    Stat = 76 => "STAT",
-    StatRound = 77 => "STAT_ROUND",
-    EventUpdate = 78 => "EVENT_UPDATE",
-    TimeConv = 79 => "TIME_CONV",
-    Feature = 80 => "FEATURE",
-    Compressed = 81 => "COMPRESSED",
-    FinishedInit = 82 => "FINISHED_INIT",
-    Compressed2 = 83 => "COMPRESSED2",
-    BpfMetadata = 84 => "BPF_METADATA",
-    SchedstatCpu = 85 => "SCHEDSTAT_CPU",
-    SchedstatDomain = 86 => "SCHEDSTAT_DOMAIN",
-}
+/// each record type by its number, built from [`Kind::ALL`] once, since every record a walk reads
+/// is looked up by its number.
+const BY_NUMBER: [Option<Kind>; 128] = {
+    let mut table = [None; 128];
+    let mut at = 0;
+    while at < Kind::ALL.len() {
+        let kind = Kind::ALL[at];
+        table[kind.number() as usize] = Some(kind);
+        at += 1;
+    }
+    table
+};
 
 impl Kind {
-    fn number(self) -> u32 {
-        self as u32
+    fn of(number: u32) -> Option<Self> {
+        BY_NUMBER.get(number as usize).copied().flatten()
     }
 }
 
@@ -150,7 +138,7 @@ pub struct Sample {
     pub cpu: u32,
     pub at_ns: u64,
     pub kernel: Vec<u64>,
-    /// its user frames' addresses, innermost first, where the capture records user chains; empty
+    /// its user frames' addresses, innermost first, where the capture records user chains. empty
     /// in one recorded with `--kernel-callchains`.
     pub user: Vec<u64>,
     /// the address the event names, for an event recorded with `-d`, such as a fault's.
@@ -167,7 +155,7 @@ pub struct Mapping {
     pub len: u64,
     pub pgoff: u64,
     pub file: String,
-    /// the mapped file's identity, from an MMAP2 record that carries it; none from an MMAP record,
+    /// the mapped file's identity, from an MMAP2 record that carries it. none from an MMAP record,
     /// or one carrying a build id in its place.
     pub id: Option<FileId>,
 }
@@ -246,10 +234,11 @@ pub struct Loss {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Losses {
     places: Vec<Loss>,
-    /// what LOST_SAMPLES records with no time give: perf writes one per event and CPU as the
+    /// what LOST_SAMPLES records with no time give. perf writes one per event and CPU as the
     /// capture ends, counting every record that event lost (tools/perf/builtin-record.c's
-    /// `record__read_lost_samples` at linux-7.3), so it places nothing the LOST records didn't,
-    /// and the rest were never followed by a record in their buffer: they lie past its last one.
+    /// `record__read_lost_samples` at linux-7.3). so it places nothing the LOST records didn't.
+    /// the records it counts past theirs were never followed by a record in their buffer, so they
+    /// lie past its last one.
     counted: u64,
     all: Reach,
     by_cpu: BTreeMap<u32, Reach>,
@@ -331,18 +320,21 @@ impl Losses {
     }
 }
 
-/// one event's attribute: which fields its samples carry and whether its other records carry
-/// them too, the ids its samples name it by, the clock its times are on, none when it names none,
-/// and where a wakeup tracepoint's raw record holds the woken task's pid, none for any other
-/// event.
+/// one event's attribute, as the capture's header gives it.
 #[derive(Debug, Clone)]
 struct Attr {
+    /// which fields its samples carry.
     sample_type: u64,
+    /// whether its records other than samples carry the sample id fields too.
     sample_id_all: bool,
+    /// the ids its samples name it by.
     ids: Vec<u64>,
+    /// the clock its times are on, none when it names none.
     clock: Option<i32>,
+    /// where a wakeup tracepoint's raw record holds the woken task's pid, none for any other
+    /// event.
     waking: Option<usize>,
-    /// the events between two samples, `sample_period`, for an event sampled at a fixed period;
+    /// the events between two samples, `sample_period`, for an event sampled at a fixed period.
     /// none for one sampled at a frequency, whose period moves sample to sample.
     period: Option<u64>,
     /// whether the event is perf's dummy, a software event that counts nothing.
@@ -568,7 +560,7 @@ fn spans_of(file: &File, data_at: u64, end: u64, pieces: usize) -> Result<Vec<(u
 /// perf's `report --stats` totals are these counts, its TOTAL their sum, so a capture is counted on
 /// every core rather than by perf on one. every record the kernel wrote has to name one of the
 /// capture's own events, so a capture with a record from another capture in it is refused where
-/// that record lies: perf's `report -D` stops there without a word, and every read after it misses
+/// that record lies. perf's `report -D` stops there without a word, and every read after it misses
 /// the rest. a capture of compressed records is refused, since the events inside them aren't
 /// counted here.
 pub fn record_counts(path: &Path) -> Result<BTreeMap<u32, u64>, String> {
@@ -770,7 +762,7 @@ fn header(file: &File, path: &Path) -> Result<Header, String> {
     }
     // each entry is perf's `struct perf_file_attr`: the event's attribute, then the section of its
     // ids, and the header's size counts both. `clockid` is the attribute's i32 at 92
-    // (include/uapi/linux/perf_event.h at linux-7.3); an attribute too old to reach it names no
+    // (include/uapi/linux/perf_event.h at linux-7.3). an attribute too old to reach it names no
     // clock.
     if attr_size < 16 + 48 {
         return Err(format!(
@@ -818,7 +810,7 @@ fn header(file: &File, path: &Path) -> Result<Header, String> {
                 true => waking.get(&u64_at(entry, 8)).copied(),
                 false => None,
             },
-            // `sample_period` and `sample_freq` share the word at offset 16; the flag says which.
+            // `sample_period` and `sample_freq` share the word at offset 16. the flag says which.
             period: (flags & FREQ == 0).then(|| u64_at(entry, 16)),
             // the attribute's type, then its config at 8: PERF_TYPE_SOFTWARE and
             // PERF_COUNT_SW_DUMMY (include/uapi/linux/perf_event.h at linux-7.3).
@@ -1182,10 +1174,10 @@ fn names_its_event(kind: u32, record: &[u8], attrs: &[Attr]) -> Result<(), Strin
     }
 }
 
-/// the event id `record` carries, a sample's or another record's sample id fields': at a fixed
-/// place when the events carry `IDENTIFIER`, its first field for a sample and its last for
-/// another record; otherwise where `ID` falls in the layout every event shares, as perf records
-/// a `-d` capture and its dummy, with `ID` and no `IDENTIFIER`. none when the events carry
+/// the event id `record` carries, a sample's or another record's sample id fields'. it sits at a
+/// fixed place when the events carry `IDENTIFIER`, its first field for a sample and its last for
+/// another record. otherwise it's where `ID` falls in the layout every event shares, as perf
+/// records a `-d` capture and its dummy, with `ID` and no `IDENTIFIER`. none when the events carry
 /// neither, or differ in layout.
 fn event_id(sample: bool, record: &[u8], attrs: &[Attr]) -> Result<Option<u64>, String> {
     let kind = attrs[0].sample_type;
@@ -1253,11 +1245,11 @@ fn sample_id(record: &[u8], attrs: &[Attr]) -> Result<Option<SampleId>, String> 
 }
 
 /// a sample's fields, in the order the kernel writes them (perf_event.h's PERF_RECORD_SAMPLE), of
-/// those a context-switch or wakeup capture has; a field this doesn't read before the callchain
+/// those a context-switch or wakeup capture has. a field this doesn't read before the callchain
 /// refuses it. a context-switch sample is kept with its kernel frames, and a wakeup with them and
-/// the task it woke, from its raw record. gives the time and CPU of every sample kept or not,
-/// inside the windows or not: a round's span of times is made from them, and a loss is placed
-/// after them.
+/// the task it woke, from its raw record. it gives the time and CPU of every sample, kept or not,
+/// inside the windows or not, since a round's span of times is made from them and a loss is
+/// placed after them.
 fn sample(
     record: &[u8],
     attrs: &[Attr],
@@ -1266,7 +1258,7 @@ fn sample(
 ) -> Result<Option<(u64, u32)>, String> {
     let attr = attr_of(attrs, event_id(true, record, attrs)?)?;
     let kind = attr.sample_type;
-    // perf's dummy event only carries the side records; a sample of it says nothing.
+    // perf's dummy event only carries the side records. a sample of it says nothing.
     if attr.dummy {
         return Ok(None);
     }
@@ -1383,7 +1375,7 @@ fn sample(
 }
 
 /// a COMM record of any thread, since a runtime's workers and a wakeup's waker are threads that
-/// aren't their process's main one, with its time from the sample id fields at its end; one whose
+/// aren't their process's main one, with its time from the sample id fields at its end. one whose
 /// event adds no time is passed over.
 fn comm(record: &[u8], attrs: &[Attr], out: &mut Vec<Comm>) -> Result<(), String> {
     let (pid, tid) = ids(record, 0)?;
@@ -1409,10 +1401,10 @@ fn comm(record: &[u8], attrs: &[Attr], out: &mut Vec<Comm>) -> Result<(), String
 }
 
 /// a LOST or LOST_SAMPLES record. one stamped with a time and a CPU is a loss placed after the
-/// last switch sample on that CPU the walk has seen; one with no time is a count perf wrote as the
+/// last switch sample on that CPU the walk has seen. one with no time is a count perf wrote as the
 /// capture ended, which places nothing.
 fn lost(record: &[u8], kind: Kind, attrs: &[Attr], walked: &mut Walked) -> Result<(), String> {
-    // LOST is the event's id then the count; LOST_SAMPLES is the count alone.
+    // LOST is the event's id then the count. LOST_SAMPLES is the count alone.
     let lost = field(record, if kind == Kind::Lost { 8 } else { 0 })?;
     match sample_id(record, attrs)? {
         Some(SampleId {
@@ -1462,7 +1454,7 @@ fn mapping(
     attrs: &[Attr],
     out: &mut Vec<Mapping>,
 ) -> Result<(), String> {
-    // pid, tid, addr, len, pgoff; MMAP2 then has 24 bytes of device or build id, prot and flags.
+    // pid, tid, addr, len, pgoff. MMAP2 then has 24 bytes of device or build id, prot and flags.
     let name_at = match kind {
         Kind::Mmap2 => 32 + 24 + 4 + 4,
         _ => 32,
@@ -1544,7 +1536,7 @@ impl Symbols {
     }
 
     /// whether these symbols are the boot's that recorded a capture whose kernel image was at
-    /// `capture_text`: a boot moves the kernel, and another boot's symbols would name the wrong
+    /// `capture_text`. a boot moves the kernel, and another boot's symbols would name the wrong
     /// functions.
     pub fn check(&self, capture_text: Option<u64>) -> Result<(), String> {
         match (capture_text, self.text) {
@@ -1928,9 +1920,9 @@ pub(crate) mod tests {
         thread_switch(tid, tid, cpu, at_ns, (kernel, &[]))
     }
 
-    /// [`switch`] of thread `tid` of process `pid`.
-    /// with `user` frames after the kernel's, each run of frames led by its context's marker, as a
-    /// capture recorded without `--kernel-callchains` writes them.
+    /// [`switch`] of thread `tid` of process `pid`, with `user` frames after the kernel's, each
+    /// run of frames led by its context's marker, as a capture recorded without
+    /// `--kernel-callchains` writes them.
     pub(crate) fn thread_switch(
         pid: u32,
         tid: u32,
@@ -2057,7 +2049,7 @@ pub(crate) mod tests {
     }
 
     // a capture on perf's default clock, or on a clock other than the monotonic one, is refused
-    // by name, whether it's read here or decoded by another program; one on the monotonic clock
+    // by name, whether it's read here or decoded by another program. one on the monotonic clock
     // reads.
     #[test]
     fn a_capture_on_a_clock_other_than_the_monotonic_one_is_refused() {
@@ -2081,7 +2073,7 @@ pub(crate) mod tests {
     }
 
     // a capture sampled at a fixed period gives that period, the time each of its samples stands
-    // for; one sampled at a frequency is refused by name, since its samples each stand for a
+    // for. one sampled at a frequency is refused by name, since its samples each stand for a
     // different time.
     #[test]
     fn a_fixed_period_is_read_and_a_frequency_refused() {
@@ -2214,7 +2206,7 @@ pub(crate) mod tests {
     }
 
     // a loss is placed after the last switch sample on its CPU before it, read from an earlier
-    // piece when the cut falls between them, and before the record stamped with its time; perf's
+    // piece when the cut falls between them, and before the record stamped with its time. perf's
     // count as the capture ends places nothing. whether a stretch could hold it follows from that
     // place and its CPU.
     #[test]
@@ -2267,7 +2259,7 @@ pub(crate) mod tests {
     }
 
     // a switch capture without chains, perf's shape for `bar faults`, has its switches read by
-    // where `ID` falls in the layout both events share, with their thread, CPU and time; the
+    // where `ID` falls in the layout both events share, with their thread, CPU and time. the
     // dummy's samples aren't read.
     #[test]
     fn a_switch_capture_without_chains_is_read_by_its_id() {
@@ -2293,7 +2285,7 @@ pub(crate) mod tests {
 
     // a planted capture's samples come back with their thread, CPU, time and kernel frames, and
     // a fault recorded with its address keeps it, with no callchain, and each mapping record
-    // comes back whole with its time, whichever window it's in; the tracking event's samples, the
+    // comes back whole with its time, whichever window it's in. the tracking event's samples, the
     // dummy's, aren't read.
     #[test]
     fn a_fault_keeps_its_address_and_a_mapping_its_file() {
@@ -2459,7 +2451,7 @@ pub(crate) mod tests {
     }
 
     // a capture's records come back counted by type, every record once, and print as perf's
-    // `report --stats` prints them; one holding compressed records is refused, since its events
+    // `report --stats` prints them. one holding compressed records is refused, since its events
     // aren't counted.
     #[test]
     fn a_capture_s_records_are_counted_by_type_as_perf_counts_them() {
@@ -2540,7 +2532,7 @@ pub(crate) mod tests {
     }
 
     // a planted capture of wakeups reads as the task that woke each, the task it woke, when and
-    // where, with its kernel frames, every thread's COMM kept, since a waker is any thread; a
+    // where, with its kernel frames, every thread's COMM kept, since a waker is any thread. a
     // context-switch capture's samples aren't wakeups.
     #[test]
     fn a_planted_capture_of_wakeups_reads_as_its_wakers_and_wakees() {

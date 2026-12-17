@@ -4,8 +4,8 @@ pub mod overhead;
 /// the items a salt appends to a crate root, which change the crate's outputs and its dependents'
 /// and nothing a binary links. an unnamed const changes the crate's metadata and makes no code. a
 /// `#[used]` static named `name`, only in the crate's own test build, makes its test binary differ
-/// too: in the library, `#[used]` would keep it in every binary that links the crate, growing each
-/// with every salted crate it links, so a salted build would link a heavier program than an
+/// too. in the library, `#[used]` would keep it in every binary that links the crate, growing
+/// each with every salted crate it links. so a salted build would link a heavier program than an
 /// unsalted one.
 pub fn salt(name: &str, value: u64) -> String {
     format!("\nconst _: u64 = {value};\n#[cfg(test)]\n#[used]\nstatic {name}: u64 = {value};\n")
@@ -57,10 +57,10 @@ mod tests {
         built
     }
 
-    // a salted build makes different outputs from an unsalted one, so no two candidates share one,
-    // and outputs of the same size: within 1 KiB each, room for the salt's own few items and their
-    // names, where a salt that changes what a binary links grows a test binary by kilobytes for
-    // each salted crate it links.
+    // a salted build makes different outputs from an unsalted one, so no two candidates share one.
+    // its outputs are the same size within 1 KiB each, room for the salt's own few items and their
+    // names. a salt that changes what a binary links grows a test binary by kilobytes for each
+    // salted crate it links.
     #[test]
     fn a_salt_changes_every_output_and_no_output_s_size() {
         let nz = |n| NonZeroU32::new(n).unwrap();

@@ -1,11 +1,11 @@
 //! where a bar's Shikumi build places Shikumi's own directories, for a diagnostic that moves one
-//! of them to another filesystem: the one definition of the directories a build can place, read
-//! by the bar's options, the records and counts it writes, and the verdict, which shows a placed
-//! build's rows only as diagnostics. a build that places nothing leaves the layout Shikumi makes,
-//! and its records carry no placement.
+//! of them to another filesystem. it holds the one definition of the directories a build can
+//! place. a build that places nothing leaves the layout Shikumi makes, and its records carry no
+//! placement. docs/bench/bar.md, under "Placed directories, a diagnostic", says how the bar and
+//! the verdict use it.
 //!
-//! what's placed is moved by a link to a directory under the place given, and the round's end
-//! removes what the round put there.
+//! what's placed is moved by a link to a directory under the place given. the round's end removes
+//! what the round put there.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -64,8 +64,8 @@ impl Placement {
     pub fn distinct<'a>(placements: impl IntoIterator<Item = &'a Self>) -> Result<(), String> {
         let mut seen = std::collections::BTreeSet::new();
         for placement in placements {
-            // one build may place several directories under one place; each has its own name
-            // in the round's directory there.
+            // one build may place several directories under one place. each has its own name in
+            // the round's directory there.
             let places: std::collections::BTreeSet<&str> =
                 placement.0.values().map(Text::as_str).collect();
             for place in places {
@@ -144,8 +144,8 @@ impl Placement {
     }
 
     /// whether round `round`'s placed paths still lead where they were placed once its builds are
-    /// done: each is still the link to its place, never a file or directory Shikumi or SQLite
-    /// made in its stead, and the state database was made in its place.
+    /// done. each has to still be the link to its place, never a file or directory Shikumi or
+    /// SQLite made in its stead. the state database has to have been made in its place.
     pub fn check(&self, round: u32, state: &Path) -> Result<(), String> {
         for &what in self.0.keys() {
             let placed = self
@@ -216,10 +216,9 @@ mod tests {
     use super::*;
 
     // every directory a run can place is placed by a link to a directory of the round's own, made
-    // before the round, and its round's end takes what's under the place away. the state
-    // database is a link to a file in its place, where SQLite writes its log and shared memory,
-    // which the check holds: a database opened through the link has both in the place while it's
-    // open, and none beside the link.
+    // before the round. its round's end takes what's under the place away. the state database is
+    // a link to a file in its place, where SQLite writes its log and shared memory. a database
+    // opened through the link has both in the place while it's open, and none beside the link.
     #[test]
     fn every_placeable_directory_lands_in_its_place_with_the_database_s_log() {
         let directory = tempfile::tempdir().unwrap();
@@ -297,5 +296,19 @@ mod tests {
         ];
         assert!(Placement::new(twice).unwrap_err().contains("twice"));
         assert_eq!(Placement::new(Vec::new()).unwrap().named(), None);
+    }
+
+    // the bar's page names the placeable directories in one sentence: every one of them, and no
+    // other name.
+    #[test]
+    fn the_bar_page_names_every_placeable_directory() {
+        let page = include_str!("../../docs/bench/bar.md");
+        let sentence = page
+            .split("\n\n")
+            .find(|paragraph| paragraph.starts_with("The directories are "))
+            .expect("the bar's page names the directories a build can place");
+        let named: Vec<&str> = sentence.split('`').skip(1).step_by(2).collect();
+        let placeable: Vec<&str> = Placeable::ALL.iter().map(|place| place.as_str()).collect();
+        assert_eq!(named, placeable, "{sentence}");
     }
 }

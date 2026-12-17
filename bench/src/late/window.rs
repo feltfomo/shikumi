@@ -1,7 +1,6 @@
-//! a thread's whole window from a per-thread capture that kept its switch records: on its CPU,
-//! waiting for one, and off it by the kernel chain its last context-switch sample before each
-//! switch-out took, with the time no record says anything of as the remainder. it reads any
-//! thread a capture followed, the bench's own included, so it isn't tied to a build's trace.
+//! a thread's whole window from a per-thread capture that kept its switch records, split by what
+//! it spent each stretch on, with the time no record says anything of as the remainder. it reads
+//! any thread a capture followed, the bench's own included, so it isn't tied to a build's trace.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -52,8 +51,8 @@ pub struct Window {
 pub struct PartTime {
     pub ns: u64,
     pub stretches: u32,
-    /// its longest stretch, its start and end on the capture's clock, as clipped to the window;
-    /// the earliest of equal ones.
+    /// its longest stretch, its start and end on the capture's clock, as clipped to the window.
+    /// of equal ones, the earliest.
     pub longest: (u64, u64),
 }
 
@@ -64,9 +63,12 @@ impl Window {
     }
 }
 
-/// which part of a capture a reading covers: the threads it names, every thread when it names
-/// none, from `from_ns` to `to_ns` on the capture's clock, each thread's first and last record
-/// where it names no end, and how many frames past the scheduler's name an off-CPU chain.
+/// which part of a capture a reading covers:
+///
+/// - the threads it names, every thread when it names none.
+/// - from `from_ns` to `to_ns` on the capture's clock, each thread's first and last record where
+///   it names no end.
+/// - how many frames past the scheduler's name an off-CPU chain.
 #[derive(Debug, Clone)]
 pub struct Bounds {
     pub tids: Vec<i64>,
@@ -445,10 +447,10 @@ mod tests {
         assert_eq!(window.accounted_ns(), window.to_ns - window.from_ns);
     }
 
-    // the same planted window names each part's longest stretch with its ends: on its CPU, the
-    // first of its two half seconds; in the metadata read, the first of its two two-second waits;
-    // the lock wait, the CPU wait and the unsampled stretch, their only one. the sums and counts
-    // stay as they were, and the printed line for a part only gains its longest at its end.
+    // the same planted window names each part's longest stretch with its ends. on its CPU it's
+    // the first of its two half seconds, and in the metadata read the first of its two two-second
+    // waits. the lock wait, the CPU wait and the unsampled stretch have only one. the sums and
+    // counts stay as they were, and the printed line for a part only gains its longest at its end.
     #[test]
     fn a_planted_window_names_each_part_s_longest_stretch() {
         let text = [

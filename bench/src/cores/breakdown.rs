@@ -1,7 +1,9 @@
-//! a record read into rows: the exact totals beside the sampled rows inside them, each total's
-//! rows ending in a remainder of its own, the job's steps beside those, and the table they render
-//! as. a reading sums in nanoseconds: /proc's ticks are a whole number of nanoseconds each, which
-//! reading a record holds, and cpu.stat counts microseconds, so every sum is exact and only
+//! a record read into rows, and the table they render as. the rows are the exact totals beside
+//! the sampled rows inside them, each total's rows ending in a remainder of its own, and the job's
+//! steps beside those.
+//!
+//! a reading sums in nanoseconds. /proc's ticks are a whole number of nanoseconds each, which
+//! reading a record holds, and cpu.stat counts microseconds. so every sum is exact and only
 //! rendering rounds.
 
 use std::collections::hash_map::Entry;
@@ -19,11 +21,11 @@ use crate::record::CpuTime;
 const CLAIM_WINDOW_NS: u64 = 1_000_000_000;
 
 /// how long before a build activity's start line its user's first process may appear for the
-/// build to claim it: the line reaches the recorder through a pipe, while the sampler may already
+/// build to claim it. the line reaches the recorder through a pipe, while the sampler may already
 /// have seen the build's first process, up to a sample's stretch before.
 const CLAIM_LEAD_NS: u64 = 2 * INTERVAL.as_nanos() as u64;
 
-/// how many parents a process's ancestry is followed through: a pid reused while the old
+/// how many parents a process's ancestry is followed through. a pid reused while the old
 /// process's children still name it could close a loop.
 const PARENT_DEPTH: usize = 1024;
 
@@ -71,8 +73,8 @@ pub struct Step {
     pub usage: Usage,
 }
 
-/// one bucket of the run's time: the machine's busy nanoseconds and each step's that had any, by
-/// step index, in index order.
+/// one bucket of the run's time. `steps` holds each step's busy nanoseconds that had any, by step
+/// index, in index order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Bucket {
     pub machine: u64,
@@ -81,9 +83,9 @@ pub struct Bucket {
 
 /// a record broken down, every CPU time in nanoseconds. the machine's busy time is the job's
 /// cgroup's exact total, the daemon connections' exact totals, the command's processes moved out
-/// of its cgroup, the other processes, and `remainder`; each exact total holds sampled rows and a
+/// of its cgroup, the other processes, and `remainder`. each exact total holds sampled rows and a
 /// remainder of its own. where the record has no total for the job, the command's tree, the
-/// recorder and the other processes in its cgroup stand in its place, and where it has no daemon
+/// recorder and the other processes in its cgroup stand in its place. where it has no daemon
 /// units, the builds' rows and `unattributed` stand in theirs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Breakdown {
@@ -93,8 +95,8 @@ pub struct Breakdown {
     pub machine: u64,
     pub machine_source: MachineSource,
     /// the machine's busy time from /proc/stat's busy fields, which the kernel counts by sampling
-    /// each CPU at its timer tick: beside `machine` for comparison, and `machine` itself where the
-    /// record has no run time.
+    /// each CPU at its timer tick. it's beside `machine` for comparison, and `machine` itself
+    /// where the record has no run time.
     pub tick_sampled: u64,
     /// the command's process tree first, its processes in the job's cgroup alone where the record
     /// has one, then each build that claimed its user, in the order the builds started.
@@ -119,24 +121,28 @@ pub struct Breakdown {
     /// sampled.
     pub other: Usage,
     /// the machine's interrupt time, one sum over every CPU of its irq and softirq ticks' growth
-    /// from /proc/stat, which the kernel samples at its timer tick; none in a record from before
+    /// from /proc/stat, which the kernel samples at its timer tick. none in a record from before
     /// samples said.
     pub interrupts: Option<u64>,
-    /// `machine` less everything beside it, `interrupts` included: what a process no sample saw
-    /// used outside the job's cgroup and the daemon's units, what one used before its first sample
-    /// or after its last, and the error of the interrupts' tick sampling. schedstat's run time
-    /// counts an interrupt only where it lands while a task runs, so the tick-sampled interrupts
-    /// can pass it, and the remainder can go negative by them, as it can from /proc/stat's busy,
-    /// whose tick sampling can miss runs that the processes' own times count.
+    /// `machine` less everything beside it, `interrupts` included. it holds:
+    ///
+    /// - what a process no sample saw used outside the job's cgroup and the daemon's units;
+    /// - what one used before its first sample or after its last;
+    /// - the error of the interrupts' tick sampling.
+    ///
+    /// schedstat's run time counts an interrupt only where it lands while a task runs. so the
+    /// tick-sampled interrupts can pass it, and the remainder can go negative by them. it can as
+    /// well from /proc/stat's busy, whose tick sampling can miss runs the processes' own times
+    /// count.
     pub remainder: i128,
-    /// build activities that claimed no user: none appeared after them, or several did.
+    /// build activities that claimed no user, since none appeared after them or several did.
     pub unclaimed_builds: usize,
     pub bucket_ns: NonZeroU64,
     pub buckets: Vec<Bucket>,
     pub recorder_cpu: CpuTime,
     /// from the command's start to the end line.
     pub run_wall_ns: u64,
-    /// the job's own steps, by start, outside the rows above: they nest and overlap.
+    /// the job's own steps, by start, outside the rows above, since they nest and overlap.
     pub job_steps: Vec<JobStep>,
     /// the job's steps that ran in cgroups of their own under the job's, rows inside its total,
     /// in the order they started.
@@ -181,9 +187,9 @@ pub struct JobTotal {
     pub path: String,
     pub ns: u64,
     /// `ns` less the step cgroups' rows, and the command's tree's row, the recorder's and the
-    /// cgroup's other processes', which count only processes listed outside the step cgroups:
-    /// what processes too short-lived for a sample, and processes before their first sample, used
-    /// in the cgroup outside every step's.
+    /// cgroup's other processes', which count only processes listed outside the step cgroups.
+    /// it's what processes too short-lived for a sample, and processes before their first
+    /// sample, used in the cgroup outside every step's.
     pub remainder: i128,
 }
 
@@ -199,33 +205,37 @@ pub struct DaemonDuring {
 /// the Nix daemon's connection units' exact CPU over the run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonTotal {
-    /// the units whose client was a process of the command's tree at a sample the unit was live
-    /// in, and their CPU: from a unit's first read if it was live at the first sample, from zero
-    /// if it opened later, to its last read.
+    /// how many units had a process of the command's tree as their client at a sample the unit
+    /// was live in.
     pub job_units: usize,
+    /// those units' CPU. a unit counts from its first read if it was live at the first sample,
+    /// from zero if it opened later, to its last read.
     pub job_ns: u64,
-    /// every other unit, those whose names don't parse among them, and their CPU, counted alike.
+    /// how many other units there were, those whose names don't parse among them.
     pub other_units: usize,
+    /// the other units' CPU, counted as `job_ns` is.
     pub other_ns: u64,
-    /// the daemon's own work for the job, its units' CPU in each stretch between two samples less
-    /// what build users' processes used there, during each innermost job step, a stretch spread
-    /// evenly over its time and shared evenly among the steps over it, in the order they started.
+    /// the daemon's own work for the job during each innermost job step, in the order they
+    /// started. it's the units' CPU in each stretch between two samples less what build users'
+    /// processes used there. a stretch is spread evenly over its time and shared evenly among the
+    /// steps over it.
     pub during_steps: Vec<DaemonDuring>,
     /// the same outside every job step.
     pub outside_steps: i128,
-    /// `job_ns` less the builds' rows, `unattributed` and the two lines above: what a unit used
-    /// that its reads don't place in a stretch, and the build processes of other connections the
-    /// build users can't tell apart, so it's signed.
+    /// `job_ns` less the builds' rows, `unattributed` and the two lines above, so it's signed. it
+    /// holds what a unit used that its reads don't place in a stretch, and the build processes of
+    /// other connections the build users can't tell apart.
     pub remainder: i128,
-    /// the job's units that closed between two reads, and the wall from each one's last read to
-    /// the sample that found it gone, summed: what they used in that wall is in no line.
+    /// how many of the job's units closed between two reads.
     pub closed_unread: usize,
+    /// the wall from each such unit's last read to the sample that found it gone, summed. what
+    /// they used in that wall is in no line.
     pub unread_wall_ns: u64,
     /// the units whose names don't parse, each with why.
     pub unparsed: Vec<String>,
 }
 
-/// one job step of a record: a start mark paired with its end, and what ran inside it. a stretch
+/// one job step of a record, a start mark paired with its end, and what ran inside it. a stretch
 /// between two samples that the step covers part of is counted for that part, so its CPU is an
 /// estimate where it isn't whole stretches, unlike the exact rows.
 #[derive(Debug, Clone, PartialEq)]
@@ -241,9 +251,9 @@ pub struct JobStep {
     pub command_ns: f64,
     /// the machine's busy time inside it, in nanoseconds.
     pub machine_ns: f64,
-    /// what a flush step's start mark said the kernel had yet to write; none for any other step.
+    /// what a flush step's start mark said the kernel had yet to write. none for any other step.
     pub writeback: Option<Writeback>,
-    /// the step cgroup its start mark says it runs in; none for a step that runs uncounted, or
+    /// the step cgroup its start mark says it runs in. none for a step that runs uncounted, or
     /// that marks no cgroup.
     pub cgroup: Option<Text>,
 }
@@ -273,14 +283,14 @@ impl JobStep {
     }
 }
 
-/// one stretch between two samples: when it was and the nanoseconds it held, for the job steps.
+/// one stretch between two samples, with the nanoseconds it held, for the job steps.
 #[derive(Debug, Clone, PartialEq)]
 struct Stretch {
     from: u64,
     to: u64,
     command: u64,
     machine: u64,
-    /// what build users' processes used in it, sampled: the builds' rows and `unattributed`.
+    /// what build users' processes used in it, sampled, the builds' rows and `unattributed`.
     built: u64,
     /// `command` by program.
     programs: Vec<StretchProgram>,
@@ -333,7 +343,7 @@ pub struct Program {
 #[derive(Clone, Copy)]
 struct Tracked {
     ticks: u64,
-    /// what it had reaped from its children at its last sample; none in a record before 2.6.
+    /// what it had reaped from its children at its last sample. none in a record before 2.6.
     reaped: Option<u64>,
     ppid: u32,
 }
@@ -366,7 +376,7 @@ enum Owner {
 /// breaks `record` down by step, with cores busy over time in buckets `bucket_ns` wide. a
 /// process's CPU over a stretch between two samples is the growth of its user and system
 /// ticks between them, charged at the later one. a process first seen mid-run counts from its
-/// first sample: what it used before that is in an exact total or a remainder, not its row.
+/// first sample. what it used before that is in an exact total or a remainder, not its row.
 pub fn breakdown(record: &Record, bucket_ns: NonZeroU64) -> Breakdown {
     let header = &record.header;
     let excluded = |uid: u32| uid == header.uid || uid == 0;
@@ -452,11 +462,11 @@ pub fn breakdown(record: &Record, bucket_ns: NonZeroU64) -> Breakdown {
         for process in &sample.processes {
             let ticks = process.user_ticks + process.system_ticks;
             let was = state.get(&process.key()).copied();
-            // a child that started and ended between two samples was never listed: its CPU
+            // a child that started and ended between two samples was never listed. its CPU
             // reaches the record only as the growth of its parent's reaped ticks.
-            // a process the first sample didn't list started during the run, since every sample
-            // lists every process, so all it has used is the run's; the first sample's are where
-            // the run began.
+            // a process the first sample didn't list started during the run, since the first
+            // sample lists every process. so all it has used is the run's. the first sample's
+            // processes are where the run began.
             let born = was.is_none() && previous.is_some();
             let reaped_before = match was {
                 Some(was) => was.reaped,
@@ -791,14 +801,15 @@ pub fn breakdown(record: &Record, bucket_ns: NonZeroU64) -> Breakdown {
     }
 }
 
-/// the record's step cgroups as a reading follows them: what their marks say, and their reads
-/// sample by sample, each read's growth going to the bucket of the sample it came in and a final
-/// read's growth past the last sampled one to the bucket of the first sample after it.
+/// the record's step cgroups as a reading follows them, from what their marks say and their reads
+/// sample by sample. each read's growth goes to the bucket of the sample it came in. a final
+/// read's growth past the last sampled one goes to the bucket of the first sample after it.
 struct Followed<'a> {
     steps: Vec<Follow<'a>>,
     by_dir: HashMap<&'a str, usize>,
-    /// the steps with a final read, by when it came, and how many of them are settled.
+    /// the steps with a final read, by when it came.
     reads: Vec<usize>,
+    /// how many of `reads` are settled.
     settled: usize,
     uncounted: Vec<UncountedStep>,
     rows: usize,
@@ -991,7 +1002,7 @@ impl<'a> Followed<'a> {
     }
 }
 
-/// adds `usec` of CPU used from `from` to `to` to `own`, by stretch, spread evenly over that time;
+/// adds `usec` of CPU used from `from` to `to` to `own`, by stretch, spread evenly over that time.
 /// a growth with no time between its reads goes to the stretch that ends there.
 fn spread(own: &mut [f64], stretches: &[Stretch], (from, to): (u64, u64), usec: u64) {
     let ns = (usec * 1000) as f64;
@@ -1014,10 +1025,10 @@ fn spread(own: &mut [f64], stretches: &[Stretch], (from, to): (u64, u64), usec: 
     }
 }
 
-/// `own`, a value per stretch, by the innermost job steps of `steps`: each step's share as (its
-/// name, its wall, the value), in the order the steps started, and what no step was open over. a
-/// stretch is spread evenly over its time, and an instant two steps share is shared evenly between
-/// them.
+/// `own`, a value per stretch, by the innermost job steps of `steps`. it gives each step's share
+/// as (its name, its wall, the value), in the order the steps started, and what no step was open
+/// over. a stretch is spread evenly over its time, and an instant two steps share is shared
+/// evenly between them.
 fn during_steps(
     steps: &[JobStep],
     stretches: &[Stretch],
@@ -1038,7 +1049,7 @@ fn during_steps(
         .iter()
         .map(|step| (step.name.clone(), step.wall_ns(), 0.0))
         .collect();
-    // the time the steps' edges cut, each piece with the steps open over all of it, in order:
+    // the time the steps' edges cut, each piece with the steps open over all of it, in order. it's
     // worked out once, so each stretch only walks the pieces it overlaps.
     let mut points: Vec<u64> = counted
         .iter()
@@ -1105,8 +1116,8 @@ fn charge(steps: &mut [JobStep], stretches: &[Stretch]) {
 }
 
 /// a trace's build-wide spans, each a window named by its step on the machine's monotonic clock,
-/// in the order they started. a unit's spans are left out: they overlap, and the unit's process is
-/// the command's own.
+/// in the order they started. a unit's spans are left out, since they overlap and the unit's
+/// process is the command's own.
 pub fn windows(lines: &[shikumi_trace::Line]) -> Vec<(shikumi_trace::Step, u64, u64)> {
     let mut origin = 0;
     let mut windows = Vec::new();
@@ -1186,7 +1197,7 @@ pub struct Part {
     pub span: Option<shikumi_trace::Step>,
     pub from_ns: u64,
     pub to_ns: u64,
-    /// the command's tree's CPU inside it by program, most first; a stretch between two samples
+    /// the command's tree's CPU inside it by program, most first. a stretch between two samples
     /// is spread evenly over its time, since a sample says no more of when inside it the CPU was
     /// spent.
     pub programs: Vec<ProgramCpu>,
@@ -1222,8 +1233,9 @@ pub struct Parts {
     /// their walls add up to the extent's unless spans overlap, which a trace whose steps run one
     /// after another, as a registry's do, never has.
     pub parts: Vec<Part>,
-    /// the extent, and the command's CPU inside it, counted once however spans overlap.
+    /// the extent.
     pub extent: Option<(u64, u64)>,
+    /// the command's CPU inside the extent, counted once however spans overlap.
     pub extent_ns: f64,
     /// the command's CPU before the first span or after the last.
     pub outside_ns: f64,
@@ -1238,7 +1250,7 @@ pub struct Summed {
     pub wall_ns: u64,
     /// by program, most first.
     pub programs: Vec<ProgramCpu>,
-    /// keyed-stage spans' work by kind, added; none where no span of the step said it.
+    /// keyed-stage spans' work by kind, added. none where no span of the step said it.
     pub staging: Option<shikumi_trace::Staging>,
 }
 
@@ -1248,8 +1260,9 @@ pub struct Summed {
 pub struct Together {
     pub summed: Vec<Summed>,
     pub runs: usize,
-    /// the runs' extents' walls and the command's CPU inside them, added.
+    /// the runs' extents' walls, added.
     pub extent_wall_ns: u64,
+    /// the command's CPU inside the runs' extents, added.
     pub extent_ns: f64,
     /// the command's CPU outside every run's extent, added.
     pub outside_ns: f64,
@@ -1340,12 +1353,12 @@ fn cpu_row(text: &mut String, cpu: f64, name: &str) {
     .unwrap();
 }
 
-/// what no row prints: a program's CPU in a part that would read as 0.000 s.
+/// the least CPU of a program a part prints, since less would read as 0.000 s.
 const SHOWN_NS: f64 = 500_000.0;
 
 /// a stretch no span covers that's shorter than this is summed with the others like it into one
-/// row: a trace's back-to-back steps leave microseconds between them.
-const SHORT_NS: u64 = 1_000_000;
+/// row, since a trace's back-to-back steps leave microseconds between them.
+const SHORT_NS: u64 = crate::MS;
 
 /// a part's programs, each under it.
 fn program_rows(text: &mut String, programs: &[ProgramCpu]) {
@@ -1697,10 +1710,10 @@ fn builds(record: &Record) -> Vec<Build<'_>> {
 }
 
 /// for each user `excluded` passes over, the spans it had live processes in. Nix gives a build a
-/// build user of its own for as long as it runs and ends its processes with it (CppNix 2.35.3,
-/// src/libstore/unix/build/derivation-builder.cc, `killSandbox`; Lix 2.95.4,
-/// lix/libstore/platform/linux.cc, `LinuxLocalDerivationGoal::killSandbox`), so a build user's
-/// span is one build's run, give or take a sample at each end.
+/// build user of its own for as long as it runs, and ends its processes with it. so a build
+/// user's span is one build's run, give or take a sample at each end. that's `killSandbox` in
+/// CppNix 2.35.3's src/libstore/unix/build/derivation-builder.cc, and
+/// `LinuxLocalDerivationGoal::killSandbox` in Lix 2.95.4's lix/libstore/platform/linux.cc.
 fn spans(record: &Record, excluded: impl Fn(u32) -> bool) -> BTreeMap<u32, Vec<Span>> {
     let mut live: HashMap<ProcessKey, u32> = HashMap::new();
     let mut count: HashMap<u32, usize> = HashMap::new();
@@ -1749,17 +1762,18 @@ fn spans(record: &Record, excluded: impl Fn(u32) -> bool) -> BTreeMap<u32, Vec<S
     spans
 }
 
-/// how far a build user's span may end from its build's stop for the build to claim it: the stop
+/// how far a build user's span may end from its build's stop for the build to claim it. the stop
 /// line reaches the recorder through a pipe, and the sampler sees the last process gone up to a
 /// sample after it exits.
 const CLAIM_END_NS: u64 = 2 * INTERVAL.as_nanos() as u64;
 
 /// gives each build the one user span that starts from [`CLAIM_LEAD_NS`] before its start to
 /// [`CLAIM_WINDOW_NS`] after it and ends within [`CLAIM_END_NS`] of its stop. builds start in
-/// bursts and Nix reuses a few build users, so a span is matched at both ends: builds that start
-/// together end apart. a build with no such span, or several, claims none, and so does every build
-/// that could claim a span another could too. returns every user with a span that starts near any
-/// build's start, whose processes no claim covers are unattributed rather than other processes.
+/// bursts and Nix reuses a few build users, so a span is matched at both ends, since builds that
+/// start together end apart. a build with no such span, or several, claims none. so does every
+/// build that could claim a span another could too. returns every user with a span that starts
+/// near any build's start, whose processes no claim covers are unattributed rather than other
+/// processes.
 fn claim(builds: &mut [Build<'_>], spans: &BTreeMap<u32, Vec<Span>>) -> BTreeSet<u32> {
     let mut build_uids = BTreeSet::new();
     let mut wanted: HashMap<(u32, u64), usize> = HashMap::new();
@@ -1800,7 +1814,7 @@ fn claim(builds: &mut [Build<'_>], spans: &BTreeMap<u32, Vec<Span>>) -> BTreeSet
 }
 
 /// the step of the claim in `claims`, in start order, whose run overlaps the stretch from
-/// `from` to `to`: the latest-starting one, should two.
+/// `from` to `to`. should two, it's the latest-starting one.
 fn claimed(claims: &[Claim], from: u64, to: u64) -> Option<usize> {
     let at = claims.partition_point(|claim| claim.start <= to);
     let claim = claims.get(at.checked_sub(1)?)?;
@@ -1849,7 +1863,7 @@ fn gained(before: &[CpuBusy], after: &[CpuBusy], count: impl Fn(&CpuBusy) -> Opt
         .sum()
 }
 
-/// buckets filled in time order: a stretch goes to the bucket its end falls in, and each bucket
+/// buckets filled in time order. a stretch goes to the bucket its end falls in, and each bucket
 /// is finished before the next starts, so only the current one is held per step.
 struct Buckets {
     t0: u64,
@@ -1925,7 +1939,7 @@ impl Buckets {
 }
 
 /// `ns` as seconds to the millisecond, rounded half away from zero. the rows' sum is exact in
-/// nanoseconds; this rounding is the text's alone.
+/// nanoseconds, and this rounding is the text's alone.
 pub(super) fn seconds(ns: i128) -> String {
     let sign = if ns < 0 { "-" } else { "" };
     let ms = (ns.abs() + 500_000) / 1_000_000;
@@ -2004,10 +2018,8 @@ impl Table {
     }
 }
 
-/// the breakdown as text: the table of rows, cores busy over time, the recorder's own cost, and
-/// the flushes beside what each had to write.
-/// a row's name is indented under the exact total it's part of, and every total's rows end in its
-/// own remainder.
+/// the breakdown as text, its table of rows first. a row's name is indented under the exact total
+/// it's part of, and every total's rows end in its own remainder.
 pub fn render(breakdown: &Breakdown) -> String {
     let mut table = Table {
         text: String::new(),
@@ -2251,7 +2263,7 @@ pub fn render(breakdown: &Breakdown) -> String {
         text,
         "\ncores busy over time, by {} ms bucket from the first sample: the machine's, then each \
          step's by its row number",
-        width / 1_000_000
+        width / crate::MS
     )
     .unwrap();
     for (index, bucket) in breakdown.buckets.iter().enumerate() {
@@ -2293,9 +2305,9 @@ mod tests {
     use super::*;
     use crate::cores::fixtures::*;
 
-    // a job's steps nest, overlap and repeat a name: each comes back with its wall, its depth,
+    // a job's steps nest, overlap and repeat a name. each comes back with its wall, its depth,
     // and the command's and the machine's ticks inside it, a stretch it covers half of counted
-    // half; a step whose end never came ends with the record.
+    // half. a step whose end never came ends with the record.
     #[test]
     fn nested_job_steps_come_back_with_their_wall_and_cpu() {
         let mut plan = Plan::new(21);
@@ -2350,7 +2362,7 @@ mod tests {
     }
 
     // two builds on two build users, the command's own tree two deep, a process of the
-    // recording user outside that tree, and unsampled CPU: each comes back as planted, and the
+    // recording user outside that tree, and unsampled CPU. each comes back as planted, and the
     // rows add up to the machine's busy ticks with the unsampled CPU as the remainder.
     #[test]
     fn planted_steps_come_back_and_add_up_to_the_machine() {
@@ -2361,12 +2373,13 @@ mod tests {
             if (6..=10).contains(&at) { 2 } else { 0 }
         });
         plan.process(process(500, 1, ME, 0), 0, None, 0, |at| u64::from(at == 10));
-        // build a on 30001: seen at 300 ms with 5 ticks spent since the sample before, which are
-        // its own, then 10 a stretch to 1100 ms, gone at 1200 ms as its stop arrives.
+        // build a on 30001 is seen at 300 ms with 5 ticks of its own spent since the sample
+        // before, then 10 a stretch to 1100 ms, gone at 1200 ms as its stop arrives.
         plan.process(process(200, 1, 30001, 0), 3, Some(12), 5, |at| {
             if at <= 11 { 10 } else { 0 }
         });
-        // build b on 30002, starting after a's window closed: 20 a stretch from 1400 to 1800 ms.
+        // build b on 30002 starts after a's window closed, and takes 20 a stretch from 1400 to
+        // 1800 ms.
         plan.process(process(300, 1, 30002, 0), 14, Some(19), 0, |at| {
             if at <= 18 { 20 } else { 0 }
         });
@@ -2463,7 +2476,7 @@ mod tests {
     }
 
     // two builds start within a second of each other and two new build users appear in both
-    // their windows: neither build claims one, and both users' CPU is unattributed.
+    // their windows. neither build claims one, and both users' CPU is unattributed.
     #[test]
     fn two_new_users_in_one_window_are_a_tie() {
         let mut plan = Plan::new(12);
@@ -2516,7 +2529,7 @@ mod tests {
         assert_eq!(total(&breakdown), i128::from(breakdown.machine));
     }
 
-    // a burst of short builds on two build users reused one after another: each build claims the
+    // a burst of short builds reuses two build users one after another. each build claims the
     // span that starts with it and ends with its stop, so none is lost to a tie.
     #[test]
     fn a_burst_of_builds_reusing_two_users_claims_each_span() {
@@ -2569,7 +2582,7 @@ mod tests {
     // a trace's spans and the stretch between them that no span covers each get the command's
     // CPU of the stretches they cover by program, a stretch covered in part in proportion, and
     // their walls add up to the spans' extent. the command's own program takes 2 ticks a stretch
-    // and a child of another name 1 from 100 ms; two spans with a gap of 200 ms between them.
+    // and a child of another name 1 from 100 ms. the two spans have a gap of 200 ms between them.
     #[test]
     fn a_trace_s_spans_and_the_gaps_between_them_add_up_by_program() {
         let mut plan = Plan::new(11);
@@ -2628,7 +2641,7 @@ mod tests {
     }
 
     // a stretch under a millisecond between two spans is summed with the others like it into one
-    // row rather than printed alone: spans at 100-300 ms and 300.2-400 ms leave one such
+    // row rather than printed alone. spans at 100-300 ms and 300.2-400 ms leave one such
     // stretch of 0.2 ms. the second span holds no whole 100 ms stretch, so it's marked.
     #[test]
     fn stretches_under_a_millisecond_no_span_covers_are_summed_into_one_row() {
@@ -2669,7 +2682,7 @@ mod tests {
     }
 
     // a keyed-stage span's work by kind, attached to its part by the span's start, reads under
-    // it with its workers' whole time, threads times the wall; two runs together add it.
+    // it with its workers' whole time, threads times the wall. two runs together add it.
     #[test]
     fn a_keyed_stage_s_work_by_kind_reads_under_it_and_adds_up() {
         let staging = shikumi_trace::Staging {
@@ -2721,9 +2734,9 @@ mod tests {
         assert_eq!((summed.files, summed.idle_ns), (8, 240 * MS));
     }
 
-    // two runs' parts summed: each step's spans into one row with their count, every stretch no
-    // span covers into one, a program only one run had kept, and the extents and the CPU
-    // outside them added.
+    // two runs' parts summed. each step's spans go into one row with their count, and every
+    // stretch no span covers into one. a program only one run had is kept, and the extents and
+    // the CPU outside them are added.
     #[test]
     fn runs_parts_sum_by_step_with_the_gaps_as_one() {
         let program = |name: &str, own_ns: f64, reaped_ns: f64| ProgramCpu {
@@ -2819,7 +2832,7 @@ mod tests {
         assert!(text.contains("no span covers it, 2 stretches"), "{text}");
     }
 
-    // a listed child its parent reaps after the parent's last sample, both gone at once: the
+    // a listed child its parent reaps after the parent's last sample, both gone at once. the
     // grandparent's reaped ticks grow by the parent's whole total, the child's included, so the
     // child's listed ticks are taken off it beside the parent's, and counted once.
     #[test]
@@ -2840,9 +2853,10 @@ mod tests {
         assert_eq!(breakdown.steps[0].usage.ns / TICK_NS, 10 + 8 + 8);
     }
 
-    // a process of the command's tree first seen mid-run with 50 ticks already spent: every
-    // sample lists every process, so it started after the sample before, and the 50 are the
-    // command's, in the stretch that ends at its first sample, as everything it spends after.
+    // a process of the command's tree is first seen mid-run with 50 ticks already spent. a sample
+    // lists every process it hasn't seen before, so it started after the sample before. the 50
+    // are the command's, in the stretch that ends at its first sample, as everything it spends
+    // after.
     #[test]
     fn a_process_first_seen_mid_run_counts_from_the_sample_before() {
         let mut plan = Plan::new(11);
@@ -2858,11 +2872,11 @@ mod tests {
         assert_eq!(total(&breakdown), i128::from(breakdown.machine));
     }
 
-    // a task moving between CPUs in short runs runs for longer
-    // than the CPUs' tick-sampled busy counts, so the busy fields fall short of what the
-    // processes report and the remainder would go negative. the run time from /proc/schedstat
-    // counts every run, so the machine is the processes' 100 ticks and the 10 planted unsampled,
-    // the 40 the busy fields missed included, and the remainder is the 10 unsampled alone.
+    // a task moving between CPUs in short runs runs for longer than the CPUs' tick-sampled busy
+    // counts. so the busy fields fall short of what the processes report, and the remainder
+    // would go negative. the run time from /proc/schedstat counts every run. so the machine is the
+    // processes' 100 ticks and the 10 planted unsampled, the 40 the busy fields missed included,
+    // and the remainder is the 10 unsampled alone.
     #[test]
     fn run_time_covers_what_the_tick_sampled_busy_misses() {
         let mut plan = Plan::new(11).with_run_time();
@@ -2920,7 +2934,7 @@ mod tests {
     }
 
     // a unit opened by a process of the command's tree counts for the job, from its first read
-    // when it was live at the first sample and from zero when it opened later; one opened by a
+    // when it was live at the first sample and from zero when it opened later. one opened by a
     // process outside the tree is the daemon's other connections'.
     #[test]
     fn a_unit_opened_by_the_command_s_tree_counts_for_the_job_and_another_does_not() {
@@ -2982,7 +2996,7 @@ mod tests {
 
     // the job's one connection unit uses 2 ms to 100 ms, 1 ms to 200 ms and 3 ms to 300 ms, with
     // no build process in the daemon, and a build step runs in a cgroup of its own from 100 to
-    // 200 ms: the daemon's own work is 1 ms during that step and 5 ms outside every job step,
+    // 200 ms. the daemon's own work is 1 ms during that step and 5 ms outside every job step,
     // each named, and nothing is left as the connections' remainder.
     #[test]
     fn the_daemon_s_own_work_is_split_by_the_build_steps_it_ran_in() {
@@ -3030,7 +3044,7 @@ mod tests {
     }
 
     // the machine's CPUs ran 30 ticks no process line holds, 20 of them interrupts by /proc/stat's
-    // irq and softirq: the interrupts are a line of their own, and the remainder only the rest.
+    // irq and softirq. the interrupts are a line of their own, and the remainder only the rest.
     #[test]
     fn the_machine_s_interrupts_are_a_line_of_their_own() {
         let sample = |at_ms: u64, busy: u64, interrupts: u64| -> Line {
@@ -3065,7 +3079,7 @@ mod tests {
 
     // a child outside the job uses 100 ticks and is gone at the sample at 200 ms, but its parent's
     // reaped ticks only grow by them at the sample after, as when the sampler read the parent
-    // before the child was reaped and listed the processes after: the child's ticks count once,
+    // before the child was reaped and listed the processes after. the child's ticks count once,
     // and the machine's remainder isn't pushed below zero.
     #[test]
     fn a_child_reaped_a_sample_after_it_went_counts_once() {
@@ -3120,7 +3134,7 @@ mod tests {
         assert_eq!(breakdown.remainder, 0, "{breakdown:?}");
     }
     // a unit of the job's that closes between two reads keeps its last read, and the reading
-    // names the gap: one unit, from its last read at 100 ms to the sample at 200 ms.
+    // names the gap, from its last read at 100 ms to the sample at 200 ms.
     #[test]
     fn a_unit_that_closes_between_reads_keeps_its_last_read_and_names_the_gap() {
         let name = "nix-daemon@1-2-150_3-1000.service";
@@ -3162,7 +3176,7 @@ mod tests {
         );
     }
 
-    // a process of the command's tree moved out of the job's cgroup spends 50 ticks outside it:
+    // a process of the command's tree moved out of the job's cgroup spends 50 ticks outside it.
     // they're on the moved-out line, not the command's, and the cgroup's remainder is the 5 ticks
     // planted in it that no process accounts for, not below zero.
     #[test]
@@ -3198,7 +3212,8 @@ mod tests {
                 ],
                 ..Sample::default()
             }),
-            // the child, moved out, spends 50 ticks; the command 10 more and 3 unseen in it.
+            // the child, moved out, spends 50 ticks. the command spends 10 more, and 3 go unseen
+            // in the cgroup.
             Line::Sample(Sample {
                 at_ns: 200 * MS,
                 cpus: busy(80),
@@ -3233,7 +3248,7 @@ mod tests {
     }
 
     // a job's exact total holds the rows listed in it but for a tick each process there can lose
-    // to its own rounding: rows 1 tick past the total are held, 3 past it aren't, and the
+    // to its own rounding. rows 1 tick past the total are held, 3 past it aren't, and the
     // remainder says by how much.
     #[test]
     fn a_job_s_total_holds_its_rows_up_to_a_tick_a_process_and_no_further() {
@@ -3273,13 +3288,13 @@ mod tests {
                 job.remainder,
                 (i128::from(job_ticks) - 11) * i128::from(TICK_NS)
             );
-            // two processes listed in the job: the bound is two ticks below its total.
+            // two processes are listed in the job, so the bound is two ticks below its total.
             assert_eq!(job.remainder >= -2 * i128::from(TICK_NS), holds, "{job:?}");
         }
     }
 
     // a step's process spends 8 ticks after the last sample that saw it and is gone before the
-    // next: the step's cgroup's final read holds all 20 of its ticks, its row says so exactly, and
+    // next. the step's cgroup's final read holds all 20 of its ticks, its row says so exactly, and
     // nothing is left in the cgroup's remainder.
     #[test]
     fn a_step_whose_processes_outlive_its_last_sample_keeps_all_its_usage_from_its_final_read() {
@@ -3341,8 +3356,8 @@ mod tests {
     }
 
     // a step's cgroup grows 900 ticks while no process sampled in it shows any, every one of them
-    // too short-lived for a sample. its row holds the 900 and the
-    // job's cgroup's remainder is left at nothing.
+    // too short-lived for a sample. its row holds the 900, and the job's cgroup's remainder is
+    // left at nothing.
     #[test]
     fn a_step_cgroup_s_900_ticks_no_sample_saw_are_its_row_not_the_remainder() {
         let dir = "shikumi-step-7-0-round-1-build-cold-cargo";
@@ -3457,7 +3472,7 @@ mod tests {
     }
 
     // a step refused a cgroup at its start, and one whose cgroup couldn't be emptied at its end,
-    // have no row; the reading names each with its reason, and the second's CPU is the cgroup's
+    // have no row. the reading names each with its reason, and the second's CPU is the cgroup's
     // remainder.
     #[test]
     fn an_uncounted_step_is_named_with_its_reason() {

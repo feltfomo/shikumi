@@ -8,10 +8,11 @@ use super::Build;
 use super::breakdown::{Broken, Part, Stretch, UNNAMED};
 use super::capture::Capture;
 use super::cpu::{Cpu, Split, Unsplit};
+use crate::ms;
 
 /// [`render`]'s breakdown of `builds` where there's anything to break down: a capture was given,
-/// or a build has a step past the bound or a poll that held its worker, which the trace's own
-/// lines name and break down without one; none otherwise.
+/// or a build has a step past the bound or a poll that held its worker. the trace's own lines name
+/// and break those down without a capture. none otherwise.
 pub fn breakdown(builds: &[Build], capture: Option<&Capture>) -> Option<String> {
     let found = builds
         .iter()
@@ -19,14 +20,16 @@ pub fn breakdown(builds: &[Build], capture: Option<&Capture>) -> Option<String> 
     (capture.is_some() || found).then(|| render(builds, capture))
 }
 
-/// the breakdown as one table, read top to bottom: per row and candidate, then per kind of step,
-/// each group's steps past the bound and their lateness, every part with its share, and the
-/// remainder and the unnamed blocking-pool parks each on its own line, then the same lateness
-/// split by each step's worker's scheduler counters, with the steps they don't split by why; then
-/// the build slots over each build's critical-path waits for admission; then every step past the
-/// bound with its parts, marked where it isn't late once its wait for a CPU is taken off.
+/// the breakdown as one table, read top to bottom:
+///
+/// - per row and candidate, then per kind of step, each group's steps past the bound and their
+///   lateness. every part comes with its share, and the remainder and the unnamed blocking-pool
+///   parks each on its own line. then the same lateness is split by each step's worker's scheduler
+///   counters, with the steps they don't split by why.
+/// - the build slots over each build's critical-path waits for admission.
+/// - every step past the bound with its parts, marked where it isn't late once its wait for a CPU
+///   is taken off.
 pub fn render(builds: &[Build], capture: Option<&Capture>) -> String {
-    let ms = |ns: u64| ns as f64 / 1e6;
     let mut out = String::new();
     if let Some(capture) = capture {
         match &capture.switches {
@@ -206,7 +209,6 @@ pub fn render(builds: &[Build], capture: Option<&Capture>) -> String {
 /// one broken-down stretch of `build`'s, a late step or a held poll, as its line says it: `what`
 /// says which.
 fn broken_line<S: Stretch>(build: &Build, step: &Broken<S>, what: &str) -> String {
-    let ms = |ns: u64| ns as f64 / 1e6;
     let parts: Vec<String> = step
         .parts
         .iter()
@@ -294,10 +296,9 @@ const PARKED: &str = "parked, off its CPU and not waiting for one";
 const OVER: &str = "the counters' growth past the lateness";
 
 /// each build's critical-path waits for admission with the build slots over them, by row,
-/// candidate and round, each build's sum and then each wait of a millisecond or more: whether a
-/// slot sat free while the path's unit, its data there, waited to be admitted.
+/// candidate and round. each build's sum comes first, then each wait of a millisecond or more. it
+/// says whether a slot sat free while the path's unit, its data there, waited to be admitted.
 fn admission(builds: &[Build]) -> String {
-    let ms = |ns: u64| ns as f64 / 1e6;
     let mut out = String::from(
         "\nbuild slots over each wait for admission on a build's critical path, its slots the \
          most its units held at once, then each wait of 1 ms or longer:\n\n| build | slots | waits | \
@@ -321,7 +322,7 @@ fn admission(builds: &[Build]) -> String {
             ms(waits.iter().map(|w| w.free_slot_ns).sum()),
             waits.iter().map(|w| w.fewest_held).min().unwrap_or(0),
         ));
-        for wait in waits.iter().filter(|w| w.to_ns - w.from_ns >= 1_000_000) {
+        for wait in waits.iter().filter(|w| w.to_ns - w.from_ns >= crate::MS) {
             each.push_str(&format!(
                 "- {name}: {} waited {:.3} ms from {:.3} ms, a slot free {:.3} ms, the longest \
                  {:.3} ms, {:.3} free slot-ms, fewest held {}\n",

@@ -1,13 +1,13 @@
 //! `bar seed-waits`: each timed Shikumi build's waits for its worktree's keep in flight, beside the
-//! keep it waited for, from the owner traces of the untimed builds that led to it: how long the
-//! keep ran, ending where against the wait, and its walk, hash, record and writeback, with the rest
-//! of its span a remainder, and its stretch from hash to record split by what its writer did.
+//! keep it waited for, from the owner traces of the untimed builds that led to it.
+//! docs/bench/owners.md, under "A keep a build waited on", says how each keep is broken down.
 
 use std::path::Path;
 
 use shikumi_parallel::rayon::prelude::*;
 use shikumi_trace::{Line, Step};
 
+use crate::ms;
 use crate::record::{Record, Scenario};
 
 /// a part of a session's keep, in the order a keep runs them.
@@ -22,7 +22,7 @@ pub enum KeepPart {
 }
 
 impl KeepPart {
-    /// the part of a keep `step` is, if it's one; every step is named, so a new step fails to
+    /// the part of a keep `step` is, if it's one. every step is named, so a new step fails to
     /// build here until it's placed.
     pub fn of(step: Step) -> Option<Self> {
         match step {
@@ -107,30 +107,34 @@ pub struct Keep {
     pub record_stalled: Option<crate::admission_waits::Stalled>,
 }
 
-/// a keep's write, from its queue's start to its WAL sync's end, split by where its time went:
-/// waiting in the committer's queue, its transaction waiting for SQLite's write lock, the other
-/// writes of its group, its rows, SQLite's commit, the checkpoint SQLite ran inside it, and the
-/// WAL's sync, with what none covers a remainder; and the WAL's size in pages its commit's hook
-/// read. a trace from before the sync, or the checkpoint, was timed apart has it inside the
-/// commit, and no pages.
+/// a keep's write, from its queue's start to its WAL sync's end, split by where its time went.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Write {
     pub from_ns: i64,
     pub to_ns: i64,
+    /// waiting in the committer's queue.
     pub queue_ns: u64,
+    /// its transaction waiting for SQLite's write lock.
     pub lock_ns: u64,
+    /// the other writes of its group.
     pub group_ns: u64,
     pub rows_ns: u64,
+    /// SQLite's commit. a trace from before the sync, or the checkpoint, was timed apart has it
+    /// inside the commit.
     pub commit_ns: u64,
+    /// the checkpoint SQLite ran inside the commit.
     pub checkpoint_ns: u64,
+    /// the WAL's sync.
     pub sync_ns: u64,
+    /// what none of the other parts covers.
     pub remainder_ns: u64,
+    /// the WAL's size in pages, as its commit's hook read it. none in a trace from before the
+    /// sync, or the checkpoint, was timed apart.
     pub wal_pages: Option<u32>,
 }
 
 /// a keep's stretch from its hash's end to its record's start, split by what its owner's writer
-/// was doing: writing other keeps, each named, waiting for a lock or the state database, or
-/// finishing an earlier transaction's writebacks, with what none covers a remainder.
+/// was doing meanwhile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Queue {
     pub from_ns: i64,
@@ -147,6 +151,7 @@ pub struct Queue {
     /// record's end to the end of the last of its keeps' writebacks after it, which the writer
     /// starts before it takes the next transaction.
     pub earlier_writebacks_ns: u64,
+    /// what none of the others covers.
     pub remainder_ns: u64,
 }
 
@@ -159,15 +164,16 @@ pub struct Longest {
     pub inside_ns: u64,
 }
 
-/// what an owner's trace says of its writer: each keep's record, as (unit, from, to), each
-/// writeback, as (unit, from, to), and each lock or database wait, as (from, to), on the timed
-/// build's clock.
+/// what an owner's trace says of its writer, on the timed build's clock.
 #[derive(Debug, Default)]
 struct Writer {
+    /// each keep's record, as (unit, from, to).
     records: Vec<(String, i64, i64)>,
     /// each span of each keep's write, its record's among them, with its step.
     writes: Vec<(String, Step, i64, i64)>,
+    /// each writeback, as (unit, from, to).
     writebacks: Vec<(String, i64, i64)>,
+    /// each lock or database wait, as (from, to).
     waits: Vec<(i64, i64)>,
     /// each transaction finishing: from a record's end to its unit's first writeback after it.
     finishing: Vec<(i64, i64)>,
@@ -328,7 +334,6 @@ pub fn read_job(
 
 /// each wait as a line.
 pub fn render(waits: &[Waited]) -> String {
-    let ms = |ns: u64| ns as f64 / 1e6;
     let signed_ms = |ns: i64| ns as f64 / 1e6;
     let mut out = String::new();
     for wait in waits {
@@ -370,7 +375,7 @@ pub fn render(waits: &[Waited]) -> String {
             let threads = match (hashing.on_cpu_ns, hashing.run_delay_ns) {
                 (Some(on_cpu), Some(run_delay)) => {
                     // the counters are read around each whole file, its open and its digest's
-                    // finish too, which the clocks around its reads and digests leave out: where
+                    // finish too, which the clocks around its reads and digests leave out. where
                     // they run past the clocked work, the time off a CPU can't be read from them.
                     let counted = on_cpu + run_delay;
                     let off = match work.checked_sub(counted) {
@@ -482,13 +487,13 @@ fn waits_of(
         .to_str()
         .and_then(|path| path.strip_suffix(".jsonl"))
         .ok_or_else(|| format!("{} isn't a kept trace's name", kept.display()))?;
-    // every keep the leads' owners traced, by unit, on the timed build's clock, with the owner it's
-    // in and its hash's end and record's start; and each owner's writer.
+    // every keep the leads' owners traced, by unit, on the timed build's clock.
     let mut keeps: Vec<(String, Keep)> = Vec::new();
     // each unit's keeps by their place in `keeps`, in the order they were found, so a part's
     // keep is found among its own unit's alone.
     let mut keeps_of: std::collections::HashMap<String, Vec<usize>> =
         std::collections::HashMap::new();
+    // each keep's owner, its hash's end and its record's start, at its place in `keeps`.
     let mut ends: Vec<Ends> = Vec::new();
     let mut writers: Vec<Writer> = Vec::new();
     for index in 0.. {
@@ -496,10 +501,7 @@ fn waits_of(
         if !lead.exists() {
             break;
         }
-        for which in [
-            shikumi_rust::OwnerTrace::Started,
-            shikumi_rust::OwnerTrace::Waited,
-        ] {
+        for which in shikumi_rust::OwnerTrace::ALL {
             let owner = which.of(&lead);
             if !owner.exists() {
                 continue;
@@ -664,7 +666,7 @@ fn waits_of(
 mod tests {
     use super::*;
 
-    const MS: u64 = 1_000_000;
+    use crate::MS;
 
     /// a trace whose clock starts at `start_ns`, with `lines` after its header.
     fn trace(start_ns: u64, lines: &[Line]) -> String {
@@ -761,7 +763,7 @@ mod tests {
                 to_ns: 60 * MS as i64,
                 ahead: vec!["b".to_owned(), "c".to_owned()],
                 ahead_write_ns: 25 * MS,
-                // b's and c's records are each 15 ms, all of it inside; the later of equals.
+                // b's and c's records are each 15 ms, all of it inside. of equals, the later.
                 longest: Some(Longest {
                     unit: "c".to_owned(),
                     step: Step::KeepRecord,
@@ -870,7 +872,7 @@ mod tests {
     // a keep's write, from its queue's start at 20 ms to its commit's end at 70 ms, splits into the
     // committer's queue, 5 ms, the wait for the write lock, 20 ms, its group's other writes, 3 and
     // 2 ms around its rows of 4 ms, and the commit, 10 ms, with the 6 ms nothing covers its
-    // remainder; the whole write is its record part.
+    // remainder. the whole write is its record part.
     #[test]
     fn a_keep_s_write_is_split_as_the_committer_timed_it() {
         let directory = tempfile::tempdir().unwrap();

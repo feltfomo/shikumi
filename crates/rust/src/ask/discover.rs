@@ -2,7 +2,7 @@
 //! Cargo 1.99.0's and 1.100.0's own rules before it runs, each seen as it is then. each rule below
 //! names the upstream file it follows. where a rule depends on Cargo's judgement, such as which
 //! ancestor is the workspace's root, every candidate is read, so the set is never smaller than
-//! Cargo's; what a rule can't cover makes the plan unkeyed instead.
+//! Cargo's. what a rule can't cover makes the plan unkeyed instead.
 //!
 //! a path is taken out of its `.` and `..` lexically, as Cargo's `normalize_path` does (Cargo
 //! 1.99.0 and 1.100.0 `crates/cargo-util/src/paths.rs`), so the paths the key names are the ones
@@ -112,8 +112,8 @@ pub(super) fn discover(caller: &Caller, manifest: &Path) -> Result<Vec<Input>, U
 }
 
 /// the Cargo home `caller`'s Cargo reads, as Cargo 1.99.0 and 1.100.0 find it
-/// (`crates/home/src/env.rs`, `cargo_home_with_cwd_env`): CARGO_HOME, relative to the working
-/// directory, then HOME's `.cargo`. none without HOME, when the home comes from the user
+/// (`crates/home/src/env.rs`, `cargo_home_with_cwd_env`). that's CARGO_HOME, relative to the
+/// working directory, then HOME's `.cargo`. none without HOME, when the home comes from the user
 /// database, which isn't read.
 pub(crate) fn cargo_home(caller: &Caller) -> Option<PathBuf> {
     let variable = |wanted: &str| {
@@ -146,16 +146,15 @@ fn seen_as(read: &Input) -> (InputKind, PathBuf) {
 }
 
 /// whether rustflags, as Cargo splits them, name an argument file. the encoded form splits on
-/// 0x1f and the plain one on whitespace; splitting on both finds every argument of either.
+/// 0x1f and the plain one on whitespace. splitting on both finds every argument of either.
 fn argument_file(flags: &str) -> bool {
     flags
         .split(|c: char| c == '\u{1f}' || c.is_whitespace())
         .any(|flag| flag.starts_with('@'))
 }
 
-/// what discovery has found: the reads in the order found, which of them it has seen, the
-/// manifests still to read, and the manifests read. reading one manifest of a level, it has
-/// `before`, what the levels above found, which it looks in and never changes.
+/// what discovery has found, with the manifests still to read. reading one manifest of a level,
+/// it has `before`, what the levels above found, which it looks in and never changes.
 #[derive(Debug, Default)]
 struct Discovery<'a> {
     before: Option<&'a Discovery<'a>>,
@@ -408,9 +407,12 @@ impl Discovery<'_> {
     }
 
     /// what Cargo tests on disk to read a package's targets (Cargo 1.99.0 and 1.100.0
-    /// `src/workspace/parser/targets.rs`): its inferred files, the legacy `src/<name>.rs` for each
-    /// name it could stand for, every entry of the directories it infers targets from, and every
-    /// path the manifest names for a target.
+    /// `src/workspace/parser/targets.rs`). that's:
+    ///
+    /// - its inferred files;
+    /// - the legacy `src/<name>.rs` for each name it could stand for;
+    /// - every entry of the directories it infers targets from;
+    /// - every path the manifest names for a target.
     fn package(&mut self, directory: &Path, package: &Table, table: &Table) -> Result<(), Unkeyed> {
         self.presence(directory)?;
         for file in PACKAGE_FILES {

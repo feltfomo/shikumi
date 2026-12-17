@@ -1,6 +1,6 @@
-//! the kernel's memory compaction over each job step: the growth of /proc/vmstat's compaction
-//! counters and kcompactd's CPU between the samples around the step, so a late step can be set
-//! beside the compaction in its round and row.
+//! the kernel's memory compaction over each job step, so a late step can be set beside the
+//! compaction in its round and row. it's the growth of /proc/vmstat's compaction counters and
+//! kcompactd's CPU between the samples around the step.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -13,14 +13,14 @@ pub struct StepCompaction {
     pub name: String,
     pub depth: usize,
     pub wall_ns: u64,
-    /// the growth of each counter between the samples around the step; none where either sample
+    /// the growth of each counter between the samples around the step. none where either sample
     /// predates the record carrying them.
     pub counters: Option<BTreeMap<Compaction, u64>>,
     /// the CPU every kcompactd thread used between the same samples, in nanoseconds.
     pub kcompactd_ns: u64,
 }
 
-/// one sample's compaction state: when, kcompactd's ticks so far, and the counters.
+/// one sample's compaction state, kcompactd's ticks summed up to it.
 struct Point<'a> {
     at_ns: u64,
     kcompactd_ticks: u64,
@@ -28,7 +28,7 @@ struct Point<'a> {
 }
 
 /// each of `steps`, as the breakdown paired them, with the compaction between the last sample at
-/// or before its start and the first at or after its end; a step outside the samples has none.
+/// or before its start and the first at or after its end. a step outside the samples has none.
 pub fn compaction(record: &Record, steps: &[JobStep]) -> Vec<StepCompaction> {
     let points: Vec<Point> = record
         .samples
@@ -97,7 +97,7 @@ pub fn render_compaction(steps: &[StepCompaction]) -> String {
         let mut line = format!(
             "{:>9.2} {:>14.3}",
             step.wall_ns as f64 / 1e9,
-            step.kcompactd_ns as f64 / 1e6
+            crate::ms(step.kcompactd_ns)
         );
         for counter in Compaction::ALL {
             let value = step
@@ -121,9 +121,8 @@ mod tests {
     use super::*;
     use crate::cores::fixtures::*;
 
-    // a step's compaction is the counters' growth and kcompactd's CPU between the samples around
-    // it, kcompactd's ticks carried from its last listing; a step with none is left out of the
-    // table, and a record without counters says so per counter.
+    // kcompactd's ticks carry from its last listing across a sample that doesn't list it. a step
+    // with no compaction is left out of the table.
     #[test]
     fn a_step_s_compaction_is_what_grew_between_the_samples_around_it() {
         let counters = |stall: u64, wake: u64| {

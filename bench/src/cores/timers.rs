@@ -17,18 +17,18 @@ pub struct Window {
 }
 
 /// what the machine wrote through one timer. its writers' bytes and its devices' aren't parts of
-/// one another: a process's are counted as it dirties a page (Linux v7.3.1, mm/page-writeback.c,
-/// `folio_account_dirtied`), a device's as writeback sends them, after any compression the
-/// filesystem does and maybe after the timer, so neither is taken from the other.
+/// one another, so neither is taken from the other. a process's are counted as it dirties a page,
+/// in Linux v7.3.1's mm/page-writeback.c `folio_account_dirtied`. a device's are counted as
+/// writeback sends them, after any compression the filesystem does and maybe after the timer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimerWrites {
     pub label: String,
     pub wall_ns: u64,
-    /// the machine's stall on storage I/O over it; none where a sample at either end has none.
+    /// the machine's stall on storage I/O over it. none where a sample at either end has none.
     pub stall: Option<Stall>,
     /// each process that dirtied pages over it, by pid with its name and bytes, the most first.
     pub writers: Vec<(u32, String, u64)>,
-    /// each block device's bytes written over it; none where a sample at either end has none.
+    /// each block device's bytes written over it. none where a sample at either end has none.
     pub devices: Option<Vec<(Text, u64)>>,
 }
 
@@ -36,8 +36,6 @@ pub struct TimerWrites {
 /// sample at or before the window's start to the last at or before its end, each process's by
 /// [`super::own_io`].
 pub fn timer_writes(samples: &[Sample], windows: &[Window]) -> Vec<TimerWrites> {
-    // each process's own writes between the window's two samples, by the one rule the record's
-    // other I/O readings use: a child is taken off its parent only once a sample says it's gone.
     // a window with no sample before it starts at the first, and one with none by its end has
     // no writers.
     let place = |ns: u64| samples.partition_point(|sample| sample.at_ns <= ns);
@@ -199,9 +197,9 @@ mod tests {
         }
     }
 
-    // a child of pid 10 dirties 2 MiB inside a timer from 100 to 300 ms and goes quiet, so the
-    // samples stop listing it, though no sample says it's gone: it wasn't reaped, so nothing of
-    // its count is in its parent's, and the parent keeps the 5 MiB it dirtied itself.
+    // a child of pid 10 dirties 2 MiB inside a timer and goes quiet, so the samples stop listing
+    // it, though no sample says it's gone. it wasn't reaped, so nothing of its count is in its
+    // parent's, and the parent keeps the 5 MiB it dirtied itself.
     #[test]
     fn a_live_child_that_went_quiet_is_never_taken_off_its_parent() {
         const MIB: u64 = 1 << 20;
@@ -231,9 +229,8 @@ mod tests {
         assert_eq!(writers, [(10, 5 * MIB), (11, 2 * MIB)]);
     }
 
-    // over a timer from 100 to 300 ms, a process that wrote 4 MiB before it and 6 more inside
-    // counts its 6; one that began inside counts all it wrote; the device's 16 MiB over it are its
-    // own count; the stall is what grew between the ends.
+    // a process that wrote 4 MiB before a timer and 6 more inside counts its 6. one that began
+    // inside counts all it wrote. the device's 16 MiB over it are its own count.
     #[test]
     fn a_timer_s_writes_are_each_process_s_and_the_device_s() {
         const MIB: u64 = 1 << 20;
@@ -284,9 +281,9 @@ mod tests {
     }
 
     // a parent that reaps a child inside the timer takes the child's whole count into its own,
-    // as the kernel does: the parent wrote 1 MiB itself, its child 3 MiB before the timer and 5
-    // inside, and a child that ended before the timer gave its 2 MiB to the parent before it
-    // too. the parent is counted its 1 MiB and the child its 5, so their sum is what was written.
+    // as the kernel does. the parent wrote 1 MiB itself, and its child 3 MiB before the timer and
+    // 5 inside. a child that ended before the timer gave its 2 MiB to the parent before it too.
+    // the parent is counted its 1 MiB and the child its 5, so their sum is what was written.
     #[test]
     fn a_reaping_parent_is_counted_its_own_writes_not_its_children_s() {
         const MIB: u64 = 1 << 20;

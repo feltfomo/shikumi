@@ -1,4 +1,4 @@
-//! per-step timing inside one measured build. a record's wall time says how long the build took;
+//! per-step timing inside one measured build. a record's wall time says how long the build took.
 //! its buckets say where that time went, one bucket per kind of step the executor paid for. the
 //! spans that fill them are the build's own trace, anchored at the instant the record's timer
 //! started, so a step that ran before the timer or after it shows up as a span outside the build
@@ -15,7 +15,7 @@ use shikumi_trace::{Finished, Late, Line, Span, Trace};
 use shikumi_contract::ContractError;
 
 /// the time one kind of step took inside a measured build. offsets are from the instant the
-/// build's timer started; when steps ran concurrently, `total_ns` sums them and can exceed the
+/// build's timer started. when steps ran concurrently, `total_ns` sums them and can exceed the
 /// span they cover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -177,7 +177,7 @@ mod tests {
             1_060,
         );
         let steps = of(trace).unwrap();
-        // 1050..1060 and 1100..1400 cover 310 ns; the run inside 1200..1300 adds nothing.
+        // 1050..1060 and 1100..1400 cover 310 ns. the run inside 1200..1300 adds nothing.
         assert_eq!(steps.covered_ns, 310);
         let buckets = steps.buckets;
         assert_eq!(

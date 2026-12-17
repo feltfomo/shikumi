@@ -1,6 +1,6 @@
-//! the per-thread captures as `perf script` decodes them, since they need its unwinding: running
-//! it on a capture and reading what it prints as samples and, where it's asked for them, the
-//! switch and loss records between them.
+//! the per-thread captures as `perf script` decodes them, since they need its unwinding. this runs
+//! it on a capture and reads what it prints as samples and, where it's asked for them, the switch
+//! and loss records between them.
 
 use std::io::BufRead;
 use std::path::Path;
@@ -104,8 +104,8 @@ pub(super) fn scan_printed(
     Ok(())
 }
 
-/// what a header line is, from the words after its time: none for a sample, a record's kind and
-/// flags otherwise.
+/// what a header line is, from the words after its time. a sample has none of them, and a record
+/// has its kind and flags.
 fn record(sample: Switch, rest: Vec<&str>) -> Result<Printed, String> {
     match rest.as_slice() {
         [] => Ok(Printed::Sample(sample)),
@@ -131,11 +131,12 @@ fn record(sample: Switch, rest: Vec<&str>) -> Result<Printed, String> {
     }
 }
 
-/// a header line's sample: its command, which may hold spaces, then `pid/tid`, an optional `[cpu]`
-/// and the time with a colon after it; and the words after the time, which a record has.
+/// a header line's sample, and the words after the time, which a record has. the sample is its
+/// command, which may hold spaces, then `pid/tid`, an optional `[cpu]` and the time with a colon
+/// after it.
 fn header(line: &str) -> Result<(Switch, Vec<&str>), String> {
     let words: Vec<&str> = line.split_whitespace().collect();
-    // the time is the first word past the command that ends in a colon and reads as one; a
+    // the time is the first word past the command that ends in a colon and reads as one. a
     // command can hold a colon, as `kworker/0:1` does, but none ends in a time.
     let at = (1..words.len())
         .find(|&k| {

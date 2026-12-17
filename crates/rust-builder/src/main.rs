@@ -20,7 +20,7 @@ use shikumi_rust_builder::{
     source_reads,
 };
 
-/// where rustc writes, named the same for every build of a unit: rustc hashes its `--out-dir` as
+/// where rustc writes, named the same for every build of a unit. rustc hashes its `--out-dir` as
 /// given into the dependency graph, so a changed one leaves none of a session's codegen reusable
 /// (`OutputFilenames`, rustc_session/src/config.rs, read by every codegen unit's target machine in
 /// rustc_codegen_llvm/src/back/write.rs, the same at 1.99.0 and 1.100.0). the name is a link in the
@@ -40,7 +40,7 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Vec<OsString>) -> Result<ExitCode, String> {
-    // standing in for rustc for a planning cargo: see [`AS_RUSTC`].
+    // standing in for rustc for a planning cargo, as `AS_RUSTC` says.
     if let Some(rustc) = std::env::var_os(AS_RUSTC) {
         let error = Command::new(rustc)
             .args(args)
@@ -168,21 +168,26 @@ impl Drop for Steps {
     }
 }
 
-/// compiles into the output `out`, from the run's working directory `cwd`: it runs rustc in a work
-/// directory of its own, inside the output or, with a session, inside the session, moves what it
-/// wrote into place, and removes the rest. with `--stage metadata` it stops rustc once the `.rmeta`
-/// is written, keeping only that, which is how a derivation gives a crate's metadata on stable
-/// rustc: the same command as the full compile, so the same crate hash, cut short. with `--stage
-/// full` it lets rustc finish, and says [`shikumi_rust_builder::RELEASED`] once the `.rmeta` is in
-/// the output, which is when the owned sandbox hands a fused pair's metadata unit its output. told
-/// [`shikumi_rust_builder::PLACE`], it places what an earlier run's rustc finished in the session,
-/// and starts no rustc. every rlib it moves is canonical ([`shikumi_rust_builder::canonicalize`]).
-/// with `--source` it reads the package's source through a link at a fixed path and records, beside
-/// the `.rmeta`, what rustc read of it ([`shikumi_rust_builder::SOURCE_READS`]), and with
-/// `--incremental` it leaves rustc's session where the engine can keep it
-/// ([`shikumi_rust_builder::record_env_reads`]). its action names only the crate's direct
-/// libraries, with their nodes ([`shikumi_rust_builder::Node`]), and it gives rustc every library
-/// those reach.
+/// compiles into the output `out`, from the run's working directory `cwd`. it runs rustc in a work
+/// directory of its own, inside the output or, with a session, inside the session. it moves what
+/// rustc wrote into place, each rlib made canonical ([`shikumi_rust_builder::canonicalize`]), and
+/// removes the rest.
+///
+/// - with `--stage metadata` it stops rustc once the `.rmeta` is written, keeping only that. it's
+///   how a derivation gives a crate's metadata on stable rustc, the same command as the full
+///   compile, so the same crate hash, cut short.
+/// - with `--stage full` it lets rustc finish, and says [`shikumi_rust_builder::RELEASED`] once
+///   the `.rmeta` is in the output. that's when the owned sandbox hands a fused pair's metadata
+///   unit its output.
+/// - told [`shikumi_rust_builder::PLACE`], it places what an earlier run's rustc finished in the
+///   session, and starts no rustc.
+/// - with `--source` it reads the package's source through a link at a fixed path, and records
+///   what rustc read of it beside the `.rmeta` ([`shikumi_rust_builder::SOURCE_READS`]).
+/// - with `--incremental` it leaves rustc's session where the engine can keep it
+///   ([`shikumi_rust_builder::record_env_reads`]).
+///
+/// its action names only the crate's direct libraries, with their nodes
+/// ([`shikumi_rust_builder::Node`]), and it gives rustc every library those reach.
 fn compile(
     compile: &Compile,
     out: &Path,
@@ -217,10 +222,10 @@ fn compile(
     let reached = reach(compile)?;
     steps.end(BuilderStep::Reach);
     // a daemon's builder gets each library only at its store path, in a store directory of its
-    // own build that its group may write, so the builder links each where rustc reads it; the
-    // owned sandbox has bound it there already, and rustc 1.99.0 and 1.100.0 hash nothing of
-    // where they read one (`--extern` and `-L` are untracked options) under a derivation, whose
-    // runs start empty.
+    // own build that its group may write, so the builder links each where rustc reads it. the
+    // owned sandbox has bound it there already. rustc 1.99.0 and 1.100.0 hash nothing of where
+    // they read one (`--extern` and `-L` are untracked options) under a derivation, whose runs
+    // start empty.
     for (path, input) in &reached.libraries {
         match fs::symlink_metadata(path) {
             Ok(_) => {}
@@ -240,7 +245,7 @@ fn compile(
         command.arg("-L").arg(format!("dependency={path}"));
     }
     if let Some(dir) = incremental {
-        // a seed's reads are what the run it came from read; this run's are written only once it
+        // a seed's reads are what the run it came from read. this run's are written only once it
         // finishes, so one stopped part way leaves none and nothing keeps its session.
         match fs::remove_file(Path::new(dir).join(shikumi_rust_builder::READS)) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => {
@@ -251,9 +256,9 @@ fn compile(
         command.arg(format!("-Cincremental={dir}"));
     }
     // whether a build script names a library, a search directory or a link argument for this
-    // link: its own, or a library's whose run it searches, whose `rustc-link-lib` reaches the
-    // link through that library's rlib. only a link no script names anything for has exactly the
-    // toolchain's own rpath, which `Rpath` gives.
+    // link. the script is its own, or a library's whose run it searches, whose `rustc-link-lib`
+    // reaches the link through that library's rlib. only a link no script names anything for has
+    // exactly the toolchain's own rpath, which `Rpath` gives.
     let mut scripts_name = false;
     if let Some(run) = compile.build_script.as_deref().map(Path::new) {
         let directives = recorded(run)?;
@@ -385,8 +390,8 @@ fn release(
         .file_name()
         .ok_or("an artifact notice naming no file")?;
     fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
-    // a copy, never a link: rustc links the finished metadata into its session, which the output
-    // may share no inode with (see `place_output`).
+    // a copy, never a link. rustc links the finished metadata into its session, which the output
+    // may share no inode with, as `place_output` says.
     fs::copy(artifact, out.join(name))
         .map(drop)
         .map_err(|e| format!("releasing {}: {e}", artifact.display()))?;
@@ -455,15 +460,18 @@ fn place_work(
     Ok(())
 }
 
-/// rustc's work directory for the output `out`: the name rustc is given, in the store directory,
-/// and the directory it names, made if it isn't there yet. a compile at `stage` `Full` with an
-/// incremental session works in [`RUSTC_WORK`] inside the session, on the session's mount: rustc
-/// 1.99.0 and 1.100.0 hard-link each work product between their work and the session (1.100.0
-/// from the previous session; `link_or_copy`), and across two mounts every
-/// link fails and becomes a copy. one without a session works inside `out`, on the output's own
-/// mount, which the owned sandbox binds from disk, so its files rename into place. one that stops
-/// at its metadata copies its one file and leaves the rest, so its work is [`RUSTC_WORK`] in
-/// `cwd`, the run's working directory. a link left at the name by an earlier run is replaced.
+/// rustc's work directory for the output `out`, as the name rustc is given, in the store
+/// directory, and the directory it names, made if it isn't there yet. a link left at the name by
+/// an earlier run is replaced.
+///
+/// - a compile at `stage` `Full` with an incremental session works in [`RUSTC_WORK`] inside the
+///   session, on the session's mount. rustc 1.99.0 and 1.100.0 hard-link each work product
+///   between their work and the session (`link_or_copy`), 1.100.0 from the previous session too.
+///   across two mounts every link fails and becomes a copy.
+/// - one without a session works inside `out`, on the output's own mount, which the owned sandbox
+///   binds from disk, so its files rename into place.
+/// - one that stops at its metadata copies its one file and leaves the rest, so its work is
+///   [`RUSTC_WORK`] in `cwd`, the run's working directory.
 fn work_dirs(
     out: &Path,
     cwd: &Path,
@@ -489,18 +497,19 @@ fn work_dirs(
     Ok((named, work))
 }
 
-/// what a compile reaches: its direct libraries and every library their nodes name, by the path
-/// rustc is given each at with the input it shows, and every build script run whose search paths
-/// it links with, in the order of their units' names.
+/// what a compile reaches. that's its direct libraries and every library their nodes name, by the
+/// path rustc is given each at with the input it shows. it's also every build script run whose
+/// search paths it links with, in the order of their units' names.
 #[derive(Debug, Default)]
 struct Reached {
     libraries: BTreeMap<String, String>,
     searched: Vec<String>,
 }
 
-/// reads the nodes `compile` names and the nodes they name in turn, each once: a library below
-/// several of the compile's is named by each of their nodes. a named path given two libraries,
-/// by the compile itself or by its nodes, is refused, since rustc would read whichever came last.
+/// reads the nodes `compile` names and the nodes they name in turn, each once, since a library
+/// below several of the compile's is named by each of their nodes. a named path given two
+/// libraries, by the compile itself or by its nodes, is refused, since rustc would read whichever
+/// came last.
 fn reach(compile: &Compile) -> Result<Reached, String> {
     let mut libraries: BTreeMap<String, String> = BTreeMap::new();
     let mut searched: BTreeSet<&str> = BTreeSet::new();
@@ -541,7 +550,7 @@ fn reach(compile: &Compile) -> Result<Reached, String> {
             .flat_map(|node| node.searched.iter().map(String::as_str)),
     );
     let mut searched: Vec<String> = searched.into_iter().map(str::to_owned).collect();
-    // a run's store path starts with its hash: ordered by the unit's name after it, so a run done
+    // a run's store path starts with its hash. ordered by the unit's name after it, a run done
     // again keeps its place.
     searched.sort_by(|a, b| unit_name(a).cmp(unit_name(b)).then(a.cmp(b)));
     Ok(Reached {
@@ -556,11 +565,12 @@ fn unit_name(path: &str) -> &str {
     base.split_once('-').map_or(base, |(_, name)| name)
 }
 
-/// removes what's left of a finished compile's work directory once its outputs are in place: its
-/// dep-info, which names the build's own paths, a released `.rmeta` already copied out, and every
-/// output copied rather than renamed. a directory there would be named rather than removed: the
-/// builder links nothing that removes a tree. a run that fails part way leaves its work where it
-/// worked: in its output, or in its session, where the engine removes it before seeding a run.
+/// removes what's left of a finished compile's work directory once its outputs are in place. that's
+/// its dep-info, which names the build's own paths, a released `.rmeta` already copied out, and
+/// every output copied rather than renamed. a directory there would be named rather than removed,
+/// since the builder links nothing that removes a tree. a run that fails part way leaves its work
+/// where it worked, in its output or in its session, where the engine removes it before seeding a
+/// run.
 fn remove_work(work: &Path) -> Result<(), String> {
     let entries = fs::read_dir(work).map_err(|e| format!("{}: {e}", work.display()))?;
     for entry in entries {
@@ -582,7 +592,7 @@ fn dep_info(work: &Path) -> Result<String, String> {
     Err(format!("rustc wrote no dep-info in {}", work.display()))
 }
 
-/// writes [`SOURCE_READS`] into the output: what rustc's dep-info says it read of the source the
+/// writes [`SOURCE_READS`] into the output, what rustc's dep-info says it read of the source the
 /// link in `cwd` leads to. a compile without a source link, as on macOS, writes none, and the
 /// backend then knows nothing of what it read.
 fn write_reads(compile: &Compile, cwd: &Path, work: &Path, out: &Path) -> Result<(), String> {
@@ -601,11 +611,11 @@ fn write_reads(compile: &Compile, cwd: &Path, work: &Path, out: &Path) -> Result
 }
 
 /// moves what rustc wrote in `work`, inside the output `out`, into place, once it has finished,
-/// each rlib made canonical. what's copied rather than renamed stays in `work` until the work goes,
-/// so a placing that copies every output, as from a session's work into an output on another mount,
-/// leaves the work whole when it fails part way. `released` says the `.rmeta` is in the output
-/// already: once released, it's read while this process may still be running, so it's never written
-/// again.
+/// each rlib made canonical. what's copied rather than renamed stays in `work` until the work
+/// goes. so a placing that copies every output, as from a session's work into an output on
+/// another mount, leaves the work whole when it fails part way. `released` says the `.rmeta` is
+/// in the output already. once released, it's read while this process may still be running, so
+/// it's never written again.
 fn move_outputs(work: &Path, out: &Path, released: bool) -> Result<(), String> {
     fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let entries = fs::read_dir(work).map_err(|e| format!("{}: {e}", work.display()))?;
@@ -672,8 +682,8 @@ fn run_build_script(
         .stderr(Stdio::inherit());
     jobserver(&mut command)?;
     let token = token(std::env::var_os("CARGO_MAKEFLAGS"))?;
-    // the script is the tool this run starts, as rustc is a compile's: its own work, a C compile
-    // among it, is what Cargo's run of it costs too, so its exec to its exit is the floor the
+    // the script is the tool this run starts, as rustc is a compile's. its own work, a C compile
+    // among it, is what Cargo's run of it costs too. so its exec to its exit is the floor the
     // path holds the run to, and only the builder's work around it is Shikumi's.
     let started = monotonic_ns();
     let output = command
@@ -730,7 +740,7 @@ struct Token {
 
 impl Drop for Token {
     fn drop(&mut self) {
-        // the pool has room for every token it handed out, so this doesn't wait; a write that
+        // the pool has room for every token it handed out, so this doesn't wait. a write that
         // fails anyway costs the engine a core until the pool goes, as a killed builder's does.
         let _ = self.pool.write_all(&[self.byte]);
     }
@@ -738,9 +748,9 @@ impl Drop for Token {
 
 /// under the owned sandbox each program the builder runs does so on a token it takes from the
 /// engine's jobserver just before it starts and gives back once it exits. this waits for a token
-/// from the pool `flags`, the value of `CARGO_MAKEFLAGS`, names in GNU make's
-/// `fifo:` form, the one the owned sandbox gives (`Jobserver::makeflags` in shikumi-engine), or
-/// takes none where it names no such pool.
+/// from the pool `flags` names, `flags` being the value of `CARGO_MAKEFLAGS`. it reads GNU make's
+/// `fifo:` form, the one the owned sandbox gives (`Jobserver::makeflags` in shikumi-engine), and
+/// takes no token where `flags` names no such pool.
 fn token(flags: Option<OsString>) -> Result<Option<Token>, String> {
     let Some(flags) = flags else {
         return Ok(None);
@@ -771,10 +781,10 @@ fn token(flags: Option<OsString>) -> Result<Option<Token>, String> {
     }))
 }
 
-/// gives `command` a jobserver of its own unless it inherits one: a pipe holding a token for each
-/// core `NIX_BUILD_CORES` grants beyond the one the process runs on, passed the way Cargo passes
-/// its own (`Client::configure` in jobserver 0.1.34), which rustc 1.99.0 and 1.100.0, both on that
-/// jobserver, and the `cc` crate read.
+/// gives `command` a jobserver of its own unless it inherits one. it's a pipe holding a token for
+/// each core `NIX_BUILD_CORES` grants beyond the one the process runs on. it's passed the way
+/// Cargo passes its own (`Client::configure` in jobserver 0.1.34), which rustc 1.99.0 and
+/// 1.100.0, both on that jobserver, and the `cc` crate read.
 fn jobserver(command: &mut Command) -> Result<(), String> {
     if std::env::var_os("CARGO_MAKEFLAGS").is_some() {
         return Ok(());
@@ -820,7 +830,7 @@ fn jobserver(command: &mut Command) -> Result<(), String> {
     );
     let inherit = move || {
         for fd in [read_end, write_end] {
-            // SAFETY: fcntl takes plain values; the parent opened fd and keeps it open until it
+            // SAFETY: fcntl takes plain values. the parent opened fd and keeps it open until it
             // exits.
             let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
             if flags < 0 {
@@ -849,7 +859,7 @@ mod tests {
 
     // the output can be a bind of a directory on another mount than the store directory's, as the
     // owned sandbox makes it, and a rename never crosses mounts. rustc's work without a session
-    // goes inside the output, behind its fixed name, so the moves into place are renames; work on
+    // goes inside the output, behind its fixed name, so the moves into place are renames. work on
     // another mount, as inside a session, is copied into place, and goes with the work. the mount
     // is a tmpfs, in a user and mount namespace this test's child gets before it execs this binary
     // again.
@@ -1021,7 +1031,7 @@ while :; do :; done
     }
 
     /// a stand-in for rustc that counts its runs in `runs` beside it and writes a finished
-    /// compile's work into its `--out-dir`: a dep-info and a 64 KiB binary saying which run wrote
+    /// compile's work into its `--out-dir`, a dep-info and a 64 KiB binary saying which run wrote
     /// it.
     const COUNTING_RUSTC: &str = r#"#!/bin/sh
 while [ "$#" -gt 0 ]; do
@@ -1086,7 +1096,7 @@ echo "x: lib.rs" > "$dir/x.d"
         assert_eq!(written_by(&out), "run 2");
     }
 
-    // rustc's outputs are files: a directory in its work, as a stopped rustc's temporary one, is
+    // rustc's outputs are files. a directory in its work, as a stopped rustc's temporary one, is
     // refused by name rather than placed.
     #[test]
     fn a_directory_in_rustc_s_work_is_refused_by_name() {
@@ -1109,10 +1119,10 @@ echo "x: lib.rs" > "$dir/x.d"
     const PLACING: &str = "SHIKUMI_BUILDER_PLACING";
 
     // a compile whose rustc finished and whose placing then failed for want of room, as in an
-    // output in a full memory filesystem, runs again told to place: it places what that rustc
+    // output in a full memory filesystem, runs again told to place. it places what that rustc
     // wrote into an output with room, and starts no rustc. the room is a tmpfs too small for the
     // binary, mounted in a user and mount namespace this test's child gets before it execs this
-    // binary again; the second compile is told to place, as `main` tells it from the engine's
+    // binary again. the second compile is told to place, as `main` tells it from the engine's
     // variable.
     #[test]
     fn a_compile_told_to_place_places_what_its_first_run_s_rustc_finished() {
@@ -1195,8 +1205,8 @@ echo "x: lib.rs" > "$dir/x.d"
         (named.to_owned(), path.to_owned())
     }
 
-    // a library two nodes name, as in a diamond, is reached once; a node a node names is read in
-    // turn, so a library three levels down is reached; and the runs a link searches come in the
+    // a library two nodes name, as in a diamond, is reached once. a node a node names is read in
+    // turn, so a library three levels down is reached. the runs a link searches come in the
     // order of their units' names, whatever their hashes and wherever they were named.
     #[test]
     fn a_compile_reaches_every_library_below_it_through_the_nodes() {
@@ -1240,7 +1250,7 @@ echo "x: lib.rs" > "$dir/x.d"
     }
 
     // two nodes that give one named path different libraries are a plan that disagrees with
-    // itself: refused, naming both, rather than rustc given whichever was read last.
+    // itself. it's refused, naming both, rather than rustc given whichever was read last.
     #[test]
     fn two_libraries_at_one_named_path_are_refused() {
         let directory = tempfile::tempdir().unwrap();
@@ -1288,7 +1298,7 @@ echo "x: lib.rs" > "$dir/x.d"
     }
 
     // under the owned sandbox's pool the builder waits for a token while every one is out, takes
-    // one once it's back, and writes it back when it's done with it; any other jobserver, or none,
+    // one once it's back, and writes it back when it's done with it. any other jobserver, or none,
     // costs it no token.
     #[test]
     fn a_tool_s_token_comes_from_the_pool_and_goes_back() {
@@ -1297,7 +1307,7 @@ echo "x: lib.rs" > "$dir/x.d"
         let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
         // SAFETY: mkfifo reads the null-terminated path, which lives for the call.
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
-        // the engine's end: holding the pool open both ways, as the engine does.
+        // the engine's end, holding the pool open both ways, as the engine does.
         let mut engine = fs::OpenOptions::new()
             .read(true)
             .write(true)

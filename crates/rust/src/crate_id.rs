@@ -6,11 +6,10 @@
 
 use shikumi_derivation::Sha256;
 
-/// rustc's id for a crate named `name` (`StableCrateId::new`, `rustc_span/src/def_id.rs`, the same
-/// at 1.99.0 and 1.100.0), an executable or not, given `metadata`, its `-C metadata`
-/// values, by the rustc whose version string is `version`: the hashed string is what
-/// `rustc --version` prints after `rustc `, the toolchain's `CFG_VERSION`
-/// (`rustc_version_str`, `rustc_interface/src/util.rs`, at 1.99.0 and 1.100.0), never the
+/// rustc's id for a crate named `name`, an executable or not, with `metadata` as its `-C metadata`
+/// values (`StableCrateId::new`, `rustc_span/src/def_id.rs`, the same at 1.99.0 and 1.100.0).
+/// `version` is what `rustc --version` prints after `rustc `, the toolchain's `CFG_VERSION`
+/// (`rustc_version_str`, `rustc_interface/src/util.rs`, at 1.99.0 and 1.100.0). it's never the
 /// release number alone.
 ///
 /// written here rather than taken from a crate: it's a dozen lines of SipHash that have to match
@@ -35,15 +34,15 @@ pub(crate) fn crate_id(name: &str, exe: bool, metadata: &[&str], version: &str) 
     sip13_128_first(0, 0, &stream)
 }
 
-/// which half of the id range a library's id falls in: a package an edit can change, a path
-/// package, is in the upper half, every other below all of them.
+/// whether an id is in the upper half of the range. a path package, the kind an edit can change,
+/// is put there, and every other below all of them.
 pub(crate) fn upper(id: u64) -> bool {
     id >> 63 == 1
 }
 
-/// the `-C metadata` value for a library named `name` whose identity hashes to `text`, the first
-/// that puts its id in the half `edited` says: the digest of `text` and a count, tried from none.
-/// half the counts land in either half, so one or two digests settle it.
+/// the `-C metadata` value for a library named `name` whose identity hashes to `text`. it's the
+/// first digest of `text` and a count, tried from no count, that puts the id in the half `edited`
+/// says. half the counts land in either half, so one or two digests settle it.
 pub(crate) fn metadata(text: &str, name: &str, edited: bool, version: &str) -> Sha256 {
     let mut tried = Sha256::digest(text.as_bytes());
     let mut count = 0u64;
@@ -62,7 +61,7 @@ pub(crate) const METADATA_LEN: usize = 16;
 
 /// the first 64-bit word of SipHash-1-3 with a 128-bit output keyed by `k0` and `k1`, as rustc's
 /// `SipHasher128` gives it (`rustc_stable_hash` 0.1.2, `sip128.rs`, the version rustc 1.99.0 and
-/// 1.100.0 lock): the 128-bit variant starts with 0xee in `v1`, and the first word of its output is
+/// 1.100.0 lock). the 128-bit variant starts with 0xee in `v1`. the first word of its output is
 /// `v0 ^ v1 ^ v2 ^ v3` after the first three finishing rounds.
 fn sip13_128_first(k0: u64, k1: u64, bytes: &[u8]) -> u64 {
     let mut v = [
@@ -110,9 +109,10 @@ mod tests {
     use super::*;
 
     /// each toolchain the flake builds with: the version string its rustc hashes, and the ids it
-    /// gave three crates, read back from the disambiguators in their v0 symbols. its `-C metadata`
-    /// values sorted and deduplicated, with none, and for an executable. a new toolchain adds its
-    /// row, or `rustc_takes_a_shared_instance_from_the_crate_shikumi_puts_lowest` refuses it.
+    /// gave three crates, read back from the disambiguators in their v0 symbols. the three are a
+    /// library with no `-C metadata`, one whose values need sorting and deduplicating, and an
+    /// executable. a new toolchain adds its row, or
+    /// `rustc_takes_a_shared_instance_from_the_crate_shikumi_puts_lowest` refuses it.
     const PINNED: [(&str, [u64; 3]); 2] = [
         (
             "1.99.0 (b940084d7 2026-09-28) (built from a source tarball)",
@@ -228,11 +228,11 @@ mod tests {
         std::fs::read_to_string(dir.join(format!("{name}.s"))).unwrap()
     }
 
-    /// the crate `name` with the id `id` as a v0 symbol's crate root: `C`, then `s` and the id
-    /// less one as a base-62 number, which is `_` alone for none and otherwise the number less
-    /// one in digits before the `_`, then the name with its length
+    /// the crate `name` with the id `id` as a v0 symbol's crate root
     /// (`rustc_symbol_mangling/src/v0.rs`, `push_disambiguator` and `push_integer_62`, the same at
-    /// 1.99.0 and 1.100.0).
+    /// 1.99.0 and 1.100.0). it's `C`, then `s` and the id less one as a base-62 number, then the
+    /// name with its length. that number is `_` alone for zero, and otherwise itself less one in
+    /// digits before the `_`.
     fn v0_root(id: u64, name: &str) -> String {
         const DIGITS: &[u8; 62] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
         let mut digits = Vec::new();

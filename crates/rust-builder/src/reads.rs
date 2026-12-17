@@ -1,12 +1,12 @@
 //! what a unit read of its package's source, as the builder records it in the unit's output and
-//! the backend reads it back: a compile's from rustc's dep-info, and a build script's declared
-//! paths kept relative to its package.
+//! the backend reads it back. a compile's come from rustc's dep-info, and a build script's are its
+//! declared paths kept relative to its package.
 
 use std::path::{Component, Path, PathBuf};
 
 /// the file in a compile's output that names, one a line and sorted, what rustc read of the
 /// package's source, relative to the source's root. a line that's an absolute path is something
-/// the compile read that can't be named inside the source: a file outside it and outside the
+/// the compile read that can't be named inside the source, a file outside it and outside the
 /// store, or the source's own path, through a variable whose value names it. such a compile's
 /// output depends on more than the files it read, so it stands for no other action.
 pub const SOURCE_READS: &str = "source-reads";
@@ -64,7 +64,7 @@ pub fn source_reads(dep_info: &str, link: &Path, source: &Path, store: &Path) ->
 }
 
 /// whether the file rustc opened at `raw` is the one at `inside`, where taking `raw`'s `..` out
-/// lexically put it: they differ only when a `..` follows a symlink to a directory, which then
+/// lexically put it. they differ only when a `..` follows a symlink to a directory, which then
 /// leads somewhere else, so a path without one is taken as it is.
 fn placed(raw: &Path, inside: &Path) -> bool {
     if !raw.components().any(|part| part == Component::ParentDir) {
@@ -76,7 +76,7 @@ fn placed(raw: &Path, inside: &Path) -> bool {
     }
 }
 
-/// what [`SOURCE_READS`] holds, path by path: a path relative to the source's root, or an
+/// what [`SOURCE_READS`] holds, path by path. each is a path relative to the source's root, or an
 /// absolute one the compile read that the source can't name.
 pub fn read_source_reads(text: &str) -> impl Iterator<Item = &str> {
     text.lines().filter(|line| !line.is_empty())
@@ -114,7 +114,7 @@ pub fn relative(base: &Path, path: &Path) -> PathBuf {
 }
 
 /// an absolute `path` inside the store path that holds `manifest`, a package's directory there,
-/// as a path relative to that directory; none for a relative path, or one anywhere else. `store`
+/// as a path relative to that directory. none for a relative path, or one anywhere else. `store`
 /// is the store directory.
 pub fn relative_within(path: &Path, manifest: &Path, store: &Path) -> Option<String> {
     if !path.is_absolute() {
@@ -178,10 +178,11 @@ mod tests {
         source_reads(&dep_info, &laid.link, &laid.source, &laid.store)
     }
 
-    // the shape rustc 1.99.0 and 1.100.0 write: the output's rule, then a rule per file read, then
-    // the environment it read. a file is the same read whichever path rustc opened it by: through
-    // the link, through the store path `CARGO_MANIFEST_DIR` names, or with `..` in either. a file
-    // in another store path, such as one a build script generated, is another input's.
+    // the shape rustc 1.99.0 and 1.100.0 write is the output's rule, then a rule per file read,
+    // then the environment it read. a file is the same read whichever path rustc opened it by,
+    // through the link, through the store path `CARGO_MANIFEST_DIR` names, or with `..` in
+    // either. a file in another store path, such as one a build script generated, is another
+    // input's.
     #[test]
     fn a_compile_s_reads_are_its_source_s_files_by_any_path_rustc_opened() {
         let laid = laid(&[
@@ -218,9 +219,9 @@ mod tests {
         );
     }
 
-    // what the source can't name is kept as an absolute path, which no compile's record holds:
-    // a file outside the store, a `..` that a symlinked directory takes somewhere else than its
-    // lexical reading, and the source's own path read through a variable such as
+    // what the source can't name is kept as an absolute path, which no compile's record holds,
+    // such as a file outside the store, a `..` that a symlinked directory takes somewhere else
+    // than its lexical reading, and the source's own path read through a variable such as
     // `CARGO_MANIFEST_DIR`, whose value moves with every edit while the key stands it in.
     #[test]
     fn a_read_the_source_can_t_name_is_kept_whole() {

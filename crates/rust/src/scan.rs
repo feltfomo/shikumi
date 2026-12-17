@@ -1,8 +1,6 @@
-//! what a Rust source file names that the compiler may read: the files of the modules it declares
-//! without a body, `#[path]` ones included, and the targets of `include!`, `include_str!` and
-//! `include_bytes!` given a literal path, or `concat!(env!("CARGO_MANIFEST_DIR"), ...)` of one.
-//! a file Git doesn't track enters a unit's source only when a source names it, so this is what
-//! puts a new module or a new included file in front of the compiler before Git knows it.
+//! what a Rust source file names that the compiler may read, as [`Name`] lists it. a file Git
+//! doesn't track enters a unit's source only when a source names it, as
+//! docs/architecture/rust-sources.md says under Sources.
 //!
 //! it doesn't evaluate `#[cfg]`, and names both of a module's places, since only files that exist
 //! are taken. a name a macro builds some other way isn't seen, and its file reaches the compiler
@@ -17,18 +15,24 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub(crate) enum Name {
-    /// a module's file: `path` relative to the naming file's directory, behind the naming file's
-    /// own name as a directory when `stem` and the file is read as a `foo.rs` rather than a crate
-    /// root, a `mod.rs` or a `#[path]` file. `owns` says the module's file is read the second way,
-    /// so its own declarations are beside it.
+    /// the file of a module declared without a body, `#[path]` ones included.
+    ///
+    /// where it is depends on how rustc reached the naming file, which its bytes don't say, so
+    /// this keeps where the declaration sits and the source's layout resolves it. `path` is
+    /// relative to the naming file's directory. with `stem`, it's behind the naming file's own
+    /// name as a directory, when that file is read as a `foo.rs` rather than a crate root, a
+    /// `mod.rs` or a `#[path]` file. `owns` says the module's file is read the second way, so its
+    /// own declarations are beside it.
     Module {
         stem: bool,
         path: String,
         owns: bool,
     },
-    /// an included file, relative to the naming file's directory.
+    /// the file an `include!`, `include_str!` or `include_bytes!` of a literal path names,
+    /// relative to the naming file's directory.
     Beside(String),
-    /// an included file, relative to the package's directory, through `CARGO_MANIFEST_DIR`.
+    /// the file an include of `concat!(env!("CARGO_MANIFEST_DIR"), ...)` names, relative to the
+    /// package's directory.
     Manifest(String),
 }
 
@@ -39,7 +43,7 @@ pub(crate) struct Named(pub(crate) Vec<Name>);
 /// the longest string literal kept: a path is far shorter, and a long literal is text.
 const LITERAL_MAX: usize = 4096;
 
-/// the identifiers the patterns below match on; any other is a name only after `mod`.
+/// the identifiers the patterns below match on. any other is a name only after `mod`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Keyword {
     Mod,
@@ -122,7 +126,7 @@ struct Inline {
     depth: u32,
 }
 
-/// reads a source file's bytes and says what it names; any other file's, nothing.
+/// reads a source file's bytes and says what it names. it says nothing of any other file.
 #[derive(Debug)]
 pub(crate) struct Scanner {
     /// whether the file is Rust source at all.
@@ -444,16 +448,11 @@ impl Scanner {
         })
     }
 
-    /// a module's file depends on how rustc reached the declaring file, which bytes alone don't
-    /// say, so what's kept for a file is where each declaration sits, and the source's layout
-    /// resolves it for each way the file is read (rustc 1.99.0 and 1.100.0,
-    /// `rustc_expand/src/module.rs`): a declaration at the top of a crate root, a `mod.rs` or a
-    /// `#[path]` file names files beside it; one in any other `foo.rs` names files under `foo/`; an
-    /// inline module adds its name, or its `#[path]`, as a directory.
-    ///
-    /// a module declared without a body: its file is `name.rs`, read as a `foo.rs`, or
-    /// `name/mod.rs`, which owns its directory, where the scan is; with `#[path]`, the file it
-    /// says, relative to the declaring file's directory under the inline modules around it.
+    /// names the file of a module declared without a body, by rustc 1.99.0's and 1.100.0's rules
+    /// (`rustc_expand/src/module.rs`), which docs/architecture/rust-sources.md gives under its
+    /// Sources section. its file is `name.rs`, read as a `foo.rs`, or `name/mod.rs`, which owns
+    /// its directory, where the scan is. with `#[path]` it's the file that says, relative to the
+    /// declaring file's directory under the inline modules around it.
     fn module(&mut self, name: &str, path: Option<&str>) {
         let (dir, stem) = self.position();
         match path {
@@ -536,7 +535,7 @@ mod tests {
     }
 
     // a module without a body is `name.rs`, read as a `foo.rs`, or `name/mod.rs`, which owns its
-    // directory, behind the file's own name when the file is a `foo.rs`; an inline module adds
+    // directory, behind the file's own name when the file is a `foo.rs`. an inline module adds
     // its name as a directory.
     #[test]
     fn a_module_without_a_body_names_both_its_places() {

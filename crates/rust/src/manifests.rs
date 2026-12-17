@@ -1,7 +1,7 @@
 //! what each workspace member's manifest says that neither `cargo metadata` nor the unit graph
-//! carries, read from the manifests Cargo read: its lint flags (see [`crate::lints`]) and the
-//! targets that turn the test harness off. a package outside the workspace has neither: its lints
-//! are capped and its tests aren't built.
+//! carries, read from the manifests Cargo read. that's its lint flags (see [`crate::lints`]) and
+//! the targets that turn the test harness off. a package outside the workspace needs neither,
+//! since its lints are capped and its tests aren't built.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};

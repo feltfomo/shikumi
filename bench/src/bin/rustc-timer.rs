@@ -1,7 +1,9 @@
-//! stands in for rustc in the bench's comparison toolchain, under Shikumi and under Cargo alike:
-//! runs `rustc.real` beside it with the same arguments and environment, then writes one line of
-//! its own to stderr, `shikumi_bench::rustc_runs::MARK` and the run as JSON, and exits as rustc
-//! did. one instrument outside rustc times both tools' runs the same way.
+//! stands in for rustc in the bench's comparison toolchain, under Shikumi and under Cargo alike, so
+//! one instrument outside rustc times both tools' runs the same way.
+//!
+//! it runs `rustc.real` beside it with the same arguments and environment. then it writes one line
+//! of its own to stderr, `shikumi_bench::rustc_runs::MARK` and the run as JSON, and exits as rustc
+//! did.
 
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode};
@@ -85,7 +87,7 @@ fn main() -> ExitCode {
         // have seen of rustc.
         None => {
             let signal = libc::WTERMSIG(status);
-            // SAFETY: raise sends a signal to this process; any signal number rustc died of is
+            // SAFETY: raise sends a signal to this process. any signal number rustc died of is
             // one the kernel takes.
             unsafe { libc::raise(signal) };
             ExitCode::FAILURE

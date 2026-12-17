@@ -13,21 +13,21 @@ use super::*;
 /// other cgroup made there.
 pub const STEP_DIR_PREFIX: &str = "shikumi-step-";
 
-/// the variable the recorder gives its command: the job's cgroup's path under the cgroup v2
-/// mount, which a counted step's cgroup is made in, or empty for a record with no job cgroup. a
-/// process without it isn't under a recorder.
+/// the variable the recorder gives its command. it holds the job's cgroup's path under the
+/// cgroup v2 mount, which a counted step's cgroup is made in, or is empty for a record with no
+/// job cgroup. a process without it isn't under a recorder.
 pub const JOB_CGROUP_VAR: &str = "SHIKUMI_CORES_JOB_CGROUP";
 
 /// how many rounds a step's end moves the processes left in its cgroup out before it gives up on
-/// emptying it: each round moves every process listed, so only a tree that forks faster than it's
-/// moved outlasts them.
+/// emptying it. each round moves every process listed, so only a tree that forks faster than
+/// it's moved outlasts them.
 const EMPTY_ROUNDS: usize = 100;
 
 /// how many directory names a step tries after the one it wanted was taken.
 const MAKE_TRIES: usize = 1000;
 
 /// how many bytes of a step's name its cgroup's directory name carries, for a reader of the
-/// cgroup tree; the pid and counter before it are what keep it unique.
+/// cgroup tree. the pid and counter before it are what keep it unique.
 const SLUG_BYTES: usize = 40;
 
 /// the job's cgroup a recorder named in [`JOB_CGROUP_VAR`], as a counted step reads it.
@@ -124,10 +124,10 @@ impl Marked {
         }
     }
 
-    /// a step counted in a cgroup of its own under `job`'s: this whole process moves into it, so
-    /// everything it starts until the mark is dropped runs there, and moves back at the end. where
-    /// the cgroup can't be made or used, the step runs where the process is, and its start mark
-    /// says why. a step's processes that outlive it are moved to the job's cgroup at its end.
+    /// a step counted in a cgroup of its own under `job`'s. this whole process moves into it, so
+    /// everything it starts until the mark is dropped runs there, and moves back at the end.
+    /// where the cgroup can't be made or used, the step runs where the process is, and its start
+    /// mark says why. a step's processes that outlive it are moved to the job's cgroup at its end.
     pub fn counted(name: Text, job: &JobVar) -> Self {
         let (state, cgroup) = match enter(job, &name, &NEXT_STEP) {
             Ok(counting) => {
@@ -159,7 +159,8 @@ impl Marked {
     }
 
     /// ends the step on this thread, a counted one through [`close`], and returns what the end
-    /// mark said of its cgroup: none for a mark alone, an uncounted step or one already ended.
+    /// mark said of its cgroup. that's none for a mark alone, an uncounted step or one already
+    /// ended.
     fn end(&mut self) -> Option<StepCgroup> {
         match std::mem::replace(&mut self.state, MarkState::Ended) {
             MarkState::Ended => None,
@@ -223,9 +224,8 @@ impl Drop for Ending {
     }
 }
 
-/// a counted step's end: its process leaves its cgroup, every process left in it is moved to the
-/// job's, the empty cgroup is read, the end mark carries that read, and only then is the cgroup
-/// removed, so the read is the last CPU it ever counts.
+/// a counted step's end. the end mark carries the emptied cgroup's read, and the cgroup is
+/// removed only after it, so the read is the last CPU it ever counts.
 fn close(name: &Text, counting: &Counting) -> StepCgroup {
     let cgroup = leave(counting);
     emit(&StepMark {
@@ -373,8 +373,8 @@ fn drain(
     Ok(listed()?.trim().is_empty())
 }
 
-/// moves process `pid` into the cgroup at `dir`, in one write: cgroup v2 moves every thread of
-/// the process together.
+/// moves process `pid` into the cgroup at `dir` in one write. cgroup v2 moves every thread of the
+/// process together.
 fn move_into(dir: &Path, pid: &dyn std::fmt::Display) -> io::Result<()> {
     std::fs::OpenOptions::new()
         .write(true)
@@ -396,7 +396,7 @@ fn reason_text(reason: String) -> Text {
 }
 
 /// makes a step cgroup's directory under `parent`, named by [`step_dir_name`] with the next
-/// number from `next`; a name already taken, by a process that had this one's pid before, or by
+/// number from `next`. a name already taken, by a process that had this one's pid before or by
 /// anything else, is passed over, so two steps never share a cgroup.
 fn make_step_dir(
     parent: &Path,
@@ -425,10 +425,10 @@ fn make_step_dir(
     }
 }
 
-/// a step cgroup's directory name: [`STEP_DIR_PREFIX`], the making process's pid and its number
-/// for the step, then up to [`SLUG_BYTES`] of the step's name in lowercase ASCII letters and
-/// digits, every other run of characters a single `-`. pid and number are digits alone, so they
-/// read back from the name whatever the step's name holds, and the name is never `.` or `..`,
+/// a step cgroup's directory name. it's [`STEP_DIR_PREFIX`], the making process's pid and its
+/// number for the step, then up to [`SLUG_BYTES`] of the step's name in lowercase ASCII letters
+/// and digits, every other run of characters a single `-`. pid and number are digits alone, so
+/// they read back from the name whatever the step's name holds. the name is never `.` or `..`,
 /// never holds a `/` or a newline, and fits a cgroup's name.
 fn step_dir_name(pid: u32, number: u64, name: &str) -> String {
     let mut dir = format!("{STEP_DIR_PREFIX}{pid}-{number}");
@@ -554,10 +554,8 @@ mod tests {
         assert_eq!(again.as_str(), step_dir_name(pid, 3, "a"));
     }
 
-    // a real counted step in this test's own cgroup: the process moves into the step's cgroup,
-    // a command run there is counted in it, a process left running at the end is moved back to
-    // the job's cgroup, and the end reads the emptied cgroup and removes it. a host whose cgroup
-    // this test can't use says why and checks nothing more.
+    // a real counted step in this test's own cgroup. a host whose cgroup this test can't use
+    // says why and checks nothing more.
     #[test]
     fn a_counted_step_reads_its_emptied_cgroup_at_its_end_and_removes_it() {
         let own = match own_cgroup() {
@@ -610,8 +608,8 @@ mod tests {
         assert_eq!(marked.end(), None, "a step ends once");
     }
 
-    // a step's cgroup that the last round of moves emptied is empty, not left behind: what the
-    // last round did is read once more before the end gives up on it.
+    // a step's cgroup that the last round of moves emptied is empty, not left behind. the
+    // listing is read once more after the last round before the end gives up on it.
     #[test]
     fn a_cgroup_the_last_round_emptied_is_emptied() {
         let moves = std::cell::Cell::new(0);
@@ -630,7 +628,7 @@ mod tests {
     }
 
     // a counted step dropped on an async runtime's thread, as an error or a cancel cuts one
-    // short, ends off that thread: the runtime goes on while the step's first move out waits on
+    // short, ends off that thread. the runtime goes on while the step's first move out waits on
     // a job cgroup whose `cgroup.procs` is a FIFO nobody has opened, and the end still lands.
     #[test]
     fn a_counted_step_dropped_on_a_runtime_ends_off_its_thread() {

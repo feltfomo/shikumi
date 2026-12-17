@@ -116,7 +116,7 @@ impl OnPath {
         }
     }
 
-    /// whether it's the compiler's or the linker's own time, as [`Critical::floor`] says; a
+    /// whether it's the compiler's or the linker's own time, as [`Critical::floor`] says. a
     /// retired kind never is.
     pub fn floor(self) -> bool {
         self.current().is_some_and(Critical::floor)

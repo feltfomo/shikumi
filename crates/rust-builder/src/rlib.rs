@@ -1,17 +1,18 @@
-//! the canonical rlib: an incremental rustc names every object it writes
-//! `<crate>.<cgu>.<temp>.rcgu.o`, `<temp>` seven random base-36 characters chosen per invocation
-//! (`invocation_temp`, made in `rustc_interface/src/util.rs` only under incremental and kept in
-//! `rustc_session/src/config.rs`, the same at 1.99.0 and 1.100.0; no flag sets it, see
-//! rust-lang/rust#139453), and lists the same names again in the rlib's `lib.rmeta-link` member.
-//! so two incremental compiles of the same sources write different rlibs, and neither
-//! confirmation nor early cutoff could ever match one. the canonical rlib has the temp zeroed in
-//! those two places and nowhere else. the replacement has the same length, so no offset in the
-//! archive moves and its symbol index, which points at members by offset, stays right.
+//! the canonical rlib. an incremental rustc names every object it writes
+//! `<crate>.<cgu>.<temp>.rcgu.o`, `<temp>` being seven random base-36 characters chosen per
+//! invocation, and lists the same names again in the rlib's `lib.rmeta-link` member. the temp is
+//! `invocation_temp`, made in `rustc_interface/src/util.rs` only under incremental and kept in
+//! `rustc_session/src/config.rs`, the same at 1.99.0 and 1.100.0. no flag sets it
+//! (rust-lang/rust#139453). so two incremental compiles of the same sources write different
+//! rlibs, and neither confirmation nor early cutoff could ever match one.
 //!
-//! only the headers, the name table and `lib.rmeta-link` are read and rewritten, never the objects.
+//! the canonical rlib has the temp zeroed in those two places and nowhere else. the replacement
+//! has the same length, so no offset in the archive moves and its symbol index, which points at
+//! members by offset, stays right. only the headers, the name table and `lib.rmeta-link` are read
+//! and rewritten, never the objects.
 //!
-//! the archive is read here rather than through an `ar` crate: the builder's bytes are part of
-//! every unit's identity, so it depends on libc alone, and the format it needs is a header walk.
+//! the archive is read here rather than through an `ar` crate. the builder's bytes are part of
+//! every unit's identity, so it takes no dependency for a format that needs only a header walk.
 
 /// what the temp becomes.
 const ZERO: &[u8; TEMP] = b"0000000";
@@ -41,7 +42,7 @@ fn error(message: impl Into<String>) -> RlibError {
     RlibError(message.into())
 }
 
-/// one member's place in the archive: its header's offset and name field, and its data.
+/// one member's place in the archive, its header's offset and name field, and its data.
 struct Member {
     header: u64,
     name: [u8; 16],
@@ -59,7 +60,7 @@ fn io_error(cause: io::Error) -> RlibError {
 }
 
 /// zeroes the temp in `archive`, in place. an archive whose objects carry no temp, as a compile
-/// without incremental state writes, is left as it is; one with two temps is refused, since a
+/// without incremental state writes, is left as it is. one with two temps is refused, since a
 /// temp is per invocation and one rlib is one invocation's.
 pub fn canonicalize(archive: &mut [u8]) -> Result<(), RlibError> {
     for edit in edits(&mut io::Cursor::new(&*archive))? {
@@ -70,7 +71,7 @@ pub fn canonicalize(archive: &mut [u8]) -> Result<(), RlibError> {
     Ok(())
 }
 
-/// [`canonicalize`] on the rlib at `path`, rewriting only the bytes that change: the object
+/// [`canonicalize`] on the rlib at `path`, rewriting only the bytes that change. the object
 /// members, nearly all of it, are never read.
 pub fn canonicalize_file(path: &std::path::Path) -> Result<(), RlibError> {
     let mut file = std::fs::OpenOptions::new()
@@ -187,7 +188,7 @@ fn agree(temp: &mut Option<[u8; TEMP]>, found: [u8; TEMP]) -> Result<(), RlibErr
     }
 }
 
-/// the temp of an object's name: seven lowercase base-36 characters between dots, just before
+/// the temp of an object's name, seven lowercase base-36 characters between dots, just before
 /// `.rcgu.o`. a name without one, such as a non-incremental `<crate>.<crate>.<hash>-cgu.0.rcgu.o`
 /// (rustc 1.99.0 and 1.100.0, `temp_path_ext_for_cgu` in rustc_session/src/config.rs), has none.
 fn temp_of(name: &[u8]) -> Option<[u8; TEMP]> {
@@ -222,8 +223,9 @@ fn trim(field: &[u8]) -> &[u8] {
     &field[..end]
 }
 
-/// the members of a GNU archive, as rustc's `ar` writer lays one out: the global header, then each
-/// member's 60-byte header and its data, padded to an even offset. it reads the headers alone.
+/// the members of a GNU archive, as rustc's `ar` writer lays one out. that's the global header,
+/// then each member's 60-byte header and its data, padded to an even offset. it reads the headers
+/// alone.
 fn members(archive: &mut (impl Read + Seek)) -> Result<Vec<Member>, RlibError> {
     let len = archive.seek(SeekFrom::End(0)).map_err(io_error)?;
     archive.seek(SeekFrom::Start(0)).map_err(io_error)?;
@@ -284,8 +286,8 @@ mod tests {
         out
     }
 
-    /// an rlib as an incremental rustc writes one: long object names in the name table, each named
-    /// again in lib.rmeta-link.
+    /// an rlib as an incremental rustc writes one, with long object names in the name table, each
+    /// named again in lib.rmeta-link.
     fn rlib(temp: &str) -> Vec<u8> {
         let a = format!("p.2c0lx0vympxcg7tdz07j3jyti.{temp}.rcgu.o");
         let b = format!("p.4t16nepltab1bj2xg3q8vh0kz.{temp}.rcgu.o");
@@ -301,7 +303,7 @@ mod tests {
         out
     }
 
-    // two incremental compiles of the same sources differ only by the temp; the canonical rlibs
+    // two incremental compiles of the same sources differ only by the temp. the canonical rlibs
     // are the same bytes, the same length as before.
     #[test]
     fn two_temps_give_one_canonical_rlib() {
@@ -315,7 +317,7 @@ mod tests {
         assert_eq!(first, rlib("0000000"));
     }
 
-    // the builder canonicalizes the rlib it copied, on disk, by rewriting only what changes: the
+    // the builder canonicalizes the rlib it copied, on disk, by rewriting only what changes. the
     // file comes out as the in-memory form does.
     #[test]
     fn an_rlib_on_disk_comes_out_as_the_one_in_memory_does() {
@@ -336,8 +338,8 @@ mod tests {
         assert_eq!(out, before);
     }
 
-    // a temp lib.rmeta-link doesn't repeat for every object would leave a name the linker reads
-    // pointing at no member.
+    // a lib.rmeta-link that doesn't repeat the temp for every object would leave a name the linker
+    // reads pointing at no member.
     #[test]
     fn a_link_listing_that_misses_an_object_is_refused() {
         let mut broken = rlib("009j7iz");

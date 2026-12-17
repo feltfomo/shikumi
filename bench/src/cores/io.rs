@@ -1,6 +1,6 @@
-//! a record's storage I/O: what each process had read from storage and dirtied for it between two
-//! of the record's samples, and over the whole run summed by where it ran and by its name, beside
-//! the machine's stall on I/O over the same run.
+//! a record's storage I/O. that's what each process read from storage and dirtied between two of
+//! the record's samples, and over the whole run summed by where it ran and by its name, beside the
+//! machine's stall on I/O over the same run.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -21,7 +21,7 @@ pub struct Named {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Io {
     pub wall_ns: u64,
-    /// the machine's stall on I/O between the first sample and the last; none where either
+    /// the machine's stall on I/O between the first sample and the last. none where either
     /// sample has no pressure.
     pub pressure: Option<Stall>,
     /// each placement's processes together, at the placement's index.
@@ -40,8 +40,9 @@ struct Followed {
     placement: Placement,
     comm: Comm,
     ppid: u32,
-    /// when it was last listed, and the sample that first found it gone, on the record's clock.
+    /// when it was last listed, on the record's clock.
     last_at: u64,
+    /// when the sample that first found it gone was taken.
     gone_at: Option<u64>,
 }
 
@@ -55,13 +56,17 @@ pub struct Own {
 }
 
 /// what each process did itself from sample `first` of `samples` to sample `last`, by their
-/// places there, with every process that did nothing left out, and how many processes
-/// listed there gave no I/O. a process listed at or before `first` was already running, so only
-/// what it did after its last listing there counts; one first listed after it started inside, so
-/// all of it counts, and one gone by `first` isn't in it. what a child did that no sample listed
-/// stays in the row of the parent that reaped it, the only place it shows: all of a child that
-/// ran between two samples, and what a listed child did after its last listing. so the rows'
-/// sum is exact, and the split between a child and its reaper isn't.
+/// places there, and how many processes listed there gave no I/O. a process that did nothing is
+/// left out.
+///
+/// a process listed at or before `first` was already running, so only what it did after its
+/// last listing there counts. one first listed after `first` started inside, so all of it
+/// counts. one gone by `first` isn't in it.
+///
+/// what a child did that no sample listed stays in the row of the parent that reaped it, the
+/// only place it shows. that's all of a child that ran between two samples, and what a listed
+/// child did after its last listing. so the rows' sum is exact, and the split between a child and
+/// its reaper isn't.
 pub fn own_io(samples: &[Sample], first: usize, last: usize) -> (Vec<Own>, usize) {
     own_io_each(samples, &[(first, last)])
         .pop()
@@ -69,7 +74,7 @@ pub fn own_io(samples: &[Sample], first: usize, last: usize) -> (Vec<Own>, usize
 }
 
 /// [`own_io`] for each of `stretches`, `(first, last)`, in their order. every sample at or before
-/// a stretch's first is read the same way whichever stretch it is, so the stretches, taken in
+/// a stretch's first is read the same way whichever stretch it is. so the stretches, taken in
 /// order of their first, share one walk to there, and each walks only its own samples past it.
 pub fn own_io_each(samples: &[Sample], stretches: &[(usize, usize)]) -> Vec<(Vec<Own>, usize)> {
     let mut order: Vec<usize> = (0..stretches.len()).collect();
@@ -169,10 +174,10 @@ fn owns_of(followed: HashMap<ProcessKey, Followed>, unread: usize) -> (Vec<Own>,
     for started in by_pid.values_mut() {
         started.sort_unstable_by_key(|(ticks, _)| *ticks);
     }
-    // what each parent took in from the children it reaped while the record watched, by its key:
-    // a process's /proc/<pid>/io counts what every child it reaped did too, whole (Linux v7.3,
-    // kernel/exit.c `wait_task_zombie`, which adds the child's counters to its parent's), so each
-    // child followed to its end is taken off its parent once the parent was listed after it went.
+    // what each parent took in from the children it reaped while the record watched, by its key.
+    // a process's /proc/<pid>/io counts the whole of every child it reaped too. Linux v7.3's
+    // kernel/exit.c `wait_task_zombie` adds the child's counters to its parent's. so each child
+    // followed to its end is taken off its parent once the parent was listed after it went.
     let mut reaped: HashMap<ProcessKey, ProcessIo> = HashMap::new();
     for (key, child) in &followed {
         let Some(gone_at) = child.gone_at else {
@@ -349,9 +354,9 @@ mod tests {
         }
     }
 
-    // a process running as the record starts counts only what it does after the first sample,
-    // one that starts inside the run counts all it did, and each is summed by its placement and
-    // its name; the stall is the pressure's growth from the first sample to the last.
+    // a process running as the record starts counts only what it does after the first sample.
+    // one that starts inside the run counts all it did. each is summed by its placement and its
+    // name, and the stall is the pressure's growth from the first sample to the last.
     #[test]
     fn a_process_counts_from_the_first_sample_or_from_its_start() {
         let named = |process: Process, comm: &[u8]| Process {

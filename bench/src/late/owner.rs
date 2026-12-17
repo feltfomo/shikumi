@@ -74,8 +74,8 @@ pub struct DaemonSamples<K> {
 /// the daemon's samples in `system`, a system-wide capture with kernel chains, within `windows`,
 /// each a key and its span on the capture's clock, its frames named from `kallsyms`, this boot's
 /// symbols. the capture is read within the windows only, on every core, as `bar late` reads it.
-/// windows that overlap are refused, since a sample in both would count twice in the total; an
-/// owner's waits and a job's builds never do.
+/// windows that overlap are refused, since a sample in both would count twice in the total. an
+/// owner's waits and a job's builds never overlap.
 pub fn daemon_samples<K: Ord + Clone>(
     system: &Path,
     windows: &[(K, u64, u64)],
@@ -93,8 +93,8 @@ pub fn daemon_samples<K: Ord + Clone>(
     let (read, _) = crate::perf_data::read(system, &spans)?;
     let symbols = Symbols::read(kallsyms)?;
     symbols.check(read.kernel_text)?;
-    // a process's command, by its main thread's COMM records, which are the ones a read keeps; a
-    // daemon connection's other threads are named by the process they're in.
+    // a process's command, by its main thread's COMM records, which are the ones a read keeps.
+    // a daemon connection's other threads are named by the process they're in.
     let mut comms: BTreeMap<i64, Vec<(u64, &str)>> = BTreeMap::new();
     for comm in read.comms.iter().filter(|comm| comm.pid == comm.tid) {
         comms
@@ -184,10 +184,10 @@ pub(super) fn ranked(counts: &BTreeMap<String, u64>) -> Vec<(&String, &u64)> {
 mod tests {
     use super::*;
 
-    const MS: u64 = 1_000_000;
+    use crate::MS;
 
     // two windows that overlap are refused before the capture is read, naming both, since a
-    // sample in both would count twice in the total; windows that only touch are taken.
+    // sample in both would count twice in the total. windows that only touch are taken.
     #[test]
     fn overlapping_windows_are_refused_before_the_capture_is_read() {
         let missing = Path::new("/nonexistent/capture");
@@ -207,7 +207,7 @@ mod tests {
         assert!(!touching.contains("overlap"), "{touching}");
     }
 
-    // an owner wait's `daemoncpu` line gives its window and the round its worktree names; another
+    // an owner wait's `daemoncpu` line gives its window and the round its worktree names. another
     // capture's line is passed over.
     #[test]
     fn an_owner_wait_is_read_from_its_daemoncpu_line() {
@@ -225,7 +225,7 @@ mod tests {
         );
     }
 
-    // the daemon's switches inside an owner wait are counted by kernel stack and round; one outside
+    // the daemon's switches inside an owner wait are counted by kernel stack and round. one outside
     // every wait, and another process's inside one, aren't.
     #[test]
     fn the_daemon_s_switches_in_owner_waits_are_counted_by_stack_and_round() {

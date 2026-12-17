@@ -7,7 +7,7 @@ use shikumi_contract::Text;
 use super::*;
 use crate::record::CpuTime;
 
-pub(super) const MS: u64 = 1_000_000;
+pub(super) use crate::MS;
 pub(super) const RATE: NonZeroU64 = NonZeroU64::new(100).unwrap();
 pub(super) const ME: u32 = 1000;
 pub(super) const COMMAND: u32 = 100;
@@ -54,11 +54,11 @@ pub(super) fn process(pid: u32, ppid: u32, uid: u32, ticks: u64) -> Process {
     }
 }
 
-/// a planted run: samples every 100 ms from 0, where each process is listed with its
-/// cumulative ticks in every sample from its first, and the machine's CPUs are given what
-/// each stretch planted beyond the processes' own growth. with run time, each CPU's
-/// schedstat run time counts every planted tick, while its tick-sampled busy misses what
-/// `missed` plants in each stretch.
+/// a planted run, sampled every 100 ms from 0. each process is listed with its cumulative ticks
+/// at its first sample and at each sample where they changed. the machine's CPUs are given what
+/// each stretch planted beyond the processes' own growth. with run time, each CPU's schedstat
+/// run time counts every planted tick, while its tick-sampled busy misses what `missed` plants
+/// in each stretch.
 pub(super) struct Plan {
     pub(super) samples: usize,
     pub(super) processes: Vec<(Process, usize, Option<usize>, Vec<u64>)>,
@@ -85,9 +85,9 @@ impl Plan {
         self
     }
 
-    /// a process first seen at sample `from`, with `before` ticks already spent then, which
-    /// the plan counts as unsampled machine CPU spent in the stretch before, that grows by
-    /// `each` ticks in every later stretch it's live, and is gone at sample `gone`.
+    /// a process first seen at sample `from`, with `before` ticks already spent then. the plan
+    /// counts those as unsampled machine CPU in the stretch before. the process grows by `each`
+    /// ticks in every later stretch it's live, and is gone at sample `gone`.
     pub(super) fn process(
         &mut self,
         process: Process,

@@ -9,9 +9,7 @@ pub enum Align {
     Right,
 }
 
-/// a table's columns, each a title and an alignment, and its rows of cells, one per column. it
-/// renders each column padded to its widest cell, a rule under the header, two spaces between
-/// columns.
+/// a table's columns, each a title and an alignment, and its rows of cells, one per column.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Table {
     columns: Vec<(String, Align)>,
@@ -29,7 +27,7 @@ impl Table {
         }
     }
 
-    /// adds a row; a row with fewer cells than columns leaves the rest blank.
+    /// a row with fewer cells than columns leaves the rest blank.
     pub fn row(&mut self, cells: Vec<String>) {
         self.rows.push(cells);
     }
@@ -38,7 +36,8 @@ impl Table {
         self.rows.is_empty()
     }
 
-    /// the table as lines, each ending in a newline, with no space at a line's end.
+    /// the table as lines, each ending in a newline, with no space at a line's end. each column is
+    /// padded to its widest cell, with a rule under the header and two spaces between columns.
     pub fn render(&self) -> String {
         let width = |text: &str| text.chars().count();
         let widths: Vec<usize> = self
@@ -98,35 +97,22 @@ pub fn seconds(ns: u64) -> String {
     format!("{:.2}", ns as f64 / 1e9)
 }
 
-/// where each report's terms are defined, which the report names at its foot so a reader can find
-/// what a word it prints counts from the output itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Terms {
-    Timeline,
-    Comparison,
-    Verdict,
+shikumi_closed::closed_set! {
+    /// where each report's terms are defined, which the report names at its foot so a reader can
+    /// find what a word it prints counts from the output itself.
+    /// `page` is the page under the repository's root that defines them, and `section` the
+    /// heading of its section that does.
+    pub enum Terms (page: &'static str, section: &'static str) {
+        Timeline => { page: "docs/bench/readings.md", section: "A build's timeline" },
+        Comparison => {
+            page: "docs/bench/readings.md",
+            section: "Each unit's compiler against Cargo's",
+        },
+        Verdict => { page: "docs/bench/bar.md", section: "The verdict" },
+    }
 }
 
 impl Terms {
-    pub const ALL: [Self; 3] = [Self::Timeline, Self::Comparison, Self::Verdict];
-
-    /// the page under the repository's root that defines them.
-    pub fn page(self) -> &'static str {
-        match self {
-            Self::Timeline | Self::Comparison => "docs/bench/readings.md",
-            Self::Verdict => "docs/bench/bar.md",
-        }
-    }
-
-    /// the heading of the page's section that defines them.
-    pub fn section(self) -> &'static str {
-        match self {
-            Self::Timeline => "A build's timeline",
-            Self::Comparison => "Each unit's compiler against Cargo's",
-            Self::Verdict => "The verdict",
-        }
-    }
-
     /// the line a report ends with.
     pub fn line(self) -> String {
         format!(
@@ -221,7 +207,7 @@ mod tests {
     // renamed or moved fails here rather than sending a reader nowhere.
     #[test]
     fn every_report_s_terms_name_a_section_that_exists() {
-        for terms in Terms::ALL {
+        for &terms in Terms::ALL {
             let page = match terms.page() {
                 "docs/bench/readings.md" => include_str!("../../docs/bench/readings.md"),
                 "docs/bench/bar.md" => include_str!("../../docs/bench/bar.md"),

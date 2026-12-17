@@ -1,11 +1,11 @@
 //! `bar checkpoints`: each timed Shikumi build's checkpoints of the state database's WAL, and its
-//! owner's, from a job's kept traces: when each ran, how long, how far the WAL had grown and how
-//! many of its pages it copied into the database file.
+//! owner's, from a job's kept traces.
 
 use std::path::{Path, PathBuf};
 
 use shikumi_trace::{Line, Span, Step};
 
+use crate::ms;
 use crate::record::Record;
 
 /// one checkpoint span, in its trace's time.
@@ -15,8 +15,8 @@ pub struct Checkpoint {
     pub build: String,
     pub from_ns: u64,
     pub to_ns: u64,
-    /// the WAL's size in pages it found, and the pages it copied; none in a trace from before
-    /// checkpoints said.
+    /// the WAL's size in pages it found, and the pages it copied into the database file. none in
+    /// a trace from before checkpoints said.
     pub wal_pages: Option<u32>,
     pub copied_pages: Option<u32>,
 }
@@ -73,9 +73,7 @@ pub fn read_job(records: &[Record], traces: &Path) -> Result<Vec<Checkpoint>, St
     })
 }
 
-/// each checkpoint, one line a checkpoint.
 pub fn render(checkpoints: &[Checkpoint]) -> String {
-    let ms = |ns: u64| ns as f64 / 1e6;
     let mut out = String::new();
     for checkpoint in checkpoints {
         out.push_str(&format!(
@@ -96,14 +94,14 @@ mod tests {
 
     use super::*;
 
-    const MS: u64 = 1_000_000;
+    use crate::MS;
 
     fn span(step: Step, from: u64, to: u64) -> Span {
         Span::new(step, None, from * MS, to * MS, vec![Release::Start]).unwrap()
     }
 
     // a build's checkpoint span comes back with its times, the WAL's pages and the pages it
-    // copied, and every other span is passed over; one from a trace before checkpoints said its
+    // copied, and every other span is passed over. one from a trace before checkpoints said its
     // pages has none.
     #[test]
     fn a_build_s_checkpoint_comes_back_with_its_pages() {

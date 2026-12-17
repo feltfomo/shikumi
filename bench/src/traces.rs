@@ -1,7 +1,6 @@
 //! the build trace versions the bench knows, which a record names as the version of the trace it
-//! read, and the reader that takes the ones it reads: the trace crate's own major, at the minors
-//! its reader takes, since every trace goes through that crate's reader. which traces and records
-//! an older campaign's reads here is in docs/architecture/bench.md, under Versions it reads.
+//! read, and the reader that takes the ones it reads. docs/architecture/bench.md, under "Versions
+//! it reads", says which traces and records of an older campaign the bench reads.
 
 use std::path::{Path, PathBuf};
 
@@ -10,11 +9,12 @@ use shikumi_contract::VersionNumbers;
 use shikumi_trace::{Line, TraceVersion, Unmounts};
 
 use crate::record::{Mechanism, Record};
+use shikumi_closed::ClosedSet;
 
 shikumi_contract::closed_set! {
-    /// a released build trace version, named `major.minor` as its header has it: a version a
-    /// record may carry as the one its trace was read at; [`ReadVersion::reads`] says which the
-    /// bench reads.
+    /// a released build trace version, named `major.minor` as its header has it. a record may
+    /// carry it as the one its trace was read at. [`ReadVersion::reads`] says which the bench
+    /// reads.
     ReadVersion {
         Six = "6.0": "a unit waiting for its output's room keeps its unit-work place, no admission is named, and a build line's reuse count covers every session its build kept",
         Seven = "7.0": "a unit takes admission before its unit-work place, which it gives back to wait for its output's room, and a build line's reuse count covers every session its build kept",
@@ -79,10 +79,7 @@ impl ReadVersion {
 
     /// the version a trace's header names, if the bench reads it.
     fn of(numbers: &VersionNumbers) -> Option<Self> {
-        Self::ALL
-            .iter()
-            .copied()
-            .find(|version| version.numbers() == (numbers.major, numbers.minor))
+        Self::find_by(Self::numbers, (numbers.major, numbers.minor))
             .filter(|version| version.reads())
     }
 
@@ -161,7 +158,7 @@ pub(crate) fn read_file(path: &Path) -> Result<Read, String> {
     read(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// where the job kept `record`'s trace in `traces`, kept or not, with the candidate it names;
+/// where the job kept `record`'s trace in `traces`, kept or not, with the candidate it names.
 /// none for Cargo's record or one that built nothing.
 fn kept_as(record: &Record, traces: &Path) -> Option<(PathBuf, String)> {
     if record.candidate().mechanism == Mechanism::Cargo {
@@ -239,7 +236,7 @@ impl Kept {
 }
 
 /// what `each` makes of every record in `records` whose trace the job kept in `traces`, each
-/// record read on the pool, everything it gives in `records`' order; a record whose trace wasn't
+/// record read on the pool, everything it gives in `records`' order. a record whose trace wasn't
 /// kept gives nothing.
 pub(crate) fn each_kept<R, T, I>(
     records: &[R],
