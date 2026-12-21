@@ -22,6 +22,11 @@ pub struct LocalRoots {
 const STATE: &str = "/nix/var/nix";
 
 impl LocalRoots {
+    /// the directory the local daemon registers each indirect root in, a link per root.
+    pub fn indirect_roots() -> PathBuf {
+        Path::new(STATE).join("gcroots").join("auto")
+    }
+
     pub fn new(store: impl Into<PathBuf>, auto: impl Into<PathBuf>) -> Self {
         Self {
             store: store.into(),
@@ -35,7 +40,7 @@ impl LocalRoots {
         let dir = shikumi_derivation::StoreDir::default();
         let store = Path::new(dir.as_str());
         let real = std::fs::symlink_metadata(store).is_ok_and(|metadata| metadata.is_dir());
-        real.then(|| Self::new(store, Path::new(STATE).join("gcroots").join("auto")))
+        real.then(|| Self::new(store, Self::indirect_roots()))
     }
 
     /// where `path` is on disk.

@@ -12,8 +12,8 @@ Shikumi provides, and contributing to start working.
 
 - [Shikumi capabilities](capabilities/README.md): Shikumi is a build system and project registry for
   multi-language repositories, with the Nix store as its cache.
-- [Where Shikumi runs](capabilities/where-it-runs.md): Shikumi runs on the three Nix implementations
-  and on Linux, WSL 2 included.
+- [Where Shikumi runs](capabilities/where-it-runs.md): Shikumi runs on the three Nix
+  implementations, on Linux.
 - [Declarations](capabilities/declarations.md): A repository lists its projects in one manifest, and
   each project declares itself in one file of plain records.
 - [Registry document](capabilities/registry.md): The registry document is one versioned JSON view of

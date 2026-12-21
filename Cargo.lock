@@ -793,11 +793,13 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "libc",
+ "schemars",
  "serde",
  "serde_json",
  "shikumi-action",
  "shikumi-cleanup",
  "shikumi-closed",
+ "shikumi-contract",
  "shikumi-derivation",
  "shikumi-engine",
  "shikumi-fixtures",
@@ -919,6 +921,32 @@ dependencies = [
  "shikumi-contract",
  "shikumi-testing",
  "tokio",
+]
+
+[[package]]
+name = "shikumi-platforms"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "libc",
+ "rustix",
+ "schemars",
+ "serde",
+ "serde_json",
+ "shikumi-closed",
+ "shikumi-conformance",
+ "shikumi-contract",
+ "shikumi-derivation",
+ "shikumi-descriptors",
+ "shikumi-engine",
+ "shikumi-parallel",
+ "shikumi-rust",
+ "shikumi-sandbox",
+ "shikumi-state",
+ "shikumi-trace",
+ "shikumi-transport",
+ "shikumi-tree",
+ "tempfile",
 ]
 
 [[package]]

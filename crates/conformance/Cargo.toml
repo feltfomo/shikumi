@@ -11,11 +11,13 @@ repository.workspace = true
 [dependencies]
 clap.workspace = true
 libc.workspace = true
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 shikumi-action.workspace = true
 shikumi-cleanup.workspace = true
 shikumi-closed.workspace = true
+shikumi-contract.workspace = true
 shikumi-derivation.workspace = true
 shikumi-engine.workspace = true
 shikumi-fixtures.workspace = true

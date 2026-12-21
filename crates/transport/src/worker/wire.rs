@@ -16,8 +16,10 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::{PathInfo, TransportError};
 
-pub(crate) const MAGIC_CLIENT: u64 = 0x6e69_7863;
-pub(crate) const MAGIC_DAEMON: u64 = 0x6478_696f;
+/// the worker protocol's greeting each way (CppNix 2.35.3 src/libstore/worker-protocol.hh,
+/// `WORKER_MAGIC_1` and `WORKER_MAGIC_2`, the same in Lix 2.95.4).
+pub const MAGIC_CLIENT: u64 = 0x6e69_7863;
+pub const MAGIC_DAEMON: u64 = 0x6478_696f;
 /// what Determinate Nix 3.24.2 sends instead of its greeting to a user `allowed-users` leaves out
 /// (`daemonLoop` in its `src/nix/unix/daemon.cc`). CppNix and Lix just close the connection.
 pub(crate) const MAGIC_ACCESS_DENIED: u64 = 0xab9a_9ff0;

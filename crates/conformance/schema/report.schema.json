@@ -1,0 +1,171 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Document",
+  "description": "one run's report.",
+  "type": "object",
+  "properties": {
+    "checks": {
+      "description": "every check, in the order the run made them.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Row"
+      }
+    },
+    "counts": {
+      "$ref": "#/$defs/Counts"
+    },
+    "endpoint": {
+      "description": "the daemon the run talked to, on the socket and `ssh-ng` transports. null on the CLI's.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Endpoint"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "implementation": {
+      "description": "`nix --version`'s banner for the Nix the run found on the PATH. null where the run stopped\nbefore it asked.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "schema": {
+      "$ref": "#/$defs/ReportName"
+    },
+    "version": {
+      "$ref": "#/$defs/ReportVersion"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "checks",
+    "counts",
+    "endpoint",
+    "implementation",
+    "schema",
+    "version"
+  ],
+  "$defs": {
+    "Counts": {
+      "type": "object",
+      "properties": {
+        "compared": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "notes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "compared",
+        "failed",
+        "notes"
+      ]
+    },
+    "Endpoint": {
+      "type": "object",
+      "properties": {
+        "address": {
+          "type": "string"
+        },
+        "daemon": {
+          "description": "the version the daemon gave in its handshake.",
+          "type": "string"
+        },
+        "protocol": {
+          "description": "the worker protocol's version the two agreed on.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "address",
+        "daemon",
+        "protocol"
+      ]
+    },
+    "ReportName": {
+      "const": "shikumi.conformance.report"
+    },
+    "ReportVersion": {
+      "type": "object",
+      "properties": {
+        "major": {
+          "const": 1
+        },
+        "minor": {
+          "const": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "major",
+        "minor"
+      ]
+    },
+    "Row": {
+      "type": "object",
+      "properties": {
+        "case": {
+          "description": "the case the check belongs to, which a planted fault names.",
+          "type": "string"
+        },
+        "check": {
+          "type": "string"
+        },
+        "computed": {
+          "description": "Shikumi's value. null for a note, which has nothing to compare.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "daemon": {
+          "description": "what the daemon reported or did.",
+          "type": "string"
+        },
+        "verdict": {
+          "$ref": "#/$defs/Verdict"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "case",
+        "check",
+        "computed",
+        "daemon",
+        "verdict"
+      ]
+    },
+    "Verdict": {
+      "description": "how a check went.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "pass",
+            "fail"
+          ]
+        },
+        {
+          "description": "it records an answer Shikumi depends on no particular value of, such as whether the\ndaemon refuses an operation Shikumi never sends.",
+          "type": "string",
+          "const": "note"
+        }
+      ]
+    }
+  }
+}

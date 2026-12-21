@@ -1,10 +1,106 @@
-//! the checks a run produces and how they're printed, one tab-separated line per check, with the
-//! value Shikumi computed beside the value the daemon reported. the report is for people reading
-//! evidence, and no program reads it.
+//! the conformance report, a machine contract: every check a run made, with the value Shikumi
+//! computed beside the value the daemon reported. the harness writes it on stdout as JSON, and the
+//! gate's VMs and the platform matrix read it through [`Document`]. its schema is tracked at
+//! [`SCHEMA_PATH`].
 
-use std::fmt::Write;
-
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use shikumi_derivation::StoreDir;
+
+/// where the report's schema is tracked, from the repository's root.
+pub const SCHEMA_PATH: &str = "crates/conformance/schema/report.schema.json";
+
+shikumi_contract::contract_name!(ReportName, "shikumi.conformance.report");
+shikumi_contract::contract_version!(
+    /// the conformance report's version.
+    ReportVersion,
+    1,
+    0
+);
+
+/// one run's report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = shikumi_contract::require_all_properties)]
+pub struct Document {
+    schema: ReportName,
+    version: ReportVersion,
+    /// `nix --version`'s banner for the Nix the run found on the PATH. null where the run stopped
+    /// before it asked.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub implementation: Option<String>,
+    /// the daemon the run talked to, on the socket and `ssh-ng` transports. null on the CLI's.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub endpoint: Option<Endpoint>,
+    /// every check, in the order the run made them.
+    pub checks: Vec<Row>,
+    pub counts: Counts,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = shikumi_contract::require_all_properties)]
+pub struct Endpoint {
+    pub address: String,
+    /// the version the daemon gave in its handshake.
+    pub daemon: String,
+    /// the worker protocol's version the two agreed on.
+    pub protocol: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = shikumi_contract::require_all_properties)]
+pub struct Row {
+    /// the case the check belongs to, which a planted fault names.
+    pub case: String,
+    pub check: String,
+    pub verdict: Verdict,
+    /// Shikumi's value. null for a note, which has nothing to compare.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub computed: Option<String>,
+    /// what the daemon reported or did.
+    pub daemon: String,
+}
+
+shikumi_contract::closed_set! {
+    /// how a check went.
+    Verdict {
+        Pass = "pass": "Shikumi's value and the daemon's agreed",
+        Fail = "fail": "Shikumi's value and the daemon's differed",
+        /// it records an answer Shikumi depends on no particular value of, such as whether the
+        /// daemon refuses an operation Shikumi never sends.
+        Note = "note": "what the daemon did, with nothing to compare it to, which can't fail",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = shikumi_contract::require_all_properties)]
+pub struct Counts {
+    pub compared: u64,
+    pub failed: u64,
+    pub notes: u64,
+}
+
+impl Document {
+    /// how `case` went: failed if any of its rows did, passed if every compared one agreed. none
+    /// when no row names it.
+    pub fn case(&self, case: &str) -> Option<Verdict> {
+        let mut rows = self.checks.iter().filter(|row| row.case == case).peekable();
+        rows.peek()?;
+        Some(if rows.any(|row| row.verdict == Verdict::Fail) {
+            Verdict::Fail
+        } else {
+            Verdict::Pass
+        })
+    }
+}
+
+/// the report's schema.
+pub fn schema() -> schemars::Schema {
+    schemars::schema_for!(Document)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Check {
@@ -17,9 +113,7 @@ pub(crate) struct Check {
 pub(crate) enum Outcome {
     /// Shikumi's value beside the daemon's, which have to agree.
     Compared { computed: String, daemon: String },
-    /// what the daemon did, with nothing to compare it to. it records an answer Shikumi depends
-    /// on no particular value of, such as whether the daemon refuses an operation Shikumi never
-    /// sends, and can't fail.
+    /// what the daemon did, with nothing to compare it to.
     Note(String),
 }
 
@@ -32,13 +126,24 @@ impl Check {
     }
 }
 
+/// the checks a run makes, as it makes them, and what it found about the Nix it ran against.
 #[derive(Debug, Default)]
-pub(crate) struct Report {
+pub struct Report {
+    implementation: Option<String>,
+    endpoint: Option<Endpoint>,
     checks: Vec<Check>,
 }
 
 impl Report {
-    pub(crate) fn push(
+    pub fn found(&mut self, banner: impl Into<String>) {
+        self.implementation = Some(banner.into());
+    }
+
+    pub fn connected(&mut self, endpoint: Endpoint) {
+        self.endpoint = Some(endpoint);
+    }
+
+    pub fn push(
         &mut self,
         case: impl Into<String>,
         check: impl Into<String>,
@@ -55,7 +160,7 @@ impl Report {
         });
     }
 
-    pub(crate) fn note(
+    pub fn note(
         &mut self,
         case: impl Into<String>,
         check: impl Into<String>,
@@ -72,7 +177,7 @@ impl Report {
     /// `planted` doesn't claim fails it, word for word. a build's warnings are where a failure it
     /// doesn't fail on lands, such as a session it couldn't keep for want of room, so a case that
     /// reads none of them passes whatever went wrong there.
-    pub(crate) fn warned(
+    pub fn warned(
         &mut self,
         case: impl Into<String>,
         check: impl Into<String>,
@@ -100,7 +205,7 @@ impl Report {
     /// alters every computed value of one case, the way a drifted computation would differ, so a
     /// run can show the harness catches it. returns how many checks it altered, which is zero for a
     /// case the run doesn't have. a note has no computed value to alter.
-    pub(crate) fn perturb(&mut self, case: &str, dir: &StoreDir) -> usize {
+    pub fn perturb(&mut self, case: &str, dir: &StoreDir) -> usize {
         let mut altered = 0;
         for check in self.checks.iter_mut().filter(|check| check.case == case) {
             if let Outcome::Compared { computed, .. } = &mut check.outcome {
@@ -111,41 +216,58 @@ impl Report {
         altered
     }
 
-    pub(crate) fn passed(&self) -> bool {
+    pub fn passed(&self) -> bool {
         self.checks.iter().all(Check::passed)
     }
 
-    pub(crate) fn render(&self) -> String {
-        let mut out = String::from("verdict\tcase\tcheck\tcomputed\tdaemon\n");
-        let (mut compared, mut failed, mut notes) = (0, 0, 0);
-        for check in &self.checks {
-            let (verdict, computed, daemon) = match &check.outcome {
-                Outcome::Compared { computed, daemon } => {
-                    compared += 1;
-                    if check.passed() {
-                        ("pass", computed.as_str(), daemon)
-                    } else {
-                        failed += 1;
-                        ("FAIL", computed.as_str(), daemon)
+    pub fn document(&self) -> Document {
+        let mut counts = Counts {
+            compared: 0,
+            failed: 0,
+            notes: 0,
+        };
+        let checks = self
+            .checks
+            .iter()
+            .map(|check| {
+                let (verdict, computed, daemon) = match &check.outcome {
+                    Outcome::Compared { computed, daemon } => {
+                        counts.compared += 1;
+                        let verdict = if check.passed() {
+                            Verdict::Pass
+                        } else {
+                            counts.failed += 1;
+                            Verdict::Fail
+                        };
+                        (verdict, Some(computed.clone()), daemon.clone())
                     }
+                    Outcome::Note(daemon) => {
+                        counts.notes += 1;
+                        (Verdict::Note, None, daemon.clone())
+                    }
+                };
+                Row {
+                    case: check.case.clone(),
+                    check: check.check.clone(),
+                    verdict,
+                    computed,
+                    daemon,
                 }
-                Outcome::Note(daemon) => {
-                    notes += 1;
-                    ("note", "-", daemon)
-                }
-            };
-            writeln!(
-                out,
-                "{verdict}\t{}\t{}\t{}\t{}",
-                check.case,
-                check.check,
-                computed.escape_debug(),
-                daemon.escape_debug()
-            )
-            .unwrap();
+            })
+            .collect();
+        Document {
+            schema: ReportName,
+            version: ReportVersion,
+            implementation: self.implementation.clone(),
+            endpoint: self.endpoint.clone(),
+            checks,
+            counts,
         }
-        writeln!(out, "{compared} checks, {failed} failed, {notes} notes").unwrap();
-        out
+    }
+
+    /// the report as its contract writes it.
+    pub fn render(&self) -> String {
+        shikumi_contract::render_json(&self.document())
     }
 }
 
@@ -189,7 +311,11 @@ mod tests {
         assert!(dir.parse(computed).is_ok());
         assert!(report.checks()[1].passed());
         assert!(!report.passed());
-        assert!(report.render().contains("FAIL\tone\tpath"));
+        let document = report.document();
+        assert_eq!(document.checks[0].verdict, Verdict::Fail);
+        assert_eq!(document.case("one"), Some(Verdict::Fail));
+        assert_eq!(document.case("two"), Some(Verdict::Pass));
+        assert_eq!(document.case("missing"), None);
     }
 
     #[test]
@@ -198,8 +324,17 @@ mod tests {
         report.note("probe", "answer", "refused: not privileged");
         assert_eq!(report.perturb("probe", &StoreDir::default()), 0);
         assert!(report.passed());
-        assert!(report.render().contains("note\tprobe\tanswer"));
-        assert!(report.render().contains("0 checks, 0 failed, 1 notes"));
+        let document = report.document();
+        assert_eq!(document.checks[0].verdict, Verdict::Note);
+        assert_eq!(document.checks[0].computed, None);
+        assert_eq!(
+            document.counts,
+            Counts {
+                compared: 0,
+                failed: 0,
+                notes: 1
+            }
+        );
     }
 
     // a case's build that couldn't keep a session for want of room warns and still succeeds,
@@ -225,21 +360,72 @@ mod tests {
             planted,
         );
         report.warned("late", "warnings from the next build", &[], planted);
-        let rendered = report.render();
-        assert!(
-            rendered.contains("pass\tlate\twarnings from build 0\tnone\tnone"),
-            "a case's own warning failed it: {rendered}"
+        let rows = report.document().checks;
+        let row = |check: &str| {
+            rows.iter()
+                .find(|row| row.check == check)
+                .unwrap_or_else(|| panic!("no row {check}: {rows:?}"))
+        };
+        assert_eq!(
+            row("warnings from build 0").verdict,
+            Verdict::Pass,
+            "a case's own warning failed it"
         );
-        assert!(
-            rendered.contains(&format!(
-                "FAIL\tlate\twarnings from build 1\tnone\t{refused}"
-            )),
-            "a warning the case didn't plant passed: {rendered}"
+        let refused_row = row("warnings from build 1");
+        assert_eq!(
+            (refused_row.verdict, refused_row.daemon.as_str()),
+            (Verdict::Fail, refused.as_str()),
+            "a warning the case didn't plant passed"
         );
-        assert!(
-            rendered.contains("pass\tlate\twarnings from the next build\tnone\tnone"),
-            "a build that warned nothing failed: {rendered}"
+        assert_eq!(
+            row("warnings from the next build").verdict,
+            Verdict::Pass,
+            "a build that warned nothing failed"
         );
+    }
+
+    #[test]
+    fn the_tracked_schema_is_the_report_s() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(SCHEMA_PATH);
+        let tracked = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+        assert!(
+            tracked == shikumi_contract::render_json(&schema()),
+            "{SCHEMA_PATH} is stale; run `shikumi-conformance schema --write .` from the repository's root"
+        );
+    }
+
+    // every verdict a report can carry reads back as the same document, so a verdict added
+    // without its place in the contract fails here.
+    #[test]
+    fn every_verdict_reads_back_as_written() {
+        let dir = StoreDir::default();
+        let mut report = Report::default();
+        report.found("nix (Nix) 2.36.1");
+        report.connected(Endpoint {
+            address: "unix:///nix/var/nix/daemon-socket/socket".into(),
+            daemon: "2.36.1".into(),
+            protocol: "1.38".into(),
+        });
+        report.push("agrees", "value", "a", "a");
+        report.push("differs", "value", "a", "a");
+        report.perturb("differs", &dir);
+        report.note("probe", "answer", "refused");
+        let document = report.document();
+        for verdict in Verdict::ALL {
+            assert!(
+                document.checks.iter().any(|row| row.verdict == *verdict),
+                "no row is {verdict}"
+            );
+        }
+        let read: Document = serde_json::from_str(&report.render()).expect("a report reads back");
+        assert_eq!(read, document);
+        let renamed = report
+            .render()
+            .replace("shikumi.conformance.report", "shikumi.other");
+        assert!(serde_json::from_str::<Document>(&renamed).is_err());
     }
 
     #[test]

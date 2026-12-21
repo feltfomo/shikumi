@@ -182,6 +182,21 @@ pub fn ticks_per_second() -> Result<NonZeroU64, StartClockError> {
     checked_ticks(unsafe { libc::sysconf(libc::_SC_CLK_TCK) })
 }
 
+/// a `/proc/stat` cpu line's busy ticks from its fields after the name, as user and system time:
+/// user and nice are user time, system, irq and softirq system time, and idle, iowait and steal
+/// are left out. every reader of /proc/stat charges busy time this way.
+pub fn busy_ticks(fields: impl Iterator<Item = u64>) -> (u64, u64) {
+    let mut busy = (0, 0);
+    for (index, ticks) in fields.take(7).enumerate() {
+        match index {
+            0 | 1 => busy.0 += ticks,
+            2 | 5 | 6 => busy.1 += ticks,
+            _ => {}
+        }
+    }
+    busy
+}
+
 #[cfg(not(target_os = "linux"))]
 pub fn ticks_per_second() -> Result<NonZeroU64, StartClockError> {
     Err(StartClockError::Unsupported)

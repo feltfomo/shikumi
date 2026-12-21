@@ -3897,6 +3897,17 @@ mod tests {
         }
     }
 
+    /// lets its hold go if it's dropped while the thread panics.
+    struct ReleasedOnPanic(Arc<Hold>);
+
+    impl Drop for ReleasedOnPanic {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.0.release();
+            }
+        }
+    }
+
     /// calls `waiting`, which may wait for the hold, while a thread lets the hold go once
     /// `waiting` has returned or two seconds have passed. it gives whether `waiting` returned while
     /// the slot's thread was still held, which no wait for that thread can.
@@ -4032,6 +4043,10 @@ mod tests {
     fn slot_with_a_dropped_run(world: &World, hold: &Arc<Hold>) -> Slot {
         let mut slot = world.slot(Leaks::default());
         slot.hold = Some(hold.clone());
+        // a run that fails before its program starts, as one with no busybox does, panics the
+        // test below while the hold still keeps the slot's thread, and the slot's drop would wait
+        // for that thread for good. this, dropped first, lets the hold go then.
+        let _released = ReleasedOnPanic(hold.clone());
         let spec = world.spec(&format!("{} sleep 1000", bb()), Vec::new());
         shikumi_testing::runtime().block_on(async {
             let run = slot.run(spec, Mode::Run, None);

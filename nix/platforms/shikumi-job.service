@@ -1,0 +1,13 @@
+[Unit]
+Description=the platform matrix's job for this boot
+After=ssh.service sshd.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash -c 'mkdir -p /run/shikumi/payload && mount -o ro /dev/disk/by-id/virtio-shikumi-files /run/shikumi/payload && exec bash /run/shikumi/payload/guest.sh'
+StandardOutput=journal+console
+StandardError=journal+console
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target

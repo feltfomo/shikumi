@@ -13,8 +13,8 @@ mod netzero;
 mod owner;
 mod probes;
 mod push;
+mod refusal;
 mod registry_listing;
-mod report;
 mod roots;
 mod rust;
 mod stamp;
@@ -27,6 +27,7 @@ mod worktree_paths;
 use std::fmt;
 use std::io::Write;
 use std::num::NonZeroUsize;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -41,9 +42,9 @@ use shikumi_push::PushError;
 use shikumi_state::{Database, StateError};
 use shikumi_transport::{CliStore, Endpoint, StoreTransport, TransportError, WorkerStore};
 
-use crate::report::Report;
 use crate::store::Store;
 use crate::watch::Watched;
+use shikumi_conformance::report::{self, Endpoint as ReportedEndpoint, Report};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Transport {
@@ -101,6 +102,10 @@ struct Args {
     /// leaves a step out, to show the checks that rest on it fail.
     #[arg(long, value_enum)]
     remove: Option<Step>,
+    /// stops once the derivation cases have run, so a planted fault that `--perturb` puts in one
+    /// of them fails the run in the time those cases take.
+    #[arg(long)]
+    cases_only: bool,
     /// ends with a garbage collection over the whole store, which the root case checks against.
     #[arg(long)]
     collect_garbage: bool,
@@ -292,14 +297,15 @@ fn unmark(work_dir: &Path) -> Result<(), HarnessError> {
     std::fs::remove_file(&path).map_err(|error| HarnessError::Marker { path, error })
 }
 
-/// the checks every transport runs.
+/// the checks every transport runs, and whether the run goes on past them, which it doesn't with
+/// `--cases-only`.
 async fn common<T: StoreTransport>(
     store: &T,
     dir: &StoreDir,
     salt: &Salt,
     args: &Args,
     report: &mut Report,
-) -> Result<(), HarnessError> {
+) -> Result<ControlFlow<()>, HarnessError> {
     let system = shikumi_derivation::system();
     // re-addressing carries each output's provenance record to its address, so the cutoff cases
     // record what they build in a state database of their own.
@@ -311,6 +317,9 @@ async fn common<T: StoreTransport>(
     )?;
     watch::step("cases");
     cases::run(store, dir, &system, salt, report).await?;
+    if args.cases_only {
+        return Ok(ControlFlow::Break(()));
+    }
     watch::step("cutoff-shared");
     cutoff::shared(store, dir, &system, report).await?;
     let readdressing = args.remove != Some(Step::Readdressing);
@@ -324,7 +333,7 @@ async fn common<T: StoreTransport>(
     probes::hold(store, dir, salt, &args.work_dir, report).await?;
     watch::step("push");
     push::run(store, dir, &system, salt, &args.work_dir, report).await?;
-    Ok(())
+    Ok(ControlFlow::Continue(()))
 }
 
 /// the rustc a toolchain directory names, as a report names it.
@@ -487,7 +496,7 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
     watch::step("connect");
     let cli = Watched::new(CliStore::connect(dir.clone(), &args.work_dir).await?);
     let found = cli.inner().implementation();
-    emit(&format!("implementation\t{}\n", found.banner))?;
+    report.found(found.banner.clone());
     if let Some(expected) = &args.expect {
         report.push(
             "implementation",
@@ -514,7 +523,9 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
     let connections = NonZeroUsize::new(4).expect("four isn't zero");
     match args.transport {
         Transport::Cli => {
-            common(&cli, &dir, &salt, &args, report).await?;
+            if common(&cli, &dir, &salt, &args, report).await?.is_break() {
+                return finish(&args, &dir, report);
+            }
             let store = Arc::new(Watched::new(Store::Cli(
                 CliStore::connect(dir.clone(), &args.work_dir).await?,
             )));
@@ -558,18 +569,20 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
             let store = Watched::new(
                 WorkerStore::connect(endpoint.clone(), dir.clone(), connections).await?,
             );
-            emit(&format!(
-                "endpoint\t{endpoint}\tdaemon {}\tprotocol {}\n",
-                store.inner().daemon_version(),
-                store.inner().protocol()
-            ))?;
+            report.connected(ReportedEndpoint {
+                address: endpoint.to_string(),
+                daemon: store.inner().daemon_version().to_string(),
+                protocol: store.inner().protocol().to_string(),
+            });
             report.note(
                 "transport",
                 "daemon version",
                 store.inner().daemon_version(),
             );
             report.note("transport", "protocol", store.inner().protocol());
-            common(&store, &dir, &salt, &args, report).await?;
+            if common(&store, &dir, &salt, &args, report).await?.is_break() {
+                return finish(&args, &dir, report);
+            }
             // the engine's own store, closed before the collection like this one. a daemon
             // worker it left open would keep what it held.
             let engines = Arc::new(Watched::new(Store::Worker(
@@ -665,9 +678,8 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
                 )
                 .await
                 {
-                    Err(HarnessError::Transport(TransportError::Unsupported(message))) => {
-                        eprintln!("indirect-root: refused as it should be: {message}");
-                        "refused".to_owned()
+                    Err(error @ HarnessError::Transport(TransportError::Unsupported(_))) => {
+                        refusal::judged("indirect-root", &error)
                     }
                     Err(other) => return Err(other),
                     Ok(_) => "registered".to_owned(),
@@ -709,6 +721,33 @@ fn finish(args: &Args, dir: &StoreDir, report: &mut Report) -> Result<(), Harnes
     Ok(())
 }
 
+fn schema(args: Vec<std::ffi::OsString>) -> ExitCode {
+    let text = shikumi_contract::render_json(&report::schema());
+    let written = match args.as_slice() {
+        [] => emit(&text),
+        [flag, root] if flag == "--write" => {
+            let path = Path::new(root).join(report::SCHEMA_PATH);
+            path.parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(&path, text))
+                .map_err(|error| HarnessError::Output {
+                    stream: "the tracked schema",
+                    error,
+                })
+        }
+        _ => Err(HarnessError::Usage(
+            "schema takes nothing, or --write <the repository's root>".to_owned(),
+        )),
+    };
+    match written {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            complain(&error);
+            ExitCode::from(2)
+        }
+    }
+}
+
 /// `ingest`'s arguments, for the Rust backend's case, whose build starts this harness as the
 /// worktree's owner.
 #[derive(Debug, Parser)]
@@ -717,10 +756,14 @@ struct Ingest {
     args: shikumi_rust::cli::IngestArgs,
 }
 
-/// prints one line per check and exits 0 when every check passes, 1 when one fails and 2 when the
-/// run itself can't finish. with `--collect-garbage` it ends by collecting garbage over the whole
+/// prints the report and exits 0 when every check passes, 1 when one fails and 2 when the run
+/// itself can't finish. `schema` prints the report's schema, or with `--write <root>` writes it
+/// where it's tracked. with `--collect-garbage` it ends by collecting garbage over the whole
 /// store, so it belongs on a throwaway store such as a conformance VM's.
 fn main() -> ExitCode {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("schema")) {
+        return schema(std::env::args_os().skip(2).collect());
+    }
     if std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new(shikumi_rust::cli::INGEST))
     {

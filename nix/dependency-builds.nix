@@ -95,12 +95,17 @@ let
       name,
       tools,
       command,
-      dependencies,
+      dependencies ? null,
       dependencyTools ? [ ],
       env ? { },
       # shell both builds run before Cargo, so the dependency build compiles under the flags the
       # check's own build does, or the check builds every dependency again.
       setup ? "",
+      # another check's dependency build to start from, in place of one of its own from
+      # `dependencies`, when the two compile the dependencies alike.
+      from ? null,
+      # what the build keeps.
+      install ? "touch $out",
     }:
     let
       check =
@@ -125,18 +130,37 @@ let
             ${command}
             runHook postBuild
           '';
-          installPhase = "touch $out";
+          installPhase = install;
         };
     in
     (check { inherit command tools env; }).overrideAttrs (
       fromDependencies (
-        dependenciesOf (check {
-          command = dependencies;
-          tools = dependencyTools;
-          env = { };
-        })
+        if from != null then
+          from
+        else
+          dependenciesOf (check {
+            command = dependencies;
+            tools = dependencyTools;
+            env = { };
+          })
       )
     );
+
+  # nixpkgs' cargo setup hook (f9a75f41, pkgs/build-support/rust/hooks/cargo-setup-hook.sh
+  # and default.nix) appends to $NIX_BUILD_TOP/.cargo/config.toml, above every test's
+  # temporary workspace, its vendoring `[source]` tables and a `[target."<host>"]` table
+  # naming a linker and rustflags. Shikumi refuses rustflags from a config outside a
+  # workspace's repository, so the tests run without the target tables, as on a machine
+  # without that config, and keep the vendoring.
+  withoutTargetTables = ''
+    config="$NIX_BUILD_TOP/.cargo/config.toml"
+    awk '/^[[:space:]]*\[/ { skip = /^[[:space:]]*\[target[.]/ } !skip' "$config" > "$config.kept"
+    mv "$config.kept" "$config"
+    if grep -F rustflags "$config"; then
+      echo "the cargo setup hook's rustflags are still in $config" >&2
+      exit 1
+    fi
+  '';
 
   # every binary in the workspace, from one build: separate packages over the same source and
   # dependencies would each compile the shared dependency graph again.
@@ -154,6 +178,8 @@ let
       "shikumi-bench"
       "--package"
       "shikumi"
+      "--package"
+      "shikumi-platforms"
     ];
     # nextest owns the workspace tests. building them again here would only add time.
     doCheck = false;
@@ -176,56 +202,72 @@ in
 
   # every build that starts from a dependency build, by name: the checks take theirs from here,
   # and the gate keeps each one's `dependencies` between runs.
-  startedFromDependencies = {
-    shikumi-binaries = binaries;
-    clippy = cargoCheck {
-      name = "clippy";
-      tools = [ pkgs.clippy ];
-      command = "cargo clippy --offline --workspace --all-targets -- --deny warnings";
-      dependencies = "cargo clippy --offline --workspace --all-targets";
-      dependencyTools = [ pkgs.clippy ];
+  startedFromDependencies =
+    let
+      started = {
+        shikumi-binaries = binaries;
+        clippy = cargoCheck {
+          name = "clippy";
+          tools = [ pkgs.clippy ];
+          command = "cargo clippy --offline --workspace --all-targets -- --deny warnings";
+          dependencies = "cargo clippy --offline --workspace --all-targets";
+          dependencyTools = [ pkgs.clippy ];
+        };
+        nextest = cargoCheck {
+          name = "nextest";
+          # the Rust backend's sources are what Git tracks, which its tests make repositories to
+          # show.
+          tools = [
+            (named "repo-check")
+            pkgs.cargo-nextest
+            pkgs.git
+          ];
+          # the tests get cache, state and config directories of their own. a test fails the check,
+          # named, by writing in the source tree or the memory filesystem, which are what's
+          # writable here that isn't theirs. watching the run the check already makes costs the
+          # walks, where a check of its own would build every test again.
+          command = ''
+            repo-check writes --scratch "$NIX_BUILD_TOP/scratch-home" \
+              --watch "$PWD" --watch /dev/shm --skip "$PWD/target" \
+              -- cargo nextest run --offline --workspace --no-tests fail
+          ''
+          + lib.concatMapStrings (toolchain: ''
+            SHIKUMI_RUST_TOOLCHAIN=${toolchain} repo-check writes \
+              --scratch "$NIX_BUILD_TOP/scratch-home-${toolchain.name}" \
+              --watch "$PWD" --watch /dev/shm --skip "$PWD/target" \
+              -- cargo nextest run --offline --workspace --no-tests fail -E 'rdeps(shikumi-rust)'
+          '') besideToolchains;
+          # the build nextest runs before its tests, with no tests to run over the stubs.
+          dependencies = "cargo test --offline --workspace --no-run";
+          setup = withoutTargetTables;
+          env = testEnv;
+        };
+      };
+    in
+    started
+    // {
+      # the owned sandbox's test binaries, kept for the platform matrix to run in each VM's store.
+      # they start from nextest's dependency build, which compiles the dependencies as this does,
+      # so the gate keeps no build of its own for them.
+      sandbox-tests = cargoCheck {
+        name = "sandbox-tests";
+        tools = [ pkgs.jq ];
+        command = ''
+          cargo test --offline --workspace --no-run --message-format json-render-diagnostics \
+            > "$NIX_BUILD_TOP/tests.json"
+        '';
+        from = started.nextest.dependencies;
+        setup = withoutTargetTables;
+        install = ''
+          mkdir -p $out/bin
+          jq -r 'select(.reason == "compiler-artifact" and .profile.test
+            and (.package_id | test("crates/sandbox#"))) | "\(.target.name) \(.executable)"' \
+            "$NIX_BUILD_TOP/tests.json" > "$NIX_BUILD_TOP/sandbox-tests"
+          # each by its target's name, which doesn't change with the build as the file's does.
+          while read -r target executable; do
+            cp "$executable" "$out/bin/$target"
+          done < "$NIX_BUILD_TOP/sandbox-tests"
+        '';
+      };
     };
-    nextest = cargoCheck {
-      name = "nextest";
-      # the Rust backend's sources are what Git tracks, which its tests make repositories to show.
-      tools = [
-        (named "repo-check")
-        pkgs.cargo-nextest
-        pkgs.git
-      ];
-      # the tests get cache, state and config directories of their own. a test fails the check,
-      # named, by writing in the source tree or the memory filesystem, which are what's writable
-      # here that isn't theirs. watching the run the check already makes costs the walks, where a
-      # check of its own would build every test again.
-      command = ''
-        repo-check writes --scratch "$NIX_BUILD_TOP/scratch-home" \
-          --watch "$PWD" --watch /dev/shm --skip "$PWD/target" \
-          -- cargo nextest run --offline --workspace --no-tests fail
-      ''
-      + lib.concatMapStrings (toolchain: ''
-        SHIKUMI_RUST_TOOLCHAIN=${toolchain} repo-check writes \
-          --scratch "$NIX_BUILD_TOP/scratch-home-${toolchain.name}" \
-          --watch "$PWD" --watch /dev/shm --skip "$PWD/target" \
-          -- cargo nextest run --offline --workspace --no-tests fail -E 'rdeps(shikumi-rust)'
-      '') besideToolchains;
-      # the build nextest runs before its tests, with no tests to run over the stubs.
-      dependencies = "cargo test --offline --workspace --no-run";
-      # nixpkgs' cargo setup hook (f9a75f41, pkgs/build-support/rust/hooks/cargo-setup-hook.sh
-      # and default.nix) appends to $NIX_BUILD_TOP/.cargo/config.toml, above every test's
-      # temporary workspace, its vendoring `[source]` tables and a `[target."<host>"]` table
-      # naming a linker and rustflags. Shikumi refuses rustflags from a config outside a
-      # workspace's repository, so the tests run without the target tables, as on a machine
-      # without that config, and keep the vendoring.
-      setup = ''
-        config="$NIX_BUILD_TOP/.cargo/config.toml"
-        awk '/^[[:space:]]*\[/ { skip = /^[[:space:]]*\[target[.]/ } !skip' "$config" > "$config.kept"
-        mv "$config.kept" "$config"
-        if grep -F rustflags "$config"; then
-          echo "the cargo setup hook's rustflags are still in $config" >&2
-          exit 1
-        fi
-      '';
-      env = testEnv;
-    };
-  };
 }

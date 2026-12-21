@@ -1,0 +1,517 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MachineResult",
+  "description": "one machine's run: its install, its run of every check and its runs with a fault planted.",
+  "type": "object",
+  "properties": {
+    "cost": {
+      "description": "the VM's whole cost on the host, every boot's QEMU summed.",
+      "$ref": "#/$defs/Cost"
+    },
+    "distribution": {
+      "description": "the distribution as the machine's definition names it.",
+      "type": "string"
+    },
+    "faults": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/FaultRun"
+      }
+    },
+    "install": {
+      "$ref": "#/$defs/Boot"
+    },
+    "machine": {
+      "type": "string"
+    },
+    "report": {
+      "description": "null where the install failed, so nothing ran.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/GuestReport"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "route": {
+      "description": "the install route, as the machine's definition names it.",
+      "type": "string"
+    },
+    "run": {
+      "$ref": "#/$defs/Boot"
+    },
+    "schema": {
+      "$ref": "#/$defs/ResultName"
+    },
+    "version": {
+      "$ref": "#/$defs/ResultVersion"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "cost",
+    "distribution",
+    "faults",
+    "install",
+    "machine",
+    "report",
+    "route",
+    "run",
+    "schema",
+    "version"
+  ],
+  "$defs": {
+    "Answer": {
+      "description": "what a program said its version is, or why it couldn't be asked.",
+      "oneOf": [
+        {
+          "description": "its version's line, such as `nix --version`'s first.",
+          "type": "object",
+          "properties": {
+            "version": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "version"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "error": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "error"
+          ]
+        }
+      ]
+    },
+    "Boot": {
+      "description": "one boot of the machine, as the host saw it.",
+      "type": "object",
+      "properties": {
+        "cost": {
+          "$ref": "#/$defs/Cost"
+        },
+        "job_exit": {
+          "description": "the guest job's exit, which the guest writes before it powers off. null where the boot\nended without one, as when it timed out.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "cost",
+        "job_exit"
+      ]
+    },
+    "Check": {
+      "description": "what a machine checks, one step each.",
+      "type": "string",
+      "enum": [
+        "conformance-cli",
+        "conformance-socket",
+        "conformance-ssh",
+        "sandbox-escape",
+        "sandbox-fallback",
+        "registry",
+        "no-op"
+      ]
+    },
+    "Cost": {
+      "description": "wall time, and CPU time summed over every core, both in milliseconds.",
+      "type": "object",
+      "properties": {
+        "cpu_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "wall_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "cpu_ms",
+        "wall_ms"
+      ]
+    },
+    "Daemon": {
+      "description": "how the daemon serves a connection, and the processes that showed it.",
+      "type": "object",
+      "properties": {
+        "evidence": {
+          "description": "the socket's listener and the process that served the probe's connection, as\n`<pid> <ppid> <cmdline>`, the listener first.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "mode": {
+          "$ref": "#/$defs/DaemonMode"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "evidence",
+        "mode"
+      ]
+    },
+    "DaemonMode": {
+      "description": "how a daemon serves each connection.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "fork-per-connection",
+            "none"
+          ]
+        },
+        {
+          "description": "a process that's started for the connection, by systemd or by an exec.",
+          "type": "string",
+          "const": "process-per-connection"
+        },
+        {
+          "description": "no process here served it, or none in a form this reading knows.",
+          "type": "string",
+          "const": "other"
+        }
+      ]
+    },
+    "Facts": {
+      "description": "what the machine is, read inside it as the user who runs the checks: the distribution, the\nkernel, the Nix it has, how its daemon serves a connection, whether unprivileged user namespaces\nand the owned sandbox work, and the security modules the kernel runs. the daemon's mode and the\nsecurity modes are read again as root, since a user can't see what they rest on.",
+      "type": "object",
+      "properties": {
+        "cores": {
+          "description": "the cores the guest's checks may use.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "daemon": {
+          "$ref": "#/$defs/Daemon"
+        },
+        "daemon_unit": {
+          "description": "the file systemd loaded the daemon's service from, null where there's no daemon unit.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "distribution": {
+          "description": "`PRETTY_NAME` from os-release.",
+          "type": "string"
+        },
+        "filesystems": {
+          "description": "the filesystems the root, the store and the user's home are on, in that order.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Filesystem"
+          }
+        },
+        "kernel": {
+          "type": "string"
+        },
+        "nix": {
+          "$ref": "#/$defs/Answer"
+        },
+        "sandbox": {
+          "$ref": "#/$defs/Observed"
+        },
+        "security": {
+          "description": "each security module the kernel runs, in its order, with its mode where it has one.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SecurityModule"
+          }
+        },
+        "systemd": {
+          "description": "`systemctl --version`'s first line.",
+          "type": "string"
+        },
+        "user_namespaces": {
+          "$ref": "#/$defs/Observed"
+        },
+        "version": {
+          "description": "`VERSION_ID` from os-release, null where it has none, as Arch has.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "cores",
+        "daemon",
+        "daemon_unit",
+        "distribution",
+        "filesystems",
+        "kernel",
+        "nix",
+        "sandbox",
+        "security",
+        "systemd",
+        "user_namespaces",
+        "version"
+      ]
+    },
+    "FaultRun": {
+      "description": "a run from the installed disk with one fault planted in one check.",
+      "type": "object",
+      "properties": {
+        "boot": {
+          "description": "null where the check doesn't apply here, so no boot planted its fault.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Boot"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "check": {
+          "$ref": "#/$defs/Check"
+        },
+        "step": {
+          "description": "the faulted check's step. null where the boot wrote no report.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Step"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "boot",
+        "check",
+        "step"
+      ]
+    },
+    "Filesystem": {
+      "description": "a path and the mount it's on, null where no mount holds it.",
+      "type": "object",
+      "properties": {
+        "mount": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Mount"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "mount",
+        "path"
+      ]
+    },
+    "GuestReport": {
+      "description": "what the guest found and ran, written by `shikumi-platform guest`.",
+      "type": "object",
+      "properties": {
+        "facts": {
+          "$ref": "#/$defs/Facts"
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Step"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "facts",
+        "steps"
+      ]
+    },
+    "Mount": {
+      "description": "a mount: its mount point, its device and type, and whether it's read-only.",
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "point": {
+          "type": "string"
+        },
+        "read_only": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "device",
+        "kind",
+        "point",
+        "read_only"
+      ]
+    },
+    "Observed": {
+      "description": "a yes or no the machine gave, and what it said.",
+      "type": "object",
+      "properties": {
+        "detail": {
+          "type": "string"
+        },
+        "works": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "detail",
+        "works"
+      ]
+    },
+    "Outcome": {
+      "description": "how a step ended.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "pass",
+            "fail"
+          ]
+        },
+        {
+          "description": "the machine lacks what the check needs, such as a daemon's socket.",
+          "type": "string",
+          "const": "skipped"
+        }
+      ]
+    },
+    "Planted": {
+      "description": "one case of a check that reports case by case: its name, and whether every row of it passed.",
+      "type": "object",
+      "properties": {
+        "case": {
+          "type": "string"
+        },
+        "outcome": {
+          "$ref": "#/$defs/Outcome"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "case",
+        "outcome"
+      ]
+    },
+    "ResultName": {
+      "const": "shikumi.platforms.result"
+    },
+    "ResultVersion": {
+      "type": "object",
+      "properties": {
+        "major": {
+          "const": 1
+        },
+        "minor": {
+          "const": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "major",
+        "minor"
+      ]
+    },
+    "SecurityModule": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "description": "`enforcing` or `permissive` for SELinux, AppArmor's restriction on unprivileged user\nnamespaces, and null for a module with no mode to read.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "name"
+      ]
+    },
+    "Step": {
+      "description": "one check's run in the guest.",
+      "type": "object",
+      "properties": {
+        "check": {
+          "$ref": "#/$defs/Check"
+        },
+        "cost": {
+          "description": "the guest's cost while the step ran. its CPU is every core's busy time, the daemon's\nbuilds included.",
+          "$ref": "#/$defs/Cost"
+        },
+        "message": {
+          "description": "what held, or what didn't and why, in a line.",
+          "type": "string"
+        },
+        "outcome": {
+          "$ref": "#/$defs/Outcome"
+        },
+        "output": {
+          "description": "the files the step's output and stderr went to, in the result's `run` directory.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "planted": {
+          "description": "how the case a fault is planted in went, for a check that reports case by case, as the\nconformance harness does. null for a check with one outcome.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Planted"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "check",
+        "cost",
+        "message",
+        "outcome",
+        "output",
+        "planted"
+      ]
+    }
+  }
+}

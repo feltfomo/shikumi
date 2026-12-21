@@ -17,6 +17,19 @@ pub trait ClosedSet: Copy + 'static {
     }
 }
 
+/// a closed set whose variants have the names documents write them by.
+pub trait NamedSet: ClosedSet {
+    fn name(self) -> &'static str;
+}
+
+/// the variant of `T` that `text` names, or why there's none, naming every variant the set has.
+pub fn named<T: NamedSet>(text: &str) -> Result<T, String> {
+    T::find_by(T::name, text).ok_or_else(|| {
+        let names: Vec<&str> = T::ALL.iter().map(|variant| variant.name()).collect();
+        format!("{text:?} isn't one of {}", names.join(", "))
+    })
+}
+
 /// an enum whose variants are given once, each with its columns, and whose `ALL` lists them.
 ///
 /// a set that isn't serialized names its columns and their types after its name, and each variant
@@ -172,6 +185,12 @@ macro_rules! closed_set {
                     $($text => Some(Self::$variant),)*
                     _ => None,
                 }
+            }
+        }
+
+        impl $crate::NamedSet for $name {
+            fn name(self) -> &'static str {
+                self.as_str()
             }
         }
 

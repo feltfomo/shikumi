@@ -18,7 +18,7 @@ use shikumi_derivation::{
     SourceAddress, StoreDerivation, StoreDir, StorePath,
 };
 use shikumi_outputs::output_address;
-use shikumi_transport::{BuildTarget, PathInfo, SourceNar, StoreTransport, Trust};
+use shikumi_transport::{BuildTarget, PathInfo, SourceNar, StoreTransport, TransportError, Trust};
 
 use crate::report::Report;
 use crate::{HarnessError, Salt};
@@ -312,21 +312,52 @@ async fn wrong_address<T: StoreTransport>(
     let valid = store
         .query_valid(std::slice::from_ref(wrong.path()))
         .await?;
-    let daemon = match added {
-        Err(error) if valid.is_empty() => {
-            eprintln!("{case}: refused as it should be: {error}");
-            "refused"
-        }
-        Err(_) => "registered despite an error",
-        Ok(()) => "registered",
-    };
-    report.push(
+    wrong_address_rows(
         case,
-        format!("add of {}", dir.display(wrong.path())),
-        "refused",
-        daemon,
+        &dir.display(wrong.path()).to_string(),
+        &added,
+        !valid.is_empty(),
+        report,
     );
     Ok(())
+}
+
+/// the wrong-address case's rows. what it guards is compared: the add isn't accepted, and the wrong
+/// address isn't registered. how the add ended is noted, since CppNix's and Lix's `nix copy` abort
+/// on it rather than refuse, which the gate's VMs record as expected, and either end isn't an
+/// acceptance.
+fn wrong_address_rows(
+    case: &str,
+    shown: &str,
+    added: &Result<(), TransportError>,
+    registered: bool,
+    report: &mut Report,
+) {
+    report.push(
+        case,
+        format!("the add of {shown}"),
+        "not accepted",
+        if added.is_ok() {
+            "accepted"
+        } else {
+            "not accepted"
+        },
+    );
+    report.push(
+        case,
+        format!("{shown} after its add"),
+        "not registered",
+        if registered {
+            "registered"
+        } else {
+            "not registered"
+        },
+    );
+    let ended = match added {
+        Ok(()) => "accepted".to_owned(),
+        Err(error) => crate::refusal::judged(case, error),
+    };
+    report.note(case, format!("how the add of {shown} ended"), ended);
 }
 
 /// a built output that refers to itself can't be re-added as a source. the daemon's references
@@ -634,5 +665,76 @@ fn joined(paths: &BTreeSet<StorePath>) -> String {
         "none".to_owned()
     } else {
         names.join(" ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    use shikumi_conformance::report::Verdict;
+
+    use super::*;
+
+    fn aborted() -> Result<(), TransportError> {
+        Err(TransportError::Failed {
+            command: "nix copy".to_owned(),
+            status: ExitStatus::from_raw(libc::SIGABRT),
+            stderr: String::new(),
+        })
+    }
+
+    // the gate's VMs' `nix copy` aborts on the wrong address. the case holds while the address
+    // isn't registered, and says the add aborted.
+    #[test]
+    fn an_abort_that_left_the_address_unregistered_passes_and_is_noted() {
+        let mut report = Report::default();
+        wrong_address_rows(
+            "wrong-address",
+            "/shikumi/wrong-store/x",
+            &aborted(),
+            false,
+            &mut report,
+        );
+        let document = report.document();
+        assert!(report.passed(), "{document:?}");
+        assert!(
+            document
+                .checks
+                .iter()
+                .any(|row| row.verdict == Verdict::Note && row.daemon == "ended on signal 6"),
+            "{document:?}"
+        );
+    }
+
+    // a daemon that takes the add and stores it under an address of its own leaves the wrong one
+    // unregistered, and the case still has to fail.
+    #[test]
+    fn an_accepted_add_fails_though_the_address_stays_unregistered() {
+        let mut report = Report::default();
+        wrong_address_rows(
+            "wrong-address",
+            "/shikumi/wrong-store/x",
+            &Ok(()),
+            false,
+            &mut report,
+        );
+        assert!(!report.passed(), "{:?}", report.document());
+    }
+
+    #[test]
+    fn a_registered_wrong_address_fails_however_the_add_ended() {
+        for added in [aborted(), Ok(())] {
+            let mut report = Report::default();
+            wrong_address_rows(
+                "wrong-address",
+                "/shikumi/wrong-store/x",
+                &added,
+                true,
+                &mut report,
+            );
+            assert!(!report.passed(), "{:?}", report.document());
+        }
     }
 }

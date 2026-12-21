@@ -7,6 +7,8 @@
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+use shikumi_conformance::report::{Document, Verdict};
+
 /// a path shaped like a store path, which the harness's arguments are parsed as and never opened.
 const PACKAGE: &str = "/nix/store/00000000000000000000000000000000-package";
 
@@ -82,12 +84,12 @@ fn a_run_after_one_that_ended_early_says_so_in_a_failing_check() {
         "the first run should end early"
     );
     let second = run(work_dir.path(), Stdio::piped());
-    let report = String::from_utf8_lossy(&second.stdout);
+    let report: Document = serde_json::from_slice(&second.stdout)
+        .unwrap_or_else(|error| panic!("the second run's report doesn't read: {error}"));
     assert!(
-        report
-            .lines()
-            .any(|line| line.starts_with("FAIL\tearlier-run\t")
-                && line.ends_with("\tended early, before it finished (cli run)")),
-        "the second run's report doesn't say the first ended early: {report}"
+        report.checks.iter().any(|row| row.case == "earlier-run"
+            && row.verdict == Verdict::Fail
+            && row.daemon == "ended early, before it finished (cli run)"),
+        "the second run's report doesn't say the first ended early: {report:?}"
     );
 }

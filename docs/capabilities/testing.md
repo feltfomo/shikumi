@@ -10,6 +10,7 @@ every supported Nix implementation in a VM of its own, as a user the daemon does
 | Rust behavior tested with nextest | Current |
 | Store paths, transports and cutoff conformance-tested against all three | Current |
 | Benchmark fixtures, in [the benchmark harness](../bench/README.md) | Current |
+| Shikumi run on mainstream distributions, each with Nix installed its users' way | Current |
 
 [The root AGENTS.md](../../AGENTS.md#the-checks) lists every check of the gate. How the transports
 and the derivation crate the conformance checks hold work is in [the store
@@ -134,6 +135,10 @@ goes through over `ssh-ng` on CppNix and Determinate Nix because their `nix-daem
 operations itself, as trusted, against the daemon behind it, which still judges each path it's sent.
 Shikumi makes the link and registers an indirect root instead, the same on every implementation.
 
+The harness prints its report on stdout as JSON, every check with Shikumi's value beside the
+daemon's. Its schema is [report.schema.json](../../crates/conformance/schema/report.schema.json),
+and the gate's VMs and the platform matrix read it.
+
 ### Showing the checks fail
 
 The harness exits non-zero when any value differs. `--perturb <case>` alters one case's computed
@@ -158,3 +163,98 @@ abort on, by design, and that process's core would fill the disk; the crash is s
 
 The checks need KVM. The Determinate Nix build leaves out its wasm
 builtins, Sentry and OpenTelemetry, none of which touch the store.
+
+## The platform matrix
+
+Status: current.
+
+How it works: [the platform matrix](../architecture/harnesses.md#the-platform-matrix).
+
+The gate's VMs are all NixOS, which sets up the daemon, its units and its build users itself. The
+platform matrix runs Shikumi on distributions where Nix is one package manager among others, each
+installed the way its users install it, so what a machine shows is what those users get. Its
+machines are [nix/platforms/machines.nix](../../nix/platforms/machines.nix), each distribution once
+and each install route at least once, with what each is there to settle beside it.
+[Where it runs](where-it-runs.md) records what each machine showed.
+
+Each machine boots its distribution's own image, pinned by hash. Arch's is built from the Arch
+Linux Archive's dated bootstrap tarball and that day's packages, since the Archive keeps no cloud
+image. The machine has no network: every installer and every file it would fetch is pinned and
+served from a disk of the machine's own, and the install runs offline through the installer's own
+steps. Shikumi then comes into the machine's store through that machine's Nix, from a binary cache
+on another disk.
+
+### What each machine checks
+
+Every check runs as a user the daemon doesn't trust, through a login shell, so it has the PATH the
+route gave that user. The conformance checks run on each transport the machine has, and the escape
+tests where the owned sandbox starts. The fallback is judged from the no-op's first build. The
+machine result's schema is [result.schema.json](../../crates/platforms/schema/result.schema.json),
+and its names are these.
+
+<!-- shikumi-platform reference --write . generates what follows -->
+
+The checks, one step each:
+
+| Name | Meaning |
+| --- | --- |
+| `conformance-cli` | the conformance harness through the Nix CLI |
+| `conformance-socket` | the conformance harness on the daemon's socket |
+| `conformance-ssh` | the conformance harness over ssh-ng |
+| `sandbox-escape` | the owned sandbox's escape tests, their leaky controls among them |
+| `sandbox-fallback` | a build where the owned sandbox can't start falls back to derivations, saying so once |
+| `registry` | the registry checks that run without builds |
+| `no-op` | a no-op build takes its guards, and a moved worktree or a deleted output takes the full path |
+
+The fault each check's fault boot plants:
+
+| Check | Fault |
+| --- | --- |
+| `conformance-cli` | `--perturb no-inputs --cases-only`: one derivation case's computed values drift, and the run stops after the derivation cases |
+| `conformance-socket` | `--perturb no-inputs --cases-only`: one derivation case's computed values drift, and the run stops after the derivation cases |
+| `conformance-ssh` | `--perturb no-inputs --cases-only`: one derivation case's computed values drift, and the run stops after the derivation cases |
+| `sandbox-escape` | the attacks lose the busybox each one runs |
+| `sandbox-fallback` | user namespaces are turned off, and the build's line saying it fell back is taken out |
+| `registry` | one tracked reference gains a line |
+| `no-op` | the deleted output is left in place |
+
+The daemon's modes:
+
+| Name | Meaning |
+| --- | --- |
+| `process-per-connection` | a process is started for each connection |
+| `fork-per-connection` | the listening daemon forks itself for each connection |
+| `other` | the connection was served in a form the probe doesn't know |
+| `none` | there's no daemon socket |
+
+How a check ends:
+
+| Name | Meaning |
+| --- | --- |
+| `pass` | the check held |
+| `fail` | the check didn't hold |
+| `skipped` | the check doesn't apply to this machine |
+
+<!-- shikumi-platform reference ends -->
+
+Each machine's report holds the facts its result's schema names, and every check's output and
+stderr stay in the result beside it.
+
+### Showing the checks fail
+
+After its run, each machine boots once more for each check, from its installed disk, with the fault
+the table above gives planted in that check alone. Each has to fail its check, naming it, where the
+check passed without it, or the machine fails. A conformance check fails it where its planted case
+fails with the fault and passes without it, whatever else that check failed. A check the machine
+skipped as not applying, such as the socket's without a daemon, gets no fault boot, and its fault
+is skipped with it.
+
+Every boot has a bound from what its steps take, and the guest says on the console as each check
+starts. A boot past its bound is stopped, and the machine fails naming the check it stopped in.
+
+### Running it
+
+The matrix is the flake's `legacyPackages.x86_64-linux.platforms`, outside `checks`, so neither
+the gate nor `nix flake check` runs it. It needs a Linux host with KVM.
+[Contributing](../guides/contributing.md#the-platform-matrix) says how to run one machine or all of
+them, and what a run leaves behind.

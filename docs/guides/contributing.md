@@ -114,10 +114,10 @@ cargo run -q -p repo-check -- writes --scratch .runtime/scratch-home --watch . -
 Outside the gate's sandbox, `/dev/shm` is the machine's, so that form also names what other
 programs wrote there while the tests ran.
 
-A conformance check built alone, such as `conformance-lix-2-95`, keeps `report-cli.txt`,
-`report-socket.txt` and `report-ssh.txt` at the path it prints, each beside the run's stderr. The
-build log prints them too. A run's stderr has a numbered line as each of its steps starts, and as
-each store operation starts and ends or is dropped. An operation left unanswered for ten minutes
+A conformance check built alone, such as `conformance-lix-2-95`, keeps `report-cli.json`,
+`report-socket.json` and `report-ssh.json` at the path it prints, each beside the run's stderr.
+The build log prints them too. A run's stderr has a numbered line as each of its steps starts, and
+as each store operation starts and ends or is dropped. An operation left unanswered for ten minutes
 fails the run, naming its step and operation, so a run that hangs says where.
 
 The `registry-no-builds-*`, `registry-cli` and `registry-worktrees` checks keep each run's output
@@ -166,6 +166,54 @@ tracked schema in the same change; a test fails until you do.
 ```
 cargo run -q -p shikumi-bench -- schema --write .
 ```
+
+## The platform matrix
+
+The platform matrix boots each machine of
+[nix/platforms/machines.nix](../../nix/platforms/machines.nix) in QEMU and runs Shikumi's checks in
+it, as [testing Shikumi](../capabilities/testing.md#the-platform-matrix) says. It needs Linux with
+KVM, and it's never part of the gate. One machine runs alone:
+
+```
+nix run .#platforms -- run debian-nix-multi
+```
+
+`--all` runs every machine, one at a time. Each machine's result goes under `.runtime/platforms/`,
+in place of an earlier run's, with `summary.tsv` giving each machine's outcome, wall time and CPU
+time. A machine passes when its install and run finish, no check fails, and each planted fault
+fails its check.
+
+A fault in a check the machine skipped, such as the socket's where there's no
+daemon, doesn't apply and is skipped too; one in a check that failed shows nothing and fails the
+machine. The command exits 1 when a machine fails. So does `nix build` of one machine's
+`legacyPackages.x86_64-linux.platforms.machines.<machine>`, while its run's result stays at
+`platforms.results.<machine>`.
+
+A run frees what it added to the store only through a command you give it, which reads store paths
+on stdin, one a line:
+
+```
+nix run .#platforms -- run --all --free-with '<command that frees the paths on stdin>'
+```
+
+It builds what every machine shares first and frees it last. After each machine it hands that
+machine's paths to the command, its evaluation's derivations and sources among them, and fails if
+any is still in the store, so a machine leaves only its result behind. A machine that stops, as on
+the free-space floor, still lists and frees what it added, then frees what's shared, and the summary
+has the machines so far. Without `--free-with` it runs one machine and lists its paths in
+`.runtime/platforms/<machine>.added`. Each boot's disk is an overlay of fixed size, so a machine
+can't grow past its budget, and a run stops a build that would take free space below `--floor-gib`,
+50 by default.
+
+A question that needs only some checks runs a machine with those, and with the faults it needs:
+
+```
+nix run .#platforms -- run --check no-op --check sandbox-fallback --fault no-op debian-nix-multi
+```
+
+`--check` and `--fault` each replace the whole list, and the run builds the matrix's `override`
+with them. `--check` without `--fault` plants faults in the checks chosen alone, and `--no-faults`
+plants none. With empty lists, as the override takes them, a machine installs and reads its facts.
 
 ## Tests
 

@@ -729,6 +729,10 @@ where
     }
 }
 
+/// what follows the unit count in the summary a finished build ends with, which a reader of the
+/// build's stderr can look for to tell a build that finished from one that failed first.
+pub const UNITS: &str = " units: ";
+
 fn say(report: &Report, out: &mut impl Write, err: &mut impl Write) -> io::Result<()> {
     // what the compilers said comes first, as Cargo prints it before it finishes.
     for (_, printed) in &report.printed {
@@ -801,7 +805,7 @@ fn say(report: &Report, out: &mut impl Write, err: &mut impl Write) -> io::Resul
     };
     writeln!(
         err,
-        "{} units: {} ran with {executor}, {} reused; sent {} source bytes and {} output bytes; \
+        "{}{UNITS}{} ran with {executor}, {} reused; sent {} source bytes and {} output bytes; \
          {rooted}",
         report.units,
         report.ran,
@@ -1123,6 +1127,19 @@ mod tests {
 
     // a lint a workspace warns about shows when its crate builds, as Cargo shows it: what the
     // compiler printed for a unit that succeeded reaches the build's output whole.
+    // the summary's text, which readers of a build's stderr look for, is the marker's.
+    #[test]
+    fn the_summary_holds_the_units_marker() {
+        let mut err = Vec::new();
+        say(&report(None), &mut Vec::new(), &mut err).unwrap();
+        let said = String::from_utf8(err).unwrap();
+        assert!(
+            said.contains("1 units: 1 ran with the owned sandbox, 0 reused; sent 0 source bytes"),
+            "{said}"
+        );
+        assert!(said.contains(&format!("1{UNITS}1 ran with")), "{said}");
+    }
+
     #[test]
     fn what_a_units_compiler_printed_is_shown() {
         let mut printed = report(None);

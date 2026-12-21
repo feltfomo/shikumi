@@ -420,8 +420,11 @@ pub(crate) async fn self_reference<T: StoreTransport>(
         match readdress(store, dir, database, &[plain.clone(), built.clone()], &hold).await {
             Err(ReaddressError::SelfReference(outputs)) => {
                 let error = ReaddressError::SelfReference(outputs.clone());
-                eprintln!("{CASE}: refused as it should be: {error}");
-                format!("refused, naming {}", outputs.join(" "))
+                format!(
+                    "{}, naming {}",
+                    crate::refusal::judged(CASE, &error),
+                    outputs.join(" ")
+                )
             }
             Err(other) => return Err(HarnessError::Readdress(other)),
             Ok(readdressed) => format!("re-added as {}", readdressed[1].address.path()),

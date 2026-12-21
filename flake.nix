@@ -41,6 +41,8 @@
           ./docs/architecture/context-cache.md
           # the Rust backend's tests hold the page's table of selections to `Selection`.
           ./docs/capabilities/rust-backend.md
+          # the platform matrix's tests hold the page's tables of names to the result's sets.
+          ./docs/capabilities/testing.md
           # the bench's tests hold each report's named sections to these pages' headings.
           ./docs/bench/readings.md
           ./docs/bench/bar.md
@@ -272,6 +274,14 @@
             meta.mainProgram = "gate";
           };
           repoCheck = named "repo-check";
+          conformanceChecks = import ./nix/conformance.nix {
+            inherit
+              pkgs
+              conformance
+              testBusybox
+              supportedToolchains
+              ;
+          };
           conformance = named "shikumi-conformance";
           bench = named "shikumi-bench";
 
@@ -363,14 +373,7 @@
           };
 
           checks =
-            import ./nix/conformance.nix {
-              inherit
-                pkgs
-                conformance
-                testBusybox
-                supportedToolchains
-                ;
-            }
+            conformanceChecks.checks
             // import ./nix/declarations-checks.nix {
               inherit pkgs shikumi nixpkgs;
               nixpkgsHash = nixpkgs.narHash;
@@ -478,16 +481,57 @@
                 '';
             };
 
-          apps.gate = {
-            type = "app";
-            program = lib.getExe gate;
-            meta.description = "Every check in `checks`, with build slots and cores sized from the machine";
+          apps = {
+            gate = {
+              type = "app";
+              program = lib.getExe gate;
+              meta.description = "Every check in `checks`, with build slots and cores sized from the machine";
+            };
+            platforms = {
+              type = "app";
+              program = "${lib.getExe' (named "shikumi-platform") "shikumi-platform"}";
+              meta.description = "The platform matrix's machines, one at a time, each run in a VM of its distribution";
+            };
           };
 
-          # what the gate keeps after a green run, as `.#gate-dependencies` names it.
-          legacyPackages.gate-dependencies = lib.mapAttrs (
-            _: started: started.dependencies
-          ) startedFromDependencies;
+          legacyPackages = {
+            # what the gate keeps after a green run, as `.#gate-dependencies` names it.
+            gate-dependencies = lib.mapAttrs (_: started: started.dependencies) startedFromDependencies;
+          }
+          # the platform matrix, never a check: each machine boots a distribution's x86_64 image,
+          # and `nix run .#platforms` builds them one at a time.
+          // lib.optionalAttrs (system == "x86_64-linux") {
+            platforms = lib.makeOverridable (import ./nix/platforms) {
+              inherit pkgs shikumi bench;
+              tool = named "shikumi-platform";
+              cargo = "${rustToolchain}/cargo/bin/cargo";
+              conformance = conformanceChecks;
+              # the slot's tests, its escape probe and leaky controls among them, and the attacks.
+              sandboxTests = [
+                {
+                  binary = "${startedFromDependencies.sandbox-tests}/bin/shikumi_sandbox";
+                  filter = "linux::";
+                }
+                {
+                  binary = "${startedFromDependencies.sandbox-tests}/bin/sandbox";
+                  filter = "escape::";
+                  # the planted fault runs these alone, since each fails at once without busybox.
+                  fault = true;
+                }
+              ];
+              busybox = testBusybox;
+              registry = {
+                layer = declarationLayer;
+                inherit nixpkgs;
+                nixpkgsHash = nixpkgs.narHash;
+                fixtures = sourceOf ./nix/declarations/tests/fixtures;
+                planted = sourceOf ./nix/declarations/tests/planted;
+                references = sourceOf ./crates/registry/fixtures;
+                repository = ./nix/declarations/tests/repository.sh;
+                unwrapped = lib.getExe shikumi.unwrapped;
+              };
+            };
+          };
 
           formatter = pkgs.nixfmt;
         };

@@ -23,15 +23,19 @@ contract a build's every reader shares, so its lines are described here.
 | Overhead fixture graph | JSON with a schema, `overhead-units.schema.json` version 4.0, which writes its version as `{"major", "minor"}` like every other contract | benchmark harness | the execution measurement | Current |
 | Cores record | JSON lines with a schema, `cores.schema.json` version 2.10, which reads 2.0 | benchmark harness | every breakdown of a gate's, a job's or a reading's CPU by step, and of its storage I/O by process | Current |
 | Session manifest | JSON lines with a schema, `session-manifest.schema.json` version 1.0 | benchmark harness | `bar session-changes` | Current |
+| Conformance report `shikumi.conformance.report` | JSON with a schema, `report.schema.json` version 1.0 | conformance harness | the gate's conformance VMs, the platform matrix's guest | Current |
+| Machine result `shikumi.platforms.result` | JSON with a schema, `result.schema.json` version 1.0 | platform matrix | `shikumi-platform run`, which judges each machine from it | Current |
 
-Thirteen contracts are current:
+Fifteen contracts are current:
 
 - the six benchmark contracts, with their schemas in `bench/schema/`;
 - the build trace and the additions journal, owned by `shikumi-trace` with their schemas in
   `crates/trace/schema/`;
 - the registry document, the serialized declarations, each evaluation's answer and the toolchain
   context, with their schemas in `crates/registry/schema/`;
-- the lock, with its schemas in `crates/lock/schema/`.
+- the lock, with its schemas in `crates/lock/schema/`;
+- the conformance report, with its schema in `crates/conformance/schema/`;
+- the machine result, with its schema in `crates/platforms/schema/`.
 
 ## The build trace
 

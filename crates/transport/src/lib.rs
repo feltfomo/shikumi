@@ -36,6 +36,7 @@ pub use memory::{MemoryHold, MemoryStore, Operation, Pause, Unheard};
 pub use nar::{ProducersNow, produced, producers_now};
 pub use options::{ClientOptions, Told};
 pub use shikumi_contract::Trust;
+pub use worker::wire::{MAGIC_CLIENT, MAGIC_DAEMON};
 pub use worker::{
     AddsNow, Connections, Endpoint, LOCAL_SOCKET, OpenedConnection, Procfs, Served, UnreadProcess,
     Watching, WorkerHold, WorkerStore,

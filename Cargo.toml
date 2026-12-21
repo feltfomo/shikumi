@@ -30,6 +30,7 @@ members = [
     "crates/cleanup",
     "crates/closed",
     "crates/rustc-session",
+    "crates/platforms",
 ]
 
 [workspace.package]
@@ -68,6 +69,7 @@ shikumi-action = { path = "crates/action" }
 shikumi-bench = { path = "bench" }
 shikumi-cleanup = { path = "crates/cleanup" }
 shikumi-closed = { path = "crates/closed" }
+shikumi-conformance = { path = "crates/conformance" }
 shikumi-contract = { path = "crates/contract" }
 shikumi-derivation = { path = "crates/derivation" }
 shikumi-descriptors = { path = "crates/descriptors" }

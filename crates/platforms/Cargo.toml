@@ -1,0 +1,40 @@
+[package]
+name = "shikumi-platforms"
+version = "0.1.0"
+description = "Runs Shikumi in VMs of mainstream distributions, Nix installed the way their users install it, and reports what each machine shows"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "shikumi-platform"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+libc.workspace = true
+rustix.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+shikumi-closed.workspace = true
+shikumi-conformance.workspace = true
+shikumi-contract.workspace = true
+shikumi-derivation.workspace = true
+shikumi-descriptors.workspace = true
+shikumi-engine.workspace = true
+shikumi-parallel.workspace = true
+shikumi-rust.workspace = true
+shikumi-sandbox.workspace = true
+shikumi-state.workspace = true
+shikumi-trace.workspace = true
+shikumi-transport.workspace = true
+shikumi-tree.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1163,7 +1163,7 @@ fn per_cpu(stat: &[u8], into: &mut Vec<CpuBusy>) {
         for (at, field) in ticks.iter_mut().zip(fields) {
             *at = number(field).unwrap_or(0);
         }
-        let (user, system) = crate::measure::busy_ticks(ticks.into_iter());
+        let (user, system) = shikumi_parallel::sched::busy_ticks(ticks.into_iter());
         if let Ok(cpu) = u32::try_from(cpu) {
             into.push(CpuBusy {
                 cpu,

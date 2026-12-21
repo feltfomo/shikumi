@@ -208,28 +208,13 @@ pub(crate) fn ticks_per_second() -> io::Result<std::num::NonZeroU64> {
     shikumi_parallel::sched::ticks_per_second().map_err(|error| io::Error::other(error.to_string()))
 }
 
-/// a `/proc/stat` cpu line's busy ticks from its fields after the name, as user and system time:
-/// user and nice are user time, system, irq and softirq system time, and idle, iowait and steal
-/// are left out. every reader of /proc/stat charges busy time this way.
-pub(crate) fn busy_ticks(fields: impl Iterator<Item = u64>) -> (u64, u64) {
-    let mut busy = (0, 0);
-    for (index, ticks) in fields.take(7).enumerate() {
-        match index {
-            0 | 1 => busy.0 += ticks,
-            2 | 5 | 6 => busy.1 += ticks,
-            _ => {}
-        }
-    }
-    busy
-}
-
 /// user and system time from `/proc/stat`'s first line, in ticks of `per_second`.
 fn cpu_times(stat: &str, per_second: u64) -> io::Result<CpuTime> {
     let line = stat
         .lines()
         .find(|line| line.starts_with("cpu "))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "/proc/stat has no cpu line"))?;
-    let (user, system) = busy_ticks(
+    let (user, system) = shikumi_parallel::sched::busy_ticks(
         line.split_ascii_whitespace()
             .skip(1)
             .map(|field| field.parse().unwrap_or(0)),

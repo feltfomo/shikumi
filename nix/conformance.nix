@@ -1,7 +1,7 @@
 # the conformance checks: one NixOS test per Nix implementation, with one VM for each transport
 # (the CLI, the daemon's socket, and `ssh-ng`), where an untrusted user runs `shikumi-conformance`
-# against that VM's own daemon. the checks themselves live in the Rust harness. this file only
-# starts each machine with the right Nix and runs the binary.
+# against that VM's own daemon. the checks themselves live in the Rust harness. this file starts
+# each machine with the right Nix.
 {
   pkgs,
   conformance,
@@ -26,6 +26,17 @@ let
 
   # the warm-against-fresh case's workspace, its crates already in the VM's store.
   ripgrep = import ./ripgrep.nix { inherit pkgs; };
+
+  # what a run needs rooted in the store it collects, beyond its own script's closure: each
+  # toolchain, the busybox and rustc its cases run, and ripgrep's crates, which the machine can't
+  # download.
+  rooted =
+    supportedToolchains
+    ++ ripgrep.downloads
+    ++ [
+      testBusybox
+      rustc
+    ];
 
   # each transport's run gets a machine, and so a store, of its own, so the three run side by side.
   # in one store they couldn't, since each run reads the whole store and collects it (the
@@ -77,25 +88,36 @@ let
     done
   '';
 
+  # the harness's run as an untrusted user on the machine it's on, given the transport and any
+  # further arguments, for an implementation as `--expect` names it. it prints the report on stdout
+  # and the run's steps on stderr, for its caller to keep where it wants. a script, so the
+  # harness's arguments never pass through `su -c` quoting. each run ends with a collection over
+  # the whole store, which is why it runs only in a throwaway VM.
+  runFor =
+    expect:
+    pkgs.writeShellScript "run-conformance" ''
+      transport=$1
+      shift
+      # a work directory of each transport's own, as one machine runs them one after another.
+      mkdir -p "$HOME/$transport"
+      exec ${lib.getExe conformance} --work-dir "$HOME/$transport" \
+          --transport "$transport" --ssh alice@localhost --collect-garbage \
+          --busybox ${lib.getExe' testBusybox "busybox"} --rustc ${rustc} \
+          ${
+            lib.concatMapStringsSep " " (toolchain: "--rust-toolchain ${toolchain}") supportedToolchains
+          } \
+          --ripgrep ${ripgrep.source} --ripgrep-vendor ${ripgrep.vendor} \
+          --expect ${lib.escapeShellArg expect} \
+          --expect-options ${lib.escapeShellArg "max-silent-time=${toString clientOptions.max-silent-time} substitute=${lib.boolToString clientOptions.substitute}"} \
+          --expect-daemon-cores ${toString daemonCores} \
+          ${lib.escapeShellArgs extraArgs} "$@"
+    '';
+
   vmTest =
     name:
     { package, family }:
     let
-      # a script, so the harness's arguments never pass through `su -c` quoting. each run ends
-      # with a collection over the whole store, which is why it runs only in a throwaway VM.
-      run = pkgs.writeShellScript "run-conformance" ''
-        transport=$1
-        exec ${lib.getExe conformance} --work-dir "$HOME" \
-          --transport "$transport" --ssh alice@localhost --collect-garbage \
-          --busybox ${lib.getExe' testBusybox "busybox"} --rustc ${rustc} \
-          ${lib.concatMapStringsSep " " (toolchain: "--rust-toolchain ${toolchain}") supportedToolchains} \
-          --ripgrep ${ripgrep.source} --ripgrep-vendor ${ripgrep.vendor} \
-          --expect ${lib.escapeShellArg "${family} ${package.version}"} \
-          --expect-options ${lib.escapeShellArg "max-silent-time=${toString clientOptions.max-silent-time} substitute=${lib.boolToString clientOptions.substitute}"} \
-          --expect-daemon-cores ${toString daemonCores} \
-          ${lib.escapeShellArgs extraArgs} \
-          > "$HOME/report-$transport.txt" 2> "$HOME/stderr-$transport.txt"
-      '';
+      run = runFor "${family} ${package.version}";
       # the `ssh-ng` run reaches its own machine through sshd. alice logs in to this machine as
       # herself, so the far side is the same untrusted user. that proves the client speaks to
       # `nix-daemon --stdio` and that trust follows the user the far side logs in as. it proves
@@ -148,19 +170,15 @@ let
         };
         # each run ends by collecting garbage, and the test script's own programs are rooted only
         # by this.
-        system.extraDependencies =
-          supportedToolchains
-          ++ ripgrep.downloads
-          ++ [
-            testBusybox
-            sshSetup
-            rustc
-            run
-          ];
+        system.extraDependencies = rooted ++ [
+          sshSetup
+          run
+        ];
       }) transports;
       # the three machines run their transports at once, each from a thread of its own: the
       # driver talks to each machine over that machine's own shell.
       testScript = ''
+        import json
         from concurrent.futures import ThreadPoolExecutor
 
         nodes = {${
@@ -180,11 +198,14 @@ let
             # no timeout, since the harness fails an operation left unanswered past its own
             # deadline and names it. the driver's default of 15 minutes would cut a run that's
             # only slow, on a slower or busier machine, and leave its report without its rows.
-            status, _ = node.execute(f"su - alice -c '${run} {transport}'", timeout=None)
-            for kind in ["report", "stderr"]:
-                node.copy_from_machine(f"/home/alice/{kind}-{transport}.txt")
-            report = node.succeed(f"cat /home/alice/report-{transport}.txt")
-            print(report + node.succeed(f"cat /home/alice/stderr-{transport}.txt"))
+            status, _ = node.execute(
+                f"su - alice -c '${run} {transport} > report-{transport}.json 2> stderr-{transport}.txt'",
+                timeout=None,
+            )
+            node.copy_from_machine(f"/home/alice/report-{transport}.json")
+            node.copy_from_machine(f"/home/alice/stderr-{transport}.txt")
+            report = json.loads(node.succeed(f"cat /home/alice/report-{transport}.json"))
+            print(json.dumps(report, indent=1) + node.succeed(f"cat /home/alice/stderr-{transport}.txt"))
             peak = int(node.succeed("cat /run/memory-peak-kib"))
             print(f"memory peak {transport}: {peak} KiB of {node.succeed('grep MemTotal /proc/meminfo').split()[1]} KiB")
             return status, report
@@ -199,18 +220,24 @@ let
         # one derivation every run builds alike: its output path and NAR hash have to be the same
         # whichever transport's daemon built it.
         shared = {
-            transport: [line for line in report.splitlines() if "\tshared-derivation\t" in line]
+            transport: [row for row in report["checks"] if row["case"] == "shared-derivation"]
             for transport, (_, report) in done.items()
         }
         assert shared["cli"] and all(lines == shared["cli"] for lines in shared.values()), shared
       '';
     };
 in
-# `memory`, in MiB, is what the gate admits each check by, since its VMs run at once. it's on the
-# check's attribute set, outside its derivation, so declaring it moves no build.
-lib.mapAttrs' (
-  name: value:
-  lib.nameValuePair "conformance-${name}" (
-    vmTest name value // { memory = lib.foldl' builtins.add 0 (lib.attrValues transports); }
-  )
-) implementations
+{
+  # the platform matrix runs the same harness on each distribution's own Nix, with the same paths
+  # rooted and the same settings apart from each route's defaults.
+  run = runFor;
+  inherit rooted clientOptions daemonCores;
+  # `memory`, in MiB, is what the gate admits each check by, since its VMs run at once. it's on
+  # the check's attribute set, outside its derivation, so declaring it moves no build.
+  checks = lib.mapAttrs' (
+    name: value:
+    lib.nameValuePair "conformance-${name}" (
+      vmTest name value // { memory = lib.foldl' builtins.add 0 (lib.attrValues transports); }
+    )
+  ) implementations;
+}
