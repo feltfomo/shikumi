@@ -305,6 +305,16 @@ impl View {
     }
 }
 
+/// the network a slot's programs run in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Network {
+    /// the slot's own, which holds a loopback that stays down and nothing else.
+    Own,
+    /// the caller's, for a fetch, whose declared hash is what vouches for its output. its program
+    /// reaches whatever the caller can, ports on this machine and abstract sockets included.
+    Callers,
+}
+
 /// the owned sandbox, rooted at an empty host directory each slot mounts its private root on.
 /// every slot mounts its own in a mount namespace of its own, so slots side by side share the
 /// directory, and the host's stays empty.
@@ -319,14 +329,26 @@ impl Sandbox {
         Self { root }
     }
 
+    /// a slot for a fetch, as [`Sandbox::slot`] makes one, whose programs run in the caller's
+    /// network.
+    pub fn fetching_slot(&self, view: View) -> Slot {
+        self.slot_in(view, Network::Callers)
+    }
+
     /// a build slot's sandbox, which keeps its namespaces, its root and its `view` from its
     /// first run until it's dropped, and changes the root between runs by what each run binds
     /// differently. it empties the view, and puts it back as it first was, before every run but
     /// the first, so nothing a run leaves there reaches the next.
     pub fn slot(&self, view: View) -> Slot {
+        self.slot_in(view, Network::Own)
+    }
+
+    fn slot_in(&self, view: View, network: Network) -> Slot {
+        #[cfg(not(target_os = "linux"))]
+        let _ = network;
         Slot {
             #[cfg(target_os = "linux")]
-            inner: linux::Slot::new(self.root.clone(), view),
+            inner: linux::Slot::new(self.root.clone(), view, network),
             #[cfg(not(target_os = "linux"))]
             _view: view,
         }

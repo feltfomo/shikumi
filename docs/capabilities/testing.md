@@ -67,6 +67,7 @@ value beside the daemon's for every check.
 | output paths | as a real build of each derivation reports them, with each output's NAR hash |
 | content-addressed source paths | with and without references, as the daemon registers them |
 | NAR reads | a built output's NAR, streamed back, hashes as the bytes its build wrote |
+| a sandboxed fetch | a crate's download gives the same bytes at the same path from Shikumi's own sandbox as from the daemon |
 | early cutoff | a rebuild with the same bytes re-addresses to the path it had, sending no NAR bytes |
 | cancellation | a build whose future is dropped stops its builder, and its output never appears |
 | holds | a held path survives a delete until the hold is dropped |
@@ -85,6 +86,10 @@ The details each check holds:
   their reports agree on it.
 - **Content-addressed source paths.** A path computed wrong is refused, and an output that refers to
   itself is refused as a source.
+- **A sandboxed fetch.** Each VM serves crates.io's download host itself, and its name resolves only
+  through the VM's own resolver. A download the sandbox runs has to find the host, check its
+  certificate and pass over the user's `.curlrc`. The same download with a CA bundle that doesn't
+  hold the certificate is refused.
 - **Early cutoff.** A unit rebuilt from a changed derivation with the same bytes re-addresses to the
   path it had, so its dependent's `.drv` is the one already there and its output is valid with
   nothing built. A changed output gives a new address and a dependent that has to build. An output
@@ -114,8 +119,8 @@ The details each check holds:
   unit's processes running, and the output its build held isn't a root.
 - **Trust.** The daemon reports the user as untrusted on the socket and on the far side of `ssh-ng`.
 
-The owned sandbox binds its inputs from the machine's own store, so the executor, confirmation,
-fallback and Ctrl-C checks run on the socket and the CLI; over `ssh-ng` the derivations alone run.
+The owned sandbox binds its inputs from the machine's own store, so the sandboxed fetch and
+the executor, confirmation, fallback and Ctrl-C checks run on the socket and the CLI; over `ssh-ng` the derivations alone run.
 
 ### What each daemon answers an untrusted user
 

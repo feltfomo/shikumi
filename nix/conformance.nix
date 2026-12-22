@@ -27,6 +27,23 @@ let
   # the warm-against-fresh case's workspace, its crates already in the VM's store.
   ripgrep = import ./ripgrep.nix { inherit pkgs; };
 
+  # what each VM serves as crates.io's download host, which the sandbox's fetch case downloads: one
+  # crate, named as crates/conformance/src/fetch.rs asks for it, and a certificate for the host that
+  # vouches for itself, laid out as the CA bundle a toolchain names.
+  downloadHost = "static.crates.io";
+  served =
+    pkgs.runCommand "served-crate"
+      {
+        nativeBuildInputs = [ pkgs.openssl ];
+      }
+      ''
+        mkdir -p $out/www/crates/served/1.0.0 $out/etc/ssl/certs $out/tls
+        echo "a crate the machine serves" > $out/www/crates/served/1.0.0/download
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 36500 \
+          -subj "/CN=${downloadHost}" -addext "subjectAltName=DNS:${downloadHost}" \
+          -keyout $out/tls/key.pem -out $out/etc/ssl/certs/ca-bundle.crt
+      '';
+
   # what a run needs rooted in the store it collects, beyond its own script's closure: each
   # toolchain, the busybox and rustc its cases run, and ripgrep's crates, which the machine can't
   # download.
@@ -133,7 +150,30 @@ let
     in
     pkgs.testers.runNixOSTest {
       name = "conformance-${name}";
-      nodes = lib.mapAttrs (transport: memorySize: {
+      nodes = lib.mapAttrs (transport: memorySize: { config, ... }: {
+        services = {
+          openssh.enable = true;
+          # the host the fetch case downloads from, found only through the machine's resolver. it
+          # answers on the machine's own address, since a daemon may give a fetch a loopback apart
+          # from the machine's.
+          dnsmasq = {
+            enable = true;
+            settings = {
+              no-resolv = true;
+              address = "/${downloadHost}/${config.networking.primaryIPAddress}";
+            };
+          };
+          nginx = {
+            enable = true;
+            virtualHosts.${downloadHost} = {
+              onlySSL = true;
+              root = "${served}/www";
+              sslCertificate = "${served}/etc/ssl/certs/ca-bundle.crt";
+              sslCertificateKey = "${served}/tls/key.pem";
+            };
+          };
+        };
+        networking.firewall.allowedTCPPorts = [ 443 ];
         nix = {
           inherit package;
           settings = clientOptions // {
@@ -146,7 +186,6 @@ let
             trusted-users = lib.mkForce [ "root" ];
           };
         };
-        services.openssh.enable = true;
         users.users.alice.isNormalUser = true;
         virtualisation.memorySize = memorySize;
         # the harness works and writes its reports on this disk. the size holds the largest a run
@@ -154,24 +193,29 @@ let
         # smaller than that. the socket's run builds ripgrep four times over, so its disk holds
         # that.
         virtualisation.diskSize = if transport == "socket" then 8192 else 1536;
-        # the wrong-address case has the CLI add a path these implementations' `nix` aborts on, so
-        # a core is dumped by design, and as large as that process's memory. no case reads it and
-        # the VM is thrown away, so the crash is only logged. `Storage` alone still writes the
-        # core to disk while it's handled. with `ProcessSizeMax` 0 nothing is, as coredump.conf(5)
-        # says.
-        systemd.coredump.settings.Coredump = {
-          Storage = "none";
-          ProcessSizeMax = 0;
-        };
-        systemd.services.memory-peak = {
-          wantedBy = [ "multi-user.target" ];
-          path = [ pkgs.coreutils ];
-          serviceConfig.ExecStart = memoryPeak;
+        systemd = {
+          # a proxy that answers nothing, so a fetch that read the user's own settings would fail.
+          tmpfiles.rules = [ "f /home/alice/.curlrc 0644 alice users - proxy=http://127.0.0.1:9" ];
+          # the wrong-address case has the CLI add a path these implementations' `nix` aborts on,
+          # so a core is dumped by design, and as large as that process's memory. no case reads it
+          # and the VM is thrown away, so the crash is only logged. `Storage` alone still writes
+          # the core to disk while it's handled. with `ProcessSizeMax` 0 nothing is, as
+          # coredump.conf(5) says.
+          coredump.settings.Coredump = {
+            Storage = "none";
+            ProcessSizeMax = 0;
+          };
+          services.memory-peak = {
+            wantedBy = [ "multi-user.target" ];
+            path = [ pkgs.coreutils ];
+            serviceConfig.ExecStart = memoryPeak;
+          };
         };
         # each run ends by collecting garbage, and the test script's own programs are rooted only
         # by this.
         system.extraDependencies = rooted ++ [
           sshSetup
+          served
           run
         ];
       }) transports;
@@ -193,13 +237,15 @@ let
             node.wait_for_unit("nix-daemon.socket")
             node.wait_for_unit("sshd.service")
             node.wait_for_unit("memory-peak.service")
+            node.wait_for_unit("dnsmasq.service")
+            node.wait_for_unit("nginx.service")
             if transport == "ssh":
                 node.succeed("su - alice -c ${sshSetup}")
             # no timeout, since the harness fails an operation left unanswered past its own
             # deadline and names it. the driver's default of 15 minutes would cut a run that's
             # only slow, on a slower or busier machine, and leave its report without its rows.
             status, _ = node.execute(
-                f"su - alice -c '${run} {transport} > report-{transport}.json 2> stderr-{transport}.txt'",
+                f"su - alice -c '${run} {transport} --fetch-served ${served} > report-{transport}.json 2> stderr-{transport}.txt'",
                 timeout=None,
             )
             node.copy_from_machine(f"/home/alice/report-{transport}.json")

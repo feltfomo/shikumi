@@ -24,7 +24,7 @@ use super::{
     socket_pair, spawn_and_wait, tail,
 };
 use crate::{
-    Bind, Cause, Entries, Entry, Exit, Full, Ran, SandboxError, Setup, Spec, Times, Watch,
+    Bind, Cause, Entries, Entry, Exit, Full, Network, Ran, SandboxError, Setup, Spec, Times, Watch,
     WatchLimit,
 };
 
@@ -538,6 +538,7 @@ enum State {
 pub(crate) struct Slot {
     root: PathBuf,
     view: crate::View,
+    network: Network,
     state: State,
     leaks: Leaks,
     ending: Arc<Ending>,
@@ -1230,10 +1231,11 @@ fn full(view: &Opened) -> Option<Full> {
 }
 
 impl Slot {
-    pub(crate) fn new(root: PathBuf, view: crate::View) -> Self {
+    pub(crate) fn new(root: PathBuf, view: crate::View, network: Network) -> Self {
         Self {
             root,
             view,
+            network,
             state: State::Fresh(Members::default()),
             leaks: Leaks::default(),
             ending: Arc::default(),
@@ -1247,7 +1249,7 @@ impl Slot {
     /// a slot without the defences `leaks` names, for an escape test's control.
     #[cfg(test)]
     pub(crate) fn leaky(root: PathBuf, view: crate::View, leaks: Leaks) -> Self {
-        let mut slot = Self::new(root, view);
+        let mut slot = Self::new(root, view, Network::Own);
         slot.leaks = leaks;
         slot
     }
@@ -1294,6 +1296,7 @@ impl Slot {
             view_dirs: every_above(&self.root, &view)?,
             view: c_under(&self.root, &view)?,
             view_options: view_options(&self.view),
+            network: self.network,
             leaks: self.leaks,
         };
         let descriptors = Descriptors {
@@ -1747,7 +1750,7 @@ pub(crate) async fn probe(root: &Path) -> Result<(), Cause> {
         target: PathBuf::from("/probe-view"),
         size: std::num::NonZeroU64::new(1 << 20).expect("a mebibyte isn't zero"),
     };
-    let mut slot = Slot::new(root.to_owned(), view);
+    let mut slot = Slot::new(root.to_owned(), view, Network::Own);
     match slot.run(spec, Mode::Probe, None).await {
         Ok(_) => Ok(()),
         Err(SandboxError::Setup(cause)) => Err(cause),

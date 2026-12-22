@@ -7,6 +7,7 @@ mod aside;
 mod closure;
 mod confirm;
 mod derive;
+mod fetch;
 mod ingest;
 mod inputs;
 mod jobserver;
@@ -56,6 +57,7 @@ use shikumi_trace::{Chain, Outcome, Seed, Trace};
 use shikumi_transport::{StoreTransport, TransportError};
 
 pub use aside::{has_set_aside, remove_set_aside};
+pub use fetch::{FetchError, Resolver, fetch};
 pub use ingest::{
     Ingested, KeptRuns, Owner, Running, adopt, running, running_lock, wait as wait_for_owner,
 };

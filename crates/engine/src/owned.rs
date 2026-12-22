@@ -252,19 +252,24 @@ impl Owned {
                 .into_iter()
                 .map(|(target, contents)| (PathBuf::from(target), contents.into_bytes()))
                 .collect(),
-            devices: DEVICES
-                .iter()
-                .map(|device| {
-                    let node = PathBuf::from(format!("/dev/{device}"));
-                    Bind {
-                        source: node.clone(),
-                        target: node,
-                        writable: true,
-                    }
-                })
-                .collect(),
+            devices: devices(),
         })
     }
+}
+
+/// a bind for each of [`DEVICES`].
+pub(crate) fn devices() -> Vec<Bind> {
+    DEVICES
+        .iter()
+        .map(|device| {
+            let node = PathBuf::from(format!("/dev/{device}"));
+            Bind {
+                source: node.clone(),
+                target: node,
+                writable: true,
+            }
+        })
+        .collect()
 }
 
 /// what one slot's view may hold. a program's output is a directory on disk the slot binds into
@@ -275,7 +280,7 @@ impl Owned {
 const VIEW_SIZE: std::num::NonZeroU64 = std::num::NonZeroU64::new(64 << 20).expect("64 MiB");
 
 /// a slot's view, at the store's directory `store`.
-fn view(store: &str) -> View {
+pub(crate) fn view(store: &str) -> View {
     View {
         target: PathBuf::from(store),
         size: VIEW_SIZE,

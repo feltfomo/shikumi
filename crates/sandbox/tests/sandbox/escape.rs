@@ -499,6 +499,33 @@ fn there_is_no_network_but_an_unconfigured_loopback() {
     );
 }
 
+// a fetch's slot is the one whose program runs in the caller's network, so it reaches a listener on
+// the host's loopback that every other slot's program can't.
+#[test]
+fn only_a_fetching_slot_s_program_is_in_the_caller_s_network() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let script = format!("{} nc -w 2 127.0.0.1 {port} </dev/null", bb());
+    let reached = |fetching: bool| {
+        let (_directory, root) = root();
+        let sandbox = Sandbox::new(root.clone());
+        let mut slot = if fetching {
+            sandbox.fetching_slot(view())
+        } else {
+            sandbox.slot(view())
+        };
+        let run = slot.run(shell(&script, vec![dev_null()]), None);
+        runtime()
+            .block_on(async { tokio::time::timeout(Duration::from_secs(60), run).await })
+            .expect("the run ended within a minute")
+            .expect("the sandbox ran");
+        listener.accept().is_ok()
+    };
+    assert!(!reached(false), "a build slot's program reached the host");
+    assert!(reached(true), "a fetch's program has no network");
+}
+
 // the program has its own PID and UTS namespaces. it can't signal a host process, even every
 // process at once, and a hostname it sets is its own.
 #[test]

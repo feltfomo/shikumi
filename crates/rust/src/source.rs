@@ -1124,7 +1124,7 @@ fn output(drv: &shikumi_derivation::StoreDerivation) -> &StorePath {
 }
 
 /// the fixed-output derivation that downloads a crates.io crate, checked against its checksum.
-fn download(
+pub fn download(
     dir: &StoreDir,
     toolchain: &Toolchain,
     name: &str,

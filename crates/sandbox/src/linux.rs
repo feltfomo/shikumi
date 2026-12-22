@@ -41,7 +41,7 @@ use rustix::fs::inotify::{self, WatchFlags};
 use rustix::io::Errno;
 use tokio::io::AsyncReadExt;
 
-use crate::{Cause, LOG_TAIL, Setup, Watch, WatchLimit};
+use crate::{Cause, LOG_TAIL, Network, Setup, Watch, WatchLimit};
 
 pub(crate) use slot::{Slot, probe};
 
@@ -402,13 +402,16 @@ impl Leaks {
         !self.shared_scratch
     }
 
-    /// the namespaces the slot's process is cloned into. its network namespace is held by nothing
-    /// but its processes, so it goes when the slot's process does.
-    fn slot_namespaces(self) -> libc::c_int {
-        if self.shared_slot_pid {
-            libc::CLONE_NEWUSER | libc::CLONE_NEWNET
-        } else {
-            libc::CLONE_NEWUSER | libc::CLONE_NEWPID | libc::CLONE_NEWNET
+    /// the namespaces the slot's process is cloned into. a network namespace of its own is held by
+    /// nothing but its processes, so it goes when the slot's process does.
+    fn slot_namespaces(self, network: Network) -> libc::c_int {
+        let mut namespaces = libc::CLONE_NEWUSER;
+        if !self.shared_slot_pid {
+            namespaces |= libc::CLONE_NEWPID;
+        }
+        match network {
+            Network::Own => namespaces | libc::CLONE_NEWNET,
+            Network::Callers => namespaces,
         }
     }
 
@@ -443,6 +446,7 @@ struct Prepared {
     view_dirs: Vec<CString>,
     view: CString,
     view_options: CString,
+    network: Network,
     leaks: Leaks,
 }
 
@@ -1537,7 +1541,7 @@ fn spawn_and_wait(p: &Prepared, life: &Life) -> io::Result<()> {
     let flags = libc::CLONE_VM
         | libc::CLONE_VFORK
         | libc::CLONE_PARENT_SETTID
-        | p.leaks.slot_namespaces()
+        | p.leaks.slot_namespaces(p.network)
         | libc::SIGCHLD;
     // SAFETY: the slot's process runs `slot_process` on the lower of the prepared stacks, which
     // nothing else uses, with `start`, a live local that outlives it, since CLONE_VFORK holds this

@@ -16,6 +16,11 @@ Each run gets its own user, PID, IPC and UTS namespaces and a session keyring of
 It runs in its slot's network namespace, whose loopback stays down. The program has no capability
 over its slot's namespaces, so it can change none of them.
 
+A fetch is the one run with a network. Its slot runs in the caller's network namespace, shown the
+machine's resolver configuration and hosts file, and what it fetched is kept only if it gives the
+hash its derivation declares. The user's own settings, a `.curlrc` among them, are no more in its
+view than in any run's.
+
 Its store directory is its slot's view, which holds exactly its declared closure, every mount below
 each input included, bound read-only, an input that's a link shown as that link. The inputs its
 action names are each also bound read-only at the name the action gives it, as the Rust backend

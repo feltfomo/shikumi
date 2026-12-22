@@ -7,6 +7,7 @@ mod cases;
 mod clock;
 mod cutoff;
 mod engine;
+mod fetch;
 mod linking;
 mod memory;
 mod netzero;
@@ -127,6 +128,10 @@ struct Args {
     /// that source's registry crates as Cargo's directory source, nix/ripgrep.nix's.
     #[arg(long)]
     ripgrep_vendor: PathBuf,
+    /// what the machine serves as crates.io's download host, a crate and its server's certificate,
+    /// nix/conformance.nix's. without it, the sandbox's fetch isn't checked.
+    #[arg(long)]
+    fetch_served: Option<PathBuf>,
     /// a part of a run this harness starts as a process of its own. it's never given by hand.
     #[arg(long = engine::CHILD, value_enum, hide = true)]
     child: Option<engine::Child>,
@@ -318,6 +323,7 @@ async fn common<T: StoreTransport>(
     )?;
     watch::step("cases");
     cases::run(store, dir, &system, salt, report).await?;
+    sandbox_fetch(store, dir, args, report).await?;
     if args.cases_only {
         return Ok(ControlFlow::Break(()));
     }
@@ -394,6 +400,27 @@ async fn rust_cases<T: StoreTransport + Send + Sync + 'static>(
         watch::step("rust-linking");
         linking::run(store.clone(), context, toolchain, report).await?;
     }
+    Ok(())
+}
+
+/// the sandbox's fetch, on a machine that serves it something and whose own store holds what the
+/// sandbox binds.
+async fn sandbox_fetch<T: StoreTransport>(
+    store: &T,
+    dir: &StoreDir,
+    args: &Args,
+    report: &mut Report,
+) -> Result<(), HarnessError> {
+    let skipped = match &args.fetch_served {
+        Some(served) if store.local() => {
+            watch::step("sandbox-fetch");
+            let toolchain = Toolchains::parse(args, dir)?.default;
+            return fetch::run(store, (dir, &args.work_dir), &toolchain, served, report).await;
+        }
+        Some(_) => "not checked: the store isn't this machine's",
+        None => "not checked: this machine serves nothing to fetch",
+    };
+    report.note(fetch::CASE, "a fetch in Shikumi's sandbox", skipped);
     Ok(())
 }
 

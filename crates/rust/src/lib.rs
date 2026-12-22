@@ -35,7 +35,7 @@ pub use build::{
 pub use plan::{Executable, HostVariable, RustFamily, RustPlan};
 pub use project::{place_proc_macros, rust_project};
 pub use shikumi_stat::Machine;
-pub use source::source_bytes;
+pub use source::{download, source_bytes};
 
 /// the store paths a Rust build runs, and the host program that resolves its graph.
 #[derive(Debug, Clone)]
