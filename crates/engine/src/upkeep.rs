@@ -9,7 +9,8 @@ use std::path::Path;
 
 use shikumi_cache::Caching;
 use shikumi_state::lane::{Halt, Lane, Quiet, Stop};
-use shikumi_state::memory::{Locks, Root, Upkeeping};
+use shikumi_state::locks::{Locks, Upkeeping};
+use shikumi_state::memory::Root;
 use shikumi_trace::{Chain, Step, Trace};
 
 /// what a test sees of an upkeep's removals, one call before each.
@@ -92,10 +93,15 @@ impl Kept {
 }
 
 /// keeps the user's memory root `root`, and lands and sweeps `caching`'s cache, for an owner,
-/// each part a span of `trace`'s. it blocks for [`GAP`] at most each time it needs the build lock
-/// whole. an upkeep another owner is running does the work instead.
-pub fn upkeep(root: Option<Root>, caching: Caching<'_>, trace: &Trace) -> Upkept {
-    let mut kept = keep_in(root, Whose::Owner(Some(caching)), (&Unwatched, Some(trace)));
+/// under the user's `locks`, each part a span of `trace`'s. it blocks for [`GAP`] at most each time
+/// it needs the build lock whole. an upkeep another owner is running does the work instead.
+pub fn upkeep(root: Option<Root>, locks: &Locks, caching: Caching<'_>, trace: &Trace) -> Upkept {
+    let mut kept = keep_in(
+        root,
+        locks,
+        Whose::Owner(Some(caching)),
+        (&Unwatched, Some(trace)),
+    );
     let (landed_bytes, evicted) = (kept.landed_bytes, std::mem::take(&mut kept.evicted));
     Upkept {
         warnings: kept.lines(),
@@ -106,15 +112,21 @@ pub fn upkeep(root: Option<Root>, caching: Caching<'_>, trace: &Trace) -> Upkept
 
 /// keeps the user's memory root alone, as [`upkeep`] does without a cache, for an owner that only
 /// removes what builds set aside, each part a span of `trace`'s where it writes one.
-pub fn upkeep_memory(root: Option<Root>, trace: Option<&Trace>) -> Vec<String> {
-    keep_in(root, Whose::Owner(None), (&Unwatched, trace)).lines()
+pub fn upkeep_memory(root: Option<Root>, locks: &Locks, trace: Option<&Trace>) -> Vec<String> {
+    keep_in(root, locks, Whose::Owner(None), (&Unwatched, trace)).lines()
 }
 
 /// removes from the user's memory root what serves nothing, as an owner's upkeep starts by
 /// doing, and returns what went wrong or was left. it's for whoever deleted worktrees or state
-/// directories and won't leave their memory to the next owner, such as a measured job's end.
+/// directories and won't leave their memory to the next owner, such as a measured job's end. the
+/// builds that locked beside those directories are over, so its locks are in the root it sweeps,
+/// where every such sweep of one root finds the same ones.
 pub fn sweep_memory(root: Option<Root>) -> Vec<String> {
-    keep_in(root, Whose::Sweep, (&Unwatched, None)).lines()
+    let Some(root) = root else {
+        return Vec::new();
+    };
+    let locks = Locks::at(root.dir());
+    keep_in(Some(root), &locks, Whose::Sweep, (&Unwatched, None)).lines()
 }
 
 /// whose upkeep it is, an owner's, which keeps the whole root, or a sweep alone.
@@ -127,23 +139,17 @@ enum Whose<'a> {
 
 /// [`upkeep`] or [`sweep_memory`] in the user's memory root, if one is given. `watch` sees its
 /// removals, and each part it ran is a span of `trace`'s where there is one. with no root, it
-/// lands, evicts and sweeps the cache alone, under the user's build lock and upkeep lock in the
-/// cache, as [`shikumi_state::memory::Locks`] places them.
+/// lands, evicts and sweeps the cache alone.
 fn keep_in(
     root: Option<Root>,
+    locks: &Locks,
     whose: Whose<'_>,
     (watch, trace): (&dyn Watch, Option<&Trace>),
 ) -> Kept {
     let mut kept = Kept::default();
-    let caching = match whose {
-        Whose::Owner(caching) => caching,
-        Whose::Sweep => None,
-    };
-    let locks = match (&root, caching) {
-        (Some(root), _) => Locks::Root(root),
-        (None, Some(caching)) => Locks::Cache(caching.dir.root()),
-        (None, None) => return kept,
-    };
+    if root.is_none() && !matches!(whose, Whose::Owner(Some(_))) {
+        return kept;
+    }
     let held = match locks.upkeep() {
         Ok(Some(held)) => held,
         Ok(None) => return kept,
@@ -285,7 +291,12 @@ mod tests {
         let root = Root::find().expect("the namespace mounts a memory filesystem");
         let state = StateDir::new(directory.path().join("state"));
         std::fs::create_dir_all(state.root()).unwrap();
-        let placed = place((Some(&root), root.building().unwrap()), &state, |_| {}).unwrap();
+        let placed = place(
+            (Some(&root), Locks::at(root.dir()).building().unwrap()),
+            &state,
+            |_| {},
+        )
+        .unwrap();
         let Work::InMemory { memory, .. } = &placed.work else {
             panic!(
                 "a build didn't work in memory: the machine needs {} MiB available",
@@ -350,14 +361,20 @@ mod tests {
         let got_in = AtomicBool::new(false);
         let (_directory, root) = gone_state(3);
         std::thread::scope(|scope| {
-            let running =
-                scope.spawn(|| keep_in(Some(root.clone()), Whose::Owner(None), (&stalls, None)));
+            let running = scope.spawn(|| {
+                keep_in(
+                    Some(root.clone()),
+                    &Locks::at(root.dir()),
+                    Whose::Owner(None),
+                    (&stalls, None),
+                )
+            });
             assert!(
                 shikumi_testing::within(WAIT, || stalls.stalling.load(Ordering::SeqCst)),
                 "the removal never reached a tree"
             );
             let building = scope.spawn(|| {
-                let building = root.building().unwrap();
+                let building = Locks::at(root.dir()).building().unwrap();
                 got_in.store(true, Ordering::SeqCst);
                 building
             });
@@ -390,10 +407,16 @@ mod tests {
     fn an_upkeep_returns_while_a_build_holds_on_throughout_inside() {
         shikumi_testing::in_memory_of_its_own();
         let (_directory, root) = gone_state(3);
-        let building = root.building().unwrap();
+        let building = Locks::at(root.dir()).building().unwrap();
         std::thread::scope(|scope| {
-            let running =
-                scope.spawn(|| keep_in(Some(root.clone()), Whose::Owner(None), (&Unwatched, None)));
+            let running = scope.spawn(|| {
+                keep_in(
+                    Some(root.clone()),
+                    &Locks::at(root.dir()),
+                    Whose::Owner(None),
+                    (&Unwatched, None),
+                )
+            });
             let returned = shikumi_testing::within(WAIT, || running.is_finished());
             // let a blocked upkeep go, so the test ends either way.
             drop(building);
@@ -413,7 +436,7 @@ mod tests {
     #[derive(Debug)]
     struct StartsABuild {
         root: Root,
-        build: std::sync::Mutex<Option<shikumi_state::memory::Building>>,
+        build: std::sync::Mutex<Option<shikumi_state::locks::Building>>,
         beside_build: AtomicU64,
     }
 
@@ -437,7 +460,7 @@ mod tests {
         fn removing(&self, _tree: &Path) {
             let mut build = self.build.lock().unwrap();
             if build.is_none() {
-                *build = Some(self.root.building().unwrap());
+                *build = Some(Locks::at(self.root.dir()).building().unwrap());
             }
             self.beside_build.fetch_add(1, Ordering::SeqCst);
         }
@@ -460,7 +483,12 @@ mod tests {
         shikumi_testing::in_memory_of_its_own();
         let (_directory, root) = gone_state(20);
         let starts = StartsABuild::new();
-        let kept = keep_in(Some(root.clone()), Whose::Owner(None), (&starts, None));
+        let kept = keep_in(
+            Some(root.clone()),
+            &Locks::at(root.dir()),
+            Whose::Owner(None),
+            (&starts, None),
+        );
         let left = going(&root);
         let beside_build = starts.end();
         assert!(beside_build > 0, "nothing was removed");
@@ -476,7 +504,7 @@ mod tests {
         assert_eq!(kept.failed, Vec::<String>::new());
         let trace = Trace::start();
         assert_eq!(
-            upkeep_memory(Some(root.clone()), Some(&trace)),
+            upkeep_memory(Some(root.clone()), &Locks::at(root.dir()), Some(&trace)),
             Vec::<String>::new()
         );
         assert_eq!(going(&root), 0, "a later owner didn't remove what was left");
@@ -518,6 +546,10 @@ mod tests {
             }
         }
 
+        fn locks(&self) -> Locks {
+            Locks::at(&self.cache.root().with_file_name("locks"))
+        }
+
         /// an owner's upkeep with no memory root.
         fn keep(&self) -> Kept {
             self.keep_evicting(&[])
@@ -527,6 +559,7 @@ mod tests {
         fn keep_evicting(&self, evicting: &[shikumi_cache::Evicting]) -> Kept {
             keep_in(
                 None,
+                &self.locks(),
                 Whose::Owner(Some(Caching {
                     dir: &self.cache,
                     database: &self.database,
@@ -667,7 +700,7 @@ mod tests {
             1,
             "nothing to evict, so the test can't fail"
         );
-        let building = Locks::Cache(handed.cache.root()).building().unwrap();
+        let building = handed.locks().building().unwrap();
         let kept = handed.keep_evicting(&evicting);
         assert!(kept.evicted.forgotten.is_empty(), "{:?}", kept.evicted);
         assert_eq!(
@@ -684,7 +717,8 @@ mod tests {
     fn an_owner_whose_upkeep_another_holds_copies_nothing() {
         let directory = tempfile::tempdir().unwrap();
         let handed = Handed::new(directory.path());
-        let other = Locks::Cache(handed.cache.root())
+        let other = handed
+            .locks()
             .upkeep()
             .unwrap()
             .expect("nothing else holds the test's upkeep lock");
@@ -726,7 +760,12 @@ mod tests {
         .expect("the namespace mounts a memory filesystem");
         let state = StateDir::new(directory.path().join("state"));
         std::fs::create_dir_all(state.root()).unwrap();
-        let placed = place((Some(&root), root.building().unwrap()), &state, |_| {}).unwrap();
+        let placed = place(
+            (Some(&root), Locks::at(root.dir()).building().unwrap()),
+            &state,
+            |_| {},
+        )
+        .unwrap();
         let Work::InMemory { memory, .. } = &placed.work else {
             panic!("the build wasn't placed in memory: {:?}", placed.work);
         };

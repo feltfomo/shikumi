@@ -667,7 +667,7 @@ mod tests {
         }
 
         fn entry(&self) -> PathBuf {
-            self.path("ws/.shikumi/plans/tests.json")
+            shikumi_outputs::worktree_dir(&self.path("ws")).join("plans/tests.json")
         }
 
         /// asks twice: Cargo, with what it said kept, then the cache.

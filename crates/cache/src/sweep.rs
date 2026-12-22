@@ -149,9 +149,8 @@ fn unnamed_builds_after(
             })
         })
         .collect();
-    builds.retain(|build| {
-        !leased.contains(build.to_string_lossy().as_ref()) && !named.contains(build)
-    });
+    builds
+        .retain(|build| !leased.holds(build.to_string_lossy().as_ref()) && !named.contains(build));
     Ok(builds)
 }
 

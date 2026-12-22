@@ -1257,6 +1257,11 @@ where
         shared.core.probe.hold_set_up().await;
         shikumi_parallel::start_ahead(jobs_in_flight(&shared.core)).await;
     }
+    let window = if runs_units {
+        Some(open_window(&shared).await?)
+    } else {
+        None
+    };
     // from here until every unit is done, the build's quiet is held.
     let units_from = trace.now();
     let mut ready = chain.clone();
@@ -1292,6 +1297,8 @@ where
                 .map_err(|error| failing(3)(Halt::Failed(error)))
         },
     );
+    // the last compiler has ended, so removals may run again.
+    drop(window);
     let (filled, drained) = (shared.staging.filled(), shared.staging.why_drained());
     // a build asked to stop saves what its units finished before it says it was interrupted. the
     // hand-over below gives it to the cache, and the warm work keeps what their runs left.
@@ -1799,6 +1806,31 @@ async fn ended(
         Ok(ended) => ended,
         Err(error) => std::panic::resume_unwind(error.into_panic()),
     }
+}
+
+/// opens the build's compile window, which its caller closes once every unit has ended. past the
+/// compile lock's gate, and before any unit starts, the build's lease comes to cover the whole
+/// cache, so no unit's lookup writes to it beside the compilers.
+async fn open_window<T, P>(
+    shared: &Build<T, P>,
+) -> Result<shikumi_state::locks::Compiling, EngineError>
+where
+    T: StoreTransport + Send + Sync + 'static,
+    P: Plan,
+{
+    let (locks, leasing) = (shared.core.cache.locks.clone(), shared.staging.leasing());
+    let on_wait = shared.trace.waits().on_wait();
+    shikumi_parallel::blocking(move || {
+        let failed = |path: PathBuf| move |source| EngineError::Io { path, source };
+        let window = locks
+            .compiling(on_wait)
+            .map_err(failed(locks.file(shikumi_state::locks::Name::Compile)))?;
+        leasing
+            .cover_everything()
+            .map_err(failed(leasing.cache().leases()))?;
+        Ok(window)
+    })
+    .await
 }
 
 /// hands what the units made to the cache. the build's directory moves to the front tier under a

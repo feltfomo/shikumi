@@ -128,8 +128,8 @@ impl std::error::Error for FetchError {}
 
 /// runs `drv`'s program with the network, and returns where what it fetched is: in `into`, an empty
 /// directory of the caller's, under the output's base name. a fetch whose bytes don't give the
-/// declared hash leaves nothing there. `closure` is every path the program may read, each with where
-/// it is on this machine.
+/// declared hash leaves nothing there. `closure` is every path the program may read, each with
+/// where it is on this machine.
 pub async fn fetch(
     sandbox: &Sandbox,
     dir: &StoreDir,

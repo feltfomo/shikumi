@@ -138,7 +138,7 @@ fn land_until(
         .filter_map(|(at, path)| {
             let row = rows.get(path)?;
             let front = row.front.as_ref()?;
-            (!leased.contains(path.base_name())).then_some((at, row, front))
+            (!leased.holds(path.base_name())).then_some((at, row, front))
         })
         .collect();
     let temporary = Writing::new(cache).map_err(CacheError::io(&cache.landing()))?;
@@ -202,7 +202,7 @@ fn land_until(
     let landed: Vec<(usize, PathBuf, usize)> = releasing(cache, |leased| {
         let mut put = Vec::with_capacity(checked.len());
         for (at, row, front, copy, synced) in &checked {
-            if leased.contains(row.path.base_name()) {
+            if leased.holds(row.path.base_name()) {
                 remove(copy).map_err(CacheError::io(copy))?;
                 continue;
             }

@@ -338,32 +338,32 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         made.wait_for(opened);
     }
     // the user's build lock comes first, past a chunk of the upkeep if one holds it, which is a
-    // wait of its own. it's in the memory root where there is one, else in the cache.
+    // wait of its own.
     let cache = shikumi_cache::CacheDir::for_user().map_err(RustError::State)?;
     let asked = trace.now();
     let building = shikumi_parallel::blocking({
-        let cache = cache.clone();
+        let state = state.clone();
         move || {
             let root = shikumi_state::memory::Root::find();
-            let building =
-                shikumi_state::memory::Locks::of(root.as_ref(), cache.root()).building()?;
-            Ok::<_, std::io::Error>((root, building))
+            let locks = locks(&state, root.as_ref())?;
+            let building = locks.building().map_err(|source| {
+                RustError::State(shikumi_state::StateError::Io {
+                    path: locks.file(shikumi_state::locks::Name::Build),
+                    source,
+                })
+            })?;
+            Ok::<_, RustError>((root, building, locks))
         }
     })
-    .await
-    .map_err(|source| {
-        RustError::State(shikumi_state::StateError::Io {
-            path: cache.root().to_owned(),
-            source,
-        })
-    })?;
+    .await?;
+    let (root, building, locks) = building;
     made.queued(Resource::MemoryUpkeep, asked, trace.now());
     // the one read of the user's memory root a build makes. everything after its placement is
     // given this, so a test that gives a build its parts reads nothing of the machine's.
-    let memory = building.0.clone();
+    let memory = root.clone();
     let sessions = sessions_of(&cache, plan.root());
     let placing = async {
-        let placed = place(building, state, trace.waits()).await?;
+        let placed = place((root, building), state, trace.waits()).await?;
         let engine = Engine::new(
             store.clone(),
             database.clone(),
@@ -373,7 +373,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
                 slots: request.slots,
                 cores: request.cores,
                 choice: request.choice,
-                cache: engine_cache(&cache, &placed.work),
+                cache: engine_cache(&cache, &placed.work, &locks),
                 sessions: Some(sessions.clone()),
                 machine: memory.as_ref().map(|root| root.machine().clone()),
             },
@@ -412,7 +412,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         // hands copies to are known once it's placed, so they're read beside the build and the
         // install, at its end, waits on no filesystem for them.
         let tiers_read = shikumi_parallel::start_blocking({
-            let cache = engine_cache(&cache, &placed.work);
+            let cache = engine_cache(&cache, &placed.work, &locks);
             move || tiers_run(&cache)
         });
         let built = trace
@@ -475,7 +475,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         records: None,
     };
     trace.step(&mut built.chain, Step::Results, None, returned, trace.now());
-    let handed_cache = engine_cache(&cache, &placed.work);
+    let handed_cache = engine_cache(&cache, &placed.work, &locks);
     let back = trace
         .watched(hand_back(
             Made {
@@ -955,7 +955,7 @@ pub(crate) fn copied(at: &Path) -> String {
 /// output in the cache, which the build replaces by rename only where it names another output, so
 /// a program running from here keeps the file it started from.
 pub(crate) fn bin_dir(root: &Path) -> PathBuf {
-    shikumi_outputs::worktree_dir(root).join("bin")
+    shikumi_outputs::executables_dir(root)
 }
 
 /// where `path` is on disk. that's under the cache's copy for a path in an output the cache is
@@ -1546,7 +1546,7 @@ pub(crate) fn set_aside_in(
 async fn place(
     (root, building): (
         Option<shikumi_state::memory::Root>,
-        shikumi_state::memory::Building,
+        shikumi_state::locks::Building,
     ),
     state: StateDir,
     waits: &shikumi_trace::Waits,
@@ -1564,11 +1564,26 @@ async fn place(
 fn engine_cache(
     cache: &shikumi_cache::CacheDir,
     work: &shikumi_state::memory::Work,
+    locks: &shikumi_state::locks::Locks,
 ) -> shikumi_engine::Cache {
     shikumi_engine::Cache {
         dir: cache.clone(),
         handed: work_place(work, |dirs| &dirs.handed),
+        locks: locks.clone(),
     }
+}
+
+/// the locks of the user whose state is in `state` and whose memory root is `root`.
+pub(crate) fn locks(
+    state: &StateDir,
+    root: Option<&shikumi_state::memory::Root>,
+) -> Result<shikumi_state::locks::Locks, RustError> {
+    let caches = shikumi_state::cache_home()
+        .ok_or(RustError::State(
+            shikumi_state::StateError::NoCacheDirectory,
+        ))?
+        .join("shikumi");
+    Ok(shikumi_state::locks::Locks::of(state, root, &caches))
 }
 
 /// one of a build's work directories, `which`, where it starts and on disk beside it.
@@ -2125,6 +2140,7 @@ mod tests {
                 cache: shikumi_engine::Cache {
                     dir: shikumi_cache::CacheDir::new(directory.join("cache")),
                     handed: shikumi_engine::WorkPlace::on_disk(directory.join("handed")),
+                    locks: shikumi_state::locks::Locks::at(&directory.join("locks")),
                 },
                 installed,
             }

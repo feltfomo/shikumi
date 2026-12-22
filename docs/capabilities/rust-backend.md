@@ -18,7 +18,7 @@ unit's action names only its direct libraries, so making it costs what its direc
 ## Building a Cargo workspace
 
 `shikumi build` builds the workspace a `Cargo.toml` names, through the local daemon, and roots what
-it built in the workspace's next generation under `.shikumi/roots/`. It builds with the toolchain
+it built in the workspace's next generation under `.shikumi/g2/roots/`. It builds with the toolchain
 the `shikumi` package ships, or the one `--toolchain` names. `--trace` writes the build's trace and
 `--rust-project` its `rust-project.json`.
 

@@ -20,10 +20,10 @@ pub enum StateError {
         path: PathBuf,
         waited: Duration,
     },
-    /// the database was written by a newer Shikumi, whose schema this one doesn't know.
-    Newer {
+    /// the database is of another generation, which this Shikumi could misread.
+    Incompatible {
         path: PathBuf,
-        version: i64,
+        found: i64,
         known: i64,
     },
     /// a row holds something no version of this schema writes.
@@ -73,13 +73,9 @@ impl fmt::Display for StateError {
                 path.display(),
                 waited.as_secs()
             ),
-            Self::Newer {
-                path,
-                version,
-                known,
-            } => write!(
+            Self::Incompatible { path, found, known } => write!(
                 f,
-                "the state database at {} has schema version {version}, written by a newer Shikumi; this one knows versions up to {known}",
+                "the state database at {} has compatibility number {found}, and this Shikumi reads only {known}",
                 path.display()
             ),
             Self::Row { path, detail } => write!(

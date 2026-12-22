@@ -71,10 +71,26 @@ pub fn lease_dirs(cache: &CacheDir, dirs: &[PathBuf]) -> io::Result<Lease> {
     )
 }
 
-/// every path a live lease names. a lease whose lock is free was left by a holder that's gone,
-/// and is removed.
-pub(crate) fn leased(cache: &CacheDir) -> io::Result<HashSet<String>> {
-    let mut leased = HashSet::new();
+/// the line of a lease that means every copy in the cache. no path's base name is this, and no
+/// directory's whole path.
+const EVERYTHING: &str = "*";
+
+/// what the live leases name.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Leased(HashSet<String>);
+
+impl Leased {
+    /// whether a live lease holds `name`, a path's base name or a build directory's whole path.
+    /// what lets anything go asks this, so nothing goes while a lease means everything.
+    pub(crate) fn holds(&self, name: &str) -> bool {
+        self.0.contains(EVERYTHING) || self.0.contains(name)
+    }
+}
+
+/// what every live lease names. a lease whose lock is free was left by a holder that's gone, and is
+/// removed.
+pub(crate) fn leased(cache: &CacheDir) -> io::Result<Leased> {
+    let mut leased = Leased::default();
     let entries = match std::fs::read_dir(cache.leases()) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(leased),
@@ -92,7 +108,7 @@ pub(crate) fn leased(cache: &CacheDir) -> io::Result<HashSet<String>> {
             Err(std::fs::TryLockError::WouldBlock) => {
                 let mut listed = String::new();
                 file.read_to_string(&mut listed)?;
-                leased.extend(listed.lines().map(str::to_owned));
+                leased.0.extend(listed.lines().map(str::to_owned));
             }
             Err(std::fs::TryLockError::Error(error)) => return Err(error),
         }
@@ -106,14 +122,25 @@ pub(crate) fn leased(cache: &CacheDir) -> io::Result<HashSet<String>> {
 #[derive(Debug)]
 pub struct Leasing {
     cache: CacheDir,
-    lease: std::sync::Mutex<Option<Lease>>,
+    held: std::sync::Mutex<Holding>,
+}
+
+/// what a reader's lease covers.
+#[derive(Debug)]
+enum Holding {
+    Nothing,
+    /// each path it found a row of.
+    Listed(Lease),
+    Everything {
+        _lease: Lease,
+    },
 }
 
 impl Leasing {
     pub fn new(cache: CacheDir) -> Self {
         Self {
             cache,
-            lease: std::sync::Mutex::new(None),
+            held: std::sync::Mutex::new(Holding::Nothing),
         }
     }
 
@@ -176,6 +203,31 @@ impl Leasing {
         Ok(homes)
     }
 
+    /// has the lease cover every copy in the cache, until it's released. a build asks this before
+    /// its first unit starts, so no lookup writes beside its compilers. it's under the leases
+    /// directory's shared lock, so a release that began before it has finished, and one that begins
+    /// after finds it.
+    pub fn cover_everything(&self) -> io::Result<()> {
+        let _shared = self.shared()?;
+        let mut held = self.holding();
+        let everything = std::iter::once(EVERYTHING.to_owned());
+        *held = match std::mem::replace(&mut *held, Holding::Nothing) {
+            Holding::Nothing => Holding::Everything {
+                _lease: Lease::new(&self.cache, everything)?,
+            },
+            Holding::Listed(mut lease) => {
+                lease.add(everything)?;
+                Holding::Everything { _lease: lease }
+            }
+            covered @ Holding::Everything { .. } => covered,
+        };
+        Ok(())
+    }
+
+    fn holding(&self) -> std::sync::MutexGuard<'_, Holding> {
+        self.held.lock().expect("no panic holds a lease")
+    }
+
     /// the leases directory's shared lock, held as long as what it returns lives.
     fn shared(&self) -> io::Result<File> {
         self.cache.make()?;
@@ -184,7 +236,8 @@ impl Leasing {
         Ok(leases)
     }
 
-    /// adds `paths` to the lease, made now if this reader has none yet and there's one to add.
+    /// adds `paths` to the lease, made now if this reader has none yet and there's one to add. a
+    /// lease that covers everything has them already.
     fn add<'a>(&self, paths: impl IntoIterator<Item = &'a StorePath>) -> io::Result<()> {
         let mut lines = paths
             .into_iter()
@@ -193,24 +246,27 @@ impl Leasing {
         if lines.peek().is_none() {
             return Ok(());
         }
-        let mut lease = self.lease.lock().expect("no panic holds a lease");
-        match &mut *lease {
-            Some(lease) => lease.add(lines),
-            None => Lease::new(&self.cache, lines).map(|new| *lease = Some(new)),
+        let mut held = self.holding();
+        match &mut *held {
+            Holding::Everything { .. } => Ok(()),
+            Holding::Listed(lease) => lease.add(lines),
+            Holding::Nothing => {
+                Lease::new(&self.cache, lines).map(|new| *held = Holding::Listed(new))
+            }
         }
     }
 
     /// lets every copy this read go, once nothing reads them.
     pub fn release(&self) {
-        self.lease.lock().expect("no panic holds a lease").take();
+        *self.holding() = Holding::Nothing;
     }
 }
 
-/// runs `release` with the leases directory's lock held whole, given every path a live lease
-/// names, so no build leases a path and reads its row while a copy of it is let go.
+/// runs `release` with the leases directory's lock held whole, given what every live lease names,
+/// so no build leases a path and reads its row while a copy of it is let go.
 pub(crate) fn releasing<R>(
     cache: &CacheDir,
-    release: impl FnOnce(&HashSet<String>) -> Result<R, CacheError>,
+    release: impl FnOnce(&Leased) -> Result<R, CacheError>,
 ) -> Result<R, CacheError> {
     cache.make().map_err(CacheError::io(&cache.leases()))?;
     let leases = File::open(cache.leases()).map_err(CacheError::io(&cache.leases()))?;
@@ -274,12 +330,90 @@ mod tests {
         let leased_now = leased(&fixture.cache).unwrap();
         assert_eq!(
             leased_now,
-            HashSet::from([
+            Leased(HashSet::from([
                 cached.path.base_name().to_owned(),
                 other.path.base_name().to_owned()
-            ])
+            ]))
         );
         drop(reader);
-        assert!(leased(&fixture.cache).unwrap().is_empty());
+        assert_eq!(leased(&fixture.cache).unwrap(), Leased::default());
+    }
+
+    // once its lease covers everything, a reader's lookup writes nothing, whatever it finds, and no
+    // copy goes, one it never read included.
+    #[test]
+    fn a_lease_on_everything_is_never_written_again_and_holds_every_copy() {
+        let (fixture, cached) = fixture();
+        let reader = Leasing::new(fixture.cache.clone());
+        reader.cover_everything().unwrap();
+        let written = || {
+            let mut leases: Vec<_> = std::fs::read_dir(fixture.cache.leases())
+                .unwrap()
+                .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+                .collect();
+            leases.sort();
+            leases
+        };
+        assert_eq!(written(), ["*\n"]);
+        assert_eq!(land_one(&fixture, &cached.path).unwrap(), Landing::Nothing);
+        reader
+            .read(&fixture.database, std::slice::from_ref(&cached.path))
+            .unwrap();
+        assert_eq!(written(), ["*\n"], "a lookup wrote to the lease");
+        reader.release();
+        assert!(matches!(
+            land_one(&fixture, &cached.path).unwrap(),
+            Landing::Landed { .. }
+        ));
+    }
+
+    // both orders of a release and the line that covers everything. a release already under way
+    // finishes before the line is in, and one that begins after finds it. the release here holds on
+    // until the reader is seen waiting for it, so neither order is left to timing.
+    #[test]
+    fn a_release_ends_before_the_line_or_finds_it() {
+        let (fixture, _) = fixture();
+        fixture.cache.make().unwrap();
+        let reader = Leasing::new(fixture.cache.clone());
+        let inode = std::os::unix::fs::MetadataExt::ino(
+            &std::fs::metadata(fixture.cache.leases()).unwrap(),
+        );
+        std::thread::scope(|scope| {
+            let covering = releasing(&fixture.cache, |leased| {
+                assert!(
+                    !leased.holds("anything"),
+                    "the line was in before the release"
+                );
+                let covering = scope.spawn(|| reader.cover_everything());
+                assert!(
+                    shikumi_testing::within(std::time::Duration::from_secs(30), || {
+                        shikumi_testing::lock_waited_on(inode)
+                    }),
+                    "the reader didn't wait for the release under way"
+                );
+                assert!(!covering.is_finished());
+                Ok(covering)
+            })
+            .unwrap();
+            covering.join().unwrap().unwrap();
+        });
+        releasing(&fixture.cache, |leased| {
+            assert!(leased.holds("anything"), "a later release missed the line");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    // a build that was killed leaves its line behind with nothing holding its lock. it holds
+    // nothing then, or no copy would ever go again.
+    #[test]
+    fn a_killed_build_s_line_on_everything_holds_nothing() {
+        let (fixture, cached) = fixture();
+        fixture.cache.make().unwrap();
+        std::fs::write(fixture.cache.leases().join("dead"), "*\n").unwrap();
+        assert!(matches!(
+            land_one(&fixture, &cached.path).unwrap(),
+            Landing::Landed { .. }
+        ));
     }
 }

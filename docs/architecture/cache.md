@@ -25,11 +25,11 @@ graph LR
 | Part | Where | What it holds |
 | --- | --- | --- |
 | Front tier | the state directory's `handed/`, in the memory root when the run was | each build's run directories, moved whole at its hand-over, until the owner lands them |
-| Disk tier | `$XDG_CACHE_HOME/shikumi/outputs-v1/named/` | one entry per path, at its stable name: a landed copy, or a link to the front tier's copy |
-| Sessions | `outputs-v1/sessions/` | a directory per worktree, named for its roots directory, with a slot per key; each kept session's record is a row of the state database's `sessions` table |
-| Leases | `outputs-v1/leases/` | one locked file per reader, listing what it reads |
-| Locks | `outputs-v1/locks/` | one lock per path, held to land it or make its name |
-| Landing | `outputs-v1/landing/` | copies and names being made, under temporary names |
+| Disk tier | `$XDG_CACHE_HOME/shikumi/g2/named/` | one entry per path, at its stable name: a landed copy, or a link to the front tier's copy |
+| Sessions | `g2/sessions/` | a directory per worktree, named for its roots directory, with a slot per key; each kept session's record is a row of the state database's `sessions` table |
+| Leases | `g2/leases/` | one locked file per reader, listing what it reads |
+| Locks | `g2/locks/` | one lock per path, held to land it or make its name |
+| Landing | `g2/landing/` | copies and names being made, under temporary names |
 | Rows | the state database's `cached` table | per path: its NAR hash and size, references, the stats of its copy, and its front-tier copy until it lands |
 
 ## One home per output
@@ -78,10 +78,14 @@ local is shared.
 
 ## Leases
 
-Each reader of the cache holds one lease, which grows as it reads. A build's walk and every lookup
-its units make add to the build's, which it holds until its units are done, and a publish holds one
-of its own while it reads. A hand-over leases its own directory in the front tier until its rows are
-in.
+Each reader of the cache holds one lease, which grows as it reads. A build's walk adds each path it
+finds to the build's, and a publish holds one of its own while it reads. A hand-over leases its own
+directory in the front tier until its rows are in.
+
+Before its first unit starts, and once it's past the compile lock's gate, a build adds one line to
+its lease that means the whole cache. Until its last unit ends, a unit's lookup then writes nothing,
+and no owner lands, evicts or sweeps any copy. It's the same with a memory root and without. The
+limit is that no copy lands while any of the user's builds compiles.
 
 A lease is one file for its holder, listing what it holds, locked before it's renamed into
 `leases/`. So a lease found there is whole, and one whose lock is free was left by a holder that's
@@ -93,14 +97,25 @@ under its whole lock with the live leases read. So a release either comes first 
 where the copy went, or sees the lease and keeps the copy the reader found. A copy a lease names
 isn't landed or evicted; a later owner tries again.
 
+## The compile window
+
+A build's compile window runs from before its first unit starts until its last has ended. It holds
+the compile lock shared throughout, which [the shared locks](contracts.md#the-shared-locks) define
+for every generation, so whoever removes anything can see that a compiler runs. A build with nothing
+to run opens none.
+
+A binary from before generations looks only at its own build lock. While its cache is there, a build
+shares that lock too, for the window alone. It makes the lock and its queue, empty, where a
+restart cleared them, and nothing else of that binary's.
+
 ## Landing
 
 The owner lands the front tier's outputs in the disk tier as part of [the memory root's
 upkeep](memory-root.md#the-upkeep), in its lane, a batch a step, one output for each of the
 data-parallel pool's threads, only while none of the user's builds runs. With no memory root the
-front tier is on disk, and the upkeep does only this, the eviction and the cache's sweep. It does
-them under the build lock and upkeep lock the cache holds then, so every output still ends in the
-disk tier, under its bound, and one user's owners never land at once.
+front tier is on disk, and the upkeep does only this, the eviction and the cache's sweep, under the
+same locks. So every output still ends in the disk tier, under its bound, and one user's owners
+never land at once.
 
 Under the batch's paths' locks it reads their rows again. Then, side by side, it checks each copy's
 stats and copies it under a temporary name in a directory of its own in `landing/`, while hashing

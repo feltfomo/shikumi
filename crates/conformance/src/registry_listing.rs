@@ -342,6 +342,7 @@ async fn owned_engine<T: StoreTransport + Send + Sync + 'static>(
                     dir: memory.join("handed"),
                     disk: Some(dir.join("handed")),
                 },
+                locks: shikumi_state::locks::Locks::at(&dir.join("locks")),
             },
             sessions: None,
             machine: None,

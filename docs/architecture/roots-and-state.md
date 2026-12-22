@@ -24,7 +24,7 @@ the warm manifest's next refresh. The binary cache side is a target.
 Each build's generation is identified by one manifest path computed over its whole live set, the
 outputs the store is home to and those the cache is home to alike, which needs no store call. What's
 added to the store and rooted is a second tree over the store part only: the outputs whose home is
-the store. The worktree roots it at `.shikumi/roots/`, beside a bounded number of previous
+the store. The worktree roots it at `.shikumi/g2/roots/`, beside a bounded number of previous
 generations. A deleted worktree leaves a dangling root, which the next GC drops along with whatever
 only it held.
 
@@ -155,10 +155,10 @@ Commands run concurrently: two builds in two worktrees, or a build beside a form
 index, provenance records and the warm manifest with its last-used times live in one per-user state
 database that every command writes through transactions, so the database is their single owner. Each
 worktree's root generations are written by atomic rename under a per-worktree lock. The database's
-schema is versioned, with migrations, as [the contracts](contracts.md#the-state-database) explain.
+schema is versioned, as [generations](#generations) explains.
 
-**Current:** `shikumi-state` owns the file, `state.sqlite` under `$XDG_STATE_HOME/shikumi`, and is
-the only code that opens it. It holds:
+**Current:** `shikumi-state` owns the file, `state.sqlite` under `$XDG_STATE_HOME/shikumi/g2`, and
+is the only code that opens it. It holds:
 
 - provenance records, with each output's home and its non-redistributable mark;
 - the local action index, with every output each derivation gave;
@@ -170,7 +170,7 @@ the only code that opens it. It holds:
 - Shikumi's cache's rows, which `shikumi-cache` reads and writes;
 - the registry of the user's worktrees.
 
-`MIGRATIONS` in `shikumi-state`'s `schema` module creates each table and says what it holds.
+`CHANGES` in `shikumi-state`'s `schema` module creates each table and says what it holds.
 
 ### Transactions
 
@@ -231,6 +231,15 @@ lookups in dataflow inside its decision's job on the data-parallel pool. No more
 the connections the database keeps open for them, and a read past them waits for one to come back.
 So a wide build's thousand lookups queue for a connection rather than each opening one.
 
-### Migrations
+### Generations
 
-A migration runs under the write lock, and a database from a newer Shikumi is refused.
+Every binary belongs to a generation, whose directories are its own wherever Shikumi keeps anything:
+the user's state and cache, the memory root and each worktree. `generation` in `shikumi-state` names
+them, and `g2` is the one these docs describe. So a binary of another generation reads and sweeps
+nothing of this one. Only a worktree's placed executables, in `.shikumi/bin`, are shared, since a
+person runs a program at one path.
+
+The database's header holds two numbers. A binary opens any database whose compatibility number is
+its own, one a later binary added to among them. That number changes only when an older binary could
+misread the database or write it wrong, which starts another generation. The schema's version counts
+the additive changes, each made under the write lock by the first binary that knows it.

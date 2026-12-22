@@ -991,16 +991,9 @@ fn a_proc_macro_where_programs_dont_run_is_modelled_at_a_copy() {
         copy.display()
     );
     assert_eq!(std::fs::read(&copy).unwrap(), b"dylib");
-    assert!(
-        dir.starts_with(
-            world
-                .directory
-                .path()
-                .join("ws")
-                .join(".shikumi")
-                .join("proc-macros")
-        )
-    );
+    assert!(dir.starts_with(
+        shikumi_outputs::worktree_dir(&world.directory.path().join("ws")).join("proc-macros")
+    ));
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].contains("runs no programs"), "{}", warnings[0]);
     assert!(names.contains_key(output));

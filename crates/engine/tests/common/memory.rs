@@ -29,6 +29,7 @@ pub(crate) async fn engine_in_memory(
                     dir: work.with_file_name("handed"),
                     disk: Some(disk.with_file_name("handed")),
                 },
+                locks: shikumi_state::locks::Locks::at(&directory.join("locks")),
             },
             sessions,
             machine: machine.map(shikumi_state::memory::Machine::at),

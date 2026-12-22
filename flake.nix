@@ -39,6 +39,8 @@
         fileset = lib.fileset.unions [
           # the registry's tests hold the page's bounds to the constants.
           ./docs/architecture/context-cache.md
+          # the state's tests hold the page's table of locks to `Name`.
+          ./docs/architecture/contracts.md
           # the Rust backend's tests hold the page's table of selections to `Selection`.
           ./docs/capabilities/rust-backend.md
           # the platform matrix's tests hold the page's tables of names to the result's sets.

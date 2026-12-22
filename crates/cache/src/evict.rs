@@ -132,7 +132,7 @@ pub(crate) fn evict_one(
     let _locked = lock::take(&cache.lock(&row.path), |_| {})
         .map_err(CacheError::io(&cache.lock(&row.path)))?;
     let gone = releasing(cache, |leased| {
-        if leased.contains(row.path.base_name()) || !as_planned(database, evicting)? {
+        if leased.holds(row.path.base_name()) || !as_planned(database, evicting)? {
             return Ok(false);
         }
         let (path, to_store) = (row.path.clone(), evicting.to_store);

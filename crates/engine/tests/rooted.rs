@@ -290,6 +290,66 @@ fn a_no_op_through_the_store_asks_it_once() {
     assert_eq!(changed, vec![(Operation::Hold, 1)]);
 }
 
+// a build holds the compile lock over every unit's work, on the derivation executor too, and lets
+// it go before it roots anything, so nothing of its own that isn't a compile holds a removal back.
+// a build with nothing to run opens no window.
+#[test]
+fn a_build_s_compile_window_covers_its_units_and_nothing_after() {
+    let world = World::new();
+    let windows = |trace: Arc<Trace>| {
+        let finished = Arc::into_inner(trace).unwrap().finish().unwrap();
+        let windows: Vec<(u64, u64)> = finished
+            .locks
+            .iter()
+            .filter(|lock| lock.path().as_str().ends_with("/compile"))
+            .map(|lock| {
+                (
+                    lock.taken_ns(),
+                    lock.released_ns().expect("the window closed"),
+                )
+            })
+            .collect();
+        (windows, finished.spans)
+    };
+    let trace = Arc::new(Trace::start());
+    drop(
+        world
+            .traced(Sourced::new(&world.store, 3, "one"), &world.rooting, &trace)
+            .unwrap(),
+    );
+    let (opened, spans) = windows(trace);
+    let [(from, until)] = opened[..] else {
+        panic!("the build opened {} windows", opened.len());
+    };
+    let compiles: Vec<_> = spans
+        .iter()
+        .filter(|span| span.step() == shikumi_trace::Step::Build && span.unit().is_some())
+        .collect();
+    assert_eq!(compiles.len(), 3);
+    for compile in compiles {
+        assert!(
+            from <= compile.start_ns() && compile.end_ns() <= until,
+            "a unit compiled outside the window"
+        );
+    }
+    let rooting = spans
+        .iter()
+        .find(|span| span.step() == shikumi_trace::Step::Rooting)
+        .expect("the build rooted its outputs");
+    assert!(
+        until <= rooting.start_ns(),
+        "the window was open as the build rooted"
+    );
+
+    let trace = Arc::new(Trace::start());
+    drop(
+        world
+            .traced(Sourced::new(&world.store, 3, "one"), &world.rooting, &trace)
+            .unwrap(),
+    );
+    assert!(windows(trace).0.is_empty(), "a no-op opened a window");
+}
+
 // what a build makes of its hold's answer, a pass over every unit, is a step of its own, so the
 // steps after the hold, such as the generation's write, wait on it, and nothing they waited for
 // goes unrecorded on the runtime's thread.

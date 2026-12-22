@@ -119,8 +119,9 @@ The details each check holds:
   unit's processes running, and the output its build held isn't a root.
 - **Trust.** The daemon reports the user as untrusted on the socket and on the far side of `ssh-ng`.
 
-The owned sandbox binds its inputs from the machine's own store, so the sandboxed fetch and
-the executor, confirmation, fallback and Ctrl-C checks run on the socket and the CLI; over `ssh-ng` the derivations alone run.
+The owned sandbox binds its inputs from the machine's own store, so the sandboxed fetch and the
+executor, confirmation, fallback and Ctrl-C checks run on the socket and the CLI; over `ssh-ng` the
+derivations alone run.
 
 ### What each daemon answers an untrusted user
 

@@ -190,4 +190,23 @@ the same build agree.
 ## The state database
 
 The state database isn't a contract: no other program reads it. It's the core's internal state, with
-a versioned schema and migrations so a newer Shikumi opens an older database.
+a versioned schema that [every binary of its generation](roots-and-state.md#generations) shares.
+
+## The shared locks
+
+Every generation of Shikumi shares one directory of locks, `$XDG_STATE_HOME/shikumi/locks/`, the
+same with a memory root and without. Its layout is a contract between versions: no later one may
+change a file's name or how it's taken, since a removal by any of them has to see every build
+compiling. `Name` in `shikumi-state`'s `locks` module is the definition.
+
+| File | Whose | Who takes it |
+| --- | --- | --- |
+| `compile.gate` | every generation's | a build, shared, let go at once, before it asks for the queue |
+| `compile.queue` | every generation's | a build, shared, while it asks for the lock |
+| `compile` | every generation's | a build, shared, from before its first unit to after its last |
+| `build-g2.queue` | this generation's | a build, shared, while it asks for the build lock |
+| `build-g2` | this generation's | a build, shared, from its placement to its return; an owner, whole, for a step a build could see half made |
+| `upkeep-g2` | this generation's | an owner, whole, for all of its upkeep |
+
+A build takes the first three at its compile window, in that order. It holds only `compile` while
+its units run.

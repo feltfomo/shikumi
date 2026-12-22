@@ -28,7 +28,8 @@ refresh.
 ## GC roots
 
 Each worktree's live outputs stay rooted through one manifest per build, kept as a bounded number of
-generations under the worktree's `.shikumi/roots/`. `shikumi build` writes one generation per build.
+generations under the worktree's `.shikumi/g2/roots/`. `shikumi build` writes one generation per
+build.
 
 - Concurrent writers in one worktree never lose or tear a generation.
 - A worktree moved or copied has its root registered again by its next build.

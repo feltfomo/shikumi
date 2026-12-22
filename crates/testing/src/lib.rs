@@ -92,6 +92,18 @@ pub fn running_with_argument(argument: &std::ffi::OsStr) -> Vec<u32> {
 /// how often a bounded wait looks again.
 const POLL: Duration = Duration::from_millis(20);
 
+/// whether a lock request on the file with inode `inode` is waiting, as `/proc/locks` lists it. a
+/// blocked request's line has `->` before its type. a test forces an order on two holders by it.
+pub fn lock_waited_on(inode: u64) -> bool {
+    let locks = std::fs::read_to_string("/proc/locks").expect("Linux lists its locks");
+    locks.lines().any(|line| {
+        line.contains("->")
+            && line
+                .split_whitespace()
+                .any(|field| field.rsplit(':').next() == Some(&inode.to_string()))
+    })
+}
+
 /// whether `done` holds within `limit`, looked at every 20 ms.
 pub fn within(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
     let tries = limit.as_millis() / POLL.as_millis();

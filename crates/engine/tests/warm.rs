@@ -266,13 +266,14 @@ impl World {
         shikumi_state::memory::Root,
         shikumi_state::memory::Placed,
     ) {
+        let locks = shikumi_state::locks::Locks::at(&self.directory.path().join("locks"));
         use shikumi_state::memory::{Machine, Root, Work};
         let root = Root::find_at(Path::new(shikumi_testing::MEMORY), Machine::at(meminfo))
             .expect("the namespace mounts a memory filesystem");
         let state = shikumi_state::StateDir::new(self.directory.path().join("state"));
         std::fs::create_dir_all(state.root()).unwrap();
         let placed =
-            shikumi_state::memory::place((Some(&root), root.building().unwrap()), &state, |_| {})
+            shikumi_state::memory::place((Some(&root), locks.building().unwrap()), &state, |_| {})
                 .unwrap();
         let Work::InMemory { memory, disk } = &placed.work else {
             panic!("the build wasn't placed in memory: {:?}", placed.work);
@@ -294,6 +295,7 @@ impl World {
                         dir: memory.handed.clone(),
                         disk: Some(disk.handed.clone()),
                     },
+                    locks,
                 },
                 sessions: Some(sessions.clone()),
                 machine: Some(shikumi_state::memory::Machine::at(meminfo)),
@@ -2310,8 +2312,7 @@ fn every_kept_session_is_a_new_worktree_s_seed_whatever_runs_after_its_keep() {
                 "the build handed its owner no keep, so the test can't fail"
             );
             drop(second);
-            let cache = shikumi_cache::CacheDir::new(world.directory.path().join("cache"));
-            let locks = shikumi_state::memory::Locks::Cache(cache.root());
+            let locks = shikumi_state::locks::Locks::at(&world.directory.path().join("locks"));
             let building = (holder == "a build").then(|| locks.building().unwrap());
             let upkeeping = (holder == "another owner").then(|| {
                 locks

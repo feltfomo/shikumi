@@ -2,17 +2,19 @@
 //! one file, which only this crate opens. beside it are the locks and lanes commands wait in turn
 //! for, the user's memory root, and where the user's state and cache homes are.
 //!
-//! the database isn't a contract, since no other program reads it, but its schema is versioned with
-//! migrations so a newer Shikumi opens an older database. docs/architecture/roots-and-state.md says
-//! what it holds and how its transactions and its committer work.
+//! the database isn't a contract, since no other program reads it, but its schema is versioned, so
+//! the binaries of one generation share it. docs/architecture/roots-and-state.md says what it holds
+//! and how its transactions and its committer work.
 
 mod actions;
 mod commit;
 mod database;
 mod durability;
 mod error;
+pub mod generation;
 pub mod lane;
 pub mod lock;
+pub mod locks;
 pub mod memory;
 mod provenance;
 mod reads;
@@ -35,8 +37,9 @@ pub use sessions::KeptSession;
 pub use shikumi_contract::{Family, Provenance};
 pub use shikumi_stat::Boot;
 
-/// the per-user directory Shikumi keeps its state in: `$XDG_STATE_HOME/shikumi`, or
-/// `~/.local/state/shikumi` when that's unset, the same on Linux and macOS.
+/// the per-user directory this generation of Shikumi keeps its state in, under
+/// `$XDG_STATE_HOME/shikumi`, or `~/.local/state/shikumi` when that's unset, the same on Linux and
+/// macOS.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateDir(PathBuf);
 
@@ -73,11 +76,16 @@ impl StateDir {
 
     /// the directory a command uses when `XDG_STATE_HOME` is `base`.
     pub fn in_state_home(base: &Path) -> Self {
-        Self(base.join("shikumi"))
+        Self(generation::within(&base.join("shikumi")))
     }
 
     pub fn root(&self) -> &Path {
         &self.0
+    }
+
+    /// the directory of the locks every generation shares, beside this generation's state.
+    pub(crate) fn shared_locks(&self) -> PathBuf {
+        self.0.with_file_name("locks")
     }
 
     pub fn database(&self) -> PathBuf {
@@ -100,12 +108,6 @@ impl StateDir {
     /// tier on disk. the memory root has one of its own.
     pub fn handed(&self) -> PathBuf {
         self.0.join("handed")
-    }
-
-    /// a directory of outputs' copies pending the store's adds, which nothing writes or reads, and
-    /// the owner removes where it finds one.
-    pub fn retired_pending(&self) -> PathBuf {
-        self.0.join("pending")
     }
 }
 
@@ -165,13 +167,11 @@ mod tests {
                 .root()
                 .to_owned()
         };
-        assert_eq!(dir(Some("/s")), Path::new("/s/shikumi"));
-        assert_eq!(
-            dir(Some("work/state")),
-            Path::new("/home/u/.local/state/shikumi")
-        );
-        assert_eq!(dir(Some("")), Path::new("/home/u/.local/state/shikumi"));
-        assert_eq!(dir(None), Path::new("/home/u/.local/state/shikumi"));
+        let from_home = generation::within(Path::new("/home/u/.local/state/shikumi"));
+        assert_eq!(dir(Some("/s")), generation::within(Path::new("/s/shikumi")));
+        assert_eq!(dir(Some("work/state")), from_home);
+        assert_eq!(dir(Some("")), from_home);
+        assert_eq!(dir(None), from_home);
     }
 
     // a relative cache home is ignored as an unset or empty one is, and the home comes from `HOME`.

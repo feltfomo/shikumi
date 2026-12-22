@@ -431,6 +431,7 @@ async fn command(
                 cache: shikumi_engine::Cache {
                     dir: shikumi_cache::CacheDir::new(work.join("cache")),
                     handed: shikumi_engine::WorkPlace::on_disk(work.join("handed")),
+                    locks: shikumi_state::locks::Locks::at(&work.join("locks")),
                 },
                 sessions: None,
                 machine: None,

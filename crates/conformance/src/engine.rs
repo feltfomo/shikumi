@@ -362,6 +362,7 @@ pub(crate) async fn engine<T: StoreTransport + Send + Sync + 'static>(
             cache: shikumi_engine::Cache {
                 dir: shikumi_cache::CacheDir::new(work.join("cache")),
                 handed: shikumi_engine::WorkPlace::on_disk(work.join("handed")),
+                locks: shikumi_state::locks::Locks::at(&work.join("locks")),
             },
             // the VM's own Nix configuration, read as `shikumi build` reads it, so every
             // implementation's command and its output are exercised here.

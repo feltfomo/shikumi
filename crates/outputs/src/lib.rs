@@ -11,11 +11,21 @@ mod roots;
 
 pub use guards::Guard;
 
-/// the directory Shikumi keeps a worktree's own files in, under its root: its generations, its
-/// sessions, its plans, its sources' caches and its executables.
+/// the directory this generation of Shikumi keeps a worktree's own files in, under its root: its
+/// root generations, its plans and its sources' caches.
 pub fn worktree_dir(root: &std::path::Path) -> std::path::PathBuf {
-    root.join(".shikumi")
+    shikumi_state::generation::within(&root.join(SHARED))
 }
+
+/// where a worktree's executables are placed, which every generation shares, since a person runs a
+/// program at one path.
+pub fn executables_dir(root: &std::path::Path) -> std::path::PathBuf {
+    root.join(SHARED).join("bin")
+}
+
+/// the directory in a worktree that every generation's own is in.
+const SHARED: &str = ".shikumi";
+
 pub use pending::PendingGeneration;
 pub use readdress::{ReaddressError, Readdressed, output_address, readdress, readdress_with};
 pub use roots::{

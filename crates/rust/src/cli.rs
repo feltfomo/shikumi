@@ -219,13 +219,15 @@ pub fn ingest(
     let generations = Generations::for_worktree(&args.worktree, NonZeroUsize::MIN);
     // the one read of the user's memory root an owner makes, which everything after is given.
     let memory = shikumi_state::memory::Root::find();
+    let state = shikumi_state::StateDir::for_user().map_err(RustError::State)?;
+    let locks = crate::build::locks(&state, memory.as_ref())?;
     let set_aside = crate::build::set_aside_in(&args.worktree, memory.as_ref());
     if args.set_aside_only {
         let running = runtime
             .block_on(shikumi_engine::running(&generations))
             .map_err(RustError::Engine)?;
         remove_set_aside(&set_aside, err)?;
-        keep_memory(memory, None, err)?;
+        keep_memory(memory, &locks, None, err)?;
         say_upkeep(more, err)?;
         drop(running);
         return Ok(());
@@ -254,7 +256,6 @@ pub fn ingest(
     if args.trace.is_some() {
         trace.keep();
     }
-    let state = shikumi_state::StateDir::for_user().map_err(RustError::State)?;
     // its keeps' records wait on the same write lock a build's writes take, so its trace names
     // those waits as a build's does.
     let database = crate::build::traced_database(&state.database(), &trace)
@@ -291,14 +292,6 @@ pub fn ingest(
     }
     let running = ingested.into_running();
     remove_set_aside(&set_aside, err)?;
-    // the pending directories nothing reads go where what builds set aside does.
-    if let Err(error) = shikumi_state::memory::remove_retired(memory.as_ref(), &state) {
-        writeln!(
-            err,
-            "removing the copies builds kept pending before the cache: {error}"
-        )
-        .map_err(RustError::Print)?;
-    }
     let handed: Vec<std::path::PathBuf> =
         shikumi_state::memory::every_work(memory.as_ref(), &state)
             .into_iter()
@@ -325,7 +318,7 @@ pub fn ingest(
         handed: &handed,
         evicting: &evicting,
     };
-    let landed_bytes = keep_memory(memory, Some((caching, &trace)), err)?;
+    let landed_bytes = keep_memory(memory, &locks, Some((caching, &trace)), err)?;
     say_upkeep(more, err)?;
     // the owner leaves the WAL copied into the database as far as readers allow, so it doesn't
     // grow across builds. a passive checkpoint waits for no reader, and the next one carries on.
@@ -471,15 +464,16 @@ fn say_upkeep(more: &dyn Fn() -> Vec<String>, err: &mut impl Write) -> Result<()
 /// nothing. each part is a span of `trace`'s where there's one to write.
 fn keep_memory(
     memory: Option<shikumi_state::memory::Root>,
+    locks: &shikumi_state::locks::Locks,
     caching: Option<(shikumi_cache::Caching<'_>, &shikumi_trace::Trace)>,
     err: &mut impl Write,
 ) -> Result<u64, RustError> {
     let (warnings, landed) = match caching {
         Some((caching, trace)) => {
-            let upkept = shikumi_engine::upkeep(memory, caching, trace);
+            let upkept = shikumi_engine::upkeep(memory, locks, caching, trace);
             (upkept.warnings, upkept.landed_bytes)
         }
-        None => (shikumi_engine::upkeep_memory(memory, None), 0),
+        None => (shikumi_engine::upkeep_memory(memory, locks, None), 0),
     };
     for warning in warnings {
         writeln!(err, "{warning}").map_err(RustError::Print)?;

@@ -9,7 +9,6 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::fs::File;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -18,7 +17,7 @@ use std::path::{Path, PathBuf};
 use shikumi_derivation::Sha256;
 
 use crate::lock::Held;
-use crate::turns::{Shared, Turns};
+use crate::locks::{Building, Upkeeping};
 use crate::{StateDir, beside};
 
 /// the memory filesystem every Linux distribution mounts for POSIX shared memory.
@@ -30,12 +29,6 @@ pub const RESERVE: u64 = 2 << 30;
 /// in the root, the file whose lock covers making a directory with its record, changing a record,
 /// and taking a directory that's no one's out of use.
 const LOCK: &str = ".lock";
-/// in the root, the lock every build of the user holds shared from its placement to its return,
-/// and the upkeep takes whole only for a step a build could see half made.
-const BUILDING: &str = ".building";
-/// in the root, the lock one upkeep at a time holds for all of its work, so two owners never
-/// sweep or land at once.
-const UPKEEP: &str = ".upkeep";
 /// beside a directory under the root, the suffix of the file that says what it's for.
 const RECORD: &str = ".for";
 /// beside a record, the suffix of the file its next version is written in before it replaces it.
@@ -164,77 +157,6 @@ pub struct Placed {
     _building: Building,
 }
 
-/// where the user's build lock and upkeep lock are. they're under the memory root where there is
-/// one, at the path the user's uid fixes, so every build and owner of the user's finds the same
-/// ones. otherwise they're in the root directory of Shikumi's cache, whose landing is all an upkeep
-/// does then.
-#[derive(Debug, Clone, Copy)]
-pub enum Locks<'a> {
-    Root(&'a Root),
-    Cache(&'a Path),
-}
-
-impl Locks<'_> {
-    /// the memory root's where `root` is one, else those in `cache`, the cache's root directory.
-    pub fn of<'a>(root: Option<&'a Root>, cache: &'a Path) -> Locks<'a> {
-        match root {
-            Some(root) => Locks::Root(root),
-            None => Locks::Cache(cache),
-        }
-    }
-
-    /// the directory the locks are in, made if it isn't there.
-    fn dir(&self) -> io::Result<PathBuf> {
-        match self {
-            Self::Root(root) => Ok(root.dir.clone()),
-            Self::Cache(cache) => {
-                std::fs::create_dir_all(cache)?;
-                Ok(cache.to_path_buf())
-            }
-        }
-    }
-
-    /// the user's build lock, which builds share and the upkeep takes whole only for a step a
-    /// build could see half made.
-    pub fn building_turns(&self) -> Turns {
-        let dir = match self {
-            Self::Root(root) => root.dir.clone(),
-            Self::Cache(cache) => cache.to_path_buf(),
-        };
-        Turns::at(&dir.join(BUILDING))
-    }
-
-    /// the user's build lock, shared, past the upkeep's step that holds it, if one does. a build
-    /// takes it before it's placed. it blocks.
-    pub fn building(&self) -> io::Result<Building> {
-        self.dir()?;
-        self.building_turns()
-            .share()
-            .map(|shared| Building { _shared: shared })
-    }
-
-    /// the user's upkeep lock, if no other upkeep holds it now. an owner that finds it held
-    /// leaves the work to the one that holds it, so one user's owners never land at once.
-    pub fn upkeep(&self) -> io::Result<Option<Upkeeping>> {
-        crate::lock::try_take(&self.dir()?.join(UPKEEP))
-            .map(|held| held.map(|held| Upkeeping { _held: held }))
-    }
-}
-
-/// the user's build lock, held shared, which every build of the user holds from its placement to
-/// its return.
-#[derive(Debug)]
-pub struct Building {
-    _shared: Shared,
-}
-
-/// the root's upkeep lock, held until it's dropped. every upkeep holds it throughout, so a step
-/// that takes it is never beside another upkeep part way.
-#[derive(Debug)]
-pub struct Upkeeping {
-    _held: File,
-}
-
 impl Root {
     /// the user's memory root on the machine's memory filesystem, [`MOUNT`], its room read from
     /// the machine's memory, as [`Root::find_at`] finds it.
@@ -252,15 +174,27 @@ impl Root {
             return None;
         }
         let uid = rustix::process::getuid().as_raw();
-        let dir = mount.join(format!("shikumi-{uid}"));
+        let user = mount.join(format!("shikumi-{uid}"));
+        make(&user).ok()?;
+        let meta = std::fs::symlink_metadata(&user).ok()?;
+        if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+            return None;
+        }
+        // nobody else can reach into the user's own directory, so what's in it needs no such look.
+        let dir = crate::generation::within(&user);
         make(&dir).ok()?;
-        let meta = std::fs::symlink_metadata(&dir).ok()?;
-        (meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0)
-            .then_some(Self { dir, machine })
+        Some(Self { dir, machine })
     }
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// the user's own directory on the memory filesystem, which every generation's root is in.
+    pub(crate) fn user(&self) -> &Path {
+        self.dir
+            .parent()
+            .expect("a root is in the user's directory")
     }
 
     /// where the root reads the machine's memory from, which a build in it keeps reading while its
@@ -277,16 +211,6 @@ impl Root {
     /// the root's lock, `on_wait` called on a wait as [`crate::lock::take`] calls it.
     fn lock<H: Held>(&self, on_wait: impl FnOnce(&Path) -> H) -> io::Result<crate::lock::Lock> {
         crate::lock::take(&self.dir.join(LOCK), on_wait)
-    }
-
-    /// the user's build lock, as [`Locks::building_turns`] gives it.
-    pub fn building_turns(&self) -> Turns {
-        Locks::Root(self).building_turns()
-    }
-
-    /// the user's build lock, shared, as [`Locks::building`] takes it.
-    pub fn building(&self) -> io::Result<Building> {
-        Locks::Root(self).building()
     }
 
     /// renames `dir`, under the root, aside as no one's, for a sweep to remove.
@@ -496,20 +420,6 @@ fn read_record(at: &Path) -> io::Result<Option<Recorded>> {
     Ok(Recorded::of(word, PathBuf::from(OsStr::from_bytes(path))))
 }
 
-/// removes the pending directories [`StateDir::retired_pending`] names, beside the state
-/// directory and in `root`. nothing reads them, and the copy in memory would hold its bytes until
-/// a reboot. what isn't there is nothing to remove.
-pub fn remove_retired(root: Option<&Root>, state: &StateDir) -> io::Result<()> {
-    let on_disk = state.retired_pending();
-    let in_memory = root.map(|root| root.dir.join(name(&on_disk)));
-    for at in std::iter::once(on_disk).chain(in_memory) {
-        if std::fs::symlink_metadata(&at).is_ok() {
-            shikumi_tree::remove_tree(&at)?;
-        }
-    }
-    Ok(())
-}
-
 /// a directory's name under the root, its path's hash, so two state directories or worktrees
 /// never share one, and what it's called, for whoever lists the root.
 fn name(disk: &Path) -> String {
@@ -622,6 +532,7 @@ pub fn free_on(path: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::locks::Locks;
 
     const GIB: u64 = 1 << 30;
 
@@ -723,27 +634,6 @@ mod tests {
         }
     }
 
-    // what builds kept pending the store's adds before Shikumi's cache, beside the state
-    // directory and in the memory root, goes, and a second removal finds nothing to do.
-    #[test]
-    fn what_builds_kept_pending_before_the_cache_is_removed() {
-        let directory = tempfile::tempdir().unwrap();
-        let (root, state) = setup(directory.path());
-        let on_disk = state.retired_pending();
-        let in_memory = root.dir.join(name(&on_disk));
-        for dir in [&on_disk, &in_memory] {
-            std::fs::create_dir_all(dir.join("out")).unwrap();
-            std::fs::write(dir.join("out").join("lib.rlib"), "!<arch>\n").unwrap();
-        }
-        remove_retired(Some(&root), &state).unwrap();
-        assert!(!on_disk.exists(), "the pending copies on disk were left");
-        assert!(
-            !in_memory.exists(),
-            "the pending copies in memory were left"
-        );
-        remove_retired(Some(&root), &state).unwrap();
-    }
-
     /// a root in a directory of the test's own, which needn't be a memory filesystem, its machine
     /// a meminfo there that no test writes, and a state directory.
     fn setup(directory: &Path) -> (Root, StateDir) {
@@ -759,7 +649,8 @@ mod tests {
 
     /// a build placed in `root` with `room` free, its build lock taken first.
     fn place_at(root: &Root, room: Option<Room>, state: &StateDir) -> io::Result<Placed> {
-        place_in((Some(root), root.building()?), room, state, |_| {})
+        let building = Locks::at(&root.dir).building()?;
+        place_in((Some(root), building), room, state, |_| {})
     }
 
     fn on_disk(state: &StateDir) -> Dirs {
@@ -879,7 +770,7 @@ mod tests {
 
     /// the root's upkeep lock, which no other holder has in a test.
     fn upkeeping(root: &Root) -> Upkeeping {
-        Locks::Root(root)
+        Locks::at(&root.dir)
             .upkeep()
             .unwrap()
             .expect("nothing else holds a test root's upkeep")

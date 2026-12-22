@@ -7,9 +7,6 @@ use rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use shikumi_derivation::{Sha256, StorePath};
 use shikumi_state::{Home, Kind, Read, StateError, Write};
 
-/// in the cache home, the directory of this cache, versioned by its layout.
-const LAYOUT: &str = "outputs-v1";
-
 // what's in the cache's directory. each name's accessor on [`CacheDir`] says what it's for.
 const NAMED: &str = "named";
 const LEASES: &str = "leases";
@@ -18,8 +15,8 @@ const LANDING: &str = "landing";
 const LANDING_LOCK: &str = "landing.lock";
 const SESSIONS: &str = "sessions";
 
-/// the user's cache directory for unit outputs: `$XDG_CACHE_HOME/shikumi/outputs-v1`, or
-/// `~/.cache/shikumi/outputs-v1` when that's unset, beside the context cache.
+/// this generation's cache directory for unit outputs, under `$XDG_CACHE_HOME/shikumi`, or
+/// `~/.cache/shikumi` when that's unset, beside the context cache.
 #[derive(Debug, Clone)]
 pub struct CacheDir {
     root: PathBuf,
@@ -53,7 +50,7 @@ impl CacheDir {
     /// the cache in the cache home `base`, where [`CacheDir::for_user`] finds it when `base` is
     /// the home the environment names.
     pub fn in_home(base: &Path) -> Self {
-        Self::new(base.join("shikumi").join(LAYOUT))
+        Self::new(shikumi_state::generation::within(&base.join("shikumi")))
     }
 
     pub fn root(&self) -> &Path {

@@ -2,8 +2,9 @@
 
 The file work around a compiler, a run's directory and a hand-over's moves, lands on whatever
 filesystem those directories are on, and a compiler beside it shares that filesystem's locks. So on
-Linux a build works in the user's memory root when it can: `/dev/shm/shikumi-<uid>`, a directory of
-the user's own, closed to everyone else, on the memory filesystem the kernel mounts there. It's the
+Linux a build works in the user's memory root when it can: `/dev/shm/shikumi-<uid>/g2`, in a
+directory of the user's own, closed to everyone else, on the memory filesystem the kernel mounts
+there. It's the
 front tier of [Shikumi's cache](cache.md). A run's session isn't among it: every session works and
 rests in its worktree's slot in Shikumi's cache on disk, as
 [Rust below the crate](rust-incremental.md#lifecycle) says, bound into the run wherever its
@@ -37,11 +38,11 @@ Memory goes with the machine's power, so only what's scratch or redone goes ther
 
 ## Placement
 
-Every build of the user holds the user's build lock, `.building`, shared from its placement to its
-return. It's in the memory root, at the path the user's uid fixes, and where there's no memory root
-it's in [Shikumi's cache](cache.md), beside the upkeep's lock, so the owner's landing yields to
-builds either way. Taking it is a wait of its own in the build's trace, for the `memory-upkeep`
-resource, since only the upkeep below takes it whole, a chunk at a time.
+Every build of the user holds the user's build lock, shared from its placement to its return. It's
+among [the shared locks](contracts.md#the-shared-locks), memory root or not, beside the upkeep's, so
+the owner's landing yields to builds either way. Taking it is a wait of its own in the build's
+trace, for the `memory-upkeep` resource, since only the upkeep below takes it whole, a chunk at a
+time.
 
 The lock is taken in turns, so a build waits for the chunk in progress and never for the ones after
 it, however soon the upkeep asks again. Why a bare lock can't promise that, and how a queue lock
@@ -133,7 +134,7 @@ before a reading sees it.
 ## The upkeep
 
 A worktree's ingest owner keeps the root as its last work, while it still holds `running.lock`, so a
-wait for the owners waits for it too. One upkeep runs at a time, under the root's `.upkeep` lock; an
+wait for the owners waits for it too. One upkeep runs at a time, under the user's upkeep lock; an
 owner that finds it held leaves the work to that one. Each of its parts is a span of the owner's
 trace.
 

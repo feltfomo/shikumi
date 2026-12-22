@@ -1917,33 +1917,16 @@ mod tests {
         );
     }
 
-    // a candidate an older Shikumi built keeps its state database as it wrote it when the bench
-    // reads it: its version, so its own next build opens it, and its bytes. the copy the bench
-    // read goes with the read.
+    // a candidate keeps its state database byte for byte when the bench reads it, so its own next
+    // build finds what it wrote. the copy the bench read goes with the read.
     #[test]
     fn reading_a_candidates_state_leaves_its_database_as_it_wrote_it() {
-        use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
         let state = directory.path().join("state-0");
         let database = StateDir::in_state_home(&state).database();
-        std::fs::create_dir_all(database.parent().unwrap()).unwrap();
-        let fixture =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/state/tests/fixtures/v6.sqlite");
-        std::fs::copy(&fixture, &database).unwrap();
-        std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o600)).unwrap();
+        drop(Database::open(&database).unwrap());
         let written = std::fs::read(&database).unwrap();
         state_copy(&state, outputs).unwrap();
-        let version: i64 = rusqlite::Connection::open_with_flags(
-            &database,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap()
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .unwrap();
-        assert_eq!(
-            version, 6,
-            "reading the state migrated the candidate's database"
-        );
         assert!(
             std::fs::read(&database).unwrap() == written,
             "reading the state changed the candidate's database"

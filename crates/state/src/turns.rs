@@ -19,7 +19,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::lock::open;
+use crate::lock::{self, Lock, open};
 
 /// the lock at a path, and its queue beside it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,7 +38,7 @@ pub struct Shared {
 #[derive(Debug)]
 enum Held {
     Lock {
-        _held: File,
+        _held: Lock,
     },
     /// the queue, held shared for the lock it stands in for.
     Queue {
@@ -72,18 +72,27 @@ impl Turns {
     /// the lock at `lock`, with its queue beside it. both are made at their first use, with their
     /// directory.
     pub fn at(lock: &Path) -> Self {
-        Self {
-            lock: lock.to_owned(),
-            queue: crate::beside(lock, QUEUE),
-        }
+        Self::new(lock.to_owned(), crate::beside(lock, QUEUE))
+    }
+
+    /// the lock at `lock`, with its queue at `queue`.
+    pub(crate) fn new(lock: PathBuf, queue: PathBuf) -> Self {
+        Self { lock, queue }
     }
 
     /// the lock shared, past the chunk a worker holds it for, if one does. it blocks.
     pub fn share(&self) -> io::Result<Shared> {
-        let queue = open(&self.queue)?;
-        queue.lock_shared()?;
-        let lock = open(&self.lock)?;
-        lock.lock_shared()?;
+        self.share_with(|_| ())
+    }
+
+    /// [`Turns::share`], with `on_wait` called for the queue and then the lock as [`lock::take`]
+    /// calls it.
+    pub(crate) fn share_with<H: lock::Held>(
+        &self,
+        on_wait: impl FnOnce(&Path) -> H + Clone,
+    ) -> io::Result<Shared> {
+        let queue = lock::share_with(&self.queue, on_wait.clone())?;
+        let lock = lock::share_with(&self.lock, on_wait)?;
         drop(queue);
         Ok(Shared {
             _held: Held::Lock { _held: lock },
@@ -106,7 +115,7 @@ impl Turns {
                 Ok(()) => {
                     drop(queue);
                     return Ok(Shared {
-                        _held: Held::Lock { _held: lock },
+                        _held: Held::Lock { _held: lock.into() },
                     });
                 }
                 Err(std::fs::TryLockError::WouldBlock) if Instant::now() >= until => {
@@ -243,18 +252,6 @@ mod tests {
         drop(shared);
     }
 
-    /// whether a lock request on the file with inode `inode` is waiting, as `/proc/locks` lists
-    /// it. a blocked request's line has `->` before its type.
-    fn waiting_on(inode: u64) -> bool {
-        let locks = std::fs::read_to_string("/proc/locks").unwrap();
-        locks.lines().any(|line| {
-            line.contains("->")
-                && line
-                    .split_whitespace()
-                    .any(|field| field.rsplit(':').next() == Some(&inode.to_string()))
-        })
-    }
-
     // the kernel lets a worker that gives its lock up and asks again at once get it back before
     // a sharer it woke, so a bare lock can keep a sharer waiting chunk after chunk. here the
     // sharer is a process the test stops while it waits, which forces that order. a worker that
@@ -311,8 +308,8 @@ mod tests {
             let lock_inode = std::fs::metadata(&path).unwrap().ino();
             let settled = shikumi_testing::within(WAIT, || {
                 worker_done.load(Ordering::SeqCst)
-                    || waiting_on(queue_inode)
-                    || waiting_on(lock_inode)
+                    || shikumi_testing::lock_waited_on(queue_inode)
+                    || shikumi_testing::lock_waited_on(lock_inode)
             });
             assert!(
                 settled,

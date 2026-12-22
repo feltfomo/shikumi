@@ -308,6 +308,7 @@ pub(crate) async fn rust_engine<T: StoreTransport + Send + Sync + 'static>(
             cache: shikumi_engine::Cache {
                 dir: shikumi_cache::CacheDir::new(work.join("cache")),
                 handed: shikumi_engine::WorkPlace::on_disk(work.join("handed")),
+                locks: shikumi_state::locks::Locks::at(&work.join("locks")),
             },
             sessions,
             machine: None,

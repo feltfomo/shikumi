@@ -1,0 +1,6 @@
+CREATE TABLE later (
+    path TEXT PRIMARY KEY NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE INDEX actions_by_output ON actions (output);
+ALTER TABLE warm ADD COLUMN uses INTEGER NOT NULL DEFAULT 1;
+PRAGMA user_version = 1000;

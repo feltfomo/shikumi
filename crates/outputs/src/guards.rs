@@ -178,7 +178,7 @@ mod tests {
         }
 
         fn root_link(&self, worktree: &Path) -> std::path::PathBuf {
-            worktree.join(".shikumi/roots/root")
+            crate::worktree_dir(worktree).join("roots/root")
         }
     }
 

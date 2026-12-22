@@ -67,6 +67,16 @@ pub struct Lock {
     _holding: Box<dyn std::any::Any + Send + Sync>,
 }
 
+/// a lock already held on a file, with nothing its taker keeps beside it.
+impl From<File> for Lock {
+    fn from(file: File) -> Self {
+        Self {
+            file,
+            _holding: Box::new(()),
+        }
+    }
+}
+
 impl Lock {
     /// the file the lock is on, for a holder that hands it to another process or keeps it where a
     /// file is kept. what the taker kept goes now, so a trace's record of the hold ends here,
@@ -97,9 +107,18 @@ pub fn take<H: Held>(path: &Path, on_wait: impl FnOnce(&Path) -> H) -> io::Resul
 /// the lock at `path` shared with every other shared holder, waiting while anyone holds it
 /// exclusively. it blocks, so async code calls it off the runtime's workers.
 pub fn share(path: &Path) -> io::Result<File> {
+    share_with(path, |_| ()).map(Lock::into_file)
+}
+
+/// [`share`], with `on_wait` called as [`take`] calls it.
+pub fn share_with<H: Held>(path: &Path, on_wait: impl FnOnce(&Path) -> H) -> io::Result<Lock> {
+    let waiting = on_wait(path);
     let file = open(path)?;
     file.lock_shared()?;
-    Ok(file)
+    Ok(Lock {
+        file,
+        _holding: Box::new(waiting.held()),
+    })
 }
 
 #[cfg(test)]

@@ -597,7 +597,7 @@ impl Generations {
         }
     }
 
-    /// a worktree's generations, under its `.shikumi/roots/`.
+    /// a worktree's generations, in its own directory's `roots/`.
     pub fn for_worktree(worktree: &Path, keep: NonZeroUsize) -> Self {
         Self::new(crate::worktree_dir(worktree).join("roots"), keep)
     }

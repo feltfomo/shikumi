@@ -171,6 +171,8 @@ pub struct Cache {
     /// the front tier a build hands its outputs to. it sits beside the engine's work directory on
     /// each filesystem its runs are on, since an output moves there by a rename.
     pub handed: WorkPlace,
+    /// the user's locks, which each build opens its compile window in.
+    pub locks: shikumi_state::locks::Locks,
 }
 
 impl Cache {
@@ -1145,6 +1147,7 @@ mod tests {
                 dir: PathBuf::from("/shm/handed"),
                 disk: Some(PathBuf::from("/home/handed")),
             },
+            locks: shikumi_state::locks::Locks::at(directory.path()),
         };
         let row = |front: Option<&str>| shikumi_cache::Cached {
             path: StorePath::from_base_name("00000000000000000000000000000000-out").unwrap(),

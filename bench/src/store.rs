@@ -962,8 +962,12 @@ async fn candidates<T: StoreTransport>(
         Freeing::Delete {
             rooted: named_rooted,
         } => {
-            let root = std::fs::read_link(worktree.join(".shikumi").join("roots").join("root"))
-                .map_err(|e| format!("reading the worktree's root: {e}"))?;
+            let root = std::fs::read_link(
+                shikumi_outputs::worktree_dir(worktree)
+                    .join("roots")
+                    .join("root"),
+            )
+            .map_err(|e| format!("reading the worktree's root: {e}"))?;
             let root = StoreDir::default()
                 .parse(&root.to_string_lossy())
                 .map_err(|e| e.to_string())?;
@@ -1184,7 +1188,19 @@ mod tests {
         std::fs::create_dir_all(state.root()).unwrap();
         let worktree = job.join("ws");
         std::fs::create_dir_all(&worktree).unwrap();
-        drop(place((Some(&root), root.building().unwrap()), &state, |_| {}).unwrap());
+        drop(
+            place(
+                (
+                    Some(&root),
+                    shikumi_state::locks::Locks::at(root.dir())
+                        .building()
+                        .unwrap(),
+                ),
+                &state,
+                |_| {},
+            )
+            .unwrap(),
+        );
         let trace = job.join("trace-0-cold.jsonl");
         // the path isn't in the store, so no daemon is asked to delete it.
         let gone = "/nix/store/0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-never-added";
@@ -1280,7 +1296,7 @@ mod tests {
                 .exists()
         );
         assert!(kept.join("kept-state-0.sqlite").exists());
-        let roots = kept.join("shikumi-0/.shikumi/roots");
+        let roots = shikumi_outputs::worktree_dir(&kept.join("shikumi-0")).join("roots");
         for dir in [roots.clone(), roots.join("printed")] {
             let links: Vec<_> = std::fs::read_dir(&dir)
                 .unwrap()
@@ -1572,7 +1588,17 @@ mod tests {
         let root = Root::find().expect("the namespace mounts a memory filesystem");
         let state = shikumi_state::StateDir::in_state_home(&job.join("state"));
         std::fs::create_dir_all(state.root()).unwrap();
-        let placed = place((Some(&root), root.building().unwrap()), &state, |_| {}).unwrap();
+        let placed = place(
+            (
+                Some(&root),
+                shikumi_state::locks::Locks::at(root.dir())
+                    .building()
+                    .unwrap(),
+            ),
+            &state,
+            |_| {},
+        )
+        .unwrap();
         assert!(
             matches!(placed.work, Work::InMemory { .. }),
             "the job's worktree wasn't put in memory"
@@ -1638,7 +1664,17 @@ mod tests {
         let round = directory.path().join("round-0");
         let state = shikumi_state::StateDir::in_state_home(&round.join("state"));
         std::fs::create_dir_all(state.root()).unwrap();
-        let placed = place((Some(&root), root.building().unwrap()), &state, |_| {}).unwrap();
+        let placed = place(
+            (
+                Some(&root),
+                shikumi_state::locks::Locks::at(root.dir())
+                    .building()
+                    .unwrap(),
+            ),
+            &state,
+            |_| {},
+        )
+        .unwrap();
         assert!(
             matches!(placed.work, Work::InMemory { .. }),
             "the round's worktree wasn't put in the test's own memory"
