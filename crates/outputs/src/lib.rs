@@ -3,14 +3,11 @@
 //! - re-addressing them as content-addressed sources, which early cutoff rests on.
 //! - rooting the live ones in a worktree's root generations, so the daemon's garbage collector
 //!   keeps them, and naming the next generation while its paths are on their way to the store.
-//! - keeping recently used ones rooted for every worktree through the warm manifest, which is
-//!   eviction.
 
 mod guards;
 mod pending;
 mod readdress;
 mod roots;
-mod warm;
 
 pub use guards::Guard;
 
@@ -25,4 +22,3 @@ pub use roots::{
     Asking, FANOUT, Generation, Generations, PrintedRoot, Rooted, Written, add_manifest,
     root_manifest,
 };
-pub use warm::{EvictionError, Refreshed, WarmManifest};

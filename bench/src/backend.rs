@@ -1145,7 +1145,7 @@ fn cache_home(state: &Path) -> Result<PathBuf, String> {
 /// the sessions directory of the worktree at `root` whose builds' state is `state`: in the cache
 /// [`cache_home`] gives them.
 pub(crate) fn sessions_dir(state: &Path, root: &Path) -> Result<PathBuf, String> {
-    let cache = shikumi_state::CacheDir::in_home(&cache_home(state)?);
+    let cache = shikumi_cache::CacheDir::in_home(&cache_home(state)?);
     Ok(shikumi_rust::sessions_of(&cache, root).dir)
 }
 

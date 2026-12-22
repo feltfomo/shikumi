@@ -7,11 +7,10 @@
 use std::io;
 use std::path::Path;
 
+use shikumi_cache::Caching;
 use shikumi_state::lane::{Halt, Lane, Quiet, Stop};
 use shikumi_state::memory::{Locks, Root, Upkeeping};
 use shikumi_trace::{Chain, Step, Trace};
-
-use crate::cache::Caching;
 
 /// what a test sees of an upkeep's removals, one call before each.
 pub(crate) trait Watch {
@@ -60,7 +59,7 @@ pub struct Upkept {
     pub warnings: Vec<String>,
     /// the NAR bytes of the outputs it landed.
     pub landed_bytes: u64,
-    pub evicted: crate::cache::Evicted,
+    pub evicted: shikumi_cache::Evicted,
 }
 
 /// what an upkeep came to.
@@ -71,7 +70,7 @@ struct Kept {
     /// the part it stopped at for a later owner, if it did.
     stopped: Option<(Part, Stop)>,
     landed_bytes: u64,
-    evicted: crate::cache::Evicted,
+    evicted: shikumi_cache::Evicted,
 }
 
 impl Kept {
@@ -207,7 +206,7 @@ impl Upkeep<'_> {
         &self,
         part: Part,
         whose: Whose<'_>,
-        (landed, evicted): (&mut u64, &mut crate::cache::Evicted),
+        (landed, evicted): (&mut u64, &mut shikumi_cache::Evicted),
     ) -> Result<(), Halt> {
         match (part, whose) {
             (Part::Sweep, _) => self.sweep(),
@@ -264,8 +263,8 @@ impl Upkeep<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shikumi_state::StateDir;
     use shikumi_state::memory::{GOING, Work, place};
-    use shikumi_state::{CacheRead, CacheWrite, StateDir};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
@@ -496,39 +495,21 @@ mod tests {
     /// under the front tier's `handed`, recorded there with its stats and hash, as a hand-over
     /// leaves it.
     struct Handed {
-        cache: shikumi_state::CacheDir,
+        cache: shikumi_cache::CacheDir,
         database: shikumi_state::Database,
         handed: PathBuf,
-        row: shikumi_state::Cached,
+        row: shikumi_cache::Cached,
     }
 
     impl Handed {
         fn new(at: &Path) -> Self {
-            let cache = shikumi_state::CacheDir::new(at.join("cache"));
+            let cache = shikumi_cache::CacheDir::new(at.join("cache"));
             let database = shikumi_state::Database::open(&at.join("state.sqlite")).unwrap();
             let handed = at.join("handed");
             let front = handed.join("1-0").join("0");
             std::fs::create_dir_all(&front).unwrap();
             std::fs::write(front.join("lib.rlib"), "!<arch>\n").unwrap();
-            let mut hashing = shikumi_derivation::Hashing::new(io::sink());
-            shikumi_derivation::dump_into(&front, &mut hashing).unwrap();
-            let row = shikumi_state::Cached {
-                path: shikumi_derivation::StorePath::from_base_name(
-                    "0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-out",
-                )
-                .unwrap(),
-                nar_hash: hashing.finish().0,
-                bytes: 8,
-                references: Vec::new(),
-                stats: shikumi_state::CopyStats::of(&front).unwrap(),
-                front: Some(front),
-            };
-            database
-                .write({
-                    let row = row.clone();
-                    move |write| write.record_cached(std::slice::from_ref(&row))
-                })
-                .unwrap();
+            let row = shikumi_cache::testing::record(&database, &front, "out");
             Self {
                 cache,
                 database,
@@ -543,7 +524,7 @@ mod tests {
         }
 
         /// an owner's upkeep with no memory root, letting `evicting` go.
-        fn keep_evicting(&self, evicting: &[crate::cache::Evicting]) -> Kept {
+        fn keep_evicting(&self, evicting: &[shikumi_cache::Evicting]) -> Kept {
             keep_in(
                 None,
                 Whose::Owner(Some(Caching {
@@ -558,13 +539,13 @@ mod tests {
 
         /// what eviction with a bound of nothing chooses, which is every row, since the store holds
         /// none of them.
-        fn plan(&self) -> Vec<crate::cache::Evicting> {
+        fn plan(&self) -> Vec<shikumi_cache::Evicting> {
             let store = shikumi_transport::MemoryStore::default();
             let (evicting, _) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(crate::cache::plan_eviction(
+                .block_on(shikumi_cache::plan_eviction(
                     &store,
                     &self.database,
                     &self.cache,
@@ -575,14 +556,11 @@ mod tests {
         }
 
         fn rows(&self) -> usize {
-            self.database.read(|read| read.all_cached()).unwrap().len()
+            shikumi_cache::testing::rows(&self.database).len()
         }
 
         fn front(&self) -> Option<PathBuf> {
-            self.database
-                .read(|read| read.cached(std::iter::once(&self.row.path)))
-                .unwrap()
-                .remove(&self.row.path)
+            shikumi_cache::testing::row(&self.database, &self.row.path)
                 .expect("the output keeps its row")
                 .front
         }

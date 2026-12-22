@@ -33,11 +33,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Parser, ValueEnum};
+use shikumi_cache::EvictionError;
 use shikumi_derivation::{
     DerivationError, NarError, PathError, SelfReference, StoreDir, StoreName,
 };
 use shikumi_engine::Choice;
-use shikumi_outputs::{EvictionError, ReaddressError};
+use shikumi_outputs::ReaddressError;
 use shikumi_push::PushError;
 use shikumi_state::{Database, StateError};
 use shikumi_transport::{CliStore, Endpoint, StoreTransport, TransportError, WorkerStore};

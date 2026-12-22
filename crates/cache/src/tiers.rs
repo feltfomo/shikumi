@@ -16,20 +16,17 @@ use std::path::{Path, PathBuf};
 
 use shikumi_derivation::{Hashing, StorePath};
 use shikumi_parallel::rayon::prelude::*;
-use shikumi_state::{CacheDir, CacheRead, CacheWrite, Cached, CopyStats, Database, lock};
+use shikumi_state::{Database, lock};
 
-mod error;
-mod upkeep;
-
-pub use error::CacheError;
-pub use upkeep::Caching;
+use crate::index::{CacheRead, CacheWrite};
+use crate::{CacheDir, CacheError, Cached, CopyStats};
 
 /// a lease on the cache's copies, held from before its holder reads where they are until it's
 /// done with them. it's one file, named for no path, that lists the paths, so a build leasing
 /// thousands holds one descriptor. the file is locked before it's renamed into the leases
 /// directory, so the owner finds only whole lists, each locked while its holder lives.
 #[derive(Debug)]
-pub(crate) struct Lease {
+pub struct Lease {
     held: File,
     at: PathBuf,
 }
@@ -107,7 +104,7 @@ impl Drop for Lease {
 /// leases the build directories `dirs` in the front tier while their build hands them over, so
 /// the sweep leaves each until the rows naming its copies are in. a directory's line is its whole
 /// path, which no path's base name can be.
-pub(crate) fn lease_dirs(cache: &CacheDir, dirs: &[PathBuf]) -> io::Result<Lease> {
+pub fn lease_dirs(cache: &CacheDir, dirs: &[PathBuf]) -> io::Result<Lease> {
     cache.make()?;
     Lease::new(
         cache,
@@ -201,19 +198,19 @@ impl Leasing {
             .collect())
     }
 
-    /// each of `paths`' home, as [`shikumi_state::Read::homes`] resolves it, with every row it
-    /// found added to the lease under the same shared lock [`Leasing::read`] takes.
+    /// each of `paths`' home, its record and its row read together, with every row it found added
+    /// to the lease under the same shared lock [`Leasing::read`] takes.
     pub fn homes(
         &self,
         database: &Database,
         paths: &[StorePath],
-    ) -> Result<HashMap<StorePath, shikumi_state::Homed>, CacheError> {
+    ) -> Result<HashMap<StorePath, crate::Homed>, CacheError> {
         let _shared = self
             .shared()
             .map_err(CacheError::io(&self.cache.leases()))?;
         let homes = database.read(|read| read.homes(paths))?;
         self.add(homes.values().filter_map(|home| match home {
-            shikumi_state::Homed::Cache(Some(row)) => Some(&row.path),
+            crate::Homed::Cache(Some(row)) => Some(&row.path),
             _ => None,
         }))
         .map_err(CacheError::io(&self.cache.leases()))?;
@@ -597,7 +594,7 @@ impl<R: Read> Read for HashingReader<R> {
 /// refers to. `wanted` is what something asks the store for, such as a confirmation's inputs,
 /// and it's held in `hold` first. returns what it added, and what of `wanted` neither the store
 /// nor the cache has.
-pub(crate) async fn publish<T: shikumi_transport::StoreTransport>(
+pub async fn publish<T: shikumi_transport::StoreTransport>(
     store: &T,
     (database, cache, dir): (&Database, &CacheDir, &shikumi_derivation::StoreDir),
     hold: &T::Hold,
@@ -672,7 +669,7 @@ pub(crate) async fn publish<T: shikumi_transport::StoreTransport>(
 /// order doesn't depend on the order they were asked for. it's Kahn's order, by a count of each
 /// path's references among them and a map from each to the paths referring to it. paths in a
 /// cycle, which can't be addressed, go last, for the store to refuse.
-pub(crate) fn refers_first<T>(
+pub fn refers_first<T>(
     mut items: Vec<(StorePath, BTreeSet<StorePath>, T)>,
 ) -> Vec<(StorePath, BTreeSet<StorePath>, T)> {
     items.sort_by(|one, other| one.0.cmp(&other.0));
@@ -716,7 +713,7 @@ pub(crate) fn refers_first<T>(
 
 /// `row`'s copy in `cache` as what the store adds: the address it's cached under, and its NAR,
 /// dumped from the output's tree.
-pub(crate) fn source_nar(
+pub fn source_nar(
     row: &Cached,
     cache: &CacheDir,
     dir: &shikumi_derivation::StoreDir,
@@ -751,7 +748,7 @@ pub struct Evicted {
 /// store held it then, which makes it the store's rather than forgotten.
 #[derive(Debug, Clone)]
 pub struct Evicting {
-    pub copy: shikumi_state::CachedCopy,
+    pub copy: crate::CachedCopy,
     pub used: Option<i64>,
     pub to_store: bool,
 }
@@ -802,12 +799,12 @@ pub async fn plan_eviction<T: shikumi_transport::StoreTransport>(
         return Ok((Vec::new(), Vec::new()));
     };
     let last_used: HashMap<StorePath, i64> = warm.into_iter().collect();
-    let mut candidates: Vec<shikumi_state::CachedCopy> = rows
+    let mut candidates: Vec<crate::CachedCopy> = rows
         .into_iter()
         .filter(|row| !kept.contains(&row.path))
         .collect();
     candidates.sort_by(|a, b| {
-        let used = |row: &shikumi_state::CachedCopy| last_used.get(&row.path).copied().unwrap_or(0);
+        let used = |row: &crate::CachedCopy| last_used.get(&row.path).copied().unwrap_or(0);
         (used(a), &a.path).cmp(&(used(b), &b.path))
     });
     let mut over = total - bound;
@@ -1003,7 +1000,7 @@ fn needed(at: &Path, front: Option<&Option<PathBuf>>) -> bool {
 
 /// the rows already recorded for `rows`' paths with the same hash whose copies hold their stats,
 /// read and statted before the hand-over's write, so its transaction never walks a tree.
-pub(crate) fn holding_earlier(
+pub fn holding_earlier(
     cache: &CacheDir,
     database: &Database,
     rows: &[Cached],
@@ -1023,7 +1020,7 @@ pub(crate) fn holding_earlier(
 /// `holding` found holding, which stays: the copy its readers have stays where they found it,
 /// and the later copy, which no row names, goes with the cache's sweep. returns the row each
 /// path has now.
-pub(crate) fn record_over(
+pub fn record_over(
     write: &shikumi_state::Write<'_>,
     rows: Vec<Cached>,
     holding: &HashMap<StorePath, Cached>,
@@ -1097,6 +1094,8 @@ mod tests {
     use super::*;
 
     use shikumi_derivation::Sha256;
+
+    use crate::testing::{path, record, rows};
 
     // a copy a live reading leased stays where its row says, and the row with it, until the
     // reading is gone. then it lands.
@@ -1270,10 +1269,6 @@ mod tests {
         consistent(&fixture);
     }
 
-    fn path(name: &str) -> StorePath {
-        StorePath::from_base_name(&format!("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-{name}")).unwrap()
-    }
-
     struct Fixture {
         _directory: tempfile::TempDir,
         cache: CacheDir,
@@ -1301,41 +1296,13 @@ mod tests {
         )
     }
 
-    fn record(database: &Database, front: &Path, name: &str) -> Cached {
-        let row = Cached {
-            path: path(name),
-            nar_hash: nar_hash(front),
-            bytes: 8,
-            references: Vec::new(),
-            stats: CopyStats::of(front).unwrap(),
-            front: Some(front.to_owned()),
-        };
-        database
-            .write({
-                let row = row.clone();
-                move |write| write.record_cached(std::slice::from_ref(&row))
-            })
-            .unwrap();
-        row
-    }
-
-    fn nar_hash(at: &Path) -> Sha256 {
-        let mut hashing = Hashing::new(io::sink());
-        shikumi_derivation::dump_into(at, &mut hashing).unwrap();
-        hashing.finish().0
-    }
-
     fn row(fixture: &Fixture, path: &StorePath) -> Option<Cached> {
-        fixture
-            .database
-            .read(|read| read.cached(std::iter::once(path)))
-            .unwrap()
-            .remove(path)
+        crate::testing::row(&fixture.database, path)
     }
 
     /// every row's copy is where it says, whole, and every stable name is a row's.
     fn consistent(fixture: &Fixture) {
-        let rows = fixture.database.read(|read| read.all_cached()).unwrap();
+        let rows = rows(&fixture.database);
         for row in &rows {
             let copy = row.copy(&fixture.cache);
             assert!(

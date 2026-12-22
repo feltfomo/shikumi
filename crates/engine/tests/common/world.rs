@@ -122,14 +122,14 @@ impl World {
     }
 
     /// the world's cache.
-    pub(crate) fn cache(&self) -> shikumi_state::CacheDir {
-        shikumi_state::CacheDir::new(self.directory.path().join("cache"))
+    pub(crate) fn cache(&self) -> shikumi_cache::CacheDir {
+        shikumi_cache::CacheDir::new(self.directory.path().join("cache"))
     }
 
     /// `path`'s NAR where its home keeps it. that's the cache's copy, read under a lease so the
     /// owner can't release it meanwhile, or else the store.
     pub(crate) async fn nar(&self, path: &StorePath) -> Vec<u8> {
-        let reading = shikumi_engine::Leasing::new(self.cache());
+        let reading = shikumi_cache::Leasing::new(self.cache());
         let at = reading
             .located(&self.database, self.store.dir(), std::slice::from_ref(path))
             .unwrap();

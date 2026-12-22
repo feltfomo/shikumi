@@ -1,0 +1,36 @@
+[package]
+name = "shikumi-cache"
+version = "0.1.0"
+description = "Shikumi's own cache of built outputs: its layout, its rows, and their landing, leases, eviction and publishing"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# an output planted in the front tier and the rows read back, for other crates' tests.
+testing = []
+
+[dependencies]
+libc.workspace = true
+rusqlite.workspace = true
+rustix.workspace = true
+serde_json.workspace = true
+shikumi-derivation.workspace = true
+shikumi-outputs.workspace = true
+shikumi-parallel.workspace = true
+shikumi-stat.workspace = true
+shikumi-state.workspace = true
+shikumi-transport.workspace = true
+shikumi-tree.workspace = true
+
+[dev-dependencies]
+shikumi-closed.workspace = true
+shikumi-testing.workspace = true
+shikumi-transport = { workspace = true, features = ["memory"] }
+tempfile.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

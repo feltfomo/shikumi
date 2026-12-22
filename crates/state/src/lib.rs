@@ -5,7 +5,6 @@
 //! its committer work.
 
 mod actions;
-mod cache;
 mod commit;
 mod database;
 mod durability;
@@ -23,7 +22,6 @@ mod warm;
 
 use std::path::{Path, PathBuf};
 
-pub use cache::{CacheDir, CacheRead, CacheWrite, Cached, CachedCopy, CopyStats, Homed};
 pub use commit::WriteTimes;
 pub use database::{Busy, Contention, Database, Read, Statements, Write};
 pub use durability::{Durability, Kind};

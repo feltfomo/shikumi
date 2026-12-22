@@ -706,11 +706,11 @@ enum Decided {
 /// where the outputs a build found are kept.
 struct Homes {
     /// the cache's rows of the outputs whose home is the cache and whose copies hold their stats.
-    cached: HashMap<StorePath, shikumi_state::Cached>,
+    cached: HashMap<StorePath, shikumi_cache::Cached>,
     /// every path whose home is the cache, whether its copy holds or not.
     cache_homed: HashSet<StorePath>,
     /// the lease the rows were read under, which keeps their copies.
-    leasing: Arc<crate::cache::Leasing>,
+    leasing: Arc<shikumi_cache::Leasing>,
 }
 
 impl Homes {
@@ -723,12 +723,12 @@ impl Homes {
     }
 }
 
-/// the homes of `paths`, as [`crate::cache::Leasing::homes`] resolves them under `leasing`.
+/// the homes of `paths`, as [`shikumi_cache::Leasing::homes`] resolves them under `leasing`.
 /// the lease keeps every copy the build found from being released from under it. each row's copy
 /// is then checked against its stats on the pool, since a wide build reuses thousands.
 async fn homes<T>(
     core: &Core<T>,
-    leasing: Arc<crate::cache::Leasing>,
+    leasing: Arc<shikumi_cache::Leasing>,
     paths: Vec<StorePath>,
 ) -> Result<Homes, EngineError> {
     if paths.is_empty() {
@@ -747,7 +747,7 @@ async fn homes<T>(
     let mut cache_homed = HashSet::new();
     let mut rows = Vec::new();
     for (path, homed) in homed {
-        if let shikumi_state::Homed::Cache(row) = homed {
+        if let shikumi_cache::Homed::Cache(row) = homed {
             rows.extend(row);
             cache_homed.insert(path);
         }
@@ -929,7 +929,7 @@ where
                     None,
                     homes(
                         core,
-                        Arc::new(crate::cache::Leasing::new(core.cache.dir.clone())),
+                        Arc::new(shikumi_cache::Leasing::new(core.cache.dir.clone())),
                         wanted,
                     ),
                 )
@@ -1814,7 +1814,7 @@ async fn hand_over<T, P>(
     shared: &Arc<Build<T, P>>,
     made: Vec<Adding>,
     spent: &mut Spent,
-) -> Result<BTreeMap<StorePath, shikumi_state::Cached>, EngineError>
+) -> Result<BTreeMap<StorePath, shikumi_cache::Cached>, EngineError>
 where
     T: StoreTransport + Send + Sync + 'static,
     P: Plan,
@@ -1855,10 +1855,10 @@ where
             .filter_map(|adding| {
                 let path = adding.staged.address.path().clone();
                 let front = handed.get(&path)?.clone();
-                let stats = shikumi_state::CopyStats::of(&adding.staged.written);
+                let stats = shikumi_cache::CopyStats::of(&adding.staged.written);
                 Some(
                     stats
-                        .map(|stats| shikumi_state::Cached {
+                        .map(|stats| shikumi_cache::Cached {
                             nar_hash: adding.staged.nar_hash,
                             bytes: adding.staged.nar_size,
                             references: adding
@@ -1886,7 +1886,7 @@ where
         core.cache.dir.clone(),
         runs.iter().cloned().collect::<Vec<_>>(),
     );
-    let handing = shikumi_parallel::blocking(move || crate::cache::lease_dirs(&cache, &dirs))
+    let handing = shikumi_parallel::blocking(move || shikumi_cache::lease_dirs(&cache, &dirs))
         .await
         .map_err(|source| EngineError::Io {
             path: core.cache.dir.leases(),
@@ -1899,7 +1899,7 @@ where
     // the earlier rows' copies are statted before the write, which holds the user's database.
     let (cache, database) = (core.cache.dir.clone(), core.database.clone());
     let (holding, rows) = shikumi_parallel::blocking(move || {
-        crate::cache::holding_earlier(&cache, &database, &rows).map(|holding| (holding, rows))
+        shikumi_cache::holding_earlier(&cache, &database, &rows).map(|holding| (holding, rows))
     })
     .await?;
     let (rows, times) = core
@@ -1907,7 +1907,7 @@ where
         .write_blocking_timed(move |write| {
             records.write(write)?;
             let paths: Vec<StorePath> = rows.iter().map(|row| row.path.clone()).collect();
-            let rows = crate::cache::record_over(write, rows, &holding)?;
+            let rows = shikumi_cache::record_over(write, rows, &holding)?;
             write.touch_warm(&paths, now_ms())?;
             Ok(rows)
         })
@@ -3584,7 +3584,7 @@ where
     /// the one way a cached row enters the build, at its walk or since. its references are known
     /// from the row, so a run's closure never asks the store for what one names. its copy is where
     /// dependents bind it from and the build's result names it, kept by the build's lease.
-    fn take_cached(&self, rows: HashMap<StorePath, shikumi_state::Cached>) {
+    fn take_cached(&self, rows: HashMap<StorePath, shikumi_cache::Cached>) {
         for (path, row) in &rows {
             self.core
                 .closures
@@ -4525,7 +4525,7 @@ where
     if publishing.is_empty() && beside.is_empty() {
         return Ok(chain);
     }
-    let publishing = crate::cache::refers_first(publishing);
+    let publishing = shikumi_cache::refers_first(publishing);
     let made: Vec<usize> = publishing
         .iter()
         .filter_map(|(_, _, from)| match from {
@@ -4591,7 +4591,7 @@ where
                 )
             }
             Publishing::Cached(row) => {
-                let source = crate::cache::source_nar(&row, &core.cache.dir, &core.dir)
+                let source = shikumi_cache::source_nar(&row, &core.cache.dir, &core.dir)
                     .map_err(|error| Halt::Failed(error.into()))?;
                 (source.address, source.nar_size, source.nar)
             }
@@ -4621,7 +4621,7 @@ enum Publishing {
     /// this build's output, at its place among what the gatherer kept.
     Made(usize),
     /// an output an earlier build cached, from the copy its row names.
-    Cached(shikumi_state::Cached),
+    Cached(shikumi_cache::Cached),
 }
 
 /// whether a build that's done hands what's left to its worktree's owner. it does if it hands

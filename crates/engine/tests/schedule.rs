@@ -867,7 +867,7 @@ fn listed_sources_land_in_one_add_before_the_first_compile_and_are_read_in_the_s
         2,
         "the store lacks a listed source after the build"
     );
-    let cache = shikumi_state::CacheDir::new(world.directory.path().join("cache"));
+    let cache = shikumi_cache::CacheDir::new(world.directory.path().join("cache"));
     let read = built.cached[&built.units[READER].output].copy(&cache);
     let inode: u64 = std::fs::read_to_string(read.join("inode"))
         .unwrap()

@@ -147,7 +147,7 @@ pub struct Built {
 /// the incremental sessions of the worktree at `root`, in `cache`. they're a directory of the
 /// worktree's own among every worktree's, named for its roots directory, whose absence says the
 /// worktree is gone.
-pub fn sessions_of(cache: &shikumi_state::CacheDir, root: &Path) -> shikumi_engine::Sessions {
+pub fn sessions_of(cache: &shikumi_cache::CacheDir, root: &Path) -> shikumi_engine::Sessions {
     shikumi_engine::Sessions::of(
         cache,
         Generations::for_worktree(root, NonZeroUsize::MIN).dir(),
@@ -339,7 +339,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
     }
     // the user's build lock comes first, past a chunk of the upkeep if one holds it, which is a
     // wait of its own. it's in the memory root where there is one, else in the cache.
-    let cache = shikumi_state::CacheDir::for_user().map_err(RustError::State)?;
+    let cache = shikumi_cache::CacheDir::for_user().map_err(RustError::State)?;
     let asked = trace.now();
     let building = shikumi_parallel::blocking({
         let cache = cache.clone();
@@ -397,10 +397,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         let database = database.clone();
         async move {
             let registered = database
-                .write_blocking(move |write| {
-                    use shikumi_state::CacheWrite;
-                    write.register_worktree(&generations)
-                })
+                .write_blocking(move |write| shikumi_cache::register_worktree(write, &generations))
                 .await;
             registering.landed(registered.as_ref().map(drop).map_err(ToString::to_string));
             registered.map_err(RustError::State)
@@ -630,7 +627,7 @@ struct Summed {
 /// large build ends.
 async fn summed(
     units: Vec<shikumi_engine::Produced>,
-    cached: Arc<BTreeMap<StorePath, shikumi_state::Cached>>,
+    cached: Arc<BTreeMap<StorePath, shikumi_cache::Cached>>,
     dir: StoreDir,
 ) -> Summed {
     let summing = shikumi_parallel::run(move || {
@@ -671,7 +668,7 @@ struct Made<'a> {
     outputs: Vec<StorePath>,
     /// the cache's rows of the outputs it's home to, which are read where the cache holds them
     /// and named by their stable names. it's shared, so the jobs that read every row take no copy.
-    cached: Arc<BTreeMap<StorePath, shikumi_state::Cached>>,
+    cached: Arc<BTreeMap<StorePath, shikumi_cache::Cached>>,
     /// the cache the engine filled, which says the tier each row's copy is in.
     cache: &'a shikumi_engine::Cache,
     rust_project: Option<&'a Path>,
@@ -725,7 +722,7 @@ async fn hand_back(made: Made<'_>, (trace, chain): (&Trace, &mut Chain)) -> Hand
                 .chain(outputs.iter().filter(|_| every))
                 .filter(|output| cached.contains_key(*output))
                 .collect();
-            let rows: Vec<shikumi_state::Cached> = given
+            let rows: Vec<shikumi_cache::Cached> = given
                 .into_iter()
                 .map(|output| cached[output].clone())
                 .collect();
@@ -744,7 +741,7 @@ async fn hand_back(made: Made<'_>, (trace, chain): (&Trace, &mut Chain)) -> Hand
     let naming = {
         let cache = cache.dir.clone();
         shikumi_parallel::batch::side_by_side(rows, install_width(), move |row| {
-            shikumi_engine::name_in_cache(&cache, &row)
+            shikumi_cache::name(&cache, &row)
                 .map(|named| (row.path.clone(), named))
                 .map_err(|error| format!("naming {} in the cache: {error}", row.path))
         })
@@ -1495,7 +1492,7 @@ pub(crate) fn set_aside_in(
         .dir()
         .to_owned();
     let mut parents = vec![roots];
-    if let Ok(cache) = shikumi_state::CacheDir::for_user() {
+    if let Ok(cache) = shikumi_cache::CacheDir::for_user() {
         parents.push(sessions_of(&cache, root).dir);
     }
     if let Ok(state) = StateDir::for_user() {
@@ -1529,7 +1526,7 @@ async fn place(
 /// the cache the engine fills for a build placed at `work`: the user's cache directory and the
 /// front tier handed beside the engine's work directories.
 fn engine_cache(
-    cache: &shikumi_state::CacheDir,
+    cache: &shikumi_cache::CacheDir,
     work: &shikumi_state::memory::Work,
 ) -> shikumi_engine::Cache {
     shikumi_engine::Cache {
@@ -2017,7 +2014,7 @@ mod tests {
         toolchain: Toolchain,
         plan: Arc<RustPlan>,
         outputs: Vec<StorePath>,
-        cached: BTreeMap<StorePath, shikumi_state::Cached>,
+        cached: BTreeMap<StorePath, shikumi_cache::Cached>,
         cache: shikumi_engine::Cache,
         /// where the binary is installed.
         installed: PathBuf,
@@ -2073,12 +2070,12 @@ mod tests {
                 .join(executable.package)
                 .join(executable.file);
             let output = outputs[executable.unit].clone();
-            let row = shikumi_state::Cached {
+            let row = shikumi_cache::Cached {
                 path: output.clone(),
                 nar_hash: shikumi_derivation::Sha256::from_bytes([0; 32]),
                 bytes: 0,
                 references: Vec::new(),
-                stats: shikumi_state::CopyStats::of(&staged).unwrap(),
+                stats: shikumi_cache::CopyStats::of(&staged).unwrap(),
                 front: Some(staged),
             };
             let cached = BTreeMap::from([(output, row)]);
@@ -2090,7 +2087,7 @@ mod tests {
                 outputs,
                 cached,
                 cache: shikumi_engine::Cache {
-                    dir: shikumi_state::CacheDir::new(directory.join("cache")),
+                    dir: shikumi_cache::CacheDir::new(directory.join("cache")),
                     handed: shikumi_engine::WorkPlace::on_disk(directory.join("handed")),
                 },
                 installed,
@@ -2099,7 +2096,7 @@ mod tests {
 
         fn made<'a>(
             &'a self,
-            cached: &BTreeMap<StorePath, shikumi_state::Cached>,
+            cached: &BTreeMap<StorePath, shikumi_cache::Cached>,
             rust_project: Option<&'a Path>,
         ) -> Made<'a> {
             let cached = Arc::new(cached.clone());

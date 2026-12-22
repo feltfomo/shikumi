@@ -360,7 +360,7 @@ pub(crate) async fn engine<T: StoreTransport + Send + Sync + 'static>(
             slots: NonZeroUsize::new(4).expect("four isn't zero"),
             choice,
             cache: shikumi_engine::Cache {
-                dir: shikumi_state::CacheDir::new(work.join("cache")),
+                dir: shikumi_cache::CacheDir::new(work.join("cache")),
                 handed: shikumi_engine::WorkPlace::on_disk(work.join("handed")),
             },
             // the VM's own Nix configuration, read as `shikumi build` reads it, so every
@@ -449,9 +449,9 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
         if from_owned.output != from_derivation.output {
             // what differs is what a reader needs. the owned sandbox's is in its cache, the
             // derivation's in the store.
-            let cache = shikumi_state::CacheDir::new(work.join("owned").join("cache"));
+            let cache = shikumi_cache::CacheDir::new(work.join("owned").join("cache"));
             let at = |output: &StorePath| match sandboxed.cached.get(output) {
-                Some(row) => shikumi_engine::name_in_cache(&cache, row).map_or_else(
+                Some(row) => shikumi_cache::name(&cache, row).map_or_else(
                     |error| format!("unnamed: {error}"),
                     |named| named.to_string_lossy().into_owned(),
                 ),

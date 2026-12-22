@@ -24,7 +24,7 @@ pub(crate) async fn engine_in_memory(
             // the front tier is beside the work directory on each filesystem, as a placed build's
             // is, so a build's directory moves there by a rename.
             cache: shikumi_engine::Cache {
-                dir: shikumi_state::CacheDir::new(directory.join("cache")),
+                dir: shikumi_cache::CacheDir::new(directory.join("cache")),
                 handed: shikumi_engine::WorkPlace {
                     dir: work.with_file_name("handed"),
                     disk: Some(disk.with_file_name("handed")),

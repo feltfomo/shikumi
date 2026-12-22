@@ -337,7 +337,7 @@ async fn owned_engine<T: StoreTransport + Send + Sync + 'static>(
             slots: SLOTS,
             choice: Choice::Edit,
             cache: shikumi_engine::Cache {
-                dir: shikumi_state::CacheDir::new(dir.join("cache")),
+                dir: shikumi_cache::CacheDir::new(dir.join("cache")),
                 handed: WorkPlace {
                     dir: memory.join("handed"),
                     disk: Some(dir.join("handed")),

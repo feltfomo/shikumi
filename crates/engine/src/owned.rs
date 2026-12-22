@@ -588,10 +588,10 @@ pub(crate) struct Staging {
     from_store: std::sync::OnceLock<HashSet<StorePath>>,
     /// the build's one lease on the cache's copies, which keeps every copy a row in `cached` names
     /// until the build's units are done.
-    leasing: Arc<crate::cache::Leasing>,
+    leasing: Arc<shikumi_cache::Leasing>,
     /// the cache's rows of the outputs the build found whose home is the cache and whose copies
     /// hold, at its walk or since. units bind them from there, and the build's result names them.
-    cached: Mutex<HashMap<StorePath, shikumi_state::Cached>>,
+    cached: Mutex<HashMap<StorePath, shikumi_cache::Cached>>,
     /// the build's directories, for a build on the owned sandbox.
     dirs: Option<crate::WorkPlace<BuildDir>>,
     /// whether the memory filesystem filled during the build. every run that starts after goes
@@ -731,7 +731,7 @@ impl Staging {
     pub(crate) fn new(
         owned: Option<&Owned>,
         on_disk: Arc<HashMap<StorePath, PathBuf>>,
-        leasing: Arc<crate::cache::Leasing>,
+        leasing: Arc<shikumi_cache::Leasing>,
         units: usize,
     ) -> Self {
         let dirs = owned.map(|owned| {
@@ -965,29 +965,29 @@ impl Staging {
     }
 
     /// the build's lease, which every read of the cache's rows the build makes adds to.
-    pub(crate) fn leasing(&self) -> Arc<crate::cache::Leasing> {
+    pub(crate) fn leasing(&self) -> Arc<shikumi_cache::Leasing> {
         Arc::clone(&self.leasing)
     }
 
-    fn rows(&self) -> std::sync::MutexGuard<'_, HashMap<StorePath, shikumi_state::Cached>> {
+    fn rows(&self) -> std::sync::MutexGuard<'_, HashMap<StorePath, shikumi_cache::Cached>> {
         self.cached
             .lock()
             .expect("no panic holds the build's cached rows")
     }
 
     /// adds `rows`, read under the build's lease, to the outputs the build binds from the cache.
-    pub(crate) fn cache(&self, rows: HashMap<StorePath, shikumi_state::Cached>) {
+    pub(crate) fn cache(&self, rows: HashMap<StorePath, shikumi_cache::Cached>) {
         self.rows().extend(rows);
     }
 
     /// the cache's row of `path`, if the build found it there.
-    pub(crate) fn cached(&self, path: &StorePath) -> Option<shikumi_state::Cached> {
+    pub(crate) fn cached(&self, path: &StorePath) -> Option<shikumi_cache::Cached> {
         self.rows().get(path).cloned()
     }
 
     /// the rows of every output the build found in the cache, once its units are done, and the
     /// lease on their copies let go, since nothing binds them any more.
-    pub(crate) fn take_cached(&self) -> HashMap<StorePath, shikumi_state::Cached> {
+    pub(crate) fn take_cached(&self) -> HashMap<StorePath, shikumi_cache::Cached> {
         let rows = std::mem::take(&mut *self.rows());
         self.leasing.release();
         rows
@@ -2284,7 +2284,9 @@ mod tests {
         let mut staging = Staging::new(
             None,
             Arc::default(),
-            Arc::new(crate::cache::Leasing::new(shikumi_state::CacheDir::new(""))),
+            Arc::new(shikumi_cache::Leasing::new(shikumi_cache::CacheDir::new(
+                "",
+            ))),
             3,
         );
         staging.dirs = Some(crate::WorkPlace::on_disk(BuildDir {
@@ -2311,7 +2313,9 @@ mod tests {
         let mut staging = Staging::new(
             None,
             Arc::default(),
-            Arc::new(crate::cache::Leasing::new(shikumi_state::CacheDir::new(""))),
+            Arc::new(shikumi_cache::Leasing::new(shikumi_cache::CacheDir::new(
+                "",
+            ))),
             3,
         );
         staging.dirs = Some(crate::WorkPlace::on_disk(BuildDir {
@@ -2347,7 +2351,9 @@ mod tests {
         let mut staging = Staging::new(
             None,
             Arc::default(),
-            Arc::new(crate::cache::Leasing::new(shikumi_state::CacheDir::new(""))),
+            Arc::new(shikumi_cache::Leasing::new(shikumi_cache::CacheDir::new(
+                "",
+            ))),
             3,
         );
         staging.dirs = Some(crate::WorkPlace::on_disk(BuildDir {
@@ -2384,7 +2390,9 @@ mod tests {
         let mut staging = Staging::new(
             None,
             Arc::default(),
-            Arc::new(crate::cache::Leasing::new(shikumi_state::CacheDir::new(""))),
+            Arc::new(shikumi_cache::Leasing::new(shikumi_cache::CacheDir::new(
+                "",
+            ))),
             3,
         );
         staging.dirs = Some(crate::WorkPlace::on_disk(BuildDir {
@@ -2420,7 +2428,9 @@ mod tests {
         let mut staging = Staging::new(
             None,
             Arc::default(),
-            Arc::new(crate::cache::Leasing::new(shikumi_state::CacheDir::new(""))),
+            Arc::new(shikumi_cache::Leasing::new(shikumi_cache::CacheDir::new(
+                "",
+            ))),
             3,
         );
         staging.dirs = Some(crate::WorkPlace::on_disk(BuildDir {

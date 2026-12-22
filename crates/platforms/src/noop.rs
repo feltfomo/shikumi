@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use shikumi_state::CacheDir;
+use shikumi_cache::CacheDir;
 use shikumi_transport::LocalRoots;
 
 #[derive(Debug, clap::Args)]

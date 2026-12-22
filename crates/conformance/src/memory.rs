@@ -185,7 +185,7 @@ async fn pair_fills<T: StoreTransport + Send + Sync + 'static>(
             slots: NonZeroUsize::MIN,
             choice: Choice::Edit,
             cache: shikumi_engine::Cache {
-                dir: shikumi_state::CacheDir::new(engine_dir.join("cache")),
+                dir: shikumi_cache::CacheDir::new(engine_dir.join("cache")),
                 handed: WorkPlace {
                     dir: memory.join("handed"),
                     disk: Some(engine_dir.join("handed")),
@@ -392,8 +392,8 @@ async fn pair_read(
         );
         return Ok(());
     };
-    let cache = shikumi_state::CacheDir::new(engine_dir.join("cache"));
-    let leasing = shikumi_engine::Leasing::new(cache);
+    let cache = shikumi_cache::CacheDir::new(engine_dir.join("cache"));
+    let leasing = shikumi_cache::Leasing::new(cache);
     let at = leasing
         .located(database, context.dir, &[meta.clone(), code.clone()])
         .map_err(engine_error)?;
@@ -498,7 +498,7 @@ async fn fall_back(
     let salt = format!("memory-{}", context.salt.as_str());
     crate::rust::workspace(&root, &salt, toolchain).await?;
     let owner = std::env::current_exe().map_err(engine_error)?;
-    let cache = shikumi_state::CacheDir::for_user().map_err(engine_error)?;
+    let cache = shikumi_cache::CacheDir::for_user().map_err(engine_error)?;
     let sessions = shikumi_rust::sessions_of(&cache, &root).dir;
     let generations = Generations::for_worktree(&root, NonZeroUsize::MIN);
     let lib = root
@@ -614,7 +614,7 @@ async fn rustc_fills<T: StoreTransport + Send + Sync + 'static>(
     };
     let engine = |work_dir: PathBuf, disk: Option<PathBuf>| {
         let (store, database) = (store.clone(), work.join("state.sqlite"));
-        let cache = shikumi_state::CacheDir::new(work.join("cache"));
+        let cache = shikumi_cache::CacheDir::new(work.join("cache"));
         async move {
             let database = Database::open(&database)?.with_boot(shikumi_state::Boot::host());
             // the front tier is beside the work directory on each filesystem, as a placed
@@ -658,12 +658,12 @@ async fn rustc_fills<T: StoreTransport + Send + Sync + 'static>(
     // the owned build's output is its cache's, beside the engine's work directory, measured
     // under a lease so the owner can't land it from under the walk.
     let (cache, output) = (
-        shikumi_state::CacheDir::new(work.join("cache")),
+        shikumi_cache::CacheDir::new(work.join("cache")),
         &built.units[0].output,
     );
     let database =
         Database::open(&work.join("state.sqlite"))?.with_boot(shikumi_state::Boot::host());
-    let reading = shikumi_engine::Leasing::new(cache);
+    let reading = shikumi_cache::Leasing::new(cache);
     let at = reading
         .located(&database, context.dir, std::slice::from_ref(output))
         .map_err(engine_error)?;

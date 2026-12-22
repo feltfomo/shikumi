@@ -284,7 +284,7 @@ pub(crate) async fn plan(
 /// cache it gives that engine.
 pub(crate) fn sessions_of(work: &Path, root: &Path) -> shikumi_engine::Sessions {
     shikumi_engine::Sessions::of(
-        &shikumi_state::CacheDir::new(work.join("cache")),
+        &shikumi_cache::CacheDir::new(work.join("cache")),
         shikumi_outputs::Generations::for_worktree(root, std::num::NonZeroUsize::MIN).dir(),
     )
 }
@@ -306,7 +306,7 @@ pub(crate) async fn rust_engine<T: StoreTransport + Send + Sync + 'static>(
             slots: std::num::NonZeroUsize::new(4).expect("four isn't zero"),
             choice,
             cache: shikumi_engine::Cache {
-                dir: shikumi_state::CacheDir::new(work.join("cache")),
+                dir: shikumi_cache::CacheDir::new(work.join("cache")),
                 handed: shikumi_engine::WorkPlace::on_disk(work.join("handed")),
             },
             sessions,
@@ -326,12 +326,12 @@ pub(crate) fn located<H>(
     work: &Path,
     context: &Context<'_>,
 ) -> Result<Vec<PathBuf>, HarnessError> {
-    let cache = shikumi_state::CacheDir::new(work.join("cache"));
+    let cache = shikumi_cache::CacheDir::new(work.join("cache"));
     built
         .units
         .iter()
         .map(|unit| match built.cached.get(&unit.output) {
-            Some(row) => shikumi_engine::name_in_cache(&cache, row).map_err(io(cache.root())),
+            Some(row) => shikumi_cache::name(&cache, row).map_err(io(cache.root())),
             None => Ok(PathBuf::from(context.dir.display(&unit.output))),
         })
         .collect()
@@ -677,12 +677,12 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
     let metadata: std::collections::BTreeSet<usize> =
         edited.pairs().iter().map(|pair| pair.metadata).collect();
     // the owned build's outputs are its cache's, read at their stable names.
-    let cache = shikumi_state::CacheDir::new(work.join("owned").join("cache"));
+    let cache = shikumi_cache::CacheDir::new(work.join("owned").join("cache"));
     let named: HashMap<StorePath, PathBuf> = seeded
         .cached
         .iter()
         .map(|(path, row)| {
-            shikumi_engine::name_in_cache(&cache, row)
+            shikumi_cache::name(&cache, row)
                 .map(|named| (path.clone(), named))
                 .map_err(io(cache.root()))
         })

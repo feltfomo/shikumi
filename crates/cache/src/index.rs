@@ -8,9 +8,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use shikumi_derivation::{Sha256, StorePath};
-
-use crate::StateError;
-use crate::database::{Read, Write};
+use shikumi_state::{Home, Kind, Read, StateError, Write};
 
 /// in the cache home, the directory of this cache, versioned by its layout.
 const LAYOUT: &str = "outputs-v1";
@@ -55,9 +53,9 @@ impl CacheDir {
         }
     }
 
-    /// the directory for this user, under [`crate::cache_home`].
+    /// the directory for this user, under [`shikumi_state::cache_home`].
     pub fn for_user() -> Result<Self, StateError> {
-        let base = crate::cache_home().ok_or(StateError::NoStateDirectory)?;
+        let base = shikumi_state::cache_home().ok_or(StateError::NoStateDirectory)?;
         Ok(Self::in_home(&base))
     }
 
@@ -235,7 +233,7 @@ pub enum Homed {
 type Row = (String, Vec<u8>, i64, String, CopyStats, Option<String>);
 
 /// the cache's rows, as a read of the state database gives them.
-pub trait CacheRead {
+pub(crate) trait CacheRead {
     /// the rows of whichever of `paths` the cache is home to.
     fn cached<'p>(
         &self,
@@ -256,9 +254,6 @@ pub trait CacheRead {
     /// fronts, so its cost grows with what's waiting to land rather than with the cache. it's what
     /// the owner lands, and what it keeps of the front tier.
     fn cached_in_front(&self) -> Result<Vec<CachedCopy>, StateError>;
-
-    /// every row of the cache, by path, references and stats included.
-    fn all_cached(&self) -> Result<Vec<Cached>, StateError>;
 
     /// every worktree the registry names, by its root generations' directory.
     fn worktrees(&self) -> Result<Vec<PathBuf>, StateError>;
@@ -293,8 +288,8 @@ impl CacheRead for Read<'_> {
             .iter()
             .map(|path| {
                 let home = match records.get(path).map(|record| record.facts.home) {
-                    Some(crate::Home::Store) => Homed::Store,
-                    Some(crate::Home::Cache) => Homed::Cache(rows.remove(path)),
+                    Some(Home::Store) => Homed::Store,
+                    Some(Home::Cache) => Homed::Cache(rows.remove(path)),
                     None => rows
                         .remove(path)
                         .map_or(Homed::Store, |row| Homed::Cache(Some(row))),
@@ -317,19 +312,6 @@ impl CacheRead for Read<'_> {
             "SELECT path, bytes, front FROM cached INDEXED BY cached_in_front
              WHERE front IS NOT NULL ORDER BY path",
         )
-    }
-
-    fn all_cached(&self) -> Result<Vec<Cached>, StateError> {
-        let rows: Vec<Row> = self
-            .reading(
-                "prepare the cache's listing",
-                "SELECT path, nar_hash, bytes, refs, stats, front FROM cached ORDER BY path",
-            )?
-            .query_map([], row)
-            .map_err(self.fail("list the cache"))?
-            .collect::<Result<_, _>>()
-            .map_err(self.fail("read a cache row"))?;
-        rows.into_iter().map(|row| parse(self, row)).collect()
     }
 
     fn worktrees(&self) -> Result<Vec<PathBuf>, StateError> {
@@ -414,7 +396,7 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
 }
 
 /// the writes of the cache's rows, each declaring its kind to the state database.
-pub trait CacheWrite {
+pub(crate) trait CacheWrite {
     /// records each of `cached` as the cache's, replacing what was recorded for its path. a later
     /// build's copy of one path is as good as an earlier one's, and only one is named.
     fn record_cached(&self, cached: &[Cached]) -> Result<(), StateError>;
@@ -432,16 +414,13 @@ pub trait CacheWrite {
     /// forgets the cache's rows of `paths`, whose copies are gone or were let go.
     fn forget_cached(&self, paths: &[StorePath]) -> Result<(), StateError>;
 
-    /// names the worktree whose generations are in `roots` in the registry eviction reads.
-    fn register_worktree(&self, roots: &Path) -> Result<(), StateError>;
-
     /// takes `roots` out of the registry, once its directory is gone.
     fn forget_worktree(&self, roots: &Path) -> Result<(), StateError>;
 }
 
 impl CacheWrite for Write<'_> {
     fn record_cached(&self, cached: &[Cached]) -> Result<(), StateError> {
-        self.writing(crate::durability::Kind::Cached, |statements| {
+        self.writing(Kind::Cached, |statements| {
             let mut statement = statements.prepare(
                 "prepare a cache record",
                 "INSERT INTO cached (path, kind, nar_hash, bytes, refs, stats, front)
@@ -477,7 +456,7 @@ impl CacheWrite for Write<'_> {
         front: &Path,
         stats: &CopyStats,
     ) -> Result<bool, StateError> {
-        self.writing(crate::durability::Kind::Cached, |statements| {
+        self.writing(Kind::Cached, |statements| {
             let changed = statements
                 .prepare(
                     "prepare a landing",
@@ -494,7 +473,7 @@ impl CacheWrite for Write<'_> {
     }
 
     fn forget_cached(&self, paths: &[StorePath]) -> Result<(), StateError> {
-        self.writing(crate::durability::Kind::Cached, |statements| {
+        self.writing(Kind::Cached, |statements| {
             let mut statement = statements.prepare(
                 "prepare a cache row's removal",
                 "DELETE FROM cached WHERE path = ?1",
@@ -508,21 +487,8 @@ impl CacheWrite for Write<'_> {
         })
     }
 
-    fn register_worktree(&self, roots: &Path) -> Result<(), StateError> {
-        self.writing(crate::durability::Kind::Worktrees, |statements| {
-            statements
-                .prepare(
-                    "prepare a worktree's registration",
-                    "INSERT INTO worktrees (roots) VALUES (?1) ON CONFLICT DO NOTHING",
-                )?
-                .execute([roots.to_string_lossy()])
-                .map_err(self.fail("register a worktree"))?;
-            Ok(())
-        })
-    }
-
     fn forget_worktree(&self, roots: &Path) -> Result<(), StateError> {
-        self.writing(crate::durability::Kind::Worktrees, |statements| {
+        self.writing(Kind::Worktrees, |statements| {
             statements
                 .prepare(
                     "prepare a worktree's removal",
@@ -535,14 +501,26 @@ impl CacheWrite for Write<'_> {
     }
 }
 
+/// names the worktree whose generations are in `roots` in the registry eviction reads, in
+/// `write`'s transaction.
+pub fn register_worktree(write: &Write<'_>, roots: &Path) -> Result<(), StateError> {
+    write.writing(Kind::Worktrees, |statements| {
+        statements
+            .prepare(
+                "prepare a worktree's registration",
+                "INSERT INTO worktrees (roots) VALUES (?1) ON CONFLICT DO NOTHING",
+            )?
+            .execute([roots.to_string_lossy()])
+            .map_err(write.fail("register a worktree"))?;
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Database;
-
-    fn path(name: &str) -> StorePath {
-        StorePath::from_base_name(&format!("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-{name}")).unwrap()
-    }
+    use crate::testing::{path, rows};
+    use shikumi_state::Database;
 
     /// stats of a copy that's a file holding `text`, which no test reads back.
     fn stats(text: &str) -> CopyStats {
@@ -597,7 +575,7 @@ mod tests {
             .unwrap();
         assert!(!stale, "a landing of a replaced copy changed the row");
         assert!(fresh);
-        let rows = database.read(|read| read.all_cached()).unwrap();
+        let rows = rows(&database);
         let landed = Cached {
             stats: landed_stats,
             front: None,
@@ -641,19 +619,19 @@ mod tests {
     fn a_record_names_a_path_s_home_and_a_row_names_one_without_a_record() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
-        let recorded = |name: &str, home: crate::Home| crate::OutputRecord {
+        let recorded = |name: &str, home: Home| shikumi_state::OutputRecord {
             path: path(name),
-            facts: crate::Facts {
-                provenance: crate::Provenance::Built,
+            facts: shikumi_state::Facts {
+                provenance: shikumi_state::Provenance::Built,
                 nar_hash: Sha256::from_bytes([4; 32]),
-                redistribution: crate::Redistribution::Allowed,
+                redistribution: shikumi_state::Redistribution::Allowed,
                 family: None,
                 home,
             },
         };
         let records = [
-            recorded("store-with-row", crate::Home::Store),
-            recorded("cache-without-row", crate::Home::Cache),
+            recorded("store-with-row", Home::Store),
+            recorded("cache-without-row", Home::Cache),
         ];
         database
             .write(move |write| {
@@ -669,15 +647,51 @@ mod tests {
         assert_eq!(homes[&asked[3]], Homed::Store);
     }
 
+    /// whether the commit of `write` alone waited for the disk.
+    fn waits(
+        database: &Database,
+        write: impl FnOnce(&Write<'_>) -> Result<(), StateError> + Send + 'static,
+    ) -> bool {
+        let ((), times) = database.write_timed(write).unwrap();
+        times.sync.0 != times.sync.1
+    }
+
+    // a lost row could leave a record naming a copy nothing says where to find, so a write of the
+    // cache's rows waits for the disk. a lost registration is made again at the next build, so it
+    // doesn't.
+    #[test]
+    fn a_row_waits_for_the_disk_and_a_registration_doesn_t() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+        let front = "/shm/a/out";
+        let (row, landed) = (cached("out", Some(front)), stats("landed"));
+        assert!(waits(&database, move |write| write.record_cached(&[row])));
+        assert!(waits(&database, move |write| {
+            assert!(write.land_cached(&path("out"), Path::new(front), &landed)?);
+            Ok(())
+        }));
+        assert!(waits(&database, |write| write.forget_cached(&[path("out")])));
+        let roots = Path::new("/w");
+        assert!(!waits(&database, |write| register_worktree(write, roots)));
+        assert!(!waits(&database, |write| write.forget_worktree(roots)));
+    }
+
+    // the output cache is under the cache home every cache of Shikumi's shares.
+    #[test]
+    fn the_user_s_cache_is_in_the_shared_cache_home() {
+        let home = shikumi_state::cache_home().expect("a test runs with a home");
+        assert!(CacheDir::for_user().unwrap().root().starts_with(home));
+    }
+
     #[test]
     fn a_worktree_registered_twice_is_named_once_until_forgotten() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
         database
             .write(|write| {
-                write.register_worktree(Path::new("/w/.shikumi/roots"))?;
-                write.register_worktree(Path::new("/w/.shikumi/roots"))?;
-                write.register_worktree(Path::new("/v/.shikumi/roots"))
+                register_worktree(write, Path::new("/w/.shikumi/roots"))?;
+                register_worktree(write, Path::new("/w/.shikumi/roots"))?;
+                register_worktree(write, Path::new("/v/.shikumi/roots"))
             })
             .unwrap();
         assert_eq!(

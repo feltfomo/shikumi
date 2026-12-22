@@ -260,7 +260,7 @@ pub fn ingest(
     let database = crate::build::traced_database(&state.database(), &trace)
         .map_err(RustError::State)?
         .with_boot(host.boot.clone());
-    let cache = shikumi_state::CacheDir::for_user().map_err(RustError::State)?;
+    let cache = shikumi_cache::CacheDir::for_user().map_err(RustError::State)?;
     let handed_keeps = !keeps.is_empty();
     let (ingested, kept, mut chain) = runtime.block_on(async {
         let mut owner = shikumi_engine::Owner::hold(
@@ -307,7 +307,7 @@ pub fn ingest(
     // what eviction lets go is chosen first, asking the store which it holds. the upkeep then
     // lets each go in its lane, last. a plan that fails costs this owner its eviction, never the
     // landing that follows, and a later owner plans again.
-    let (evicting, past_bound) = match runtime.block_on(shikumi_engine::plan_eviction(
+    let (evicting, past_bound) = match runtime.block_on(shikumi_cache::plan_eviction(
         &*store, &database, &cache, None,
     )) {
         Ok(planned) => planned,
@@ -319,7 +319,7 @@ pub fn ingest(
     for warning in &past_bound {
         writeln!(err, "{warning}").map_err(RustError::Print)?;
     }
-    let caching = shikumi_engine::Caching {
+    let caching = shikumi_cache::Caching {
         dir: &cache,
         database: &database,
         handed: &handed,
@@ -471,7 +471,7 @@ fn say_upkeep(more: &dyn Fn() -> Vec<String>, err: &mut impl Write) -> Result<()
 /// nothing. each part is a span of `trace`'s where there's one to write.
 fn keep_memory(
     memory: Option<shikumi_state::memory::Root>,
-    caching: Option<(shikumi_engine::Caching<'_>, &shikumi_trace::Trace)>,
+    caching: Option<(shikumi_cache::Caching<'_>, &shikumi_trace::Trace)>,
     err: &mut impl Write,
 ) -> Result<u64, RustError> {
     let (warnings, landed) = match caching {

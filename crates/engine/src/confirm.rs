@@ -68,7 +68,7 @@ pub(crate) async fn confirm<T: StoreTransport + Send + Sync + 'static>(
             &mut chain,
             Step::OutputAdd,
             Some(&unit),
-            crate::cache::publish(
+            shikumi_cache::publish(
                 &*engine.store,
                 (&engine.database, &engine.cache.dir, &engine.dir),
                 &hold,

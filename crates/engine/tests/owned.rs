@@ -331,12 +331,10 @@ impl World {
         output: &StorePath,
     ) -> String {
         match built.cached.get(output) {
-            Some(row) => {
-                shikumi_engine::name_in_cache(&cache_beside(self.directory.path()).dir, row)
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned()
-            }
+            Some(row) => shikumi_cache::name(&cache_beside(self.directory.path()).dir, row)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
             None => self.store.dir().display(output),
         }
     }
@@ -345,7 +343,7 @@ impl World {
     /// from under the dump, or else from the store's path.
     fn nar_of(&self, output: &StorePath) -> Vec<u8> {
         let cache = cache_beside(self.directory.path()).dir;
-        let reading = shikumi_engine::Leasing::new(cache);
+        let reading = shikumi_cache::Leasing::new(cache);
         let at = reading
             .located(
                 &self.database,

@@ -5,10 +5,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use shikumi_derivation::StorePath;
+use shikumi_state::Database;
 use shikumi_state::lane::{Halt, Quiet};
-use shikumi_state::{CacheDir, CacheRead, Database};
 
-use super::{Evicted, Evicting, Landing, evict_one, land, sweep, unnamed_builds};
+use crate::CacheDir;
+use crate::index::CacheRead;
+use crate::tiers::{Evicted, Evicting, Landing, evict_one, land, sweep, unnamed_builds};
 
 /// the cache an owner's upkeep lands, sweeps and evicts from.
 #[derive(Debug, Clone, Copy)]
@@ -18,7 +20,7 @@ pub struct Caching<'a> {
     pub database: &'a Database,
     /// the front tier's directories, each holding each build's handed copies in one of its own.
     pub handed: &'a [PathBuf],
-    /// what [`super::plan_eviction`] chose to let go.
+    /// what [`crate::plan_eviction`] chose to let go.
     pub evicting: &'a [Evicting],
 }
 

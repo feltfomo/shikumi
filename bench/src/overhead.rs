@@ -429,7 +429,7 @@ async fn command(
                 cores: std::thread::available_parallelism().unwrap_or(std::num::NonZeroUsize::MIN),
                 choice: setup.choice,
                 cache: shikumi_engine::Cache {
-                    dir: shikumi_state::CacheDir::new(work.join("cache")),
+                    dir: shikumi_cache::CacheDir::new(work.join("cache")),
                     handed: shikumi_engine::WorkPlace::on_disk(work.join("handed")),
                 },
                 sessions: None,

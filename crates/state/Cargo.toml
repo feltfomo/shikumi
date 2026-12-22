@@ -18,7 +18,6 @@ shikumi-derivation.workspace = true
 shikumi-parallel.workspace = true
 shikumi-stat.workspace = true
 shikumi-tree.workspace = true
-serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

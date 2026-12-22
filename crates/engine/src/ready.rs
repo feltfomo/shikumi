@@ -23,7 +23,7 @@ pub async fn ready_to_run<T: shikumi_transport::StoreTransport + Send + Sync + '
         .map(|input| outputs[input].clone())
         .collect();
     let core = &engine.core;
-    let (added, missing) = crate::cache::publish(
+    let (added, missing) = shikumi_cache::publish(
         &*core.store,
         (&core.database, &core.cache.dir, &core.dir),
         hold,

@@ -4,7 +4,6 @@
 //! store-transport.md what dropping a build's future ends in the sandbox and in the daemon.
 
 mod aside;
-mod cache;
 mod closure;
 mod confirm;
 mod derive;
@@ -45,6 +44,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use shikumi_action::ActionError;
+use shikumi_cache::CacheError;
 use shikumi_derivation::{SelfReference, StoreDir, StorePath};
 pub use shikumi_outputs::Guard;
 use shikumi_outputs::{Generation, Generations, ReaddressError};
@@ -56,9 +56,6 @@ use shikumi_trace::{Chain, Outcome, Seed, Trace};
 use shikumi_transport::{StoreTransport, TransportError};
 
 pub use aside::{has_set_aside, remove_set_aside};
-pub use cache::{
-    CacheError, Caching, Evicted, Evicting, Leasing, name as name_in_cache, plan_eviction,
-};
 pub use ingest::{
     Ingested, KeptRuns, Owner, Running, adopt, running, running_lock, wait as wait_for_owner,
 };
@@ -136,7 +133,7 @@ impl Sessions {
     /// the sessions of the worktree whose roots directory is `worktree`, in `cache`'s sessions
     /// directory under a name its path's hash gives, so no two worktrees share one and a
     /// worktree's slots are on the filesystem of every other's.
-    pub fn of(cache: &shikumi_state::CacheDir, worktree: &std::path::Path) -> Self {
+    pub fn of(cache: &shikumi_cache::CacheDir, worktree: &std::path::Path) -> Self {
         use std::os::unix::ffi::OsStrExt;
         let hash = shikumi_derivation::Sha256::digest(worktree.as_os_str().as_bytes()).to_hex();
         Self {
@@ -168,7 +165,7 @@ impl Sessions {
 #[derive(Debug, Clone)]
 pub struct Cache {
     /// the user's cache directory, with its disk tier and stable names.
-    pub dir: shikumi_state::CacheDir,
+    pub dir: shikumi_cache::CacheDir,
     /// the front tier a build hands its outputs to. it sits beside the engine's work directory on
     /// each filesystem its runs are on, since an output moves there by a rename.
     pub handed: WorkPlace,
@@ -179,7 +176,7 @@ impl Cache {
     /// handed it to, or the disk tier's stable names. one filesystem holds a tier, so what's read
     /// of its filesystem holds for every copy in it. a front copy outside both sides, which no
     /// build of this engine hands, is its own tier.
-    pub fn tier_of(&self, row: &shikumi_state::Cached) -> PathBuf {
+    pub fn tier_of(&self, row: &shikumi_cache::Cached) -> PathBuf {
         let Some(front) = &row.front else {
             return self.dir.names();
         };
@@ -563,7 +560,7 @@ pub struct Built<H> {
     pub rooted_by: RootedBy,
     /// the cache's rows of every unit output whose home is the cache, found or made. a row says
     /// where its copy is, and its stable name is made from that.
-    pub cached: std::collections::BTreeMap<StorePath, shikumi_state::Cached>,
+    pub cached: std::collections::BTreeMap<StorePath, shikumi_cache::Cached>,
     /// what the build's runs were seeded from.
     pub seeds: Seeds,
     /// whether the memory filesystem the build's work directory is on filled, which sent the
@@ -1138,18 +1135,18 @@ mod tests {
         let copy = directory.path().join("copy");
         std::fs::write(&copy, "x").unwrap();
         let cache = Cache {
-            dir: shikumi_state::CacheDir::new(directory.path().join("cache")),
+            dir: shikumi_cache::CacheDir::new(directory.path().join("cache")),
             handed: WorkPlace {
                 dir: PathBuf::from("/shm/handed"),
                 disk: Some(PathBuf::from("/home/handed")),
             },
         };
-        let row = |front: Option<&str>| shikumi_state::Cached {
+        let row = |front: Option<&str>| shikumi_cache::Cached {
             path: StorePath::from_base_name("00000000000000000000000000000000-out").unwrap(),
             nar_hash: shikumi_derivation::Sha256::from_bytes([1; 32]),
             bytes: 1,
             references: Vec::new(),
-            stats: shikumi_state::CopyStats::of(&copy).unwrap(),
+            stats: shikumi_cache::CopyStats::of(&copy).unwrap(),
             front: front.map(PathBuf::from),
         };
         let tier = |front| cache.tier_of(&row(front));

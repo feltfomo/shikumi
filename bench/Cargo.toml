@@ -22,6 +22,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 shikumi-action.workspace = true
+shikumi-cache.workspace = true
 shikumi-cleanup.workspace = true
 shikumi-closed.workspace = true
 shikumi-contract.workspace = true

@@ -289,7 +289,7 @@ impl World {
                 slots: NonZeroUsize::new(2).unwrap(),
                 choice: Choice::Edit,
                 cache: shikumi_engine::Cache {
-                    dir: shikumi_state::CacheDir::new(self.directory.path().join("cache")),
+                    dir: shikumi_cache::CacheDir::new(self.directory.path().join("cache")),
                     handed: shikumi_engine::WorkPlace {
                         dir: memory.handed.clone(),
                         disk: Some(disk.handed.clone()),
@@ -2310,7 +2310,7 @@ fn every_kept_session_is_a_new_worktree_s_seed_whatever_runs_after_its_keep() {
                 "the build handed its owner no keep, so the test can't fail"
             );
             drop(second);
-            let cache = shikumi_state::CacheDir::new(world.directory.path().join("cache"));
+            let cache = shikumi_cache::CacheDir::new(world.directory.path().join("cache"));
             let locks = shikumi_state::memory::Locks::Cache(cache.root());
             let building = (holder == "a build").then(|| locks.building().unwrap());
             let upkeeping = (holder == "another owner").then(|| {

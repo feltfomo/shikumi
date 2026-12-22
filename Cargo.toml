@@ -10,6 +10,7 @@ members = [
     "tools/gate",
     "tools/nixlog",
     "crates/state",
+    "crates/cache",
     "crates/push",
     "crates/parallel",
     "crates/contract",
@@ -67,6 +68,7 @@ sha1 = "0.11"
 sha2 = "0.11"
 shikumi-action = { path = "crates/action" }
 shikumi-bench = { path = "bench" }
+shikumi-cache = { path = "crates/cache" }
 shikumi-cleanup = { path = "crates/cleanup" }
 shikumi-closed = { path = "crates/closed" }
 shikumi-conformance = { path = "crates/conformance" }

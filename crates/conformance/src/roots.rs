@@ -8,8 +8,9 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::Duration;
 
+use shikumi_cache::WarmManifest;
 use shikumi_derivation::{NarNode, References, StoreDir, StorePath};
-use shikumi_outputs::{Generations, WarmManifest, add_manifest, root_manifest};
+use shikumi_outputs::{Generations, add_manifest, root_manifest};
 use shikumi_state::{Database, StateDir};
 use shikumi_transport::{SourceNar, StoreTransport};
 

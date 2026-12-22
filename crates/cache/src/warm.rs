@@ -9,10 +9,12 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use shikumi_derivation::{StoreDir, StorePath};
-use shikumi_state::{CacheRead, Database, StateDir, StateError};
+use shikumi_outputs::{Generation, Generations};
+use shikumi_state::{Database, StateDir, StateError};
 use shikumi_transport::{StoreTransport, TransportError};
 
-use crate::roots::{Generation, Generations};
+use crate::Homed;
+use crate::index::CacheRead;
 
 #[derive(Debug)]
 pub enum EvictionError {
@@ -120,7 +122,7 @@ impl WarmManifest {
                 let cache_homed: BTreeSet<StorePath> = read
                     .homes(&paths)?
                     .into_iter()
-                    .filter(|(_, home)| matches!(home, shikumi_state::Homed::Cache(_)))
+                    .filter(|(_, home)| matches!(home, Homed::Cache(_)))
                     .map(|(path, _)| path)
                     .collect();
                 Ok((warm, actions, cache_homed))
