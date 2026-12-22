@@ -875,12 +875,10 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "rustix",
- "serde_json",
  "shikumi-action",
  "shikumi-cache",
  "shikumi-closed",
  "shikumi-derivation",
- "shikumi-descriptors",
  "shikumi-outputs",
  "shikumi-parallel",
  "shikumi-rustc-session",

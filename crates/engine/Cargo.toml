@@ -10,11 +10,9 @@ repository.workspace = true
 
 [dependencies]
 libc.workspace = true
-serde_json.workspace = true
 shikumi-action.workspace = true
 shikumi-cache.workspace = true
 shikumi-derivation.workspace = true
-shikumi-descriptors.workspace = true
 shikumi-outputs.workspace = true
 shikumi-closed.workspace = true
 shikumi-parallel.workspace = true
@@ -31,7 +29,6 @@ tokio = { workspace = true, features = ["net", "signal", "time"] }
 
 [dev-dependencies]
 rustix.workspace = true
-serde_json.workspace = true
 shikumi-cache = { workspace = true, features = ["testing"] }
 shikumi-testing.workspace = true
 shikumi-transport = { workspace = true, features = ["memory"] }
