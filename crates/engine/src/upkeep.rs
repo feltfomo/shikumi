@@ -5,12 +5,13 @@
 //! what's left when it stops.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use shikumi_state::lane::{Halt, Lane, Quiet, Stop};
 use shikumi_state::memory::{Locks, Root, Upkeeping};
-use shikumi_state::{CacheDir, CacheRead, Database};
 use shikumi_trace::{Chain, Step, Trace};
+
+use crate::cache::Caching;
 
 /// what a test sees of an upkeep's removals, one call before each.
 pub(crate) trait Watch {
@@ -49,18 +50,6 @@ shikumi_closed::closed_set! {
             step: Step::Eviction,
         },
     }
-}
-
-/// the cache an owner's upkeep lands, sweeps and evicts from.
-#[derive(Debug, Clone, Copy)]
-pub struct Caching<'a> {
-    pub dir: &'a CacheDir,
-    /// the database the cache's index is in.
-    pub database: &'a Database,
-    /// the front tier's directories, each holding each build's handed copies in one of its own.
-    pub handed: &'a [PathBuf],
-    /// what [`crate::cache::plan_eviction`] chose to let go.
-    pub evicting: &'a [crate::cache::Evicting],
 }
 
 /// what an owner's upkeep came to.
@@ -222,88 +211,17 @@ impl Upkeep<'_> {
     ) -> Result<(), Halt> {
         match (part, whose) {
             (Part::Sweep, _) => self.sweep(),
-            (Part::Land, Whose::Owner(Some(caching))) => self.land(caching, landed),
-            (Part::SweepCache, Whose::Owner(Some(caching))) => self.sweep_cache(caching),
-            (Part::Evict, Whose::Owner(Some(caching))) => self.evict(caching, evicted),
+            (Part::Land, Whose::Owner(Some(caching))) => {
+                caching.land(self.quiet, |tree| self.remove(tree), landed)
+            }
+            (Part::SweepCache, Whose::Owner(Some(caching))) => {
+                caching.sweep(self.quiet, |tree| self.remove(tree))
+            }
+            (Part::Evict, Whose::Owner(Some(caching))) => caching.evict(self.quiet, evicted),
             (Part::Land | Part::SweepCache | Part::Evict, Whose::Owner(None) | Whose::Sweep) => {
                 Ok(())
             }
         }
-    }
-
-    /// lands each output the cache holds in its front tier in its disk tier, a batch a step, as
-    /// [`crate::cache::land`] does, and removes each front-tier copy it landed. one a live build's
-    /// lease names stays in the front tier for a later upkeep. a disk tier that's full leaves the
-    /// rest in the front tier, said by name. what it landed is added to `landed`.
-    fn land(&self, caching: Caching<'_>, landed: &mut u64) -> Result<(), Halt> {
-        let rows = self.quiet.step(|| {
-            caching
-                .database
-                .read(|read| read.cached_in_front())
-                .map_err(io::Error::other)
-        })?;
-        // a batch per step, one copy for each of the pool's threads, so a build that starts
-        // waits for no more than one batch's copies.
-        for batch in rows.chunks(shikumi_parallel::threads()) {
-            let paths: Vec<shikumi_derivation::StorePath> =
-                batch.iter().map(|row| row.path.clone()).collect();
-            let landings = self.quiet.step(|| {
-                crate::cache::land(caching.dir, caching.database, &paths).map_err(io::Error::other)
-            })?;
-            for (row, landing) in batch.iter().zip(landings.each) {
-                match landing {
-                    crate::cache::Landing::Landed { front, .. } => {
-                        *landed = landed.saturating_add(row.bytes);
-                        self.remove(&front)?;
-                    }
-                    crate::cache::Landing::Full(at) => {
-                        return Err(Halt::Failed(io::Error::other(format!(
-                            "the filesystem holding {} has no room, so what's left stays in the front tier",
-                            at.display()
-                        ))));
-                    }
-                    crate::cache::Landing::Changed | crate::cache::Landing::Nothing => {}
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// lets each path `caching` chose go, one a step, as [`crate::cache::evict_one`] does, only
-    /// while none of the user's builds runs. a path a live build leases stays for a later owner.
-    /// what went is added to `evicted`.
-    fn evict(&self, caching: Caching<'_>, evicted: &mut crate::cache::Evicted) -> Result<(), Halt> {
-        for evicting in caching.evicting {
-            let gone = self.quiet.step(|| {
-                crate::cache::evict_one(caching.dir, caching.database, evicting)
-                    .map_err(io::Error::other)
-            })?;
-            if gone {
-                let path = evicting.copy.path.clone();
-                if evicting.to_store {
-                    evicted.to_store.push(path);
-                } else {
-                    evicted.forgotten.push(path);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// removes from the cache what no row needs, as [`crate::cache::sweep`] does, and each
-    /// build's directory in the front tier that holds no copy a row names.
-    fn sweep_cache(&self, caching: Caching<'_>) -> Result<(), Halt> {
-        self.quiet.step(|| {
-            crate::cache::sweep(caching.dir, caching.database).map_err(io::Error::other)
-        })?;
-        let unnamed = self.quiet.step(|| {
-            crate::cache::unnamed_builds((caching.dir, caching.handed), caching.database)
-                .map_err(io::Error::other)
-        })?;
-        for build in unnamed {
-            self.remove(&build)?;
-        }
-        Ok(())
     }
 
     /// runs `work` with the user's build lock held whole, if the user's builds leave a gap within
@@ -347,7 +265,8 @@ impl Upkeep<'_> {
 mod tests {
     use super::*;
     use shikumi_state::memory::{GOING, Work, place};
-    use shikumi_state::{CacheWrite, StateDir};
+    use shikumi_state::{CacheRead, CacheWrite, StateDir};
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 

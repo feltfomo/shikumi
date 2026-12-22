@@ -4525,7 +4525,7 @@ where
     if publishing.is_empty() && beside.is_empty() {
         return Ok(chain);
     }
-    let publishing = refers_first(publishing);
+    let publishing = crate::cache::refers_first(publishing);
     let made: Vec<usize> = publishing
         .iter()
         .filter_map(|(_, _, from)| match from {
@@ -4592,7 +4592,7 @@ where
             }
             Publishing::Cached(row) => {
                 let source = crate::cache::source_nar(&row, &core.cache.dir, &core.dir)
-                    .map_err(Halt::Failed)?;
+                    .map_err(|error| Halt::Failed(error.into()))?;
                 (source.address, source.nar_size, source.nar)
             }
         };
@@ -4811,78 +4811,11 @@ impl Records {
     }
 }
 
-/// `items` with each path after those among them it refers to, the rest in path order, so the
-/// order doesn't depend on the order they were asked for. it's Kahn's order, by a count of each
-/// path's references among them and a map from each to the paths referring to it. paths in a
-/// cycle, which can't be addressed, go last, for the store to refuse.
-pub(crate) fn refers_first<T>(
-    mut items: Vec<(StorePath, BTreeSet<StorePath>, T)>,
-) -> Vec<(StorePath, BTreeSet<StorePath>, T)> {
-    items.sort_by(|one, other| one.0.cmp(&other.0));
-    let index: HashMap<&StorePath, usize> = items
-        .iter()
-        .enumerate()
-        .map(|(at, (path, ..))| (path, at))
-        .collect();
-    let mut waiting = vec![0usize; items.len()];
-    let mut above: Vec<Vec<usize>> = vec![Vec::new(); items.len()];
-    for (at, (_, references, _)) in items.iter().enumerate() {
-        for reference in references {
-            if let Some(&below) = index.get(reference)
-                && below != at
-            {
-                waiting[at] += 1;
-                above[below].push(at);
-            }
-        }
-    }
-    let mut ready: BTreeSet<usize> = (0..items.len()).filter(|&at| waiting[at] == 0).collect();
-    let mut order = Vec::with_capacity(items.len());
-    while let Some(at) = ready.pop_first() {
-        order.push(at);
-        for &up in &above[at] {
-            waiting[up] -= 1;
-            if waiting[up] == 0 {
-                ready.insert(up);
-            }
-        }
-    }
-    let placed: HashSet<usize> = order.iter().copied().collect();
-    order.extend((0..items.len()).filter(|at| !placed.contains(at)));
-    let mut slots: Vec<Option<(StorePath, BTreeSet<StorePath>, T)>> =
-        items.into_iter().map(Some).collect();
-    order
-        .into_iter()
-        .map(|at| slots[at].take().expect("each path is ordered once"))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU32;
 
     use super::*;
-
-    fn path(name: &str) -> StorePath {
-        StorePath::from_base_name(&format!("{}-{name}", "a".repeat(32))).unwrap()
-    }
-
-    // what a publish sends goes after what it refers to among the same publish, whatever order it
-    // was asked in, since a store takes a path only once its references are there.
-    #[test]
-    fn a_publish_sends_each_path_after_what_it_refers_to() {
-        let (a, b, c) = (path("a"), path("b"), path("c"));
-        let items = vec![
-            (a.clone(), BTreeSet::from([b.clone()]), ()),
-            (c.clone(), BTreeSet::new(), ()),
-            (b.clone(), BTreeSet::from([c.clone()]), ()),
-        ];
-        let order: Vec<StorePath> = refers_first(items)
-            .into_iter()
-            .map(|(path, ..)| path)
-            .collect();
-        assert_eq!(order, [c, b, a]);
-    }
 
     /// a plan of `costs.len()` units, each reading the units `inputs` lists, that weighs each as
     /// `costs` says. nothing asks it for an action.

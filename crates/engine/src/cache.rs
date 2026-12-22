@@ -18,7 +18,11 @@ use shikumi_derivation::{Hashing, StorePath};
 use shikumi_parallel::rayon::prelude::*;
 use shikumi_state::{CacheDir, CacheRead, CacheWrite, Cached, CopyStats, Database, lock};
 
-use crate::{EngineError, Plan};
+mod error;
+mod upkeep;
+
+pub use error::CacheError;
+pub use upkeep::Caching;
 
 /// a lease on the cache's copies, held from before its holder reads where they are until it's
 /// done with them. it's one file, named for no path, that lists the paths, so a build leasing
@@ -167,14 +171,13 @@ impl Leasing {
         &self,
         database: &Database,
         paths: &[StorePath],
-    ) -> Result<HashMap<StorePath, Cached>, EngineError> {
-        let io = |source| EngineError::Io {
-            path: self.cache.leases(),
-            source,
-        };
-        let _shared = self.shared().map_err(io)?;
+    ) -> Result<HashMap<StorePath, Cached>, CacheError> {
+        let _shared = self
+            .shared()
+            .map_err(CacheError::io(&self.cache.leases()))?;
         let rows = database.read(|read| read.cached(paths))?;
-        self.add(rows.keys()).map_err(io)?;
+        self.add(rows.keys())
+            .map_err(CacheError::io(&self.cache.leases()))?;
         Ok(rows)
     }
 
@@ -185,7 +188,7 @@ impl Leasing {
         database: &Database,
         store: &shikumi_derivation::StoreDir,
         paths: &[StorePath],
-    ) -> Result<Vec<PathBuf>, EngineError> {
+    ) -> Result<Vec<PathBuf>, CacheError> {
         let rows = self.read(database, paths)?;
         Ok(paths
             .iter()
@@ -204,18 +207,16 @@ impl Leasing {
         &self,
         database: &Database,
         paths: &[StorePath],
-    ) -> Result<HashMap<StorePath, shikumi_state::Homed>, EngineError> {
-        let io = |source| EngineError::Io {
-            path: self.cache.leases(),
-            source,
-        };
-        let _shared = self.shared().map_err(io)?;
+    ) -> Result<HashMap<StorePath, shikumi_state::Homed>, CacheError> {
+        let _shared = self
+            .shared()
+            .map_err(CacheError::io(&self.cache.leases()))?;
         let homes = database.read(|read| read.homes(paths))?;
         self.add(homes.values().filter_map(|home| match home {
             shikumi_state::Homed::Cache(Some(row)) => Some(&row.path),
             _ => None,
         }))
-        .map_err(io)?;
+        .map_err(CacheError::io(&self.cache.leases()))?;
         Ok(homes)
     }
 
@@ -253,16 +254,12 @@ impl Leasing {
 /// names, so no build leases a path and reads its row while a copy of it is let go.
 pub(crate) fn releasing<R>(
     cache: &CacheDir,
-    release: impl FnOnce(&HashSet<String>) -> Result<R, EngineError>,
-) -> Result<R, EngineError> {
-    let io = |source| EngineError::Io {
-        path: cache.leases(),
-        source,
-    };
-    cache.make().map_err(io)?;
-    let leases = File::open(cache.leases()).map_err(io)?;
-    leases.lock().map_err(io)?;
-    release(&leased(cache).map_err(io)?)
+    release: impl FnOnce(&HashSet<String>) -> Result<R, CacheError>,
+) -> Result<R, CacheError> {
+    cache.make().map_err(CacheError::io(&cache.leases()))?;
+    let leases = File::open(cache.leases()).map_err(CacheError::io(&cache.leases()))?;
+    leases.lock().map_err(CacheError::io(&cache.leases()))?;
+    release(&leased(cache).map_err(CacheError::io(&cache.leases()))?)
 }
 
 /// `cached`'s stable name. for a row in the front tier it's a link to its front-tier copy until
@@ -354,7 +351,7 @@ pub(crate) fn land(
     cache: &CacheDir,
     database: &Database,
     paths: &[StorePath],
-) -> Result<Landed, EngineError> {
+) -> Result<Landed, CacheError> {
     land_until(cache, database, paths, None)
 }
 
@@ -373,28 +370,26 @@ fn land_until(
     paths: &[StorePath],
     #[cfg(test)] stop: Option<Stop>,
     #[cfg(not(test))] _stop: Option<()>,
-) -> Result<Landed, EngineError> {
-    let io = |at: &Path| {
-        let at = at.to_owned();
-        move |source| EngineError::Io { path: at, source }
-    };
+) -> Result<Landed, CacheError> {
     let mut landings = vec![Landing::Nothing; paths.len()];
     let done = |each: Vec<Landing>| Landed {
         each,
         whole_filesystem: None,
     };
-    cache.make().map_err(io(cache.root()))?;
+    cache.make().map_err(CacheError::io(cache.root()))?;
     // taken in one order, so two owners never wait on each other's.
     let mut locking: Vec<&StorePath> = paths.iter().collect();
     locking.sort();
     locking.dedup();
     let _locked = locking
         .into_iter()
-        .map(|path| lock::take(&cache.lock(path), |_| {}).map_err(io(&cache.lock(path))))
+        .map(|path| {
+            lock::take(&cache.lock(path), |_| {}).map_err(CacheError::io(&cache.lock(path)))
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let rows = database.read(|read| read.cached(paths))?;
     // checked again before the rename, under the leases' lock. this read spares the copy.
-    let leased = leased(cache).map_err(io(&cache.leases()))?;
+    let leased = leased(cache).map_err(CacheError::io(&cache.leases()))?;
     let landing: Vec<(usize, &Cached, &PathBuf)> = paths
         .iter()
         .enumerate()
@@ -404,7 +399,7 @@ fn land_until(
             (!leased.contains(path.base_name())).then_some((at, row, front))
         })
         .collect();
-    let temporary = Writing::new(cache).map_err(io(&cache.landing()))?;
+    let temporary = Writing::new(cache).map_err(CacheError::io(&cache.landing()))?;
     let copied = landing
         .par_iter()
         .map(|(_, row, front)| {
@@ -421,17 +416,19 @@ fn land_until(
                 .and_then(|hash| (hash == row.nar_hash).then(|| sync_copy(&copy)).transpose());
             match synced {
                 Ok(Some(synced)) => Ok(Copied::To(copy, synced)),
-                Ok(None) => remove(&copy).map(|()| Copied::Changed).map_err(io(&copy)),
+                Ok(None) => remove(&copy)
+                    .map(|()| Copied::Changed)
+                    .map_err(CacheError::io(&copy)),
                 Err(error) => {
                     let _ = remove(&copy);
                     if error.raw_os_error() == Some(libc::ENOSPC) {
                         return Ok(Copied::Full);
                     }
-                    Err(io(front)(error))
+                    Err(CacheError::io(front)(error))
                 }
             }
         })
-        .collect::<Vec<Result<Copied, EngineError>>>();
+        .collect::<Vec<Result<Copied, CacheError>>>();
     let mut changed = Vec::new();
     let mut checked = Vec::new();
     let mut failed = None;
@@ -464,11 +461,11 @@ fn land_until(
         let mut put = Vec::with_capacity(checked.len());
         for (at, row, front, copy, synced) in &checked {
             if leased.contains(row.path.base_name()) {
-                remove(copy).map_err(io(copy))?;
+                remove(copy).map_err(CacheError::io(copy))?;
                 continue;
             }
             let named = cache.named(&row.path);
-            put_named(copy, &named).map_err(io(&named))?;
+            put_named(copy, &named).map_err(CacheError::io(&named))?;
             put.push((*at, row.path.clone(), (*front).clone(), named, *synced));
         }
         #[cfg(test)]
@@ -476,11 +473,11 @@ fn land_until(
             return Ok(Vec::new());
         }
         if !put.is_empty() {
-            sync_names(cache).map_err(io(&cache.names()))?;
+            sync_names(cache).map_err(CacheError::io(&cache.names()))?;
         }
         let stats = put
             .par_iter()
-            .map(|(_, _, _, named, _)| CopyStats::of(named).map_err(io(named)))
+            .map(|(_, _, _, named, _)| CopyStats::of(named).map_err(CacheError::io(named)))
             .collect::<Result<Vec<_>, _>>()?;
         let recording: Vec<(StorePath, PathBuf, CopyStats)> = put
             .iter()
@@ -605,7 +602,7 @@ pub(crate) async fn publish<T: shikumi_transport::StoreTransport>(
     (database, cache, dir): (&Database, &CacheDir, &shikumi_derivation::StoreDir),
     hold: &T::Hold,
     wanted: Vec<StorePath>,
-) -> Result<(Vec<StorePath>, Vec<StorePath>), EngineError> {
+) -> Result<(Vec<StorePath>, Vec<StorePath>), CacheError> {
     let valid = store.hold(hold, &wanted).await?;
     let mut asked: Vec<StorePath> = wanted
         .iter()
@@ -650,7 +647,7 @@ pub(crate) async fn publish<T: shikumi_transport::StoreTransport>(
             .filter(|path| !held.contains(path))
             .collect();
     }
-    let ordered = crate::schedule::refers_first(
+    let ordered = refers_first(
         rows.into_values()
             .map(|row| {
                 let references = row.references.iter().cloned().collect();
@@ -671,39 +668,50 @@ pub(crate) async fn publish<T: shikumi_transport::StoreTransport>(
     Ok((added, missing))
 }
 
-/// makes valid in the store each binary `unit`'s output runs at its store path, before it runs.
-/// an integration test starts the binary `CARGO_BIN_EXE_<name>` names at that path. an owned
-/// build homes a fresh output in Shikumi's cache, never at its store path, so the path names
-/// nothing until it's published from its copy. `outputs` are the build's, by unit. `hold` keeps
-/// what's published while the caller runs the unit. a binary the store has is left as it is, so
-/// this costs a test run once per binary's bytes, and never costs a build. returns what it added.
-pub async fn ready_to_run<T: shikumi_transport::StoreTransport + Send + Sync + 'static, P: Plan>(
-    engine: &crate::Engine<T>,
-    plan: &P,
-    unit: usize,
-    outputs: &[StorePath],
-    hold: &T::Hold,
-) -> Result<Vec<StorePath>, EngineError> {
-    let wanted = plan
-        .runs(unit)
-        .into_iter()
-        .map(|input| outputs[input].clone())
+/// `items` with each path after those among them it refers to, the rest in path order, so the
+/// order doesn't depend on the order they were asked for. it's Kahn's order, by a count of each
+/// path's references among them and a map from each to the paths referring to it. paths in a
+/// cycle, which can't be addressed, go last, for the store to refuse.
+pub(crate) fn refers_first<T>(
+    mut items: Vec<(StorePath, BTreeSet<StorePath>, T)>,
+) -> Vec<(StorePath, BTreeSet<StorePath>, T)> {
+    items.sort_by(|one, other| one.0.cmp(&other.0));
+    let index: HashMap<&StorePath, usize> = items
+        .iter()
+        .enumerate()
+        .map(|(at, (path, ..))| (path, at))
         .collect();
-    let core = &engine.core;
-    let (added, missing) = publish(
-        &*core.store,
-        (&core.database, &core.cache.dir, &core.dir),
-        hold,
-        wanted,
-    )
-    .await?;
-    if !missing.is_empty() {
-        return Err(EngineError::Unrunnable {
-            unit: plan.units()[unit].name.clone(),
-            missing,
-        });
+    let mut waiting = vec![0usize; items.len()];
+    let mut above: Vec<Vec<usize>> = vec![Vec::new(); items.len()];
+    for (at, (_, references, _)) in items.iter().enumerate() {
+        for reference in references {
+            if let Some(&below) = index.get(reference)
+                && below != at
+            {
+                waiting[at] += 1;
+                above[below].push(at);
+            }
+        }
     }
-    Ok(added)
+    let mut ready: BTreeSet<usize> = (0..items.len()).filter(|&at| waiting[at] == 0).collect();
+    let mut order = Vec::with_capacity(items.len());
+    while let Some(at) = ready.pop_first() {
+        order.push(at);
+        for &up in &above[at] {
+            waiting[up] -= 1;
+            if waiting[up] == 0 {
+                ready.insert(up);
+            }
+        }
+    }
+    let placed: HashSet<usize> = order.iter().copied().collect();
+    order.extend((0..items.len()).filter(|at| !placed.contains(at)));
+    let mut slots: Vec<Option<(StorePath, BTreeSet<StorePath>, T)>> =
+        items.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .map(|at| slots[at].take().expect("each path is ordered once"))
+        .collect()
 }
 
 /// `row`'s copy in `cache` as what the store adds: the address it's cached under, and its NAR,
@@ -712,16 +720,15 @@ pub(crate) fn source_nar(
     row: &Cached,
     cache: &CacheDir,
     dir: &shikumi_derivation::StoreDir,
-) -> Result<shikumi_transport::SourceNar, EngineError> {
-    let name = shikumi_derivation::StoreName::new(row.path.name())
-        .map_err(|error| EngineError::Plan(format!("a cached path's name: {error}")))?;
+) -> Result<shikumi_transport::SourceNar, CacheError> {
+    let name = shikumi_derivation::StoreName::new(row.path.name()).map_err(CacheError::Name)?;
     let address = dir
         .source_address(
             &name,
             row.nar_hash,
             shikumi_derivation::References::new(row.references.iter().cloned().collect()),
         )
-        .map_err(|error| EngineError::self_reference(row.path.name(), error))?;
+        .map_err(CacheError::SelfReference)?;
     let copy = row.copy(cache);
     let nar =
         shikumi_transport::produced(move |mut out| shikumi_derivation::dump_into(&copy, &mut out));
@@ -759,7 +766,7 @@ pub async fn plan_eviction<T: shikumi_transport::StoreTransport>(
     database: &Database,
     cache: &CacheDir,
     bound: Option<u64>,
-) -> Result<(Vec<Evicting>, Vec<String>), EngineError> {
+) -> Result<(Vec<Evicting>, Vec<String>), CacheError> {
     let (rows, worktrees, warm) = database
         .read_blocking(|read| Ok((read.landed_copies()?, read.worktrees()?, read.warm()?)))
         .await?;
@@ -848,10 +855,10 @@ pub(crate) fn evict_one(
     cache: &CacheDir,
     database: &Database,
     evicting: &Evicting,
-) -> Result<bool, EngineError> {
+) -> Result<bool, CacheError> {
     let row = &evicting.copy;
-    let io = |at: PathBuf| move |source| EngineError::Io { path: at, source };
-    let _locked = lock::take(&cache.lock(&row.path), |_| {}).map_err(io(cache.lock(&row.path)))?;
+    let _locked = lock::take(&cache.lock(&row.path), |_| {})
+        .map_err(CacheError::io(&cache.lock(&row.path)))?;
     let gone = releasing(cache, |leased| {
         if leased.contains(row.path.base_name()) || !as_planned(database, evicting)? {
             return Ok(false);
@@ -870,8 +877,8 @@ pub(crate) fn evict_one(
     })?;
     if gone {
         let (copy, named) = (row.copy(cache), cache.named(&row.path));
-        remove(&copy).map_err(io(copy))?;
-        remove(&named).map_err(io(named))?;
+        remove(&copy).map_err(CacheError::io(&copy))?;
+        remove(&named).map_err(CacheError::io(&named))?;
     }
     Ok(gone)
 }
@@ -880,7 +887,7 @@ pub(crate) fn evict_one(
 /// the landed copy the plan read, nothing has used it since, and no registered worktree's kept
 /// generations, or set named for an owner, list it. the plan is made before the lane, so a build
 /// or another worktree's owner may have changed any of them by the time its step runs.
-fn as_planned(database: &Database, evicting: &Evicting) -> Result<bool, EngineError> {
+fn as_planned(database: &Database, evicting: &Evicting) -> Result<bool, CacheError> {
     let path = &evicting.copy.path;
     let (row, used, worktrees) = database.read(|read| {
         Ok((
@@ -915,38 +922,36 @@ pub(crate) fn remove(at: &Path) -> io::Result<()> {
 /// before its record or eviction let its row go. writers, another worktree's owner among them,
 /// may be at work while it runs. docs/architecture/cache.md#the-sweep says how it passes over
 /// them.
-pub(crate) fn sweep(cache: &CacheDir, database: &Database) -> Result<(), EngineError> {
-    let io = |at: &Path| {
-        let at = at.to_owned();
-        move |source| EngineError::Io { path: at, source }
-    };
-    let listed = |dir: &Path| -> Result<Vec<PathBuf>, EngineError> {
+pub(crate) fn sweep(cache: &CacheDir, database: &Database) -> Result<(), CacheError> {
+    let listed = |dir: &Path| -> Result<Vec<PathBuf>, CacheError> {
         match std::fs::read_dir(dir) {
             Ok(entries) => entries
-                .map(|entry| entry.map(|entry| entry.path()).map_err(io(dir)))
+                .map(|entry| entry.map(|entry| entry.path()).map_err(CacheError::io(dir)))
                 .collect(),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(error) => Err(io(dir)(error)),
+            Err(error) => Err(CacheError::io(dir)(error)),
         }
     };
-    cache.make().map_err(io(cache.root()))?;
+    cache.make().map_err(CacheError::io(cache.root()))?;
     {
-        let _whole =
-            lock::take(&cache.landing_lock(), |_| {}).map_err(io(&cache.landing_lock()))?;
+        let _whole = lock::take(&cache.landing_lock(), |_| {})
+            .map_err(CacheError::io(&cache.landing_lock()))?;
         for at in listed(&cache.landing())? {
             if at.is_dir() {
-                let dir = File::open(&at).map_err(io(&at))?;
+                let dir = File::open(&at).map_err(CacheError::io(&at))?;
                 match dir.try_lock() {
                     Ok(()) => {}
                     Err(std::fs::TryLockError::WouldBlock) => continue,
-                    Err(std::fs::TryLockError::Error(error)) => return Err(io(&at)(error)),
+                    Err(std::fs::TryLockError::Error(error)) => {
+                        return Err(CacheError::io(&at)(error));
+                    }
                 }
             }
-            remove(&at).map_err(io(&at))?;
+            remove(&at).map_err(CacheError::io(&at))?;
         }
     }
     let names = listed(&cache.names())?;
-    let read = |paths: &[StorePath]| -> Result<HashMap<StorePath, Option<PathBuf>>, EngineError> {
+    let read = |paths: &[StorePath]| -> Result<HashMap<StorePath, Option<PathBuf>>, CacheError> {
         Ok(database
             .read(|read| read.cached(paths))?
             .into_iter()
@@ -964,7 +969,7 @@ pub(crate) fn sweep(cache: &CacheDir, database: &Database) -> Result<(), EngineE
             .and_then(|name| name.to_str())
             .and_then(|name| StorePath::from_base_name(name).ok())
         else {
-            remove(&at).map_err(io(&at))?;
+            remove(&at).map_err(CacheError::io(&at))?;
             continue;
         };
         if needed(&at, copies.get(&path)) {
@@ -972,16 +977,17 @@ pub(crate) fn sweep(cache: &CacheDir, database: &Database) -> Result<(), EngineE
         }
         // a writer puts a name and records it under the path's lock, so one held now may be
         // mid-way. one that's free is read again under it.
-        let Some(_locked) = lock::try_take(&cache.lock(&path)).map_err(io(&cache.lock(&path)))?
+        let Some(_locked) =
+            lock::try_take(&cache.lock(&path)).map_err(CacheError::io(&cache.lock(&path)))?
         else {
             continue;
         };
         if needed(&at, read(std::slice::from_ref(&path))?.get(&path)) {
             continue;
         }
-        remove(&at).map_err(io(&at))?;
+        remove(&at).map_err(CacheError::io(&at))?;
     }
-    leased(cache).map_err(io(&cache.leases()))?;
+    leased(cache).map_err(CacheError::io(&cache.leases()))?;
     Ok(())
 }
 
@@ -1001,7 +1007,7 @@ pub(crate) fn holding_earlier(
     cache: &CacheDir,
     database: &Database,
     rows: &[Cached],
-) -> Result<HashMap<StorePath, Cached>, EngineError> {
+) -> Result<HashMap<StorePath, Cached>, CacheError> {
     let hashes: HashMap<&StorePath, shikumi_derivation::Sha256> =
         rows.iter().map(|row| (&row.path, row.nar_hash)).collect();
     let earlier = database.read(|read| read.cached(rows.iter().map(|row| &row.path)))?;
@@ -1044,7 +1050,7 @@ pub(crate) fn record_over(
 pub(crate) fn unnamed_builds(
     (cache, handed): (&CacheDir, &[PathBuf]),
     database: &Database,
-) -> Result<Vec<PathBuf>, EngineError> {
+) -> Result<Vec<PathBuf>, CacheError> {
     unnamed_builds_after((cache, handed), database, || {})
 }
 
@@ -1053,34 +1059,19 @@ fn unnamed_builds_after(
     (cache, handed): (&CacheDir, &[PathBuf]),
     database: &Database,
     between: impl FnOnce(),
-) -> Result<Vec<PathBuf>, EngineError> {
+) -> Result<Vec<PathBuf>, CacheError> {
     let mut builds = Vec::new();
     for dir in handed {
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(source) => {
-                return Err(EngineError::Io {
-                    path: dir.clone(),
-                    source,
-                });
-            }
+            Err(error) => return Err(CacheError::io(dir)(error)),
         };
         for entry in entries {
-            builds.push(
-                entry
-                    .map_err(|source| EngineError::Io {
-                        path: dir.clone(),
-                        source,
-                    })?
-                    .path(),
-            );
+            builds.push(entry.map_err(CacheError::io(dir))?.path());
         }
     }
-    let leased = leased(cache).map_err(|source| EngineError::Io {
-        path: cache.leases(),
-        source,
-    })?;
+    let leased = leased(cache).map_err(CacheError::io(&cache.leases()))?;
     between();
     // each front-tier copy is inside the directory of the build that handed it over, which is
     // one entry of a front tier.
@@ -1204,7 +1195,24 @@ mod tests {
         assert_eq!(unnamed, vec![left], "only the directory nothing names goes");
     }
 
-    fn land_one(fixture: &Fixture, path: &StorePath) -> Result<Landing, EngineError> {
+    // what a publish sends goes after what it refers to among the same publish, whatever order it
+    // was asked in, since a store takes a path only once its references are there.
+    #[test]
+    fn a_publish_sends_each_path_after_what_it_refers_to() {
+        let (a, b, c) = (path("a"), path("b"), path("c"));
+        let items = vec![
+            (a.clone(), BTreeSet::from([b.clone()]), ()),
+            (c.clone(), BTreeSet::new(), ()),
+            (b.clone(), BTreeSet::from([c.clone()]), ()),
+        ];
+        let order: Vec<StorePath> = refers_first(items)
+            .into_iter()
+            .map(|(path, ..)| path)
+            .collect();
+        assert_eq!(order, [c, b, a]);
+    }
+
+    fn land_one(fixture: &Fixture, path: &StorePath) -> Result<Landing, CacheError> {
         land(
             &fixture.cache,
             &fixture.database,

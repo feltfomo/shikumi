@@ -14,6 +14,7 @@ mod jobserver;
 mod owned;
 mod plan;
 mod queue;
+mod ready;
 mod reserve;
 mod schedule;
 mod upkeep;
@@ -55,15 +56,18 @@ use shikumi_trace::{Chain, Outcome, Seed, Trace};
 use shikumi_transport::{StoreTransport, TransportError};
 
 pub use aside::{has_set_aside, remove_set_aside};
-pub use cache::{Evicted, Evicting, Leasing, name as name_in_cache, plan_eviction, ready_to_run};
+pub use cache::{
+    CacheError, Caching, Evicted, Evicting, Leasing, name as name_in_cache, plan_eviction,
+};
 pub use ingest::{
     Ingested, KeptRuns, Owner, Running, adopt, running, running_lock, wait as wait_for_owner,
 };
 pub use owned::NO_SPACE;
 pub use plan::{Input, Listed, Node, Pair, Plan, ToolRun, Tree, Unit, Warm, WarmWork};
+pub use ready::ready_to_run;
 pub use reserve::{Drained, MARGIN, RUN_CHARGE, near_reserve};
 pub use shikumi_state::Confirmation;
-pub use upkeep::{Caching, Upkept, sweep_memory, upkeep, upkeep_memory};
+pub use upkeep::{Upkept, sweep_memory, upkeep, upkeep_memory};
 pub use warm::{HandedKeep, KeepArgs};
 pub use workdir::layout;
 
@@ -324,6 +328,20 @@ impl From<TransportError> for EngineError {
 impl From<StateError> for EngineError {
     fn from(error: StateError) -> Self {
         Self::State(error)
+    }
+}
+
+// each of the cache's failures is the engine's own of that kind, so it reads, and gives its errno,
+// as one of the engine's does.
+impl From<CacheError> for EngineError {
+    fn from(error: CacheError) -> Self {
+        match error {
+            CacheError::Io { path, source } => Self::Io { path, source },
+            CacheError::State(error) => Self::State(error),
+            CacheError::Transport(error) => Self::Transport(error),
+            CacheError::Name(_) => Self::Plan(error.to_string()),
+            CacheError::SelfReference(error) => Self::self_reference(&error.name.clone(), error),
+        }
     }
 }
 
@@ -1079,6 +1097,35 @@ mod tests {
             freed_on, here,
             "the spent work was freed on the thread that dropped it"
         );
+    }
+
+    // a person reads a failure of the cache's as the engine words its own, and what frees memory
+    // or falls back to disk reads its errno.
+    #[test]
+    fn a_failure_of_the_cache_s_reads_as_the_engine_s_own() {
+        let refused = shikumi_derivation::StoreName::new("a name").unwrap_err();
+        let said = format!("the build plan: a cached path's name: {refused}");
+        assert_eq!(
+            EngineError::from(CacheError::Name(refused)).to_string(),
+            said
+        );
+        let itself = CacheError::SelfReference(SelfReference {
+            name: "out".to_owned(),
+        });
+        assert_eq!(
+            EngineError::from(itself).to_string(),
+            "unit out: 'out' refers to itself, and a content-addressed source path can't: a \
+             content-addressed output can't refer to its own path, so a unit whose output does has \
+             to be a leaf"
+        );
+        let full = CacheError::Io {
+            path: PathBuf::from("/cache"),
+            source: std::io::Error::from_raw_os_error(libc::ENOSPC),
+        };
+        let said = full.to_string();
+        let full = EngineError::from(full);
+        assert_eq!(full.to_string(), said);
+        assert_eq!(full.os_error(), Some(libc::ENOSPC));
     }
 
     // a row's tier is the side of the front tier its copy was handed to, or the stable names
