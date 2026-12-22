@@ -296,11 +296,14 @@ pub(crate) fn after_green(tools: &Tools, tree: &Path) -> Result<Vec<String>, Kee
 
     let outputs: Vec<&str> = builds.iter().map(|b| b.out.as_str()).collect();
     let missing = invalid(tools, &outputs)?;
+    // two checks can start from one dependency build, whose paths the store holds once.
+    let mut seen = BTreeSet::new();
     let mut set: Vec<(String, String)> = Vec::new();
     for build in builds.iter().filter(|b| !missing.contains(&b.out)) {
-        set.push((build.out.clone(), build.out.clone()));
-        if derivers_live {
-            set.push((build.drv.clone(), build.out.clone()));
+        for path in std::iter::once(&build.out).chain(derivers_live.then_some(&build.drv)) {
+            if seen.insert(path) {
+                set.push((path.clone(), build.out.clone()));
+            }
         }
     }
     let paths: Vec<&str> = set.iter().map(|(path, _)| path.as_str()).collect();
@@ -835,6 +838,34 @@ mod tests {
         assert_eq!(
             release(&scratch.tools, &scratch.repo, Release::Released).unwrap(),
             format!("{}\n", old[0])
+        );
+    }
+
+    // two checks can start from one dependency build. it's one path in the store, so it counts once
+    // against the cap, and is rooted and recorded once. the set here fits only counted so.
+    #[test]
+    fn a_dependency_build_two_checks_share_counts_once() {
+        const EACH: u64 = CAP / 4;
+        let scratch = Scratch::new("lock one\n", &[]);
+        let out = "/nix/store/sharedx-dependencies".to_owned();
+        let paths = [out.clone(), format!("{out}.drv")];
+        let listing: String = ["clippy", "nextest", "binaries"]
+            .iter()
+            .map(|name| format!("{name} {} {}\n", paths[0], paths[1]))
+            .collect();
+        fs::write(scratch.state.join("builds"), listing).unwrap();
+        scratch.valid(&paths, EACH);
+
+        let lines = after_green(&scratch.tools, &scratch.repo).unwrap();
+        assert!(
+            lines.iter().any(|l| {
+                l.contains("kept 2 dependency build path(s)") && l.contains(&bytes(2 * EACH))
+            }),
+            "{lines:?}"
+        );
+        assert_eq!(
+            scratch.record().rows,
+            kept_rows(&paths, EACH, &scratch.lock(), "main")
         );
     }
 
