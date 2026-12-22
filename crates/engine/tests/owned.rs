@@ -3251,6 +3251,38 @@ fn a_node_naming_an_input_by_what_isn_t_a_store_name_is_refused() {
     }
 }
 
+// a build says how many outputs it handed the cache. one an earlier build handed over and no owner
+// has landed yet is still in the front tier, as what this build made is, and isn't counted.
+#[test]
+fn a_build_counts_only_the_outputs_it_handed_the_cache_itself() {
+    let world = World::new();
+    let first = Arc::new(world.shells(&[("a", &[], "echo a > $out")]));
+    let second =
+        Arc::new(world.shells(&[("a", &[], "echo a > $out"), ("b", &[], "echo b > $out")]));
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let mut handed = Vec::new();
+        for plan in [first, Arc::clone(&second), second] {
+            let built = engine
+                .build(
+                    plan,
+                    &Arc::new(Trace::start()),
+                    shikumi_trace::Chain::start(),
+                )
+                .await
+                .unwrap();
+            let in_front = built.cached.values().filter(|row| row.front.is_some());
+            handed.push((built.handed, in_front.count()));
+        }
+        assert_eq!(
+            handed,
+            [(1, 1), (1, 2), (0, 2)],
+            "each build's count of what it handed over, beside the outputs its result names in the \
+             front tier"
+        );
+    });
+}
+
 // a build that reuses an output of Shikumi's cache records the use, so eviction, least recently
 // used first, weighs it by when it was last read and not when it was made. an output reused
 // later is used later than one made beside it and never read since. the uses the first build

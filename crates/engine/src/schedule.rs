@@ -1609,6 +1609,8 @@ where
                 produced.sent = *sent;
             }
         }
+        // the hand-over gave a row for each output it took and none for one the build found.
+        let handed = homed.len();
         // the rows of the outputs the build found in the cache, beside those it handed over,
         // are every unit output whose home is the cache.
         let mut homed = homed;
@@ -1616,9 +1618,9 @@ where
             homed.entry(path).or_insert(row);
         }
         let local: BTreeSet<StorePath> = homed.keys().cloned().collect();
-        (released, done, homed, local)
+        (released, done, (handed, homed), local)
     });
-    let (released, done, homed, local) = collecting.await;
+    let (released, done, (handed, homed), local) = collecting.await;
     chain.join(&released);
     // the sessions are tidied while the outputs are rooted, since neither reads the other.
     // the tidy bounds the sessions the warm work kept.
@@ -1754,6 +1756,7 @@ where
         source_bytes,
         rooted_by,
         cached: homed,
+        handed,
         warnings,
         filled,
         drained,
@@ -1991,6 +1994,7 @@ where
         source_bytes: 0,
         rooted_by: RootedBy::Generation(generation),
         cached: homes.cached.into_iter().collect(),
+        handed: 0,
         seeds: Seeds::default(),
         filled: false,
         drained: None,

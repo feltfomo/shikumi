@@ -733,7 +733,7 @@ where
 /// build's stderr can look for to tell a build that finished from one that failed first.
 pub const UNITS: &str = " units: ";
 
-fn say(report: &Report, out: &mut impl Write, err: &mut impl Write) -> io::Result<()> {
+pub(crate) fn say(report: &Report, out: &mut impl Write, err: &mut impl Write) -> io::Result<()> {
     // what the compilers said comes first, as Cargo prints it before it finishes.
     for (_, printed) in &report.printed {
         err.write_all(printed.as_bytes())?;

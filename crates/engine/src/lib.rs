@@ -561,6 +561,9 @@ pub struct Built<H> {
     /// the cache's rows of every unit output whose home is the cache, found or made. a row says
     /// where its copy is, and its stable name is made from that.
     pub cached: std::collections::BTreeMap<StorePath, shikumi_cache::Cached>,
+    /// how many outputs this build made and handed the cache. one it found there isn't counted,
+    /// though its row may still name a front-tier copy no owner has landed.
+    pub handed: usize,
     /// what the build's runs were seeded from.
     pub seeds: Seeds,
     /// whether the memory filesystem the build's work directory is on filled, which sent the

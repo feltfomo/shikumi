@@ -556,45 +556,25 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
     trace.build(line);
     projected?;
     warnings.splice(0..0, built.warnings.iter().cloned());
-    let printed = built
-        .printed
-        .iter()
-        .map(|(unit, text)| (plan.units()[*unit].name.clone(), text.clone()))
-        .collect();
-    let irreproducible = built
-        .irreproducible
-        .iter()
-        .map(|(unit, evidence)| (plan.units()[*unit].name.clone(), *evidence))
-        .collect();
-    let units = plan.units().len();
-    let mut spent = std::mem::take(&mut built.spent);
-    spent.keep(plan);
-    let report = Report {
-        handed: built
-            .cached
-            .values()
-            .filter(|row| row.front.is_some())
-            .count(),
-        printed,
-        irreproducible,
-        seeding,
-        warnings,
-        unwatched: built.unwatched,
-        host_variables,
-        seeds: built.seeds,
-        reused,
-        owner_keeps,
-        fallback,
-        executor: engine.executor(),
-        planning: planned,
-        units,
-        spent,
-        ran,
-        source_bytes: built.source_bytes,
-        output_bytes,
-        generation,
-        executables,
-    };
+    let mut report = reported(
+        &mut built,
+        plan.units(),
+        Beyond {
+            fallback,
+            executor: engine.executor(),
+            planning: planned,
+            ran,
+            output_bytes,
+            generation,
+            seeding,
+            warnings,
+            host_variables,
+            reused,
+            owner_keeps,
+            executables,
+        },
+    );
+    report.spent.keep(plan);
     // what the build made and what made it, megabytes of maps, the engine's sandbox and the
     // connections, are let go on a blocking thread. dropped here they'd hold the runtime's thread
     // as the build returns. they go in the order they'd drop in here, the build's hold after the
@@ -610,6 +590,62 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
     );
     let_go(leftovers).await;
     Ok(report)
+}
+
+/// what a build's report says that the engine's result doesn't.
+struct Beyond {
+    fallback: Option<Fallback>,
+    executor: Executor,
+    planning: Planned,
+    ran: usize,
+    output_bytes: u64,
+    generation: Option<Generation>,
+    seeding: Seeding,
+    warnings: Vec<String>,
+    host_variables: Vec<HostVariable>,
+    reused: usize,
+    owner_keeps: usize,
+    executables: Vec<Built>,
+}
+
+/// the report of `built`, the engine's result for a plan of `units`, which gives up what it spent.
+/// what it handed the cache is the engine's count, never one of its rows: those name outputs it
+/// only found too, and are taken out of it before this.
+fn reported<H>(
+    built: &mut shikumi_engine::Built<H>,
+    units: &[shikumi_engine::Unit],
+    beyond: Beyond,
+) -> Report {
+    Report {
+        handed: built.handed,
+        printed: built
+            .printed
+            .iter()
+            .map(|(unit, text)| (units[*unit].name.clone(), text.clone()))
+            .collect(),
+        irreproducible: built
+            .irreproducible
+            .iter()
+            .map(|(unit, evidence)| (units[*unit].name.clone(), *evidence))
+            .collect(),
+        seeding: beyond.seeding,
+        warnings: beyond.warnings,
+        unwatched: built.unwatched,
+        host_variables: beyond.host_variables,
+        seeds: built.seeds,
+        reused: beyond.reused,
+        owner_keeps: beyond.owner_keeps,
+        fallback: beyond.fallback,
+        executor: beyond.executor,
+        planning: beyond.planning,
+        units: units.len(),
+        spent: std::mem::take(&mut built.spent),
+        ran: beyond.ran,
+        source_bytes: built.source_bytes,
+        output_bytes: beyond.output_bytes,
+        generation: beyond.generation,
+        executables: beyond.executables,
+    }
 }
 
 /// what a build's line says of its units and what it handed the cache.
@@ -2257,6 +2293,66 @@ mod tests {
         let line = shikumi_testing::job_line_of(include_str!("build.rs"), "let summing =");
         let jobs = jobs_at(&waits, "crates/rust/src/build.rs", line);
         assert!(jobs <= 1, "the sums made {jobs} jobs from build.rs:{line}");
+    }
+
+    // a build tells its user how many outputs it handed the cache by the engine's count. here
+    // that's two, beside one row still in the front tier that an earlier build left, so a count of
+    // the rows says one, and a count of the rows once they're taken out says none.
+    #[test]
+    fn a_report_says_how_many_outputs_the_build_handed_the_cache() {
+        let directory = tempfile::tempdir().unwrap();
+        let copy = directory.path().join("found");
+        std::fs::write(&copy, "x").unwrap();
+        let path = StorePath::from_base_name("00000000000000000000000000000000-found").unwrap();
+        let found = shikumi_cache::Cached {
+            path: path.clone(),
+            nar_hash: shikumi_derivation::Sha256::from_bytes([1; 32]),
+            bytes: 1,
+            references: Vec::new(),
+            stats: shikumi_cache::CopyStats::of(&copy).unwrap(),
+            front: Some(copy),
+        };
+        let mut built = shikumi_engine::Built {
+            units: Vec::new(),
+            asked: shikumi_engine::Asked::Store(None),
+            source_bytes: 0,
+            rooted_by: RootedBy::Nothing,
+            cached: BTreeMap::from([(path, found)]),
+            handed: 2,
+            seeds: shikumi_engine::Seeds::default(),
+            filled: false,
+            drained: None,
+            reused: 0,
+            warnings: Vec::new(),
+            unwatched: None,
+            printed: Vec::new(),
+            irreproducible: Vec::new(),
+            chain: Chain::start(),
+            hold: (),
+            spent: shikumi_engine::Spent::default(),
+        };
+        let report = reported(
+            &mut built,
+            &[],
+            Beyond {
+                fallback: None,
+                executor: Executor::OwnedSandbox,
+                planning: Planned::Cached,
+                ran: 0,
+                output_bytes: 0,
+                generation: None,
+                seeding: Seeding::Supported,
+                warnings: Vec::new(),
+                host_variables: Vec::new(),
+                reused: 0,
+                owner_keeps: 0,
+                executables: Vec::new(),
+            },
+        );
+        let mut said = Vec::new();
+        crate::cli::say(&report, &mut Vec::new(), &mut said).unwrap();
+        let said = String::from_utf8(said).unwrap();
+        assert!(said.contains("; 2 outputs handed to the cache"), "{said}");
     }
 
     // a program running from its stable place in the worktree goes on running when the next
