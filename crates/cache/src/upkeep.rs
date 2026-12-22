@@ -8,9 +8,11 @@ use shikumi_derivation::StorePath;
 use shikumi_state::Database;
 use shikumi_state::lane::{Halt, Quiet};
 
-use crate::CacheDir;
+use crate::evict::evict_one;
 use crate::index::CacheRead;
-use crate::tiers::{Evicted, Evicting, Landing, evict_one, land, sweep, unnamed_builds};
+use crate::landing::{Landing, land};
+use crate::sweep::{sweep, unnamed_builds};
+use crate::{CacheDir, Evicted, Evicting};
 
 /// the cache an owner's upkeep lands, sweeps and evicts from.
 #[derive(Debug, Clone, Copy)]

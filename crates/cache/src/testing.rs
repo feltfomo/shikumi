@@ -61,3 +61,81 @@ pub fn rows(database: &Database) -> Vec<Cached> {
     };
     database.read(listed).expect("a test's database reads")
 }
+
+/// a cache of a test's own with one output in its front tier, for this crate's tests.
+#[cfg(test)]
+pub(crate) mod planted {
+    use std::path::PathBuf;
+
+    use shikumi_derivation::StorePath;
+    use shikumi_state::Database;
+
+    use super::{record, rows};
+    use crate::landing::{Landing, land};
+    use crate::{CacheDir, CacheError, Cached};
+
+    #[derive(Debug)]
+    pub(crate) struct Fixture {
+        _directory: tempfile::TempDir,
+        pub(crate) cache: CacheDir,
+        pub(crate) database: Database,
+        pub(crate) front: PathBuf,
+    }
+
+    /// a cache with one output recorded at a front-tier copy, `out`, holding one file.
+    pub(crate) fn fixture() -> (Fixture, Cached) {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = CacheDir::new(directory.path().join("cache"));
+        let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+        let front = directory.path().join("front").join("out");
+        std::fs::create_dir_all(&front).unwrap();
+        std::fs::write(front.join("lib.rlib"), "!<arch>\n").unwrap();
+        let row = record(&database, &front, "out");
+        (
+            Fixture {
+                _directory: directory,
+                cache,
+                database,
+                front,
+            },
+            row,
+        )
+    }
+
+    pub(crate) fn row(fixture: &Fixture, path: &StorePath) -> Option<Cached> {
+        crate::testing::row(&fixture.database, path)
+    }
+
+    /// every row's copy is where it says, whole, and every stable name is a row's.
+    pub(crate) fn consistent(fixture: &Fixture) {
+        let rows = rows(&fixture.database);
+        for row in &rows {
+            let copy = row.copy(&fixture.cache);
+            assert!(
+                row.stats.hold(&copy),
+                "{} is recorded at {}, which doesn't hold it",
+                row.path,
+                copy.display()
+            );
+        }
+        if let Ok(entries) = std::fs::read_dir(fixture.cache.names()) {
+            for entry in entries {
+                let name = entry.unwrap().file_name();
+                assert!(
+                    rows.iter()
+                        .any(|row| row.path.base_name() == name.to_string_lossy()),
+                    "{name:?} is a stable name no row names"
+                );
+            }
+        }
+    }
+
+    pub(crate) fn land_one(fixture: &Fixture, path: &StorePath) -> Result<Landing, CacheError> {
+        land(
+            &fixture.cache,
+            &fixture.database,
+            std::slice::from_ref(path),
+        )
+        .map(|mut landed| landed.each.remove(0))
+    }
+}
