@@ -46,7 +46,7 @@ impl CacheDir {
 
     /// the directory for this user, under [`shikumi_state::cache_home`].
     pub fn for_user() -> Result<Self, StateError> {
-        let base = shikumi_state::cache_home().ok_or(StateError::NoStateDirectory)?;
+        let base = shikumi_state::cache_home().ok_or(StateError::NoCacheDirectory)?;
         Ok(Self::in_home(&base))
     }
 
@@ -669,6 +669,40 @@ mod tests {
         let roots = Path::new("/w");
         assert!(!waits(&database, |write| register_worktree(write, roots)));
         assert!(!waits(&database, |write| write.forget_worktree(roots)));
+    }
+
+    // a user with neither variable set is told which one the cache reads. the environment is the
+    // child's alone, so no other test sees it.
+    #[test]
+    fn a_missing_home_names_the_variables_the_cache_reads() {
+        let ran = shikumi_testing::rerun(
+            "index::tests::a_missing_home_names_the_variables_the_cache_reads_inside",
+        )
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("HOME")
+        .output()
+        .unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&ran.stdout),
+            String::from_utf8_lossy(&ran.stderr),
+        );
+        assert!(
+            ran.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{stderr}"
+        );
+    }
+
+    #[test]
+    #[ignore = "run with no home by a_missing_home_names_the_variables_the_cache_reads"]
+    fn a_missing_home_names_the_variables_the_cache_reads_inside() {
+        assert!(
+            std::env::var_os("HOME").is_none(),
+            "run only by the test that takes its home away"
+        );
+        assert_eq!(
+            CacheDir::for_user().unwrap_err().to_string(),
+            "neither XDG_CACHE_HOME nor HOME is set, so there's no directory for Shikumi's cache"
+        );
     }
 
     // the output cache is under the cache home every cache of Shikumi's shares.

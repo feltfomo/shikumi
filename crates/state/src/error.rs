@@ -39,6 +39,8 @@ pub enum StateError {
     /// neither `XDG_STATE_HOME` nor `HOME` is set, so there's no per-user directory to keep the
     /// database in.
     NoStateDirectory,
+    /// neither `XDG_CACHE_HOME` nor `HOME` is set, so there's nowhere for Shikumi's cache.
+    NoCacheDirectory,
     /// the runtime shut down before a blocking transaction could run.
     Cancelled,
     /// the transaction a write was grouped into failed as a whole, so nothing in it committed.
@@ -92,6 +94,9 @@ impl fmt::Display for StateError {
             ),
             Self::NoStateDirectory => f.write_str(
                 "neither XDG_STATE_HOME nor HOME is set, so there's no per-user state directory",
+            ),
+            Self::NoCacheDirectory => f.write_str(
+                "neither XDG_CACHE_HOME nor HOME is set, so there's no directory for Shikumi's cache",
             ),
             Self::Cancelled => {
                 f.write_str("the runtime shut down before a state transaction could run")
