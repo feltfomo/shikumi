@@ -26,7 +26,7 @@ pub fn executables_dir(root: &std::path::Path) -> std::path::PathBuf {
 /// the directory in a worktree that every generation's own is in.
 const SHARED: &str = ".shikumi";
 
-pub use pending::PendingGeneration;
+pub use pending::{NamedSource, PendingGeneration};
 pub use readdress::{ReaddressError, Readdressed, output_address, readdress, readdress_with};
 pub use roots::{
     Asking, FANOUT, Generation, Generations, PrintedRoot, Rooted, Written, add_manifest,

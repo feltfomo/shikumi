@@ -1,17 +1,19 @@
-//! a plan's inputs into the store. the ones a build's hold found missing are added or built
-//! before any unit reads them, so every unit finds what it reads valid and held.
+//! how a plan's inputs come to be where a build's units read them. a build of derivations reads the
+//! store: it adds each source its hold found missing before any unit starts, and has the daemon
+//! build each fetch before a unit reads it. a build in the owned sandbox reads disk: it shows each
+//! source from its tree, and `homing` downloads each fetch.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
 use std::sync::Arc;
 
-use shikumi_derivation::{StoreDerivation, StoreDir, StorePath};
+use shikumi_derivation::{StoreDerivation, StorePath};
 use shikumi_trace::{Chain, Resource, Step, Trace};
 use shikumi_transport::{BuildTarget, SourceNar, StoreTransport};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
-use crate::{EngineError, Input};
+use crate::owned::HeldBy;
+use crate::{EngineError, Input, Steps};
 
 /// what a hold has to cover for `inputs`. that's each added path, and each fetched derivation with
 /// its output, so whichever connection or process adds or builds one, it stays held.
@@ -27,83 +29,262 @@ pub(crate) fn held(inputs: &[Input]) -> impl Iterator<Item = &StorePath> {
 
 /// the added inputs a build in the owned sandbox, `owned`, shows its units from their trees on
 /// disk rather than the store, by path. a build of derivations has none.
-pub(crate) fn on_disk(inputs: &[Input], owned: bool) -> HashMap<StorePath, PathBuf> {
+pub(crate) fn on_disk(inputs: &[Input], owned: bool) -> HashMap<StorePath, HeldBy> {
     inputs
         .iter()
-        .filter_map(|input| match input {
+        .enumerate()
+        .filter_map(|(at, input)| match input {
             Input::Added {
                 address,
                 tree: Some(tree),
                 ..
-            } if owned => Some((address.path().clone(), tree.path().to_owned())),
+            } if owned => {
+                let tree = HeldBy::Tree {
+                    at: tree.path().to_owned(),
+                    input: at,
+                };
+                Some((address.path().clone(), tree))
+            }
             _ => None,
         })
         .collect()
 }
 
-/// the added inputs another step of the build adds rather than [`place`].
+/// where a build's units read what they need, which its executor decides, and so what of the plan's
+/// inputs the store has to be asked about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reads {
+    /// the store, where a daemon's build reads. everything a unit reads has to be there.
+    Store,
+    /// disk, where the owned sandbox shows it. only what a program may list has to be in the store.
+    Disk,
+}
+
+impl Reads {
+    /// what of `inputs` has a home to look up beside what the walk found: a download is the
+    /// cache's, and what a daemon's build fetches is the store's.
+    pub(crate) fn homed(self, inputs: &[Input]) -> Vec<StorePath> {
+        match self {
+            Self::Store => Vec::new(),
+            Self::Disk => fetched(inputs).cloned().collect(),
+        }
+    }
+
+    /// what the build holds in the store before its units, each once: the sources a program may
+    /// `list`, or, where units read from the store, every input, what was `found` there and what
+    /// the worktree's generations root.
+    pub(crate) fn held<'a>(
+        self,
+        inputs: &'a [Input],
+        listed: &BTreeSet<StorePath>,
+        found: impl Iterator<Item = &'a StorePath>,
+        rooted: &'a [StorePath],
+    ) -> Vec<StorePath> {
+        let every: BTreeSet<StorePath> = match self {
+            Self::Store => found.chain(held(inputs)).chain(rooted).cloned().collect(),
+            Self::Disk => listed.clone(),
+        };
+        every.into_iter().collect()
+    }
+
+    /// how the build brings `drvs`, the fetches it lacks, by what each gives. `first` are those
+    /// some unit left to run reads.
+    pub(crate) fn fetches(
+        self,
+        drvs: HashMap<StorePath, StoreDerivation>,
+        first: BTreeSet<StorePath>,
+    ) -> (Fetches, Placed, Unfetched) {
+        let paths = || drvs.keys().cloned();
+        match self {
+            Self::Store => {
+                let (placing, placed) = placings(paths(), None);
+                let none = Unfetched {
+                    paths: HashSet::new(),
+                    landing: mpsc::channel(1).1,
+                };
+                (Fetches::Built { drvs, placing }, placed, none)
+            }
+            Self::Disk => {
+                // each channel has room for every fetch, so neither side waits for the other.
+                let room = drvs.len().max(1);
+                let (asking, asks) = mpsc::channel(room);
+                let (there, landing) = mpsc::channel(room);
+                let (placing, placed) = placings(paths(), Some(asking));
+                let unfetched = Unfetched {
+                    paths: paths().collect(),
+                    landing,
+                };
+                let downloads = Fetches::Downloaded {
+                    drvs,
+                    placing,
+                    first,
+                    asks,
+                    there,
+                };
+                (downloads, placed, unfetched)
+            }
+        }
+    }
+}
+
+/// the plan's fetches on their way, beside the units, which wait only for the ones they read.
+pub(crate) enum Fetches {
+    /// the daemon builds each into the store.
+    Built {
+        drvs: HashMap<StorePath, StoreDerivation>,
+        placing: Placing,
+    },
+    /// the build downloads each, those in `first` at once and any other as a unit `asks` for it,
+    /// and says on `there` that it has it.
+    Downloaded {
+        drvs: HashMap<StorePath, StoreDerivation>,
+        placing: Placing,
+        first: BTreeSet<StorePath>,
+        asks: mpsc::Receiver<StorePath>,
+        there: mpsc::Sender<StorePath>,
+    },
+}
+
+/// the downloads a unit that reads one isn't ready without, and where the run hears of each.
+pub(crate) struct Unfetched {
+    pub(crate) paths: HashSet<StorePath>,
+    pub(crate) landing: mpsc::Receiver<StorePath>,
+}
+
+/// the added inputs another step of the build adds rather than [`add`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Apart<'a> {
-    /// those the owned sandbox shows from their trees on disk, added before any unit runs.
-    pub(crate) on_disk: &'a HashMap<StorePath, PathBuf>,
+    /// those the owned sandbox shows from their trees on disk, added only for what reads them from
+    /// the store.
+    pub(crate) on_disk: &'a HashMap<StorePath, HeldBy>,
     /// those a program may list, added in the batch before the first compile.
     pub(crate) listed: &'a BTreeSet<StorePath>,
 }
 
 impl Apart<'_> {
-    fn holds(&self, path: &StorePath) -> bool {
+    pub(crate) fn holds(&self, path: &StorePath) -> bool {
         self.on_disk.contains_key(path) || self.listed.contains(path)
     }
 }
 
-/// the paths [`place`] adds or builds for `inputs`, by `valid`, what the build's hold found. that's
-/// each added path the store lacks, and each fetched derivation's output it lacks, apart from
-/// those `apart` holds.
-pub(crate) fn placing(
+/// what each fetch of `inputs` gives.
+pub(crate) fn fetched(inputs: &[Input]) -> impl Iterator<Item = &StorePath> {
+    inputs.iter().filter_map(|input| match input {
+        Input::Fetched(drv) => Some(output(drv)),
+        Input::Added { .. } => None,
+    })
+}
+
+/// each fetch of `inputs` whose output `valid` lacks, by that output.
+pub(crate) fn unfetched(
     inputs: &[Input],
     valid: &BTreeSet<StorePath>,
-    apart: Apart<'_>,
-) -> BTreeSet<StorePath> {
+) -> HashMap<StorePath, StoreDerivation> {
     inputs
         .iter()
-        .map(|input| match input {
-            Input::Added { address, .. } => address.path(),
-            Input::Fetched(drv) => output(drv),
+        .filter_map(|input| match input {
+            Input::Fetched(drv) if !valid.contains(output(drv)) => {
+                Some((output(drv).clone(), (**drv).clone()))
+            }
+            _ => None,
         })
-        .filter(|path| !valid.contains(*path) && !apart.holds(path))
+        .collect()
+}
+
+/// every path [`place`] makes for `fetches`: each one's output, and its `.drv` where `valid`, what
+/// the build's hold found, lacked it. no unit reads a `.drv`, but the build added it all the same.
+pub(crate) fn placing<'a>(
+    fetches: impl IntoIterator<Item = &'a StoreDerivation>,
+    valid: &BTreeSet<StorePath>,
+) -> BTreeSet<StorePath> {
+    fetches
+        .into_iter()
+        .flat_map(|drv| [output(drv), drv.path()])
+        .filter(|path| !valid.contains(*path))
         .cloned()
         .collect()
 }
 
-/// every path [`place`] makes for `inputs`, by `valid`, what the build's hold found. that's what
-/// [`placing`] names, and each fetched derivation's `.drv` it writes that the store lacked. no unit
-/// reads a `.drv`, but the build added it all the same.
-pub(crate) fn adding(
+/// adds every source of `inputs` the store lacks, by `valid`, what the build's hold found, apart
+/// from those `apart` holds, and returns the paths and the NAR bytes it sent. it's one request,
+/// before any unit starts, since an add is a write no compiler may run beside.
+pub(crate) async fn add<T: StoreTransport>(
+    store: &T,
     inputs: &[Input],
     valid: &BTreeSet<StorePath>,
     apart: Apart<'_>,
-) -> BTreeSet<StorePath> {
-    let mut adding = placing(inputs, valid, apart);
-    adding.extend(inputs.iter().filter_map(|input| match input {
-        Input::Fetched(drv) if !valid.contains(output(drv)) && !valid.contains(drv.path()) => {
-            Some(drv.path().clone())
-        }
-        _ => None,
-    }));
-    adding
+    mut steps: Steps<'_>,
+) -> Result<(Vec<StorePath>, u64), EngineError> {
+    let adds: Vec<SourceNar> = inputs
+        .iter()
+        .filter(|input| match input {
+            Input::Added { address, .. } => {
+                !valid.contains(address.path()) && !apart.holds(address.path())
+            }
+            Input::Fetched(_) => false,
+        })
+        .filter_map(nar_of)
+        .collect();
+    if adds.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let sent = adds.iter().map(|source| source.nar_size).sum();
+    let paths = adds
+        .iter()
+        .map(|source| source.address.path().clone())
+        .collect();
+    steps.time(Step::SourceAdd, store.add_sources(adds)).await?;
+    Ok((paths, sent))
 }
 
-/// each path [`place`] adds or builds, as the store comes to have it, with what released it. a
-/// unit that reads one waits on it. a unit waits for its own inputs alone, so one slow download
-/// holds back the units that read it and no others.
-pub(crate) struct Placed(HashMap<StorePath, watch::Receiver<Option<Chain>>>);
+/// adds each of `wanted`, which the store lacks, that `inputs` has as a source, and holds it in
+/// `hold`. returns those it added, and those `inputs` doesn't have.
+pub(crate) async fn add_wanted<T: StoreTransport>(
+    store: &T,
+    inputs: &[Input],
+    wanted: Vec<StorePath>,
+    hold: &T::Hold,
+    mut steps: Steps<'_>,
+) -> Result<(Vec<StorePath>, Vec<StorePath>), EngineError> {
+    let sources: HashMap<&StorePath, &Input> = inputs
+        .iter()
+        .filter_map(|input| match input {
+            Input::Added { address, .. } => Some((address.path(), input)),
+            Input::Fetched(_) => None,
+        })
+        .collect();
+    let (adding, missing): (Vec<StorePath>, Vec<StorePath>) = wanted
+        .into_iter()
+        .partition(|path| sources.contains_key(path));
+    if !adding.is_empty() {
+        let adds = adding
+            .iter()
+            .filter_map(|path| nar_of(sources[path]))
+            .collect();
+        steps.time(Step::SourceAdd, store.add_sources(adds)).await?;
+        store.hold(hold, &adding).await?;
+    }
+    Ok((adding, missing))
+}
 
-/// [`place`]'s side of [`Placed`]. dropped with a path unsent, as a failed placing drops it, it
+/// each fetch the build makes, as it's there to read, with what released it. a unit that reads one
+/// waits on it. a unit waits for its own inputs alone, so one slow download holds back the units
+/// that read it and no others.
+pub(crate) struct Placed {
+    paths: HashMap<StorePath, watch::Receiver<Option<Chain>>>,
+    /// where a unit asks for one, for a build that fetches only what a unit reads.
+    asks: Option<mpsc::Sender<StorePath>>,
+}
+
+/// the fetching side of [`Placed`]. dropped with a path unsent, as a failed fetch drops it, it
 /// tells every unit waiting on that path that it never will be.
 pub(crate) struct Placing(HashMap<StorePath, watch::Sender<Option<Chain>>>);
 
-/// both sides for `paths`, what [`placing`] names.
-pub(crate) fn placings(paths: BTreeSet<StorePath>) -> (Placing, Placed) {
+/// both sides for the fetches `paths`, each asked for on `asks` where there's one.
+fn placings(
+    paths: impl ExactSizeIterator<Item = StorePath>,
+    asks: Option<mpsc::Sender<StorePath>>,
+) -> (Placing, Placed) {
     let mut sending = HashMap::with_capacity(paths.len());
     let mut waiting = HashMap::with_capacity(paths.len());
     for path in paths {
@@ -111,35 +292,41 @@ pub(crate) fn placings(paths: BTreeSet<StorePath>) -> (Placing, Placed) {
         sending.insert(path.clone(), send);
         waiting.insert(path, wait);
     }
-    (Placing(sending), Placed(waiting))
+    (
+        Placing(sending),
+        Placed {
+            paths: waiting,
+            asks,
+        },
+    )
 }
 
 impl Placing {
-    fn placed(&self, path: &StorePath, chain: &Chain) {
-        if let Some(send) = self.0.get(path) {
-            send.send_replace(Some(chain.clone()));
-        }
-    }
-
     /// `path`'s side alone, for the fetch that places it to send from its own task.
-    fn take(&mut self, path: &StorePath) -> Option<watch::Sender<Option<Chain>>> {
+    pub(crate) fn take(&mut self, path: &StorePath) -> Option<watch::Sender<Option<Chain>>> {
         self.0.remove(path)
     }
 }
 
 impl Placed {
-    /// waits until the store has each of `inputs` the build places, and adds what released each
-    /// to `chain`. an input the build doesn't place, the store had already.
+    /// waits until each of `inputs` the build fetches is there, and adds what released each to
+    /// `chain`. an input the build doesn't fetch was there already.
     pub(crate) async fn wait(
         &self,
         inputs: impl IntoIterator<Item = &StorePath>,
         chain: &mut Chain,
     ) -> Result<(), EngineError> {
         for input in inputs {
-            let Some(placed) = self.0.get(input) else {
+            let Some(placed) = self.paths.get(input) else {
                 continue;
             };
             let mut placed = placed.clone();
+            if let Some(asks) = &self.asks
+                && placed.borrow().is_none()
+            {
+                // the fetching side takes every ask until no unit is left.
+                let _ = asks.send(input.clone()).await;
+            }
             let placed = placed.wait_for(Option::is_some).await.map_err(|_| {
                 EngineError::Plan("the build's inputs were never placed".to_owned())
             })?;
@@ -160,144 +347,65 @@ fn fetches_at_once(operations: Option<NonZeroUsize>, fetches: NonZeroUsize) -> N
     })
 }
 
-/// adds every input the store lacks, by `valid`, what the build's hold found, apart from those
-/// `apart` holds. beside that, since neither reads the other, it builds every fetch whose output
-/// the store lacks. returns the NAR bytes the adds sent.
+/// has the daemon build each of `fetches`, for a build of derivations.
 ///
-/// each fetch is a build of its own, started as soon as there's room for it, so a unit that reads
-/// one fetch waits for that one alone. `chain` is what released the hold's answer. each path is
-/// sent to `placing` with what released it once the store has it. once all are, `chain` is what
-/// released them all.
+/// each is a build of its own, started as soon as there's room for it, so a unit that reads one
+/// waits for that one alone. `chain` is what released the hold's answer. each path is sent to
+/// `placing` with what released it once the store has it. once all are, `chain` is what released
+/// them all.
 pub(crate) async fn place<T>(
     store: &Arc<T>,
-    inputs: &[Input],
-    valid: &BTreeSet<StorePath>,
-    apart: Apart<'_>,
+    fetches: Vec<StoreDerivation>,
     trace: &Arc<Trace>,
     chain: &mut Chain,
     mut placing: Placing,
-) -> Result<u64, EngineError>
+) -> Result<(), EngineError>
 where
     T: StoreTransport + Send + Sync + 'static,
 {
-    let mut adds = Vec::new();
-    let mut sent = 0;
-    let mut missing: Vec<&StoreDerivation> = Vec::new();
-    for input in inputs {
-        match input {
-            Input::Added { address, .. } => {
-                if !valid.contains(address.path()) && !apart.holds(address.path()) {
-                    let source = nar_of(input).expect("an added input has a NAR");
-                    sent += source.nar_size;
-                    adds.push(source);
-                }
-            }
-            Input::Fetched(drv) => {
-                if !valid.contains(output(drv)) {
-                    missing.push(drv);
-                }
-            }
-        }
-    }
-    // each fetch's task sends its own output's placing, so it's split from the adds' here.
-    let mut fetching_jobs: Vec<(StoreDerivation, Option<watch::Sender<Option<Chain>>>)> = missing
-        .iter()
-        .map(|drv| ((*drv).clone(), placing.take(output(drv))))
-        .collect();
-    let (mut added, mut fetched) = (chain.clone(), chain.clone());
-    let adding = async {
-        if !adds.is_empty() {
-            let paths: Vec<StorePath> = adds
-                .iter()
-                .map(|source| source.address.path().clone())
-                .collect();
-            trace
-                .time_step(&mut added, Step::SourceAdd, None, store.add_sources(adds))
-                .await?;
-            for path in &paths {
-                placing.placed(path, &added);
-            }
-        }
-        Ok::<_, EngineError>(())
+    let Some(count) = NonZeroUsize::new(fetches.len()) else {
+        return Ok(());
     };
-    let fetching = async {
-        let Some(fetches) = NonZeroUsize::new(missing.len()) else {
-            return Ok(());
-        };
-        trace
-            .time_step(
-                &mut fetched,
-                Step::DrvWrite,
-                None,
-                store.add_derivations(&missing),
-            )
-            .await?;
-        let asked = trace.now();
-        let mut jobs: Vec<Option<_>> = fetching_jobs.drain(..).map(Some).collect();
-        let independent = vec![Vec::new(); jobs.len()];
-        let room = fetches_at_once(store.operations(), fetches);
-        let built = shikumi_parallel::batch::tasks(room, &independent, |at| {
-            let (drv, sending): (StoreDerivation, Option<watch::Sender<Option<Chain>>>) =
-                jobs[at].take().expect("each fetch starts once");
-            let (store, trace, mut chain) = (Arc::clone(store), Arc::clone(trace), fetched.clone());
-            async move {
-                // a fetch starts once there's room among the store's connections for it to hold.
-                chain.queued(Resource::Connection, asked, trace.now());
-                let target = BuildTarget {
-                    derivation: drv.path().clone(),
-                    outputs: BTreeSet::from([shikumi_action::output().clone()]),
-                };
-                // a download, which uses no cores. the daemon's `max-jobs` paces its builds.
-                trace
-                    .time_step(&mut chain, Step::Build, None, store.build(&[target], None))
-                    .await?;
-                // the units reading this fetch go now, whatever the others' downloads take.
-                if let Some(sending) = sending {
-                    sending.send_replace(Some(chain.clone()));
-                }
-                Ok::<_, shikumi_transport::TransportError>(chain)
-            }
-        })
-        .await?;
-        fetched.join_all(&built);
-        Ok::<_, EngineError>(())
-    };
-    tokio::try_join!(adding, fetching)?;
-    *chain = added;
-    chain.join(&fetched);
-    Ok(sent)
-}
-
-/// adds the inputs at `shown`, by their place in `inputs`, and returns the NAR bytes it sent.
-/// they're the added inputs the owned sandbox shows its units from disk that the build's hold
-/// found missing.
-///
-/// an output can name one, as a test executable names its package through `CARGO_MANIFEST_DIR`,
-/// and a program run right after the build reads it in the store. so the build adds them in one
-/// request before any unit runs, as a step of its own. what it sends follows the edit, not what
-/// the build makes.
-pub(crate) async fn add_shown<T: StoreTransport>(
-    store: &T,
-    dir: &StoreDir,
-    inputs: &[Input],
-    shown: &[usize],
-    trace: &Trace,
-    chain: &mut Chain,
-) -> Result<u64, EngineError> {
-    let adds: Vec<SourceNar> = shown.iter().filter_map(|&at| nar_of(&inputs[at])).collect();
-    if adds.is_empty() {
-        return Ok(0);
-    }
-    let sent = adds.iter().map(|source| source.nar_size).sum();
-    let paths: Vec<StorePath> = adds
-        .iter()
-        .map(|source| source.address.path().clone())
-        .collect();
+    let missing: Vec<&StoreDerivation> = fetches.iter().collect();
     trace
-        .time_step(chain, Step::SourceAdd, None, store.add_sources(adds))
+        .time_step(chain, Step::DrvWrite, None, store.add_derivations(&missing))
         .await?;
-    crate::added(trace, dir, &paths);
-    Ok(sent)
+    let asked = trace.now();
+    // each fetch's task sends its own output's placing.
+    let mut jobs: Vec<Option<_>> = fetches
+        .into_iter()
+        .map(|drv| {
+            let sending = placing.take(output(&drv));
+            Some((drv, sending))
+        })
+        .collect();
+    let independent = vec![Vec::new(); jobs.len()];
+    let room = fetches_at_once(store.operations(), count);
+    let built = shikumi_parallel::batch::tasks(room, &independent, |at| {
+        let (drv, sending): (StoreDerivation, Option<watch::Sender<Option<Chain>>>) =
+            jobs[at].take().expect("each fetch starts once");
+        let (store, trace, mut chain) = (Arc::clone(store), Arc::clone(trace), chain.clone());
+        async move {
+            // a fetch starts once there's room among the store's connections for it to hold.
+            chain.queued(Resource::Connection, asked, trace.now());
+            let target = BuildTarget {
+                derivation: drv.path().clone(),
+                outputs: BTreeSet::from([shikumi_action::output().clone()]),
+            };
+            // a download, which uses no cores. the daemon's `max-jobs` paces its builds.
+            trace
+                .time_step(&mut chain, Step::Build, None, store.build(&[target], None))
+                .await?;
+            // the units reading this fetch go now, whatever the others' downloads take.
+            if let Some(sending) = sending {
+                sending.send_replace(Some(chain.clone()));
+            }
+            Ok::<_, shikumi_transport::TransportError>(chain)
+        }
+    })
+    .await?;
+    chain.join_all(&built);
+    Ok(())
 }
 
 /// what adds each input at `listed`, by its place in `inputs`, that `valid`, what the build's hold
@@ -320,7 +428,7 @@ pub(crate) fn listed_sources(
 }
 
 /// what adds `input` to the store, if it's an added one.
-fn nar_of(input: &Input) -> Option<SourceNar> {
+pub(crate) fn nar_of(input: &Input) -> Option<SourceNar> {
     match input {
         Input::Added {
             address,
@@ -347,7 +455,9 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    use shikumi_derivation::{Derivation, FixedHash, Ingestion, Outputs, Sha256, StoreName};
+    use shikumi_derivation::{
+        Derivation, FixedHash, Ingestion, Outputs, Sha256, StoreDir, StoreName,
+    };
     use shikumi_transport::{MemoryStore, Operation};
 
     fn fetch(name: &str) -> StoreDerivation {
@@ -372,12 +482,8 @@ mod tests {
         let inputs =
             [&missing, &drv_held, &output_held].map(|drv| Input::Fetched(Box::new(drv.clone())));
         let valid = BTreeSet::from([drv_held.path().clone(), output(&output_held).clone()]);
-        let (on_disk, listed) = (HashMap::new(), BTreeSet::new());
-        let apart = Apart {
-            on_disk: &on_disk,
-            listed: &listed,
-        };
-        let adding = adding(&inputs, &valid, apart);
+        let fetches = unfetched(&inputs, &valid);
+        let adding = placing(fetches.values(), &valid);
         assert_eq!(
             adding,
             BTreeSet::from([
@@ -388,25 +494,25 @@ mod tests {
             "the build's added paths for its fetches"
         );
         // the units wait only on what they read, a fetch's output, never its `.drv`.
-        assert!(!placing(&inputs, &valid, apart).contains(missing.path()));
+        assert!(!fetches.contains_key(missing.path()));
     }
 
     fn added(name: &str) -> Input {
-        let bytes = name.as_bytes().to_vec();
+        let nar = shikumi_derivation::NarNode::regular(false, name.as_bytes().to_vec())
+            .to_nar()
+            .unwrap();
         let address = StoreDir::default()
             .source_address(
                 &StoreName::new(name).unwrap(),
-                Sha256::digest(&bytes),
+                nar.hash,
                 shikumi_derivation::References::default(),
             )
             .unwrap();
+        let bytes: Arc<[u8]> = nar.bytes.into();
         Input::Added {
             address,
-            nar_size: 1,
-            nar: Arc::new(move || {
-                let bytes = bytes.clone();
-                shikumi_transport::produced(move |out| out.write_all(&bytes))
-            }),
+            nar_size: bytes.len() as u64,
+            nar: Arc::new(move || Box::new(std::io::Cursor::new(bytes.clone()))),
             tree: None,
         }
     }
@@ -419,10 +525,9 @@ mod tests {
     }
 
     // a source a program may list goes in the batch before the first compile, with the listed
-    // units' outputs, never in the hold's placing beside the units. the store has it before any
-    // compile starts, and nothing adds it twice. one the store has goes in neither.
+    // units' outputs, and nothing adds it twice. one the store has goes in neither.
     #[test]
-    fn a_listed_input_is_added_by_the_batch_and_not_beside_the_units() {
+    fn a_listed_input_is_added_by_the_batch_alone() {
         let inputs = [added("listed"), added("plain"), added("held")];
         let valid = BTreeSet::from([path_of(&inputs[2])]);
         let on_disk = HashMap::new();
@@ -431,10 +536,21 @@ mod tests {
             on_disk: &on_disk,
             listed: &listed,
         };
+        let store = MemoryStore::default();
+        let trace = Trace::start();
+        let (added, _) = runtime()
+            .block_on(add(
+                &store,
+                &inputs,
+                &valid,
+                apart,
+                Steps::new(&trace, &mut Chain::start()),
+            ))
+            .unwrap();
         assert_eq!(
-            placing(&inputs, &valid, apart),
-            BTreeSet::from([path_of(&inputs[1])]),
-            "what the hold's placing adds beside the units"
+            added,
+            [path_of(&inputs[1])],
+            "what's added before the batch"
         );
         let batch: Vec<StorePath> = listed_sources(&inputs, &[0, 2], &valid)
             .iter()
@@ -458,20 +574,11 @@ mod tests {
         trace: &Arc<Trace>,
         checking: impl FnOnce(Placed) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>,
     ) {
-        let inputs: Vec<Input> = fetches
-            .iter()
-            .map(|drv| Input::Fetched(Box::new(drv.clone())))
-            .collect();
-        let (valid, on_disk, listed) = (BTreeSet::new(), HashMap::new(), BTreeSet::new());
-        let apart = Apart {
-            on_disk: &on_disk,
-            listed: &listed,
-        };
-        let paths = placing(&inputs, &valid, apart);
-        let (sending, placed) = placings(paths);
+        let paths: Vec<StorePath> = fetches.iter().map(|drv| output(drv).clone()).collect();
+        let (sending, placed) = placings(paths.into_iter(), None);
         runtime().block_on(async {
             let mut chain = Chain::start();
-            let placed_all = place(store, &inputs, &valid, apart, trace, &mut chain, sending);
+            let placed_all = place(store, fetches.to_vec(), trace, &mut chain, sending);
             let (placed_all, ()) = tokio::join!(placed_all, checking(placed));
             placed_all.unwrap();
         });

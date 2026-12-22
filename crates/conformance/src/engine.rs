@@ -363,9 +363,8 @@ pub(crate) async fn engine<T: StoreTransport + Send + Sync + 'static>(
                 dir: shikumi_cache::CacheDir::new(work.join("cache")),
                 handed: shikumi_engine::WorkPlace::on_disk(work.join("handed")),
                 locks: shikumi_state::locks::Locks::at(&work.join("locks")),
+                fetching: shikumi_engine::Fetching::on_disk(work.join("fetches")),
             },
-            // the VM's own Nix configuration, read as `shikumi build` reads it, so every
-            // implementation's command and its output are exercised here.
             sessions: None,
             machine: None,
             cores: NonZeroUsize::new(4).expect("four isn't zero"),
@@ -600,6 +599,7 @@ async fn confirmation<T: StoreTransport + Send + Sync + 'static>(
         .confirm(
             &sandboxed.units[0].output,
             &plan.action_in(0, &[], "opt0-other")?,
+            &[],
             &trace,
             shikumi_trace::Chain::start(),
         )
@@ -621,6 +621,7 @@ async fn confirmation<T: StoreTransport + Send + Sync + 'static>(
         .confirm(
             &sandboxed.units[0].output,
             &empty,
+            &[],
             &trace,
             shikumi_trace::Chain::start(),
         )
@@ -654,6 +655,7 @@ async fn confirmation<T: StoreTransport + Send + Sync + 'static>(
         .confirm(
             &asserted.units[0].output,
             &random.action_in(0, &[], "opt0")?,
+            &[],
             &trace,
             shikumi_trace::Chain::start(),
         )

@@ -8,6 +8,8 @@ mod closure;
 mod confirm;
 mod derive;
 mod fetch;
+mod gaps;
+mod homing;
 mod ingest;
 mod inputs;
 mod jobserver;
@@ -54,11 +56,13 @@ pub use shikumi_sandbox::WatchLimit;
 use shikumi_sandbox::{Availability, Cause, Sandbox, SandboxError};
 use shikumi_state::{Database, StateError};
 pub use shikumi_trace::Executor;
-use shikumi_trace::{Chain, Outcome, Seed, Trace};
+use shikumi_trace::{Chain, Outcome, Seed, Step, Trace};
 use shikumi_transport::{StoreTransport, TransportError};
 
 pub use aside::{has_set_aside, remove_set_aside};
 pub use fetch::{FetchError, Resolver, fetch};
+pub use gaps::Excepted;
+pub use homing::Fetching;
 pub use ingest::{
     Ingested, KeptRuns, Owner, Running, adopt, running, running_lock, wait as wait_for_owner,
 };
@@ -146,12 +150,6 @@ impl Sessions {
         }
     }
 
-    /// a sessions directory beside the worktree's roots, which no build writes and a build sets
-    /// aside for the remover where it finds one.
-    pub(crate) fn older(&self) -> PathBuf {
-        self.worktree.join("sessions")
-    }
-
     /// the lock file of `key`'s slot, which a run holds from taking the slot until its session is
     /// kept or given back.
     pub fn key_lock(&self, key: &shikumi_derivation::Sha256) -> PathBuf {
@@ -175,6 +173,8 @@ pub struct Cache {
     pub handed: WorkPlace,
     /// the user's locks, which each build opens its compile window in.
     pub locks: shikumi_state::locks::Locks,
+    /// where what a build downloads goes until an owner lands it.
+    pub fetching: Fetching,
 }
 
 impl Cache {
@@ -238,6 +238,8 @@ pub enum EngineError {
         unit: String,
         missing: Vec<StorePath>,
     },
+    /// a fetch of the plan's failed.
+    Fetch(FetchError),
     /// a store path the plan's programs run from isn't in the store.
     ToolGone(String),
     /// what a build handed the owner it started isn't what the owner was told it is.
@@ -251,7 +253,7 @@ pub enum EngineError {
     },
     /// the worktree's registration, which the build's roots wait for, didn't land.
     Registration(String),
-    /// a build that failed, with what went wrong with its warm state on the way.
+    /// a build that failed, with what went wrong on the way beside its error.
     Warned {
         error: Box<EngineError>,
         warnings: Vec<String>,
@@ -297,6 +299,7 @@ impl fmt::Display for EngineError {
                 }
                 f.write_str("; building again makes them")
             }
+            Self::Fetch(error) => error.fmt(f),
             Self::ToolGone(path) => write!(
                 f,
                 "{path}, which the build's programs run from, isn't in the store; whatever provides \
@@ -313,7 +316,7 @@ impl fmt::Display for EngineError {
             Self::Warned { error, warnings } => {
                 write!(f, "{error}")?;
                 for warning in warnings {
-                    write!(f, "\nwarm state: {warning}")?;
+                    write!(f, "\nwarning: {warning}")?;
                 }
                 Ok(())
             }
@@ -349,7 +352,7 @@ impl From<CacheError> for EngineError {
             CacheError::Io { path, source } => Self::Io { path, source },
             CacheError::State(error) => Self::State(error),
             CacheError::Transport(error) => Self::Transport(error),
-            CacheError::Name(_) => Self::Plan(error.to_string()),
+            CacheError::Name(_) | CacheError::Unaddressed(_) => Self::Plan(error.to_string()),
             CacheError::SelfReference(error) => Self::self_reference(&error.name.clone(), error),
         }
     }
@@ -399,6 +402,7 @@ impl EngineError {
             | Self::Unit { .. }
             | Self::Unadded { .. }
             | Self::Unrunnable { .. }
+            | Self::Fetch(_)
             | Self::ToolGone(_)
             | Self::Handed(_)
             | Self::Registration(_)
@@ -578,6 +582,9 @@ pub struct Built<H> {
     /// the outputs this build made and handed the cache, in path order. one it found there isn't
     /// among them, whichever tier its copy is in.
     pub handed: Vec<StorePath>,
+    /// whether the worktree has a generation named for its owner that no owner has written yet,
+    /// this build's or an earlier one's.
+    pub owed: bool,
     /// what the build's runs were seeded from.
     pub seeds: Seeds,
     /// whether the memory filesystem the build's work directory is on filled, which sent the
@@ -590,7 +597,8 @@ pub struct Built<H> {
     /// how many work products the runs' finished sessions kept from their seeds rather than made
     /// again, which is what shows a seed was used, not only given.
     pub reused: usize,
-    /// what went wrong with warm state, which is a cache: it costs speed and never fails a build.
+    /// what went wrong that cost speed, or was left for later, and failed nothing, such as a
+    /// session that couldn't be kept.
     pub warnings: Vec<String>,
     /// the inotify limit the owned sandbox's slots ran into, which costs speed and never fails a
     /// build.
@@ -608,6 +616,9 @@ pub struct Built<H> {
     /// the transport's own hold, which keeps every unit's output valid until the caller drops it,
     /// once it has rooted them.
     pub hold: H,
+    /// the outputs in the store a build in the owned sandbox reused, open so no collection takes
+    /// one. whoever roots them drops these after.
+    pub stored: Vec<std::fs::File>,
     pub spent: Spent,
 }
 
@@ -717,7 +728,6 @@ pub struct Engine<T> {
 pub(crate) struct Core<T> {
     pub(crate) store: Arc<Recording<T>>,
     pub(crate) dir: StoreDir,
-    pub(crate) database: Database,
     pub(crate) owned: Option<Owned>,
     /// one permit per unit or confirmation allowed to run at once, whichever executor runs it,
     /// each free one granted in [`queue::Priority`]'s order.
@@ -744,9 +754,13 @@ pub(crate) struct Core<T> {
     /// runs no derivation never reads it.
     pub(crate) options: tokio::sync::OnceCell<derive::OptionsRead>,
     pub(crate) closures: Closures,
-    pub(crate) cache: Cache,
-    /// the cache's directory with the database its rows are in.
-    pub(crate) cached: shikumi_cache::Cache,
+    /// the user's cache, with the state database, which everything of a build's reads and writes
+    /// through it.
+    pub(crate) cache: shikumi_cache::Cache,
+    /// [`Cache`]'s, as the engine was given them.
+    pub(crate) handed: WorkPlace,
+    pub(crate) locks: shikumi_state::locks::Locks,
+    pub(crate) fetching: Fetching,
     #[cfg(test)]
     pub(crate) probe: Arc<Probe>,
 }
@@ -918,9 +932,11 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
                 .unwrap_or(NonZeroU32::MIN);
         let core = Core {
             store: Arc::new(Recording::new(store, database.clone(), Adder::Build)),
-            cached: shikumi_cache::Cache::new(config.cache.dir.clone(), database.clone()),
+            cache: shikumi_cache::Cache::new(config.cache.dir, database),
+            handed: config.cache.handed,
+            locks: config.cache.locks,
+            fetching: config.cache.fetching,
             dir: config.dir,
-            database,
             owned,
             slots: queue::Queue::new(config.slots.get()),
             units: queue::Queue::new(config.slots.get().saturating_mul(2)),
@@ -929,7 +945,6 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
             cores,
             options: tokio::sync::OnceCell::new(),
             closures: Closures::default(),
-            cache: config.cache,
             #[cfg(test)]
             probe: Arc::default(),
         };
@@ -994,15 +1009,17 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
     }
 
     /// confirms an asserted output by building `action`, the action that asserted it, as a
-    /// derivation in its own output family. see [`confirm`] for what's refused.
+    /// derivation in its own output family. `inputs` are its plan's, which the store may lack:
+    /// those the action reads are added first. see [`confirm`] for what's refused.
     pub async fn confirm(
         &self,
         asserted: &StorePath,
         action: &shikumi_action::Action,
+        inputs: &[Input],
         trace: &Arc<Trace>,
         released: Chain,
     ) -> Result<(Confirmation, T::Hold), EngineError> {
-        confirm::confirm(&self.core, asserted, action, trace, released).await
+        confirm::confirm(&self.core, asserted, action, inputs, trace, released).await
     }
 }
 
@@ -1056,14 +1073,9 @@ pub async fn interruptible<F: Future>(
 /// that isn't there names none.
 pub fn linked(roots: &std::path::Path, dir: &StoreDir) -> std::io::Result<BTreeSet<String>> {
     let prefix = format!("{}/", dir.as_str());
-    let entries = match std::fs::read_dir(roots) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
-        Err(error) => return Err(error),
-    };
     let mut linked = BTreeSet::new();
-    for entry in entries {
-        if let Ok(target) = std::fs::read_link(entry?.path())
+    for link in shikumi_state::listed(roots)? {
+        if let Ok(target) = std::fs::read_link(link)
             && let Some(target) = target.to_str()
             && target.starts_with(&prefix)
         {
@@ -1071,6 +1083,23 @@ pub fn linked(roots: &std::path::Path, dir: &StoreDir) -> std::io::Result<BTreeS
         }
     }
     Ok(linked)
+}
+
+/// where a piece of a build's work says what it did: the trace, and the chain its steps follow on.
+pub(crate) struct Steps<'a> {
+    pub(crate) trace: &'a Trace,
+    pub(crate) chain: &'a mut Chain,
+}
+
+impl<'a> Steps<'a> {
+    pub(crate) fn new(trace: &'a Trace, chain: &'a mut Chain) -> Self {
+        Self { trace, chain }
+    }
+
+    /// times `work` as the next step, for no unit.
+    pub(crate) async fn time<R>(&mut self, step: Step, work: impl Future<Output = R>) -> R {
+        self.trace.time_step(self.chain, step, None, work).await
+    }
 }
 
 /// records `paths` in `trace` as store paths the build added, so its build line names them.
@@ -1085,6 +1114,18 @@ pub(crate) fn added<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // a failed build's warnings are of whatever went wrong beside its error, warm state or not.
+    #[test]
+    fn a_failed_build_s_warnings_follow_its_error() {
+        let failed = EngineError::Warned {
+            error: Box::new(EngineError::Plan("no units".to_owned())),
+            warnings: vec!["a download waited".to_owned()],
+        };
+        let said = failed.to_string();
+        let lines: Vec<&str> = said.lines().collect();
+        assert_eq!(lines.last(), Some(&"warning: a download waited"), "{said}");
+    }
 
     /// says which thread dropped it.
     struct Telling(std::sync::mpsc::Sender<std::thread::ThreadId>);
@@ -1161,6 +1202,7 @@ mod tests {
                 disk: Some(PathBuf::from("/home/handed")),
             },
             locks: shikumi_state::locks::Locks::at(directory.path()),
+            fetching: Fetching::on_disk(directory.path().join("fetches")),
         };
         let row = |front: Option<&str>| shikumi_cache::Cached {
             path: StorePath::from_base_name("00000000000000000000000000000000-out").unwrap(),

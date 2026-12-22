@@ -405,7 +405,7 @@ impl Closures {
     /// every path `inputs` refer to, themselves included, or `None` if the table doesn't know
     /// one of them yet. the union is made after the lock is let go, since it needs only the kept
     /// closures, which nothing changes once they're made.
-    fn known(&self, inputs: &BTreeSet<StorePath>) -> Option<Arc<Closure>> {
+    pub(crate) fn known(&self, inputs: &BTreeSet<StorePath>) -> Option<Arc<Closure>> {
         let table = self.read();
         let mut kept = Vec::with_capacity(inputs.len());
         for input in inputs {

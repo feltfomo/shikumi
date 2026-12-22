@@ -1014,6 +1014,10 @@ fn plan(
             let (rlim_cur, rlim_max) = limit.raw();
             libc::rlimit { rlim_cur, rlim_max }
         }),
+        file_limit: spec.file_bytes.map(|bytes| libc::rlimit {
+            rlim_cur: bytes,
+            rlim_max: bytes,
+        }),
     };
     Ok(Planned {
         run,
@@ -1744,6 +1748,7 @@ pub(crate) async fn probe(root: &Path) -> Result<(), Cause> {
         hostname: "localhost".to_owned(),
         uid: 1000,
         gid: 100,
+        file_bytes: None,
     };
     // the view is mounted as every slot's is. its size doesn't change whether it mounts.
     let view = crate::View {
@@ -2133,6 +2138,7 @@ mod tests {
                 hostname: "localhost".to_owned(),
                 uid: 1000,
                 gid: 100,
+                file_bytes: None,
             }
         }
     }
@@ -3051,6 +3057,7 @@ mod tests {
             hostname: "localhost".to_owned(),
             uid: 1000,
             gid: 100,
+            file_bytes: None,
         }
     }
 
@@ -4258,6 +4265,7 @@ mod tests {
             hostname: "localhost".to_owned(),
             uid: 1000,
             gid: 100,
+            file_bytes: None,
         }
     }
 

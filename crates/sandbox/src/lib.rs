@@ -64,6 +64,9 @@ pub struct Spec {
     /// the user and group the program runs as inside, which the caller's own map to.
     pub uid: u32,
     pub gid: u32,
+    /// the most bytes any one file the program writes may hold, none for no limit. a write past it
+    /// kills the program with SIGXFSZ.
+    pub file_bytes: Option<u64>,
 }
 
 /// host paths bound read-only into the slot's [`View`], each at its name there. they're handed as

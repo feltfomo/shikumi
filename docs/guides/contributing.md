@@ -135,15 +135,17 @@ what each fixture and the baseline measure.
 ```
 cargo run -q -p shikumi-bench -- generate rust-workspace --seed 1 --out .runtime/bench/ws
 cargo run -q -p shikumi-bench -- generate overhead --shape chain --units 100 --out .runtime/bench/chain.json
-cargo run -q -p shikumi-bench -- cargo-baseline --seed 1 --work-dir .runtime/bench/work --out .runtime/bench/records.jsonl \
+work=$(mktemp -d)
+cargo run -q -p shikumi-bench -- cargo-baseline --seed 1 --work-dir "$work" --out .runtime/bench/records.jsonl \
   --commit "$(git rev-parse HEAD)" --repetition 0
 cargo run -q -p shikumi-bench -- validate .runtime/bench/records.jsonl
 ```
 
 Generating prints the fixture's digest. The baseline appends one JSON line per build to its `--out`
-file. Every command that measures names the commit it measures with and which run of its campaign it
-is, `--commit` and `--repetition`, and each record it writes holds both. `--help` on any subcommand
-lists its options.
+file. It refuses a work directory below a Cargo config that sets rustflags, as this repository's
+does, so its work goes outside the repository. Every command that measures names the commit it
+measures with and which run of its campaign it is, `--commit` and `--repetition`, and each record
+it writes holds both. `--help` on any subcommand lists its options.
 
 `shikumi-bench store populate`, `store gc` and `store delete` measure the store's own operations:
 they fill a store and free space in it, so they refuse to run unless `/etc/shikumi/disposable-store`

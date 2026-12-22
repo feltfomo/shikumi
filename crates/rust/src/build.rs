@@ -15,7 +15,7 @@ use shikumi_outputs::{Generation, Generations};
 use shikumi_parallel::process::OnDrop;
 use shikumi_state::{Database, StateDir};
 use shikumi_trace::{BuildLine, Chain, Outcome, Release, Resource, Step, Trace};
-use shikumi_transport::{Endpoint, StoreTransport, WorkerStore};
+use shikumi_transport::{Endpoint, WorkerStore};
 
 use crate::{HostVariable, Planned, RustError, RustPlan, Selection, Toolchain};
 
@@ -42,8 +42,8 @@ pub struct Request {
     /// where to write rust-project.json for the finished build, if anywhere.
     pub rust_project: Option<PathBuf>,
     /// the `shikumi` program a build starts the worktree's ingest owner with, `shikumi ingest`,
-    /// to hand it the adds that hadn't landed when the units were done. without one, the build
-    /// waits for them.
+    /// to finish what the build leaves it. without one, the build does that itself before it
+    /// returns.
     pub owner: Option<PathBuf>,
     /// set once the build is asked to stop and save what it finished, as a first Ctrl-C does.
     pub interrupt: Option<tokio::sync::watch::Receiver<bool>>,
@@ -73,7 +73,7 @@ pub struct Report {
     pub handed: usize,
     /// whether the build seeded incremental sessions, and why not when it didn't.
     pub seeding: Seeding,
-    /// what went wrong with warm state, which cost speed and failed nothing.
+    /// what went wrong or was put off, which failed nothing.
     pub warnings: Vec<String>,
     /// the inotify limit the owned sandbox's slots ran into, which cost speed and failed
     /// nothing.
@@ -89,8 +89,8 @@ pub struct Report {
     /// how many runs' sessions the build handed the worktree's owner to keep. the owner counts
     /// what they reused, in its log and its trace.
     pub owner_keeps: usize,
-    /// each binary and test executable, at its path in the store, or, for one whose output was
-    /// handed over, at its stable place in the worktree, `.shikumi/bin/<package>/`.
+    /// each binary and test executable, at its path in the store, or, for one whose output the
+    /// cache is home to, at its stable place in the worktree, `.shikumi/bin/<package>/`.
     pub executables: Vec<Built>,
     /// what each unit's program printed when it ran and succeeded, such as rustc's warnings, by
     /// the unit's name, in plan order.
@@ -291,10 +291,6 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         .with_procfs(request.machine.procfs.clone()),
     );
     let caller = crate::ask::Caller::current()?;
-    // the store's connections open from the build's start, beside its planning, and whichever
-    // step asks the store first waits only for what's left of them. a build that never asks
-    // drops them when it ends, without waiting.
-    let _opening = Opening::start(store.clone(), trace.clone());
     let asking = crate::Asking {
         manifest: &request.manifest,
         selection: request.selection,
@@ -368,7 +364,8 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
     let memory = root.clone();
     let sessions = sessions_of(&cache, plan.root());
     let placing = async {
-        let placed = place((root, building), state, trace.waits()).await?;
+        let placed = place((root, building), state.clone(), trace.waits()).await?;
+        let fetching = shikumi_engine::Fetching::of(&state, memory.as_ref(), &placed.work);
         let engine = Engine::new(
             store.clone(),
             database.clone(),
@@ -378,14 +375,14 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
                 slots: request.slots,
                 cores: request.cores,
                 choice: request.choice,
-                cache: engine_cache(&cache, &placed.work, &locks),
+                cache: engine_cache(&cache, &placed.work, &locks, &fetching),
                 sessions: Some(sessions.clone()),
                 machine: memory.as_ref().map(|root| root.machine().clone()),
             },
         )
         .await
         .map_err(RustError::Engine)?;
-        Ok::<_, RustError>((placed, engine))
+        Ok::<_, RustError>((placed, fetching, engine))
     };
     let (registering, registered) = shikumi_engine::Registered::pending();
     let rooting = Rooting {
@@ -410,23 +407,23 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
     };
     let building = async {
         // the build holds `placed`, and with it the user's build lock, until it returns.
-        let (placed, (engine, fallback)) = trace
+        let (placed, fetching, (engine, fallback)) = trace
             .time_step(&mut made, Step::SandboxSetup, None, trace.watched(placing))
             .await?;
         // the install asks whether each cache tier's filesystem runs programs. the tiers the build
         // hands copies to are known once it's placed, so they're read beside the build and the
         // install, at its end, waits on no filesystem for them.
         let tiers_read = shikumi_parallel::start_blocking({
-            let cache = engine_cache(&cache, &placed.work, &locks);
+            let cache = engine_cache(&cache, &placed.work, &locks, &fetching);
             move || tiers_run(&cache)
         });
         let built = trace
             .watched(engine.build_rooted(plan.clone(), trace, made, &rooting))
             .await
             .map_err(RustError::Engine)?;
-        Ok::<_, RustError>((placed, engine, fallback, built, tiers_read))
+        Ok::<_, RustError>((placed, fetching, engine, fallback, built, tiers_read))
     };
-    let (placed, engine, fallback, mut built, tiers_read) =
+    let (placed, fetching, engine, fallback, mut built, tiers_read) =
         beside_registration(trace.watched(register), building).await?;
     let returned = trace.now();
     let mut generation = built.rooted_by.written().cloned();
@@ -447,11 +444,11 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
     built.units = units;
     // the worktree's owner keeps the runs' sessions, writes a generation the build named for it,
     // and lands what waits in the cache's front tier, so a build that handed anything, or found an
-    // earlier build's outputs still waiting, starts one.
+    // earlier build's outputs still waiting or its generation still owed, starts one.
     let keeps = match std::mem::replace(&mut built.rooted_by, RootedBy::Nothing) {
         RootedBy::Owner { keeps, .. } => Some(keeps),
         RootedBy::Nothing | RootedBy::Generation(_) => {
-            (!handed.is_empty() || !waiting.is_empty()).then(Vec::new)
+            (!handed.is_empty() || !waiting.is_empty() || built.owed).then(Vec::new)
         }
     };
     let seeding = if !plan.keeps_sessions() {
@@ -485,7 +482,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         records: None,
     };
     trace.step(&mut built.chain, Step::Results, None, returned, trace.now());
-    let handed_cache = engine_cache(&cache, &placed.work, &locks);
+    let handed_cache = engine_cache(&cache, &placed.work, &locks, &fetching);
     let back = trace
         .watched(hand_back(
             Made {
@@ -522,13 +519,14 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
             memory: memory.as_ref(),
         };
         let count = keeps.len();
-        // the build's hold keeps everything a pending path refers to until the worktree's owner
-        // holds it too, which it does across the owner's exec, before the build lets it go.
+        // the build's hold keeps what the generation it named has in the store until the
+        // worktree's owner holds it too, which it does across the owner's exec, before the build
+        // lets it go.
         match trace
             .watched(hand_to_owner(
                 &request,
                 handing,
-                (keeps, &built.hold),
+                (keeps, &built.hold, std::mem::take(&mut built.stored)),
                 (trace, &mut built.chain),
             ))
             .await?
@@ -1241,7 +1239,7 @@ struct Handing<'a> {
     memory: Option<&'a shikumi_state::memory::Root>,
 }
 
-/// hands the worktree's ingest owner what the build left it, the paths it left pending and its
+/// hands the worktree's ingest owner what the build left it, the generation it named and its
 /// runs' keeps, and returns without waiting for it. it starts `shikumi ingest` for the worktree
 /// detached, handing it across its exec everything the build holds for it, so nothing the build
 /// held is let go before the owner holds it.
@@ -1252,16 +1250,19 @@ struct Handing<'a> {
 async fn hand_to_owner(
     request: &Request,
     handing: Handing<'_>,
-    (keeps, hold): (
+    (keeps, hold, stored): (
         Vec<shikumi_engine::HandedKeep>,
         &shikumi_transport::WorkerHold,
+        Vec<std::fs::File>,
     ),
     (trace, chain): (&Arc<Trace>, &mut Chain),
 ) -> Result<Owned, RustError> {
     let mut unstarted = None;
     if let Some(program) = &request.owner
-        && let Some(Ok(sockets)) = hold.sockets()
+        && let Some(Ok(mut sockets)) = hold.sockets()
     {
+        // open, each keeps its output from a collection as a held connection does.
+        sockets.extend(stored.into_iter().map(std::os::fd::OwnedFd::from));
         let args = crate::cli::IngestArgs {
             worktree: handing.root.to_owned(),
             socket: request.socket.clone(),
@@ -1320,11 +1321,13 @@ async fn hand_to_owner(
         .await
         .map_err(RustError::Engine)?;
     let generation = ingested.generation.clone();
+    let owing = ingested.owing();
     let running = ingested.into_running();
     let removed = remove_here(handing.root, handing.memory).await;
     drop(running);
     let mut warnings: Vec<String> = unstarted.into_iter().collect();
     warnings.extend(kept.warnings);
+    warnings.extend(owing);
     warnings.extend(removed);
     Ok(Owned::Here {
         warning: (!warnings.is_empty()).then(|| warnings.join("; ")),
@@ -1585,11 +1588,13 @@ fn engine_cache(
     cache: &shikumi_cache::CacheDir,
     work: &shikumi_state::memory::Work,
     locks: &shikumi_state::locks::Locks,
+    fetching: &shikumi_engine::Fetching,
 ) -> shikumi_engine::Cache {
     shikumi_engine::Cache {
         dir: cache.clone(),
         handed: work_place(work, |dirs| &dirs.handed),
         locks: locks.clone(),
+        fetching: fetching.clone(),
     }
 }
 
@@ -1598,11 +1603,7 @@ pub(crate) fn locks(
     state: &StateDir,
     root: Option<&shikumi_state::memory::Root>,
 ) -> Result<shikumi_state::locks::Locks, RustError> {
-    let caches = shikumi_state::cache_home()
-        .ok_or(RustError::State(
-            shikumi_state::StateError::NoCacheDirectory,
-        ))?
-        .join("shikumi");
+    let caches = shikumi_state::user_caches().map_err(RustError::State)?;
     Ok(shikumi_state::locks::Locks::of(state, root, &caches))
 }
 
@@ -1743,29 +1744,6 @@ fn open_log(log: &Path) -> std::io::Result<std::fs::File> {
         .open(log)
 }
 
-/// the store's connections, opening from a build's start in a task the build owns, timed as the
-/// connect step from that start. the store keeps one open for every caller, so a step that asks
-/// the store waits on this one rather than opening again. dropping it ends the task where it is,
-/// so a greet still unanswered is cut off and its connection closed.
-struct Opening(tokio::task::JoinHandle<()>);
-
-impl Opening {
-    fn start<S: StoreTransport + Send + Sync + 'static>(store: Arc<S>, trace: Arc<Trace>) -> Self {
-        Self(tokio::spawn(async move {
-            // an open that fails here is met again, and said, by the step that asks the store.
-            let _ = trace
-                .time_step(&mut Chain::start(), Step::Connect, None, store.open())
-                .await;
-        }))
-    }
-}
-
-impl Drop for Opening {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 /// runs `building`, the build's setup and its engine's build, beside `register`, the worktree's
 /// registration, which the engine's roots wait for on their own. planning never waits for the
 /// registration's commit.
@@ -1782,6 +1760,8 @@ async fn beside_registration<T>(
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+
+    use shikumi_transport::StoreTransport as _;
 
     use super::*;
 
@@ -1967,47 +1947,6 @@ mod tests {
         ))
     }
 
-    // a build's planning goes on beside a greet the daemon is slow to answer, and the step that
-    // asks the store later waits on the same greets rather than opening its own.
-    #[test]
-    fn an_edit_build_s_planning_isn_t_held_back_by_a_slow_greet() {
-        use std::sync::atomic::Ordering;
-        let directory = tempfile::tempdir().unwrap();
-        let (socket, taken, _) = silent_daemon(directory.path());
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let store = worker_store(socket);
-            let trace = Arc::new(Trace::start());
-            let _opening = Opening::start(store.clone(), trace.clone());
-            // the three a build takes first, two for operations, one of which its hold keeps, and
-            // one for its NAR reads. the rest of the pool opens only once those are answered.
-            let opens = 3;
-            let planned = tokio::time::timeout(HANG, async {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            })
-            .await;
-            assert!(planned.is_ok(), "planning waited on the greet");
-            assert!(
-                reaches(&taken, opens).await,
-                "the build didn't open its connections beside its planning"
-            );
-            let asked = tokio::time::timeout(Duration::from_millis(100), store.open()).await;
-            assert!(
-                asked.is_err(),
-                "the greet the daemon never answered was answered"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            assert_eq!(
-                taken.load(Ordering::SeqCst),
-                opens,
-                "the step that asked opened connections of its own"
-            );
-        });
-    }
-
     // a build that keeps no trace reads nothing of the daemon's processes and has no line for
     // them, and one that keeps a trace reads them as a step of its own: of the two, one step.
     #[test]
@@ -2021,8 +1960,11 @@ mod tests {
         runtime.block_on(async {
             let store = worker_store(socket);
             let trace = Trace::start();
-            let _opening = Opening::start(store.clone(), Arc::new(Trace::start()));
-            assert!(reaches(&taken, 3).await, "the build opened no connections");
+            let opening = tokio::spawn({
+                let store = store.clone();
+                async move { store.open().await }
+            });
+            assert!(reaches(&taken, 3).await, "the store opened no connections");
             let mut chain = shikumi_trace::Chain::start();
             assert_eq!(daemon_line(&trace, &mut chain, &store).await, None);
             trace.keep();
@@ -2037,44 +1979,8 @@ mod tests {
                 "the read isn't a step of its own: {:?}",
                 read.spans
             );
+            opening.abort();
         });
-    }
-
-    // a build that never asks the store ends without waiting on a greet the daemon is slow to
-    // answer, and keeps none of the connections it opened. the daemon never answers, so an end
-    // that waited on the greet would never come: the build runs on a thread of its own, and this
-    // one waits for its end no longer than [`HANG`].
-    #[test]
-    fn a_build_that_needs_no_store_finishes_without_waiting_on_a_slow_greet() {
-        use std::sync::atomic::Ordering;
-        let directory = tempfile::tempdir().unwrap();
-        let (socket, taken, closed) = silent_daemon(directory.path());
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let (ended, ending) = std::sync::mpsc::channel();
-        let building = std::thread::spawn(move || {
-            runtime.block_on(async {
-                let store = worker_store(socket);
-                let opening = Opening::start(store, Arc::new(Trace::start()));
-                assert!(reaches(&taken, 3).await, "the build opened no connections");
-                drop(opening);
-                ended.send(()).unwrap();
-                // the runtime goes on, as the command's does past a build, so a connection closes
-                // because the build let it go, not because the process ended.
-                assert!(
-                    reaches(&closed, 3).await,
-                    "the build kept {} of the connections it opened",
-                    3 - closed.load(Ordering::SeqCst)
-                );
-            });
-        });
-        assert!(
-            ending.recv_timeout(HANG).is_ok(),
-            "the build's end waited on the greet the daemon never answers"
-        );
-        building.join().unwrap();
     }
 
     /// a planned one-binary package in a workspace under `directory`, with a made-up output for
@@ -2161,6 +2067,7 @@ mod tests {
                     dir: shikumi_cache::CacheDir::new(directory.join("cache")),
                     handed: shikumi_engine::WorkPlace::on_disk(directory.join("handed")),
                     locks: shikumi_state::locks::Locks::at(&directory.join("locks")),
+                    fetching: shikumi_engine::Fetching::on_disk(directory.join("fetches")),
                 },
                 installed,
             }
@@ -2389,6 +2296,7 @@ mod tests {
             front: Some(copy),
         };
         let mut built = shikumi_engine::Built {
+            owed: false,
             units: Vec::new(),
             asked: shikumi_engine::Asked::Store(None),
             source_bytes: 0,
@@ -2410,6 +2318,7 @@ mod tests {
             irreproducible: Vec::new(),
             chain: Chain::start(),
             hold: (),
+            stored: Vec::new(),
             spent: shikumi_engine::Spent::default(),
         };
         let report = reported(
@@ -2752,7 +2661,7 @@ mod tests {
 
     // std reports a failed exec through a pipe it opens at the lowest free descriptors as it
     // spawns. putting what the owner is handed in place must never close that pipe in the child,
-    // or a failed exec reads as a started owner, the build returns, and nothing adds what it
+    // or a failed exec reads as a started owner, the build returns, and nothing finishes what it
     // handed over. free descriptors are left among the low numbers first, for the owner's log,
     // what the runtime opens to spawn, and the pipe.
     #[test]
@@ -3050,8 +2959,8 @@ mod tests {
         assert!(read == written, "the owner wasn't handed its {count} keeps");
     }
 
-    // an executable that can't be put in the worktree stays at its store path and fails nothing,
-    // since the build's outputs are handed over whatever happens here. one whose place is the
+    // an executable that can't be put in the worktree stays at its stable name and fails nothing,
+    // since the build's outputs are in the cache whatever happens here. one whose place is the
     // link it would make already is left as it is, and nothing an earlier build left is pruned.
     #[test]
     fn installing_places_only_what_changed_and_a_failure_fails_nothing() {

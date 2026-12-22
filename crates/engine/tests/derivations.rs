@@ -1072,8 +1072,8 @@ fn confirmations_side_by_side_take_a_build_slot_each() {
             beside
         };
         let (first, second, beside) = tokio::join!(
-            engine.confirm(&output, &action, &trace, shikumi_trace::Chain::start()),
-            engine.confirm(&output, &action, &trace, shikumi_trace::Chain::start()),
+            engine.confirm(&output, &action, &[], &trace, shikumi_trace::Chain::start()),
+            engine.confirm(&output, &action, &[], &trace, shikumi_trace::Chain::start()),
             watching
         );
         first.unwrap();

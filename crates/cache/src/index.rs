@@ -15,8 +15,8 @@ const LANDING: &str = "landing";
 const LANDING_LOCK: &str = "landing.lock";
 const SESSIONS: &str = "sessions";
 
-/// this generation's cache directory for unit outputs, under `$XDG_CACHE_HOME/shikumi`, or
-/// `~/.cache/shikumi` when that's unset, beside the context cache.
+/// this generation's cache directory, under `$XDG_CACHE_HOME/shikumi`, or `~/.cache/shikumi` when
+/// that's unset, beside the context cache.
 #[derive(Debug, Clone)]
 pub struct CacheDir {
     root: PathBuf,
@@ -41,16 +41,19 @@ impl CacheDir {
         }
     }
 
-    /// the directory for this user, under [`shikumi_state::cache_home`].
+    /// the directory for this user, under [`shikumi_state::user_caches`].
     pub fn for_user() -> Result<Self, StateError> {
-        let base = shikumi_state::cache_home().ok_or(StateError::NoCacheDirectory)?;
-        Ok(Self::in_home(&base))
+        Ok(Self::in_caches(&shikumi_state::user_caches()?))
     }
 
     /// the cache in the cache home `base`, where [`CacheDir::for_user`] finds it when `base` is
     /// the home the environment names.
     pub fn in_home(base: &Path) -> Self {
-        Self::new(shikumi_state::generation::within(&base.join("shikumi")))
+        Self::in_caches(&shikumi_state::caches_in(base))
+    }
+
+    fn in_caches(caches: &Path) -> Self {
+        Self::new(shikumi_state::generation::within(caches))
     }
 
     pub fn root(&self) -> &Path {
@@ -178,9 +181,9 @@ impl FromSql for CopyStats {
     }
 }
 
-/// a unit's output the cache is home to, the tree its program left, as its row has it. its copy
-/// is in the front tier until the owner lands it in the disk tier at its stable name. the row's
-/// `kind` column is always 0, an output's, since the cache holds nothing else.
+/// a path the cache is home to, as its row has it: a unit's output, a node a build wrote, or a
+/// download. its copy is in the front tier until the owner lands it in the disk tier at its stable
+/// name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cached {
     pub path: StorePath,
@@ -197,9 +200,34 @@ pub struct Cached {
 }
 
 impl Cached {
+    /// the row of `path`, whose copy at `front` nothing has hashed yet and refers to nothing, as
+    /// what a fetch gives does.
+    pub(crate) fn hashed(path: StorePath, front: &Path) -> std::io::Result<Self> {
+        let mut hashing = shikumi_derivation::Hashing::new(std::io::sink());
+        shikumi_derivation::dump_into(front, &mut hashing)?;
+        let (nar_hash, bytes, _) = hashing.finish();
+        Ok(Self {
+            path,
+            nar_hash,
+            bytes,
+            references: Vec::new(),
+            stats: CopyStats::of(front)?,
+            front: Some(front.to_owned()),
+        })
+    }
+
     /// where its copy is: the front tier's, or its stable name in `cache`.
     pub fn copy(&self, cache: &CacheDir) -> PathBuf {
         copy_of(cache, &self.path, self.front.as_ref())
+    }
+
+    /// whether its copy is there as it was recorded. that costs a stat of each of its files, or a
+    /// hash of a copy a landing moved and never recorded, whose stats the move changed.
+    pub fn holds(&self, cache: &CacheDir) -> bool {
+        let at = self.copy(cache);
+        self.stats.hold(&at)
+            || self.front.as_ref().is_some_and(|front| *front != at)
+                && hash_in_place(&at).is_ok_and(|hash| hash == self.nar_hash)
     }
 }
 
@@ -221,7 +249,33 @@ impl CachedCopy {
 }
 
 fn copy_of(cache: &CacheDir, path: &StorePath, front: Option<&PathBuf>) -> PathBuf {
-    front.cloned().unwrap_or_else(|| cache.named(path))
+    let named = cache.named(path);
+    match front {
+        Some(front) if !moved(front, &named) => front.clone(),
+        _ => named,
+    }
+}
+
+/// whether a landing moved the front-tier copy `front` to its stable name `named` and died before
+/// its row said so, which leaves the row's only bytes there.
+pub(crate) fn moved(front: &Path, named: &Path) -> bool {
+    // the exchange that moves a directory over the link to it leaves that link, for a moment, where
+    // the copy was.
+    let gone = std::fs::symlink_metadata(front)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        || links_to(front, front);
+    gone && std::fs::symlink_metadata(named).is_ok() && !links_to(named, front)
+}
+
+/// whether what's at `at` is a link to `target`.
+pub(crate) fn links_to(at: &Path, target: &Path) -> bool {
+    std::fs::read_link(at).is_ok_and(|to| to == target)
+}
+
+pub(crate) fn hash_in_place(at: &Path) -> std::io::Result<Sha256> {
+    let mut hashing = shikumi_derivation::Hashing::new(std::io::sink());
+    shikumi_derivation::dump_into(at, &mut hashing)?;
+    Ok(hashing.finish().0)
 }
 
 /// where a path's bytes are, its record and its row read together.
@@ -256,7 +310,7 @@ pub(crate) trait CacheRead {
     /// not the disk tier's, and isn't the disk tier's to let go.
     fn landed_copies(&self) -> Result<Vec<CachedCopy>, StateError>;
 
-    /// every output whose copy is still in the front tier, by path, found through the index on
+    /// every path whose copy is still in the front tier, by path, found through the index on
     /// fronts, so its cost grows with what's waiting to land rather than with the cache. it's what
     /// the owner lands, and what it keeps of the front tier.
     fn cached_in_front(&self) -> Result<Vec<CachedCopy>, StateError>;
@@ -270,21 +324,15 @@ impl CacheRead for Read<'_> {
         &self,
         paths: impl IntoIterator<Item = &'p StorePath>,
     ) -> Result<HashMap<StorePath, Cached>, StateError> {
-        let mut statement = self.reading(
-            "prepare a cache lookup",
+        self.each(
+            "look up the cache",
             "SELECT path, nar_hash, bytes, refs, stats, front FROM cached WHERE path = ?1",
-        )?;
-        let mut found = HashMap::new();
-        for path in paths {
-            let mut rows = statement
-                .query_map([path.base_name()], row)
-                .map_err(self.fail("look up the cache"))?;
-            if let Some(row) = rows.next() {
-                let cached = parse(self, row.map_err(self.fail("read a cache row"))?)?;
-                found.insert(path.clone(), cached);
-            }
-        }
-        Ok(found)
+            paths,
+            row,
+        )?
+        .into_iter()
+        .map(|(path, found)| Ok((path, parse(self, found)?)))
+        .collect()
     }
 
     fn homes(&self, paths: &[StorePath]) -> Result<HashMap<StorePath, Homed>, StateError> {
@@ -429,8 +477,8 @@ impl CacheWrite for Write<'_> {
         self.writing(Kind::Cached, |statements| {
             let mut statement = statements.prepare(
                 "prepare a cache record",
-                "INSERT INTO cached (path, kind, nar_hash, bytes, refs, stats, front)
-                     VALUES (?1, 0, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO cached (path, nar_hash, bytes, refs, stats, front)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                      ON CONFLICT (path) DO UPDATE SET nar_hash = excluded.nar_hash,
                          bytes = excluded.bytes,
                          refs = excluded.refs, stats = excluded.stats, front = excluded.front",

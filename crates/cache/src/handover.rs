@@ -61,8 +61,8 @@ impl HandOver {
     }
 }
 
-/// the rows already recorded for `rows`' paths with the same hash whose copies hold their stats,
-/// read and statted before the hand-over's write, so its transaction never walks a tree.
+/// the rows already recorded for `rows`' paths with the same hash whose copies hold, read and
+/// checked before the hand-over's write, so its transaction never walks a tree.
 fn holding_earlier(
     Cache {
         dir: cache,
@@ -76,7 +76,7 @@ fn holding_earlier(
     Ok(earlier
         .into_par_iter()
         .filter(|(path, earlier)| {
-            hashes.get(path) == Some(&earlier.nar_hash) && earlier.stats.hold(&earlier.copy(cache))
+            hashes.get(path) == Some(&earlier.nar_hash) && earlier.holds(cache)
         })
         .collect())
 }
@@ -146,6 +146,9 @@ mod tests {
             now[&first.path], second,
             "a row changed since the check stayed"
         );
+        // the landing moved the first copy, so there's another to change.
+        std::fs::create_dir_all(&fixture.front).unwrap();
+        std::fs::write(fixture.front.join("lib.rlib"), "!<arch>\n").unwrap();
         record(&fixture.database, &fixture.front, "out");
         std::fs::write(fixture.front.join("lib.rlib"), "changed\n").unwrap();
         let now = over(&fixture, false);

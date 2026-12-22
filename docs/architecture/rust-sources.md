@@ -1,9 +1,9 @@
 # Rust sources
 
-Each Rust package is one source in the store: a registry crate fetched by its checksum, and any
-other package read from disk with exactly what its units may read. A unit is reused for the files it
-read rather than for its whole source, and the owned sandbox reads an edited source from a tree on
-disk rather than sending it to the store. It's current, in `shikumi-rust`.
+Each Rust package is one source, addressed as a store path: a registry crate fetched by its
+checksum, and any other package read from disk with exactly what its units may read. A unit is
+reused for the files it read rather than for its whole source, and the owned sandbox reads an edited
+source from a tree on disk rather than sending it to the store. It's current, in `shikumi-rust`.
 
 What it gives you: [Rust sources](../capabilities/rust-sources.md).
 
@@ -11,7 +11,8 @@ What it gives you: [Rust sources](../capabilities/rust-sources.md).
 
 A crates.io crate is a fixed-output derivation that downloads its `.crate` by its checksum, unpacked
 by a unit that runs GNU tar under the builder's `wait`, which holds the builder's output open until
-tar has exited.
+tar has exited. In the owned sandbox the download and its unpacking stay in [Shikumi's
+cache](cache.md); in a build of derivations both are the daemon's.
 
 Any other package is read from disk and added by content, laid out from the workspace's root. So a
 test's `CARGO_MANIFEST_DIR/../..` lands where it does in the checkout, and a checkout's location

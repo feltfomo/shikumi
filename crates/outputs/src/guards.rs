@@ -11,7 +11,7 @@ use shikumi_derivation::{StoreDir, StorePath};
 use shikumi_parallel::rayon::prelude::*;
 use shikumi_transport::LocalRoots;
 
-use crate::roots::{Generation, Generations, Rooted, Tree, nothing, root_over};
+use crate::roots::{Generation, Generations, Rooted, Top, Tree, root_over};
 
 shikumi_contract::closed_set! {
     /// one guard of a no-op that asks no daemon. a test fails each in turn and expects the store
@@ -45,25 +45,21 @@ impl Generations {
             return Err(Guard::Plan);
         }
         let held = self.lock(dir, on_wait).await.map_err(|_| Guard::Links)?;
-        let tops: Vec<StorePath> = held
-            .generations
-            .iter()
-            .map(|linked| linked.top.clone())
-            .collect::<Option<_>>()
-            .ok_or(Guard::Links)?;
         let (newest, before) = held.generations.split_last().ok_or(Guard::Links)?;
-        let top = newest.top.clone().ok_or(Guard::Links)?;
+        let unreadable = |linked: &crate::roots::Linked| linked.top == Top::Unreadable;
+        if held.generations.iter().any(unreadable) {
+            return Err(Guard::Links);
+        }
+        let top = &newest.top;
         let (stale, kept) = self.split(before);
-        if !stale.is_empty() || root_over(dir, kept, &top).await != held.root {
+        if !stale.is_empty() || root_over(dir, kept, top).await != held.root {
             return Err(Guard::Links);
         }
         let outputs = outputs.ok_or(Guard::Set)?;
         let rooted = Rooted::new(outputs, |path| copies.contains_key(path));
-        let (identity, listed) = self
-            .identity_of(dir, &newest.generation)
-            .ok_or(Guard::Set)?;
+        let (identity, listed) = self.identity_of(&newest.generation).ok_or(Guard::Set)?;
         let tree = Tree::of(dir, rooted.store_part()).await;
-        if *tree.top() != top
+        if tree.stored() != *top
             || *Tree::of(dir, rooted.outputs().clone()).await.top() != identity
             || listed != *rooted.local()
         {
@@ -73,10 +69,13 @@ impl Generations {
         let in_store = match &held.root {
             None => None,
             Some(root) => {
-                let nothing = nothing(dir);
-                let mut manifests = tops;
-                manifests.retain(|top| *top != nothing);
-                manifests.push(root.clone());
+                let manifests: Vec<StorePath> = held
+                    .generations
+                    .iter()
+                    .filter_map(|linked| linked.top.manifest())
+                    .chain([root])
+                    .cloned()
+                    .collect();
                 let link = self.root_link().map_err(|_| Guard::Registered)?;
                 Some((local.ok_or(Guard::Store)?, manifests, link))
             }

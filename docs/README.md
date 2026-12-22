@@ -88,8 +88,8 @@ Shikumi provides, and contributing to start working.
   `StoreTransport` in `crates/transport/`, with two implementations.
 - [Language backends and the Rust backend](architecture/rust-backend.md): A backend is a Rust
   component compiled into the core that finds a language's units and makes their actions.
-- [Rust sources](architecture/rust-sources.md): Each Rust package is one source in the store, a
-  registry crate fetched by its checksum and any other package read from disk.
+- [Rust sources](architecture/rust-sources.md): Each Rust package is one source, addressed as
+  a store path, a registry crate fetched by its checksum and any other package read from disk.
 - [Rust below the crate](architecture/rust-incremental.md): Dev builds reuse work inside a crate
   through seeded incremental state, on plain stable rustc.
 - [Environment features](architecture/environment.md): Each environment feature has one owner in the

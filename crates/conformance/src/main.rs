@@ -20,6 +20,7 @@ mod roots;
 mod rust;
 mod stamp;
 mod store;
+mod unconnected;
 mod warm_rmeta;
 mod watch;
 mod windows;
@@ -127,6 +128,9 @@ struct Args {
     /// that source's registry crates as Cargo's directory source, nix/ripgrep.nix's.
     #[arg(long)]
     ripgrep_vendor: PathBuf,
+    /// a directory of links to those crates' `.crate` files in the store, nix/ripgrep.nix's.
+    #[arg(long)]
+    ripgrep_crates: PathBuf,
     /// what the machine serves as crates.io's download host, a crate and its server's certificate,
     /// nix/conformance.nix's. without it, the sandbox's fetch isn't checked.
     #[arg(long)]
@@ -296,13 +300,15 @@ fn unmark(work_dir: &Path) -> Result<(), HarnessError> {
 
 /// the checks every transport runs, and whether the run goes on past them, which it doesn't with
 /// `--cases-only`.
-async fn common<T: StoreTransport>(
-    store: &T,
+async fn common<T: StoreTransport + Send + Sync>(
+    store: &std::sync::Arc<T>,
     dir: &StoreDir,
     salt: &Salt,
     args: &Args,
     report: &mut Report,
 ) -> Result<ControlFlow<()>, HarnessError> {
+    let shared = store;
+    let store = &**shared;
     let system = shikumi_derivation::system();
     // re-addressing carries each output's provenance record to its address, so the cutoff cases
     // record what they build in a state database of their own.
@@ -329,8 +335,13 @@ async fn common<T: StoreTransport>(
     probes::cancel(store, dir, &system, salt, report).await?;
     watch::step("hold");
     probes::hold(store, dir, salt, &args.work_dir, report).await?;
+    // an open file keeps a path only on the machine whose processes the collector reads.
+    if store.local() {
+        watch::step("open-tool");
+        probes::open(store, dir, salt, &args.work_dir, report).await?;
+    }
     watch::step("push");
-    push::run(store, dir, &system, salt, &args.work_dir, report).await?;
+    push::run(shared, dir, &system, salt, &args.work_dir, report).await?;
     Ok(ControlFlow::Continue(()))
 }
 
@@ -513,7 +524,9 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
         daemon_cores: args.expect_daemon_cores,
     };
     watch::step("connect");
-    let cli = Watched::new(CliStore::connect(dir.clone(), &args.work_dir).await?);
+    let cli = Arc::new(Watched::new(
+        CliStore::connect(dir.clone(), &args.work_dir).await?,
+    ));
     let found = cli.inner().implementation();
     report.found(found.banner.clone());
     if let Some(expected) = &args.expect {
@@ -567,12 +580,12 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
             netzero::run(store, |_| async { Ok(()) }, &context, report).await?;
             watch::step("roots");
             let rooted =
-                roots::prepare(&cli, &dir, &system, &salt, &args.work_dir, rooting).await?;
+                roots::prepare(&*cli, &dir, &system, &salt, &args.work_dir, rooting).await?;
             // the CLI holds no connection between invocations, so nothing of this run's is open.
             if args.collect_garbage {
                 watch::step("collect");
                 roots::collect(report).await?;
-                roots::check(&cli, &rooted, report).await?;
+                roots::check(&*cli, &rooted, report).await?;
             }
         }
         Transport::Socket | Transport::Ssh => {
@@ -585,9 +598,9 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
                 }
                 _ => Endpoint::Socket(args.socket.clone()),
             };
-            let store = Watched::new(
+            let store = Arc::new(Watched::new(
                 WorkerStore::connect(endpoint.clone(), dir.clone(), connections).await?,
-            );
+            ));
             report.connected(ReportedEndpoint {
                 address: endpoint.to_string(),
                 daemon: store.inner().daemon_version().to_string(),
@@ -635,6 +648,7 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
                     let ripgrep = warm_rmeta::Ripgrep {
                         source: &args.ripgrep,
                         vendor: &args.ripgrep_vendor,
+                        crates: &args.ripgrep_crates,
                     };
                     for toolchain in toolchains.all() {
                         watch::step("warm-rmeta");
@@ -673,6 +687,8 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
                     owner::window(&context, toolchain, &args.socket, report).await?;
                     watch::step("owner-ownerless");
                     owner::ownerless(&context, toolchain, &args.socket, report).await?;
+                    watch::step("unconnected");
+                    unconnected::run(&context, toolchain, &args.socket, report).await?;
                     watch::step("memory");
                     memory::run(&context, report).await?;
                 }
@@ -687,31 +703,32 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
                 // doesn't make, so the transport has to refuse rather than leave it dangling. the
                 // root is always tried here, `--remove root` or not, since what's checked is the
                 // refusal.
-                let answer = match roots::prepare(
-                    &store,
-                    &dir,
-                    &system,
-                    &salt,
-                    &args.work_dir,
-                    true,
-                )
-                .await
-                {
-                    Err(error @ HarnessError::Transport(TransportError::Unsupported(_))) => {
-                        refusal::judged("indirect-root", &error)
-                    }
-                    Err(other) => return Err(other),
-                    Ok(_) => "registered".to_owned(),
-                };
+                let answer =
+                    match roots::prepare(&*store, &dir, &system, &salt, &args.work_dir, true).await
+                    {
+                        Err(error @ HarnessError::Transport(TransportError::Unsupported(_))) => {
+                            refusal::judged("indirect-root", &error)
+                        }
+                        Err(other) => return Err(other),
+                        Ok(_) => "registered".to_owned(),
+                    };
                 report.push("indirect-root", "a root over ssh-ng", "refused", answer);
-                store.into_inner().close().await?;
+                Arc::into_inner(store)
+                    .expect("every case is done with the store")
+                    .into_inner()
+                    .close()
+                    .await?;
                 return finish(&args, &dir, report);
             }
             let rooted =
-                roots::prepare(&store, &dir, &system, &salt, &args.work_dir, rooting).await?;
+                roots::prepare(&*store, &dir, &system, &salt, &args.work_dir, rooting).await?;
             // every daemon worker of this run has to be gone before the collection, or its
             // temporary roots would keep what it added and the root would prove nothing.
-            store.into_inner().close().await?;
+            Arc::into_inner(store)
+                .expect("every case is done with the store")
+                .into_inner()
+                .close()
+                .await?;
             if args.collect_garbage {
                 watch::step("collect");
                 roots::collect(report).await?;

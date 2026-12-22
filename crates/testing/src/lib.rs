@@ -8,6 +8,7 @@
 //! - a command run with a memory filesystem of its own size;
 //! - the process's peak memory;
 //! - a process's or thread's scheduler state and the futex word it sleeps on;
+//! - which of the process's other threads aren't asleep;
 //! - a file's mtime set by hand;
 //! - the line a call was made from in a test's own source.
 
@@ -313,6 +314,20 @@ pub fn passes_alone(test: &str, marker: &str) {
     passes(command, test);
 }
 
+/// runs this test binary's ignored test `test` as [`passes_with_memory`] does, its home and XDG
+/// directories in `home` too. for a test of a whole command, which finds the user's directories and
+/// memory root itself.
+pub fn passes_at_home(test: &str, home: &std::path::Path, bytes: u64) {
+    let mut command = rerun_with_memory(test, bytes);
+    command
+        // cargo reads every config above where it's run from.
+        .current_dir(home)
+        .env("HOME", home)
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env("XDG_CACHE_HOME", home.join("cache"));
+    passes(command, test);
+}
+
 /// runs `command`, a rerun of the ignored test `test`, and fails with what it printed unless it
 /// ran that one test and it passed.
 fn passes(mut command: std::process::Command, test: &str) {
@@ -404,6 +419,31 @@ pub fn peak_rss() -> u64 {
     u64::try_from(usage.ru_maxrss).expect("a peak is never negative") * 1024
 }
 
+/// each other thread of this process that isn't asleep, by its name and scheduler state. one that's
+/// ready and has no CPU yet is among them.
+pub fn awake() -> Vec<String> {
+    let own = rustix::thread::gettid().to_string();
+    std::fs::read_dir("/proc/self/task")
+        .expect("/proc lists this process's threads")
+        .flatten()
+        .filter(|task| task.file_name() != own.as_str())
+        // a thread that has ended since it was listed is doing nothing.
+        .filter_map(|task| {
+            let stat = std::fs::read(task.path().join("stat")).ok()?;
+            let state = state_in(&stat).filter(|&state| state != 'S')?;
+            let name = std::fs::read_to_string(task.path().join("comm")).ok()?;
+            Some(format!("{} ({state})", name.trim_end()))
+        })
+        .collect()
+}
+
+/// the scheduler state in `stat`, a process's or thread's.
+fn state_in(stat: &[u8]) -> Option<char> {
+    shikumi_parallel::sched::stat_fields(stat)
+        .and_then(|(_, mut fields)| fields.next()?.first().copied())
+        .map(char::from)
+}
+
 /// the scheduler state of the process or thread whose /proc directory is `dir`, such as
 /// `/proc/<pid>` or `/proc/self/task/<tid>`, as proc(5)'s third field in its `stat`. `S` is asleep
 /// in a blocking call, `T` stopped.
@@ -411,16 +451,13 @@ pub fn scheduler_state(dir: impl AsRef<Path>) -> char {
     let path = dir.as_ref().join("stat");
     let stat =
         std::fs::read(&path).unwrap_or_else(|error| panic!("reading {}: {error}", path.display()));
-    shikumi_parallel::sched::stat_fields(&stat)
-        .and_then(|(_, mut fields)| fields.next()?.first().copied())
-        .map(char::from)
-        .unwrap_or_else(|| {
-            panic!(
-                "{} holds no state after its name: {}",
-                path.display(),
-                String::from_utf8_lossy(&stat)
-            )
-        })
+    state_in(&stat).unwrap_or_else(|| {
+        panic!(
+            "{} holds no state after its name: {}",
+            path.display(),
+            String::from_utf8_lossy(&stat)
+        )
+    })
 }
 
 /// the futex word the thread whose /proc directory is `dir` sleeps on, when it's in a futex wait.

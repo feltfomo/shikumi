@@ -11,7 +11,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use shikumi_derivation::{NarNode, OutputName, Sha256, StoreDerivation, StoreDir, StorePath};
+use shikumi_derivation::{
+    ContentAddress, NarNode, OutputName, References, Sha256, SourceAddress, StoreDerivation,
+    StoreDir, StoreName, StorePath,
+};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Notify, OnceCell};
 
@@ -50,6 +53,8 @@ pub struct MemoryStore {
     /// set by [`MemoryStore::stop_after`]: the calls left to run, and who's told of the first past
     /// them.
     stop: Mutex<Option<(usize, Arc<Notify>)>>,
+    /// see [`MemoryStore::unreachable`].
+    unreachable: AtomicBool,
     /// set by [`MemoryStore::bound_operations`]. it runs any number at once until then.
     operations: Mutex<Option<NonZeroUsize>>,
 }
@@ -113,6 +118,14 @@ type Read = (StorePath, BTreeSet<StorePath>, Vec<u8>);
 pub struct Pause {
     pub entered: Arc<Notify>,
     pub release: Arc<Notify>,
+}
+
+/// the flat hash of the file `nar` holds, if it's one that has one.
+fn flat_hash(nar: &[u8]) -> std::io::Result<Option<Sha256>> {
+    let directory = tempfile::tempdir()?;
+    let at = directory.path().join("file");
+    shikumi_derivation::restore(&mut &nar[..], &at)?;
+    shikumi_derivation::Ingestion::Flat.hash(&at)
 }
 
 /// a [`MemoryStore`]'s hold: its paths stay roots until it's dropped.
@@ -181,6 +194,32 @@ impl MemoryStore {
     /// opening its connections.
     pub fn opens(&self) -> usize {
         self.opens.load(Ordering::Relaxed)
+    }
+
+    /// the path a daemon works out for `nar` from what `address` tells it the content is. none
+    /// where the bytes aren't that content.
+    fn addressed(
+        &self,
+        address: &SourceAddress,
+        nar: &[u8],
+    ) -> Result<Option<StorePath>, TransportError> {
+        let Ok(name) = StoreName::new(address.path().name()) else {
+            return Ok(None);
+        };
+        let nar_hash = Sha256::digest(nar);
+        Ok(match address.content_address() {
+            ContentAddress::Recursive(hash) if hash == nar_hash => self
+                .dir
+                .source_address(&name, hash, References::new(address.references().clone()))
+                .ok()
+                .map(|given| given.path().clone()),
+            ContentAddress::Flat(hash) if address.references().is_empty() => {
+                let given = flat_hash(nar).map_err(TransportError::io(Path::new("a flat file")))?;
+                (given == Some(hash))
+                    .then(|| self.dir.flat_address(&name, hash, nar_hash).path().clone())
+            }
+            _ => None,
+        })
     }
 
     /// the daemon's registrations, read as a daemon's collection reads them, when the store is on
@@ -412,8 +451,15 @@ impl MemoryStore {
             .expect("the store's lock is never poisoned")
     }
 
-    /// counts a call of `operation`, then waits as its hook says.
-    async fn called(&self, operation: Operation) {
+    /// counts a call of `operation`, then waits as its hook says. it fails while the store is
+    /// [`MemoryStore::unreachable`].
+    async fn called(&self, operation: Operation) -> Result<(), TransportError> {
+        if self.unreachable.load(Ordering::Relaxed) {
+            return Err(TransportError::Io {
+                path: "/the/daemon's/socket".into(),
+                source: std::io::ErrorKind::ConnectionRefused.into(),
+            });
+        }
         let stopped = {
             let mut stop = self
                 .stop
@@ -445,6 +491,7 @@ impl MemoryStore {
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
+        Ok(())
     }
 
     /// NAR bytes received by every add so far.
@@ -457,6 +504,23 @@ impl MemoryStore {
             .lock()
             .expect("the store's lock is never poisoned")
             .contains_key(path)
+    }
+
+    /// refuses `path` when the store lacks one of its `references`, as a daemon does. one added
+    /// earlier in the same batch is there by the time it's reached.
+    fn registers(
+        &self,
+        path: &StorePath,
+        references: &BTreeSet<StorePath>,
+    ) -> Result<(), TransportError> {
+        match references.iter().find(|reference| !self.holds(reference)) {
+            None => Ok(()),
+            Some(missing) => Err(TransportError::Unsupported(format!(
+                "'{}' refers to '{}', which isn't valid",
+                self.dir.display(path),
+                self.dir.display(missing)
+            ))),
+        }
     }
 
     /// the paths whose references include `path`.
@@ -480,6 +544,11 @@ impl MemoryStore {
             .lock()
             .expect("the store's lock is never poisoned") = Some((calls, told.clone()));
         told
+    }
+
+    /// has every operation fail from here on, as on a daemon that isn't there, or none.
+    pub fn unreachable(&self, unreachable: bool) {
+        self.unreachable.store(unreachable, Ordering::Relaxed);
     }
 
     /// every valid path.
@@ -625,9 +694,10 @@ impl StoreTransport for MemoryStore {
         &self,
         derivations: &[&StoreDerivation],
     ) -> Result<Vec<StorePath>, TransportError> {
-        self.called(Operation::AddDerivations).await;
+        self.called(Operation::AddDerivations).await?;
         let mut added = Vec::with_capacity(derivations.len());
         for drv in derivations {
+            self.registers(drv.path(), &drv.references())?;
             // a `.drv` is a regular file holding its ATerm, and its NAR is that file's.
             let nar = NarNode::regular(false, drv.aterm().as_bytes().to_vec())
                 .to_nar()
@@ -644,7 +714,7 @@ impl StoreTransport for MemoryStore {
     }
 
     async fn add_sources(&self, sources: Vec<SourceNar>) -> Result<(), TransportError> {
-        self.called(Operation::AddSources).await;
+        self.called(Operation::AddSources).await?;
         let unheard = self
             .hooks()
             .entry(Operation::AddSources)
@@ -694,20 +764,13 @@ impl StoreTransport for MemoryStore {
                     self.dir.display(source.address.path())
                 )));
             }
-            // a daemon registers a path only when its references are valid, earlier in the batch
-            // included, which this batch's are by the time they're reached.
-            if let Some(missing) = source
-                .address
-                .references()
-                .iter()
-                .find(|reference| !self.holds(reference))
-            {
+            if self.addressed(&source.address, &nar)?.as_ref() != Some(source.address.path()) {
                 return Err(TransportError::Unsupported(format!(
-                    "'{}' refers to '{}', which isn't valid",
-                    self.dir.display(source.address.path()),
-                    self.dir.display(missing)
+                    "'{}' claims to be content-addressed but isn't",
+                    self.dir.display(source.address.path())
                 )));
             }
+            self.registers(source.address.path(), source.address.references())?;
             self.insert(
                 source.address.path().clone(),
                 source.address.references().clone(),
@@ -724,7 +787,7 @@ impl StoreTransport for MemoryStore {
     ) -> Result<Vec<BTreeMap<OutputName, StorePath>>, TransportError> {
         // a build registers each output it's asked for, with the derivation's path as its only
         // content, so a test can drive one derivation per unit without a sandbox.
-        self.called(Operation::Build).await;
+        self.called(Operation::Build).await?;
         self.told
             .lock()
             .expect("the store's lock is never poisoned")
@@ -785,7 +848,7 @@ impl StoreTransport for MemoryStore {
     }
 
     async fn check(&self, targets: &[BuildTarget]) -> Result<Vec<bool>, TransportError> {
-        self.called(Operation::Build).await;
+        self.called(Operation::Build).await?;
         let derivations = self
             .derivations
             .lock()
@@ -829,7 +892,7 @@ impl StoreTransport for MemoryStore {
             ));
         }
         let calling = Calling(&hold.broken);
-        self.called(Operation::Hold).await;
+        self.called(Operation::Hold).await?;
         std::mem::forget(calling);
         let held = hold
             .held
@@ -858,12 +921,12 @@ impl StoreTransport for MemoryStore {
         &self,
         paths: &[StorePath],
     ) -> Result<BTreeSet<StorePath>, TransportError> {
-        self.called(Operation::QueryValid).await;
+        self.called(Operation::QueryValid).await?;
         self.valid(paths)
     }
 
     async fn query_path_info(&self, paths: &[StorePath]) -> Result<Vec<PathInfo>, TransportError> {
-        self.called(Operation::QueryPathInfo).await;
+        self.called(Operation::QueryPathInfo).await?;
         let held = self
             .paths
             .lock()
@@ -896,7 +959,7 @@ impl StoreTransport for MemoryStore {
     }
 
     async fn add_roots(&self, roots: &[GcRoot]) -> Result<(), TransportError> {
-        self.called(Operation::AddRoots).await;
+        self.called(Operation::AddRoots).await?;
         let links = crate::links::make_links(
             roots
                 .iter()

@@ -8,7 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use shikumi_action::builder;
-use shikumi_derivation::{Hashing, Ingestion, Sha256, StoreDerivation, StoreDir, StorePath};
+use shikumi_derivation::{FixedHash, Ingestion, Sha256, StoreDerivation, StoreDir, StorePath};
 use shikumi_parallel::blocking;
 use shikumi_sandbox::{Bind, Entries, Entry, Exit, Sandbox, SandboxError, Slot, Spec};
 
@@ -78,15 +78,21 @@ pub enum FetchError {
         path: PathBuf,
         source: io::Error,
     },
+    /// what it fetches is larger than the bytes it was given to hold it.
+    TooLarge {
+        name: String,
+        bytes: u64,
+    },
     /// the program failed, with the end of what it printed.
     Failed {
-        name: String,
+        /// where it fetches from, or its name where its arguments name no URL.
+        from: String,
         exit: Exit,
         log: String,
     },
     /// what came isn't what the derivation declares.
     Mismatch {
-        name: String,
+        from: String,
         declared: Sha256,
         got: Sha256,
     },
@@ -107,16 +113,19 @@ impl fmt::Display for FetchError {
             Self::Undeclared(drv) => write!(f, "{drv} declares no hash for what it fetches"),
             Self::Sandbox(error) => error.fmt(f),
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
-            Self::Failed { name, exit, log } => {
-                write!(f, "fetching {name} failed with {exit}: {}", log.trim_end())
+            Self::TooLarge { name, bytes } => {
+                write!(f, "{name} is larger than the {bytes} bytes kept for it")
+            }
+            Self::Failed { from, exit, log } => {
+                write!(f, "fetching {from} failed with {exit}: {}", log.trim_end())
             }
             Self::Mismatch {
-                name,
+                from,
                 declared,
                 got,
             } => write!(
                 f,
-                "fetching {name} gave {}, and {} is declared",
+                "fetching {from} gave {}, and {} is declared",
                 got.to_sri(),
                 declared.to_sri()
             ),
@@ -129,7 +138,7 @@ impl std::error::Error for FetchError {}
 /// runs `drv`'s program with the network, and returns where what it fetched is: in `into`, an empty
 /// directory of the caller's, under the output's base name. a fetch whose bytes don't give the
 /// declared hash leaves nothing there. `closure` is every path the program may read, each with
-/// where it is on this machine.
+/// where it is on this machine. one that writes past `bytes`, where there's a limit, is stopped.
 pub async fn fetch(
     sandbox: &Sandbox,
     dir: &StoreDir,
@@ -137,6 +146,7 @@ pub async fn fetch(
     closure: Vec<(StorePath, PathBuf)>,
     resolver: &Resolver,
     into: &Path,
+    bytes: Option<u64>,
 ) -> Result<PathBuf, FetchError> {
     let declared = *drv
         .fixed()
@@ -152,19 +162,29 @@ pub async fn fetch(
     .await?;
     let mut slot = sandbox.fetching_slot(crate::owned::view(dir.as_str()));
     let ran = slot
-        .run(spec(dir, drv, closure, files, &shown, into), None)
+        .run(
+            Spec {
+                file_bytes: bytes,
+                ..spec(dir, drv, closure, files, &shown, into)
+            },
+            None,
+        )
         .await;
     // the slot's processes are gone before anything reads what they wrote.
     blocking(move || Slot::end_all([slot])).await;
     let ran = ran.map_err(FetchError::Sandbox)?;
+    let (at, from) = (into.join(output.base_name()), fetched_from(drv));
     if !ran.exit.success() {
+        let written = std::fs::symlink_metadata(&at).map_or(0, |metadata| metadata.len());
+        if let Some(bytes) = bytes.filter(|&bytes| written >= bytes) {
+            return Err(FetchError::TooLarge { name: from, bytes });
+        }
         return Err(FetchError::Failed {
-            name: drv.name().to_string(),
+            from,
             exit: ran.exit,
             log: String::from_utf8_lossy(&ran.log).into_owned(),
         });
     }
-    let (at, name) = (into.join(output.base_name()), drv.name().to_string());
     blocking(move || {
         let got = hash(&at, declared.ingestion).map_err(FetchError::io(&at))?;
         if got == declared.sha256 {
@@ -172,12 +192,21 @@ pub async fn fetch(
         }
         shikumi_tree::remove_tree(&at).map_err(FetchError::io(&at))?;
         Err(FetchError::Mismatch {
-            name,
+            from,
             declared: declared.sha256,
             got,
         })
     })
     .await
+}
+
+/// the URL among `drv`'s arguments, which says more than its name does of what failed.
+fn fetched_from(drv: &StoreDerivation) -> String {
+    drv.args()
+        .iter()
+        .find(|arg| arg.contains("://"))
+        .cloned()
+        .unwrap_or_else(|| drv.name().to_string())
 }
 
 /// the run of `drv`'s program, which reads `closure` in its store and writes at `shown`, in `into`.
@@ -230,26 +259,25 @@ fn spec(
         hostname: builder::HOSTNAME.to_owned(),
         uid: builder::UID,
         gid: builder::GID,
+        file_bytes: None,
     }
 }
 
-/// the hash of what's at `at`, as a derivation declares it. a flat one is a plain file's bytes, and
-/// a daemon refuses anything else there, an executable file included.
-fn hash(at: &Path, ingestion: Ingestion) -> io::Result<Sha256> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut hashing = Hashing::new(io::sink());
-    match ingestion {
-        Ingestion::Flat => {
-            let metadata = std::fs::symlink_metadata(at)?;
-            if !metadata.is_file() || metadata.permissions().mode() & 0o100 != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "a flat fetch has to be a file that isn't executable",
-                ));
-            }
-            io::copy(&mut std::fs::File::open(at)?, &mut hashing)?;
-        }
-        Ingestion::Recursive => shikumi_derivation::dump_into(at, &mut hashing)?,
+/// whether what's at `at` is what `declared` says a fetch gives.
+pub(crate) fn gives(at: &Path, declared: &FixedHash) -> io::Result<bool> {
+    match hash(at, declared.ingestion) {
+        Ok(got) => Ok(got == declared.sha256),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(false),
+        Err(error) => Err(error),
     }
-    Ok(hashing.finish().0)
+}
+
+/// the hash of what's at `at`, as a derivation declares it.
+fn hash(at: &Path, ingestion: Ingestion) -> io::Result<Sha256> {
+    ingestion.hash(at)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "a flat fetch has to be a file that isn't executable",
+        )
+    })
 }

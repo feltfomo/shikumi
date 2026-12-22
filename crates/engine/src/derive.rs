@@ -231,7 +231,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 let recorded = readdress_with(
                     self.store.as_ref(),
                     &self.dir,
-                    &self.database,
+                    &self.cache.database,
                     infos,
                     hold,
                     move |write, addresses, valid| {

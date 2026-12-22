@@ -293,6 +293,9 @@ pub fn ingest(
     if handed_keeps {
         writeln!(out, "{} {HANDED_REUSE}", kept.reused).map_err(RustError::Print)?;
     }
+    if let Some(owing) = ingested.owing() {
+        writeln!(err, "{owing}").map_err(RustError::Print)?;
+    }
     let running = ingested.into_running();
     remove_set_aside(&set_aside, err)?;
     let handed: Vec<std::path::PathBuf> =
@@ -314,12 +317,14 @@ pub fn ingest(
     for warning in &past_bound {
         writeln!(err, "{warning}").map_err(RustError::Print)?;
     }
+    let downloads = shikumi_engine::Fetching::every(&state, memory.as_ref());
     let caching = shikumi_cache::Caching {
         cache: &cache,
         handed: &handed,
+        downloads: &downloads,
         evicting: &evicting,
     };
-    let landed_bytes = keep_memory(memory, &locks, Some((caching, &trace)), err)?;
+    let copied_bytes = keep_memory(memory, &locks, Some((caching, &trace)), err)?;
     say_upkeep(more, err)?;
     // the owner leaves the WAL copied into the database as far as readers allow, so it doesn't
     // grow across builds. a passive checkpoint waits for no reader, and the next one carries on.
@@ -363,7 +368,7 @@ pub fn ingest(
             held: Vec::new(),
             rooted: Vec::new(),
             copied: Some(shikumi_trace::Copied {
-                output_bytes: landed_bytes,
+                output_bytes: copied_bytes,
             }),
         });
         runtime.block_on(crate::build::write_trace(&trace, path))?;
@@ -461,7 +466,7 @@ fn say_upkeep(more: &dyn Fn() -> Vec<String>, err: &mut impl Write) -> Result<()
 }
 
 /// keeps the user's memory root `memory`, and lands and sweeps `caching`'s cache, giving the NAR
-/// bytes it landed. it's an owner's last work, while it still holds its worktree's running lock,
+/// bytes it copied. it's an owner's last work, while it still holds its worktree's running lock,
 /// so a wait for the worktree's owners waits for it too. what went wrong goes to `err` and fails
 /// nothing. each part is a span of `trace`'s where there's one to write.
 fn keep_memory(
@@ -470,17 +475,17 @@ fn keep_memory(
     caching: Option<(shikumi_cache::Caching<'_>, &shikumi_trace::Trace)>,
     err: &mut impl Write,
 ) -> Result<u64, RustError> {
-    let (warnings, landed) = match caching {
+    let (warnings, copied) = match caching {
         Some((caching, trace)) => {
             let upkept = shikumi_engine::upkeep(memory, locks, caching, trace);
-            (upkept.warnings, upkept.landed_bytes)
+            (upkept.warnings, upkept.copied_bytes)
         }
         None => (shikumi_engine::upkeep_memory(memory, locks, None), 0),
     };
     for warning in warnings {
         writeln!(err, "{warning}").map_err(RustError::Print)?;
     }
-    Ok(landed)
+    Ok(copied)
 }
 
 /// removes what builds set aside in each of `parents`, saying on `err` what went wrong. a tree
@@ -759,7 +764,7 @@ pub(crate) fn say(report: &Report, out: &mut impl Write, err: &mut impl Write) -
         writeln!(err, "incremental sessions aren't seeded: {why}")?;
     }
     for warning in &report.warnings {
-        writeln!(err, "warm state: {warning}")?;
+        writeln!(err, "warning: {warning}")?;
     }
     if let Some(limit) = report.unwatched {
         writeln!(err, "{limit}")?;
@@ -1103,6 +1108,21 @@ mod tests {
                 .count();
             assert_eq!(naming, times, "{said}");
         }
+    }
+
+    // a build warns of more than its warm state, so the label doesn't say what a warning is about.
+    #[test]
+    fn a_warning_isn_t_said_to_be_of_warm_state() {
+        let mut warned = report(None);
+        warned.warnings = vec!["3 of the build's downloads waited".to_owned()];
+        let mut err = Vec::new();
+        say(&warned, &mut Vec::new(), &mut err).unwrap();
+        let err = String::from_utf8(err).unwrap();
+        assert!(
+            err.lines()
+                .any(|line| line == "warning: 3 of the build's downloads waited"),
+            "{err}"
+        );
     }
 
     // a build whose slots ran into an inotify limit says so once, naming the setting that lifts

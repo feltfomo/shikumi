@@ -8,8 +8,8 @@ use shikumi_state::{Database, lock};
 
 use crate::index::{CacheRead, CacheWrite};
 use crate::lease::releasing;
-use crate::sweep::remove;
 use crate::{Cache, CacheError};
+use shikumi_tree::remove_tree;
 
 /// what eviction did: the paths it let go of, and those it handed to the store because the store
 /// holds them.
@@ -102,7 +102,12 @@ pub async fn plan_eviction<T: shikumi_transport::StoreTransport>(
     }
     let paths: Vec<StorePath> = chosen.iter().map(|row| row.path.clone()).collect();
     let hold = T::Hold::default();
-    let held = store.hold(&hold, &paths).await?;
+    // with nothing to let go there's nothing to ask, and no connection to open.
+    let held = if paths.is_empty() {
+        BTreeSet::new()
+    } else {
+        store.hold(&hold, &paths).await?
+    };
     Ok((
         chosen
             .into_iter()
@@ -143,7 +148,12 @@ pub(crate) fn evict_one(
         database.write(move |write| {
             let one = std::slice::from_ref(&path);
             if to_store {
-                write.home_in_store(one)?;
+                let references = write
+                    .cached(one)?
+                    .remove(&path)
+                    .map(|row| row.references)
+                    .unwrap_or_default();
+                write.home_in_store(&[(path.clone(), references)])?;
             } else {
                 write.forget_outputs(one)?;
             }
@@ -153,8 +163,8 @@ pub(crate) fn evict_one(
     })?;
     if gone {
         let (copy, named) = (row.copy(cache), cache.named(&row.path));
-        remove(&copy).map_err(CacheError::io(&copy))?;
-        remove(&named).map_err(CacheError::io(&named))?;
+        remove_tree(&copy).map_err(CacheError::io(&copy))?;
+        remove_tree(&named).map_err(CacheError::io(&named))?;
     }
     Ok(gone)
 }

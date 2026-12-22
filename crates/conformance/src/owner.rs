@@ -18,7 +18,7 @@ use crate::rust::io;
 
 /// beside a case's workspace, a file whose lock, while the case holds it, holds back the owner
 /// this harness runs for that workspace, before it takes temporary roots of its own.
-const HELD_BACK: &str = "owner-held-back";
+pub(crate) const HELD_BACK: &str = "owner-held-back";
 
 /// beside a case's workspace, a file whose presence makes the owner this harness runs for that
 /// workspace exit at once, as one killed before its hold would leave things.
@@ -79,7 +79,7 @@ async fn nix_store(args: &[&str], paths: &[String]) -> Result<String, HarnessErr
 
 /// a request for the Rust backend's whole build of the workspace at `root` over `socket`, tests
 /// and all, run as `choice` says, whose owner is `owner`, writing its trace to `trace`.
-fn rust_build(
+pub(crate) fn rust_build(
     root: &Path,
     toolchain: &shikumi_rust::Toolchain,
     (socket, owner): (&Path, &Path),
@@ -116,12 +116,12 @@ async fn workspace(
     Ok((work, root))
 }
 
-/// the window case. the workspace is built as derivations, so every output's home is the store,
-/// and then nothing roots them. an edit's build in the owned sandbox reuses them, held only by its
-/// own hold, and hands its owner that hold with the generation to write. the owner is held back
-/// before its own hold while a collection runs. the next build has to reuse everything. the
-/// planted fault is an owner that exits before its hold, which lets the collection take what the
-/// build reused, so the next build runs it again.
+/// the window case. the workspace is built as derivations, so the home of every output salted for
+/// the case is the store, and then nothing roots them. an edit's build in the owned sandbox reuses
+/// them, held only by its own hold, and hands its owner that hold with the generation to write. the
+/// owner is held back before its own hold while a collection runs. the next build has to reuse
+/// everything. the planted fault is an owner that exits before its hold, which lets the collection
+/// take what the build reused, so the next build runs it again.
 pub(crate) async fn window(
     context: &Context<'_>,
     toolchain: &shikumi_rust::Toolchain,

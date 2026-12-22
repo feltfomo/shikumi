@@ -30,6 +30,13 @@ pub(crate) async fn engine_in_memory(
                     disk: Some(disk.with_file_name("handed")),
                 },
                 locks: shikumi_state::locks::Locks::at(&directory.join("locks")),
+                fetching: shikumi_engine::Fetching {
+                    memory: Some(shikumi_cache::Downloads::in_memory(
+                        work.with_file_name("fetches"),
+                        128 << 20,
+                    )),
+                    ..shikumi_engine::Fetching::on_disk(directory.join("fetches"))
+                },
             },
             sessions,
             machine: machine.map(shikumi_state::memory::Machine::at),

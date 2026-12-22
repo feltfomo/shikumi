@@ -32,12 +32,13 @@ const EDITED: &str = "crates/searcher/src/searcher/mod.rs";
 const BEFORE: &str = "immediately quick without searching anything";
 const AFTER: &str = "immediately quit without searching anything";
 
-/// the fixture as the VM has it: ripgrep's source, and its registry crates as Cargo's directory
-/// source.
+/// the fixture as the VM has it: ripgrep's source, and its registry crates, as Cargo's directory
+/// source and as a directory of links to their `.crate` files in the store.
 #[derive(Debug)]
 pub(crate) struct Ripgrep<'a> {
     pub(crate) source: &'a Path,
     pub(crate) vendor: &'a Path,
+    pub(crate) crates: &'a Path,
 }
 
 pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
@@ -54,6 +55,7 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
     }
 
     let warm_work = work.join("warm/engine");
+    crate::rust::bring(&warm_work, crates(context, ripgrep.crates)?).await?;
     let warm = rust_engine(
         store,
         &warm_work,
@@ -177,6 +179,23 @@ async fn plan(
     .await
     .map_err(engine_error)?;
     Ok(Arc::new(plan))
+}
+
+/// each `.crate` file the links in `dir` name, beside its store path, which is the one Shikumi's
+/// download of it has.
+fn crates(
+    context: &Context<'_>,
+    dir: &Path,
+) -> Result<Vec<(shikumi_derivation::StorePath, PathBuf)>, HarnessError> {
+    std::fs::read_dir(dir)
+        .map_err(io(dir))?
+        .map(|entry| {
+            let link = entry.map_err(io(dir))?.path();
+            let file = std::fs::read_link(&link).map_err(io(&link))?;
+            let path = context.dir.parse(&file.to_string_lossy())?;
+            Ok((path, file))
+        })
+        .collect()
 }
 
 /// a writable copy of ripgrep's source at `root`, its config also pointing Cargo at the vendored

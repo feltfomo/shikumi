@@ -787,6 +787,7 @@ dependencies = [
  "shikumi-derivation",
  "shikumi-outputs",
  "shikumi-parallel",
+ "shikumi-sandbox",
  "shikumi-stat",
  "shikumi-state",
  "shikumi-testing",
@@ -875,6 +876,7 @@ name = "shikumi-engine"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rusqlite",
  "rustix",
  "shikumi-action",
  "shikumi-cache",
@@ -978,6 +980,7 @@ name = "shikumi-push"
 version = "0.1.0"
 dependencies = [
  "shikumi-action",
+ "shikumi-cache",
  "shikumi-derivation",
  "shikumi-outputs",
  "shikumi-state",

@@ -116,17 +116,17 @@ impl Node {
     }
 }
 
-/// a path the plan's units read that no unit of it makes, such as a package's source, which a
-/// build puts in the store when the store lacks it.
+/// a path the plan's units read that no unit of it makes, such as a package's source. a build of
+/// derivations puts each in the store before any unit runs. one in the owned sandbox shows its
+/// units a source from its tree and a fetch from Shikumi's cache.
 #[derive(Clone)]
 pub enum Input {
     /// added by content, from the NAR `nar` gives, which has to be the one `address` was
     /// computed from, `nar_size` bytes long.
     ///
-    /// with a `tree`, the owned sandbox shows its units the tree, and the build still adds the
-    /// input at its start if the store lacks it, since an output can name it. a derivation reads
-    /// its inputs from the store, so a build of derivations adds it before any unit runs too, as
-    /// it does an input without one.
+    /// with a `tree`, the owned sandbox shows its units the tree. the input goes to the store
+    /// there only for what reads it from the store. that's a unit built as a derivation, or a
+    /// placed program that names it.
     Added {
         address: SourceAddress,
         nar_size: u64,
@@ -304,8 +304,7 @@ pub struct ToolRun {
 pub trait Plan: Send + Sync + 'static {
     fn units(&self) -> &[Unit];
 
-    /// the paths the units read that none of them makes. a build holds them with what it reuses
-    /// and adds or builds the ones the store lacks before any unit runs.
+    /// the paths the units read that none of them makes.
     fn inputs(&self) -> &[Input] {
         &[]
     }
@@ -375,6 +374,13 @@ pub trait Plan: Send + Sync + 'static {
     /// [`crate::ready_to_run`] makes them valid in the store first.
     fn runs(&self, _unit: usize) -> Vec<usize> {
         Vec::new()
+    }
+
+    /// the units whose outputs the build places outside the store and the cache, for a person to
+    /// run or read there. what such an output names in the store has to be there once it's placed,
+    /// so the worktree's generation roots it.
+    fn placed(&self) -> &[usize] {
+        &[]
     }
 
     /// the sources a program of the plan's may list, such as a build script reading its package's

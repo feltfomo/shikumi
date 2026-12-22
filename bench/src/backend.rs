@@ -758,8 +758,7 @@ fn families(
 /// /proc/locks lists as locking the inode of the worktree's running lock holds that file open, as
 /// its /proc/<pid>/fd says.
 fn owner_at_work(root: &Path) -> std::io::Result<bool> {
-    let generations = shikumi_outputs::Generations::for_worktree(root, std::num::NonZeroUsize::MIN);
-    let lock = shikumi_engine::running_lock(&generations);
+    let lock = shikumi_engine::running_lock(&crate::layout::generations(root));
     let meta = match std::fs::metadata(&lock) {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -1142,11 +1141,18 @@ fn cache_home(state: &Path) -> Result<PathBuf, String> {
     Ok(state_home(state)?.join("cache"))
 }
 
+/// the homes a build whose state is `state` is given.
+pub(crate) fn homes(state: &Path) -> Result<crate::downloads::Homes, String> {
+    Ok(crate::downloads::Homes {
+        state: state_home(state)?,
+        cache: cache_home(state)?,
+    })
+}
+
 /// the sessions directory of the worktree at `root` whose builds' state is `state`: in the cache
 /// [`cache_home`] gives them.
 pub(crate) fn sessions_dir(state: &Path, root: &Path) -> Result<PathBuf, String> {
-    let cache = shikumi_cache::CacheDir::in_home(&cache_home(state)?);
-    Ok(shikumi_rust::sessions_of(&cache, root).dir)
+    Ok(crate::layout::sessions(&cache_home(state)?, root))
 }
 
 /// the `shikumi build` command [`run`] runs.
@@ -1480,7 +1486,7 @@ fn shared(recorded: &[Vec<String>]) -> Vec<String> {
 /// read-only, with SQLite's online backup, so the candidate's database keeps its schema version.
 /// docs/architecture/bench.md, "A candidate's own files", says why.
 pub(crate) fn copy_state(state: &Path, to: &Path) -> Result<(), String> {
-    backup_state(&StateDir::in_state_home(state).database(), to)
+    backup_state(&crate::layout::database(state), to)
 }
 
 fn backup_state(source: &Path, copy: &Path) -> Result<(), String> {
@@ -1503,7 +1509,7 @@ fn state_copy<T>(
     state: &Path,
     read: impl FnOnce(&Database) -> Result<T, String>,
 ) -> Result<T, String> {
-    let source = StateDir::in_state_home(state).database();
+    let source = crate::layout::database(state);
     let mut dir = state.as_os_str().to_owned();
     dir.push(".read");
     let dir = PathBuf::from(dir);
@@ -1516,9 +1522,7 @@ fn state_copy<T>(
     removed(&dir)?;
     let copy = StateDir::in_state_home(&dir).database();
     backup_state(&source, &copy)?;
-    let read = Database::open(&copy)
-        .map_err(|e| e.to_string())
-        .and_then(|database| read(&database));
+    let read = crate::layout::open_copy(state, &copy).and_then(|database| read(&database));
     removed(&dir)?;
     read
 }
@@ -1641,19 +1645,34 @@ pub(crate) async fn marked(
     nominated: &[shikumi_derivation::StorePath],
 ) -> Result<(Marked, Vec<String>), String> {
     let dir = StoreDir::default();
-    let store = WorkerStore::connect(
-        Endpoint::Socket(socket.to_owned()),
-        dir.clone(),
-        NonZeroUsize::MIN,
-    )
-    .await
-    .map_err(|e| format!("connecting to {}: {e}", socket.display()))?;
+    let store = std::sync::Arc::new(
+        WorkerStore::connect(
+            Endpoint::Socket(socket.to_owned()),
+            dir.clone(),
+            NonZeroUsize::MIN,
+        )
+        .await
+        .map_err(|e| format!("connecting to {}: {e}", socket.display()))?,
+    );
     let mut marks = Vec::with_capacity(2);
     let mut added = Vec::new();
     for side in sides {
         let database = Database::open(&StateDir::in_state_home(&side.state).database())
             .map_err(|e| e.to_string())?;
-        let built = shikumi_push::check_reproducibility(&store, &database, nominated)
+        let recording = shikumi_cache::Recording::new(
+            store.clone(),
+            database.clone(),
+            shikumi_cache::Adder::Build,
+        );
+        let cached = shikumi_cache::Cache::new(
+            shikumi_cache::CacheDir::in_home(&cache_home(&side.state)?),
+            database.clone(),
+        );
+        let exporting = shikumi_push::Exporting {
+            cached: &cached,
+            dir: &dir,
+        };
+        let built = shikumi_push::check_reproducibility(&recording, exporting, nominated)
             .await
             .map_err(|e| format!("Shikumi's check of the derivations the builds differ on: {e}"))?;
         added.extend(built.iter().map(|path| dir.display(path)));

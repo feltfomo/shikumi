@@ -2175,8 +2175,9 @@ pub struct BuildLine {
     #[serde(default)]
     #[schemars(extend("default" = null))]
     pub waiting: Option<Handed>,
-    /// what an owner copied into the cache's disk tier, by the NAR bytes of the outputs it
-    /// landed. null for a build, which copies nothing there.
+    /// what an owner copied into the cache's disk tier, by the NAR bytes of the outputs it copied.
+    /// one it moved there, from a front tier on the same filesystem, counts none. null for a build,
+    /// which copies nothing there.
     #[serde(deserialize_with = "Option::deserialize")]
     pub copied: Option<Copied>,
     /// how the build placed its executables under the worktree's `bin`. null for one that placed
@@ -2327,7 +2328,7 @@ pub struct Installed {
     pub memory_runs_programs: Option<bool>,
 }
 
-/// what an owner landed in the cache's disk tier.
+/// what an owner copied into the cache's disk tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Copied {

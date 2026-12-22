@@ -16,13 +16,13 @@ How it works: [roots and state](../architecture/roots-and-state.md).
 ## Action index
 
 Each unit's derivation names the content-addressed output it gave, whichever executor ran it, so a
-build reuses an output without running anything once a hold says the store still has it. The index
-is local; the cache side is a target.
+build reuses an output without running anything while its bytes are still where they were kept, in
+Shikumi's cache or in the store. The index is local; the cache side is a target.
 
-A no-op build whose plan came from its cache, and whose outputs are the worktree's newest
-generation, rooted and on disk, asks the local daemon nothing. Any other build asks the store one
-query before it runs a unit. A row whose output a build finds gone
-is forgotten.
+A build in the owned sandbox reads the index and its own records, and asks the local daemon nothing,
+whether it has anything to run or not. A build of derivations asks the store one query before it
+runs a unit, unless its outputs are the worktree's newest generation, rooted and on disk. A row
+whose output a build finds gone is forgotten.
 
 ## GC roots
 

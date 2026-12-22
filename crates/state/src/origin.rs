@@ -1,8 +1,6 @@
-//! where a binding came from. a binding says "this action gave this output". the bytes prove
-//! themselves by their address, and the origin says what vouches for the binding.
-//! docs/architecture/provenance.md#bindings says what each may be used for.
+//! what vouches for a binding. docs/architecture/provenance.md#bindings says what each origin may
+//! be used for.
 
-use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use shikumi_contract::Provenance;
 use shikumi_derivation::StorePath;
 
@@ -41,23 +39,11 @@ impl Origin {
     }
 }
 
-impl ToSql for Origin {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(ToSqlOutput::from(self.index() as i64))
-    }
-}
+crate::held_by_place!(Origin);
 
-impl FromSql for Origin {
-    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
-        let index = value.as_i64()?;
-        usize::try_from(index)
-            .ok()
-            .and_then(|at| Self::ALL.get(at).copied())
-            .ok_or(FromSqlError::OutOfRange(index))
-    }
-}
-
-/// an action's derivation, the content-addressed output it gave, and what vouches for that.
+/// what says "this action gave this output": the action's derivation, the content-addressed output,
+/// and what vouches for that. the output's bytes prove themselves by their address, and nothing
+/// but the origin vouches for the binding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binding {
     pub derivation: StorePath,

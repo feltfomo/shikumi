@@ -46,12 +46,10 @@ entry in `Cargo.lock`, so an edit to any other line of the lock leaves it too. T
 and runs the process's one current-thread runtime. It plans, scans the sources and makes the plan
 from them while it opens the state database, since none of these needs the store or the others.
 
-Any build may ask the store, so it starts opening its connections to the local daemon at its start,
-beside them, in a task the build owns, timed as its connect step. Whichever step asks the store
-first waits only for what's left of that open: the engine's walk on finding a unit the action index
-doesn't know, or a [no-op guard](roots-and-state.md#the-no-op-guards) that fails. A build that never
-asks, as one that changed nothing doesn't, drops the open as it ends, without waiting for it, and
-keeps none of its connections.
+A build opens a connection to the local daemon only when something asks the store. In the owned
+sandbox that's a source one of its units may list, or a placed program's own, and most builds ask
+for neither. A build of derivations asks as its walk finds a unit the action index doesn't know, or
+as a [no-op guard](roots-and-state.md#the-no-op-guards) fails.
 
 The engine then adds the sources the store lacks that it has to hold, and builds. It roots what it
 built in the workspace's next generation before the build's hold goes, unless the newest generation

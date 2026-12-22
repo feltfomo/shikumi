@@ -8,9 +8,8 @@
 #   `shikumi-bench bar`. the bar keeps each workspace in a Git repository of its own and runs the
 #   toolchain's own cargo.
 #
-# the VM has no network. so a plan that builds a checkout fixture with registry crates first adds
-# each `.crate` from the fixture's Cargo home to the store by content, as the fixed-output download
-# it stands for, which an untrusted user may do.
+# the VM has no network. so a plan builds a checkout fixture with registry crates through
+# `shikumi-bench bar`, whose cold rows give Shikumi each `.crate` in the fixture's Cargo home.
 #
 # the driver keeps its VM's state under `$XDG_RUNTIME_DIR` and shares `$XDG_RUNTIME_DIR/shared-xchg`
 # with it, which the VM sees at /tmp/shared. it runs `plan.sh` from there as the untrusted user

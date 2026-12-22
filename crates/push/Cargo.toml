@@ -10,11 +10,13 @@ repository.workspace = true
 
 [dependencies]
 shikumi-action.workspace = true
+shikumi-cache.workspace = true
 shikumi-derivation.workspace = true
 shikumi-state.workspace = true
 shikumi-transport.workspace = true
 
 [dev-dependencies]
+shikumi-cache = { workspace = true, features = ["testing"] }
 shikumi-outputs.workspace = true
 shikumi-transport = { workspace = true, features = ["memory"] }
 tempfile.workspace = true

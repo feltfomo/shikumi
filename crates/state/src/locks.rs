@@ -8,6 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::StateDir;
+use crate::generation;
 use crate::lock::{self, Held, Lock};
 use crate::memory::Root;
 use crate::turns::{Shared, Turns};
@@ -32,17 +33,17 @@ shikumi_closed::closed_set! {
             taken: "a build, shared, from before its first unit to after its last",
         },
         BuildQueue => {
-            file: "build-g2.queue",
+            file: concat!("build-", generation::name!(), ".queue"),
             generations: "this generation's",
             taken: "a build, shared, while it asks for the build lock",
         },
         Build => {
-            file: "build-g2",
+            file: concat!("build-", generation::name!()),
             generations: "this generation's",
             taken: "a build, shared, from its placement to its return; an owner, whole, for a step a build could see half made",
         },
         Upkeep => {
-            file: "upkeep-g2",
+            file: concat!("upkeep-", generation::name!()),
             generations: "this generation's",
             taken: "an owner, whole, for all of its upkeep",
         },

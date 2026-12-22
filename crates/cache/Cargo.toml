@@ -27,6 +27,7 @@ shikumi-transport.workspace = true
 shikumi-tree.workspace = true
 
 [dev-dependencies]
+shikumi-sandbox.workspace = true
 shikumi-testing.workspace = true
 shikumi-transport = { workspace = true, features = ["memory"] }
 tempfile.workspace = true

@@ -3,6 +3,7 @@
 //! each shape's record measures. each build's units are new to the store, so every one of them
 //! runs. [`again`] measures a command that finds its work done instead.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
@@ -14,10 +15,10 @@ use shikumi_action::{Action, Family, Program, Template, Work, Writes};
 use shikumi_contract::{Identifier, Sha256, Text};
 use shikumi_derivation::{StoreDir, StoreName, StorePath};
 use shikumi_engine::{Choice, Config, Engine, Executor, Plan, Produced, Unit};
-use shikumi_outputs::Generations;
+use shikumi_outputs::{Asking, Generations, Rooted};
 use shikumi_state::Database;
 use shikumi_trace::{BuildLine, Chain, Outcome as UnitOutcome, Step, Trace, monotonic_ns, unix_ms};
-use shikumi_transport::{CliStore, Endpoint, PathInfo, StoreTransport, Trust, WorkerStore};
+use shikumi_transport::{CliStore, Endpoint, StoreTransport, Trust, WorkerStore};
 
 use crate::fixture::overhead::{self, Shape, UnitGraph};
 use crate::measure::CpuReading;
@@ -370,7 +371,8 @@ struct Command {
     cpu: CpuReading,
     trace: Trace,
     units: Vec<Produced>,
-    infos: Vec<PathInfo>,
+    /// each unit's output's NAR hash, in unit order.
+    hashes: Vec<shikumi_derivation::Sha256>,
     trust: Trust,
 }
 
@@ -432,6 +434,7 @@ async fn command(
                     dir: shikumi_cache::CacheDir::new(work.join("cache")),
                     handed: shikumi_engine::WorkPlace::on_disk(work.join("handed")),
                     locks: shikumi_state::locks::Locks::at(&work.join("locks")),
+                    fetching: shikumi_engine::Fetching::on_disk(work.join("fetches")),
                 },
                 sessions: None,
                 machine: None,
@@ -448,17 +451,24 @@ async fn command(
             .build(plan, &trace, chain)
             .await
             .map_err(|e| e.to_string())?;
-        let outputs = built.outputs();
+        let rooted = Rooted::new(built.outputs(), |path| built.cached.contains_key(path));
         let mut chain = built.chain.clone();
-        trace
-            .time_step(
-                &mut chain,
-                Step::Rooting,
-                None,
-                generations.write(store.as_ref(), dir, outputs, &built.hold),
-            )
+        let start = trace.now();
+        let asking = Asking::Store {
+            store: store.as_ref(),
+            hold: &built.hold,
+            valid: &BTreeSet::new(),
+        };
+        let written = generations
+            .write_rooted(dir, &rooted, asking, |_| {})
             .await
-            .map_err(|e| format!("rooting the build: {e}"))?;
+            .map_err(|e| format!("rooting the build: {e}"))?
+            .expect("a write that may ask the store writes a generation");
+        let step = match written.by.asked_store() {
+            true => Step::Rooting,
+            false => Step::RootingFiles,
+        };
+        trace.step(&mut chain, step, None, start, trace.now());
         drop(built.hold);
         let wall_time_ns = monotonic_ns() - start_ns;
         let cpu = CpuReading::now()
@@ -480,20 +490,33 @@ async fn command(
         });
         let trust = store.trust().await.map_err(|e| e.to_string())?;
         drop(engine);
-        let produced: Vec<StorePath> = built.units.iter().map(|unit| unit.output.clone()).collect();
-        let infos = store
-            .query_path_info(&produced)
+        // each output's hash is where its home says it: its row's in the cache, and the daemon's in
+        // the store.
+        let stored: Vec<StorePath> = rooted.store_part().into_iter().collect();
+        let recorded: BTreeMap<StorePath, shikumi_derivation::Sha256> = store
+            .query_path_info(&stored)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|info| (info.path, info.nar_hash))
+            .collect();
+        let hashes: Vec<shikumi_derivation::Sha256> = built
+            .units
+            .iter()
+            .map(|unit| match built.cached.get(&unit.output) {
+                Some(row) => row.nar_hash,
+                None => recorded[&unit.output],
+            })
+            .collect();
         Arc::try_unwrap(store)
             .map_err(|_| "the engine kept the store open".to_owned())?
             .close()
             .await
             .map_err(|e| e.to_string())?;
-        Ok((wall_time_ns, cpu, built.units, infos, trust))
+        Ok((wall_time_ns, cpu, built.units, hashes, trust))
     }
     .await;
-    let (wall_time_ns, cpu, units, infos, trust) = match parts {
+    let (wall_time_ns, cpu, units, hashes, trust) = match parts {
         Ok(parts) => parts,
         Err(error) => return Err(left(&trace, error, ran)),
     };
@@ -507,7 +530,7 @@ async fn command(
         cpu,
         trace,
         units,
-        infos,
+        hashes,
         trust,
     })
 }
@@ -582,7 +605,6 @@ pub async fn measure(
                 write_trace(&finished, &trace_of(traces, iteration))?;
             }
             let steps = steps::of_finished(&finished);
-            let hashes: Vec<_> = ran.infos.iter().map(|info| info.nar_hash).collect();
             let reference = vec![written; plan.names.len()];
             let record = Record::new(RecordParts {
                 started_at_unix_ms: ran.started_at_unix_ms,
@@ -623,7 +645,7 @@ pub async fn measure(
                     source_bytes_sent: 0,
                     output_bytes_sent: ran.units.iter().map(|unit| unit.sent).sum(),
                     identity: Identity::Compared {
-                        outputs: identity(&plan.names, &hashes),
+                        outputs: identity(&plan.names, &ran.hashes),
                         reference: identity(&plan.names, &reference),
                         coverage: Some(crate::record::Coverage::whole(plan.names.len())),
                     },

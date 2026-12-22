@@ -312,16 +312,13 @@ async fn keep(tree: &Path, worktrees: &[PathBuf], states: &[PathBuf]) -> Result<
     let (tree, worktrees, states) = (tree.to_owned(), worktrees.to_vec(), states.to_vec());
     shikumi_parallel::blocking(move || {
         for worktree in &worktrees {
-            let generations = Generations::for_worktree(worktree, NonZeroUsize::MIN);
+            let generations = crate::layout::generations(worktree);
             generations
                 .release()
                 .map_err(|e| format!("releasing {}: {e}", generations.dir().display()))?;
         }
         for (at, state) in states.iter().enumerate() {
-            if !shikumi_state::StateDir::in_state_home(state)
-                .database()
-                .exists()
-            {
+            if !crate::layout::database(state).exists() {
                 continue;
             }
             let copy = tree.join(format!("kept-state-{at}.sqlite"));
@@ -346,10 +343,14 @@ async fn free(
     memory: &Path,
 ) -> Result<(), String> {
     let sweeping = CleanPart::SweepMemory.mark();
-    let memory = memory.to_owned();
+    let (memory, worked) = (memory.to_owned(), tree.to_owned());
     let left = shikumi_parallel::blocking(move || {
         let machine = shikumi_state::memory::Machine::host();
-        shikumi_engine::sweep_memory(shikumi_state::memory::Root::find_at(&memory, machine))
+        let mut left = crate::layout::sweep_before(&memory, &worked);
+        left.extend(shikumi_engine::sweep_memory(
+            shikumi_state::memory::Root::find_at(&memory, machine),
+        ));
+        left
     })
     .await;
     drop(sweeping);
@@ -538,7 +539,7 @@ async fn left_by(ran: Ran) -> (Vec<String>, Vec<String>) {
     } = ran;
     let mut problems = Vec::new();
     for worktree in &worktrees {
-        let generations = Generations::for_worktree(worktree, NonZeroUsize::MIN);
+        let generations = crate::layout::generations(worktree);
         let dir = generations.dir().to_owned();
         match shikumi_parallel::blocking(move || dir.try_exists()).await {
             Ok(false) => continue,

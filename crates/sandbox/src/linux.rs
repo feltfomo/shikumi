@@ -487,6 +487,8 @@ struct Run {
     envp: Strings,
     /// the limit on open descriptors the program starts with, when Shikumi raised its own.
     descriptor_limit: Option<libc::rlimit>,
+    /// see [`Spec::file_bytes`].
+    file_limit: Option<libc::rlimit>,
     /// when each of [`crate::SETUP_STEPS`] ended, written by the slot's process, which shares
     /// this memory, with a store each, so with no allocation and no lock.
     stamps: [std::sync::atomic::AtomicU64; crate::SETUP_STEPS.len()],
@@ -1374,6 +1376,11 @@ extern "C" fn first_process(arg: *mut libc::c_void) -> libc::c_int {
         && !sys::set_descriptor_limit(limit)
     {
         fail(p, Setup::DescriptorLimit);
+    }
+    if let Some(limit) = &run.file_limit
+        && !sys::set_file_limit(limit)
+    {
+        fail(p, Setup::FileLimit);
     }
     say(p.report, Message::Ready(first.start, now_ns()));
     if run.mode == Mode::Probe {

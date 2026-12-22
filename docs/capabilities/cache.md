@@ -1,8 +1,8 @@
 # Shikumi's cache
 
-What the owned sandbox makes lives in a cache of Shikumi's own, one per user, which a build reads
-and writes without the daemon. Each output has a stable name there that editors and executables can
-hold, and the cache stays within a bound read from the machine.
+What the owned sandbox makes and downloads lives in a cache of Shikumi's own, one per user, which a
+build reads and writes without the daemon. Each output has a stable name there that editors and
+executables can hold, and the cache stays within a bound read from the machine.
 
 How it works: [Shikumi's cache](../architecture/cache.md).
 
@@ -35,6 +35,13 @@ leave one copy and one name.
 A new version of Shikumi can start a generation: a cache, a state and roots of its own, which no
 other generation reads or removes. A user's first build of it starts cold, and says so once. Older
 versions keep working beside it, with what they built.
+
+## What isn't supported
+
+- A cache on a network home directory. The cache's locks and renames have to be one machine's.
+- One worktree used from two hosts at once.
+
+Shikumi doesn't detect either.
 
 ## When it can't
 

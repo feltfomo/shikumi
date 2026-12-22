@@ -46,6 +46,8 @@ pub struct RustPlan {
     units: Vec<Unit>,
     pairs: Vec<Pair>,
     recipes: Vec<Recipe>,
+    /// the units whose outputs a build places in the worktree, which are its executables'.
+    placed: Vec<usize>,
     pub(crate) packages: Vec<Pkg>,
     /// the crates an editor sees, for rust-project.json.
     pub(crate) crates: Vec<ProjectCrate>,
@@ -1086,7 +1088,18 @@ impl RustPlan {
         });
         let path_names = sources.chain(binaries).collect();
         let (inputs, listed) = listed(&packages, &listing(&units, &recipes), inputs);
+        let is_placed = |recipe: &Recipe| {
+            matches!(&recipe.what, What::Compile(compiled)
+                if matches!(compiled.kind, Kind::Bin | Kind::Test))
+        };
+        let placed = recipes
+            .iter()
+            .enumerate()
+            .filter(|(_, recipe)| is_placed(recipe))
+            .map(|(unit, _)| unit)
+            .collect();
         Ok(Self {
+            placed,
             units,
             pairs,
             recipes,
@@ -1249,6 +1262,10 @@ impl Plan for RustPlan {
             paths: &self.toolchain.paths,
             references: &self.toolchain.references,
         }
+    }
+
+    fn placed(&self) -> &[usize] {
+        &self.placed
     }
 
     fn pairs(&self) -> &[Pair] {

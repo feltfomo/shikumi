@@ -1,6 +1,7 @@
 //! what a daemon does with operations Shikumi doesn't rely on, recorded as notes, and what it does
 //! when a client walks away from a build, checked. the whole-store listing the store measurements
-//! count with is checked here too, against the CLI's own list, and so is a hold against a delete.
+//! count with is checked here too, against the CLI's own list, and so are a hold and an open file
+//! against a delete.
 
 use std::path::Path;
 use std::time::Duration;
@@ -19,10 +20,9 @@ const STOP: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(100);
 
 /// what a hold promises, against this implementation's daemon. a delete of a path that's held
-/// leaves it valid, and once the hold is dropped the same delete takes it. the path is added by a
-/// separate `nix-store --add`, so no connection of this run has a temporary root on it but the
-/// hold's. the hold's connection closes when it's dropped and its daemon worker exits a moment
-/// later, so the second delete is retried for up to [`STOP`].
+/// leaves it valid, and once the hold is dropped the same delete takes it. the hold's connection
+/// closes when it's dropped and its daemon worker exits a moment later, which [`deleted`] waits
+/// for.
 pub(crate) async fn hold<T: StoreTransport>(
     store: &T,
     dir: &StoreDir,
@@ -31,18 +31,7 @@ pub(crate) async fn hold<T: StoreTransport>(
     report: &mut Report,
 ) -> Result<(), HarnessError> {
     const CASE: &str = "hold";
-    let file = work_dir.join(format!("held-{}", salt.as_str()));
-    shikumi_parallel::blocking({
-        let (file, text) = (file.clone(), format!("held by {}\n", salt.as_str()));
-        move || {
-            std::fs::write(&file, text).map_err(|source| {
-                HarnessError::Usage(format!("writing {}: {source}", file.display()))
-            })
-        }
-    })
-    .await?;
-    let added = nix_store(&["--add".to_owned(), file.to_string_lossy().into_owned()]).await?;
-    let path = dir.parse(added.trim())?;
+    let path = added_elsewhere(dir, &work_dir.join(format!("held-{}", salt.as_str()))).await?;
     let hold = T::Hold::default();
     let valid = store.hold(&hold, std::slice::from_ref(&path)).await?;
     report.push(
@@ -61,24 +50,79 @@ pub(crate) async fn hold<T: StoreTransport>(
         validity(is_valid(store, &path).await?),
     );
     drop(hold);
-    let started = std::time::Instant::now();
-    let released = loop {
-        let _ = nix_store(&["--delete".to_owned(), dir.display(&path)]).await;
-        if !is_valid(store, &path).await? {
-            break true;
-        }
-        if started.elapsed() > STOP {
-            break false;
-        }
-        tokio::time::sleep(POLL).await;
-    };
     report.push(
         CASE,
         "the path after the hold is dropped and a delete runs",
         "deleted",
-        if released { "deleted" } else { "still valid" },
+        deleted(store, dir, &path).await?,
     );
     Ok(())
+}
+
+/// what a build's open tools rest on, against this implementation's collector. a store path nothing
+/// roots, whose directory this process has open, outlives a delete, and once it's closed the same
+/// delete takes it.
+pub(crate) async fn open<T: StoreTransport>(
+    store: &T,
+    dir: &StoreDir,
+    salt: &Salt,
+    work_dir: &Path,
+    report: &mut Report,
+) -> Result<(), HarnessError> {
+    const CASE: &str = "open-tool";
+    let path = added_elsewhere(dir, &work_dir.join(format!("open-{}", salt.as_str()))).await?;
+    let at = std::path::PathBuf::from(dir.display(&path));
+    let opened = shikumi_parallel::blocking({
+        let at = at.clone();
+        move || std::fs::File::open(&at).map_err(crate::rust::io(&at))
+    })
+    .await?;
+    let _ = nix_store(&["--delete".to_owned(), dir.display(&path)]).await;
+    report.push(
+        CASE,
+        "a path this process has open, after a delete",
+        "valid",
+        validity(is_valid(store, &path).await?),
+    );
+    drop(opened);
+    report.push(
+        CASE,
+        "the path once it's closed and a delete runs",
+        "deleted",
+        deleted(store, dir, &path).await?,
+    );
+    Ok(())
+}
+
+/// a directory made at `at` and added to the store by a `nix-store` of its own, so no connection of
+/// this run has a temporary root on it.
+async fn added_elsewhere(
+    dir: &StoreDir,
+    at: &Path,
+) -> Result<shikumi_derivation::StorePath, HarnessError> {
+    let text = format!("{}\n", at.display());
+    crate::rust::write_files(at, vec![("file", text)]).await?;
+    let added = nix_store(&["--add".to_owned(), at.to_string_lossy().into_owned()]).await?;
+    Ok(dir.parse(added.trim())?)
+}
+
+/// whether deletes of `path` take it within [`STOP`], as the report words it.
+async fn deleted<T: StoreTransport>(
+    store: &T,
+    dir: &StoreDir,
+    path: &shikumi_derivation::StorePath,
+) -> Result<&'static str, HarnessError> {
+    let started = std::time::Instant::now();
+    loop {
+        let _ = nix_store(&["--delete".to_owned(), dir.display(path)]).await;
+        if !is_valid(store, path).await? {
+            return Ok("deleted");
+        }
+        if started.elapsed() > STOP {
+            return Ok("still valid");
+        }
+        tokio::time::sleep(POLL).await;
+    }
 }
 
 fn validity(valid: bool) -> &'static str {

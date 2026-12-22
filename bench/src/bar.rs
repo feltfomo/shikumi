@@ -1401,7 +1401,12 @@ async fn measure_round(
                     )
                     .await?;
                 }
-                ran.added.extend(crate::downloads::start_cold(home).await?);
+                let homes = match side {
+                    Side::Shikumi(at) => Some(backend::homes(&trees.state[at])?),
+                    Side::Cargo => None,
+                };
+                ran.added
+                    .extend(crate::downloads::start_cold(home, homes).await?);
             }
             let taken = match side {
                 Side::Cargo => {

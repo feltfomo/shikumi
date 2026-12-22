@@ -296,6 +296,9 @@ impl World {
                         disk: Some(disk.handed.clone()),
                     },
                     locks,
+                    fetching: shikumi_engine::Fetching::on_disk(
+                        self.directory.path().join("fetches"),
+                    ),
                 },
                 sessions: Some(sessions.clone()),
                 machine: Some(shikumi_state::memory::Machine::at(meminfo)),

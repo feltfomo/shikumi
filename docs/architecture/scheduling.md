@@ -110,7 +110,8 @@ needs from another step, or a bounded resource that's full. The resources are:
 - every core busy, every pooled connection in use, or the state database's write lock;
 - a build slot, the room for unit work, or admission;
 - a session's lock, or the worktree's ingest lock;
-- the build's quiet, which work that waits for the last compiler to end queues for;
+- the build's quiet, which work that waits for its compilers to end queues for, whether for the
+  last one or for [a gap](execution.md#what-runs-beside-a-compiler);
 - one chunk of [the memory root's](memory-root.md) upkeep.
 
 A step that takes two resources in turn, as a run takes its slot and then a token, asks for the

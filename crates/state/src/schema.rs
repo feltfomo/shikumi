@@ -22,6 +22,7 @@ const CHANGES: &[&str] = &[
     //   asserted (1), the NAR hash it had then, whether it may be redistributed, the family it was
     //   made in, which confirmation has to match, and its home, the store (0) or Shikumi's cache
     //   (1).
+    // - `store_refs` has what each output whose home is the store refers to.
     // - `warm` has each output's last use.
     // - `actions` has each binding: the output a unit's derivation gave, and its `Origin`.
     // - `gave` names the derivation behind each output, an older one's too, which `actions` forgets
@@ -33,8 +34,8 @@ const CHANGES: &[&str] = &[
     //   those by `cached_in_front`.
     // - `store_paths` names every path Shikumi put in the store, with who added it, before the add.
     // - `worktrees` names each worktree whose kept generations eviction leaves alone, by the
-    //   directory its roots are in. a later generation reads this and `store_paths` to retire this
-    //   one, so neither's columns ever change their meaning.
+    //   directory its roots are in. a later generation may read this and `store_paths` to retire
+    //   this one, so neither's columns ever change their meaning.
     // - `reproducibility` says of a derivation that the build-twice check found it reproducible
     //   (0), that a rebuild met another output in the action index (1), or that the check found
     //   other bytes (2).
@@ -50,6 +51,10 @@ const CHANGES: &[&str] = &[
         redistributable INTEGER NOT NULL DEFAULT 1 CHECK (redistributable IN (0, 1)),
         family TEXT CHECK (family IS NULL OR length(family) > 0),
         home INTEGER NOT NULL DEFAULT 0 CHECK (home IN (0, 1))
+    ) STRICT, WITHOUT ROWID;
+    CREATE TABLE store_refs (
+        path TEXT PRIMARY KEY NOT NULL,
+        refs TEXT NOT NULL
     ) STRICT, WITHOUT ROWID;
     CREATE TABLE warm (
         path TEXT PRIMARY KEY NOT NULL,
@@ -76,12 +81,11 @@ const CHANGES: &[&str] = &[
     CREATE INDEX source_reads_by_age ON source_reads (recorded_ms);
     CREATE TABLE cached (
         path TEXT PRIMARY KEY NOT NULL,
-        kind INTEGER NOT NULL CHECK (kind IN (0, 1)),
         nar_hash BLOB NOT NULL CHECK (length(nar_hash) = 32),
         bytes INTEGER NOT NULL CHECK (bytes >= 0),
         refs TEXT NOT NULL,
         stats TEXT NOT NULL,
-        front TEXT CHECK (front IS NULL OR (kind = 0 AND length(front) > 0))
+        front TEXT CHECK (front IS NULL OR length(front) > 0)
     ) STRICT, WITHOUT ROWID;
     CREATE INDEX cached_in_front ON cached (front) WHERE front IS NOT NULL;
     CREATE TABLE store_paths (

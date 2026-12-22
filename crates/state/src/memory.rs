@@ -2,10 +2,6 @@
 //! copies it hands the cache's front tier are in memory or on the user's disk, and makes them
 //! there. what the root is, what it may hold, and how it's placed in and swept is in
 //! docs/architecture/memory-root.md.
-//!
-//! every directory under the root has its record beside it, its name with [`RECORD`] after it,
-//! naming the state directory on disk whose run directories or handed copies it holds. a record
-//! is replaced whole by a rename, so a reader never sees half of one.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -25,6 +21,10 @@ pub const MOUNT: &str = "/dev/shm";
 /// what the memory filesystem has to have free, and the machine available, for a build to work
 /// in memory. it's room for the compilers' own memory beside what the root holds.
 pub const RESERVE: u64 = 2 << 30;
+
+/// the most the user's downloads take in memory together. the compilers need the rest, and a
+/// download that doesn't fit goes to disk.
+const DOWNLOADS: u64 = 2 << 30;
 
 /// in the root, the file whose lock covers making a directory with its record, changing a record,
 /// and taking a directory that's no one's out of use.
@@ -188,6 +188,13 @@ impl Root {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// where what the user's builds download in memory goes until an owner lands it, and the bytes
+    /// it may hold: a quarter of the filesystem, and at most [`DOWNLOADS`].
+    pub fn fetches(&self) -> (PathBuf, u64) {
+        let size = space_at(&self.dir).map_or(0, |space| space.size);
+        (self.dir.join("fetches"), (size / 4).min(DOWNLOADS))
     }
 
     /// the user's own directory on the memory filesystem, which every generation's root is in.
@@ -363,8 +370,8 @@ pub fn every_work(root: Option<&Root>, state: &StateDir) -> Vec<Dirs> {
         .collect()
 }
 
-/// the directory on disk a directory under the root serves, by the word its record is written
-/// with, the one definition for writing and reading it.
+/// the directory on disk a directory under the root serves, which its record beside it says, by the
+/// word it's written with, the one definition for writing and reading it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Recorded {
     /// run directories or handed copies that work beside the state directory at this path.
@@ -392,7 +399,8 @@ impl Recorded {
     }
 }
 
-/// writes the record at `at`, replacing it whole. its lines are [`RECORD_FORMAT`], what it's for,
+/// writes the record at `at`, replacing it whole by a rename, so a reader never sees half of one.
+/// its lines are [`RECORD_FORMAT`], what it's for,
 /// and last the path. the path may hold anything, so no newline ends it, and it's the rest of the
 /// file.
 fn write_record(at: &Path, recorded: &Recorded) -> io::Result<()> {

@@ -22,9 +22,12 @@ one more for the reference builds its rows are held to.
 A cold row compares cold builds, not cold networks, so both sides start it from the same downloads,
 with nothing extracted. A checkout's Cargo home holds every crate its lock names as Cargo downloaded
 it, and Cargo builds offline. Before each side's cold row, outside its timer, the bar removes what
-Cargo extracted into the home and gives Shikumi's store each downloaded `.crate` its store lacks, at
-the path Shikumi's download of it names. Cargo then extracts what it reads, as Shikumi unpacks its
-own. A Shikumi cold row whose trace still shows a fetch is refused, naming the row.
+Cargo extracted into the home. Before one of Shikumi's it also puts each downloaded `.crate` in the
+row's own cache, and in the store where the store lacks it, for a build of derivations, both under
+the path Shikumi's download of it names.
+
+Cargo then extracts what it reads, as Shikumi unpacks its own. A Shikumi cold row whose trace still
+shows a fetch is refused, naming the row.
 
 Cargo runs under a stated environment. Of the environment the bench was started in it takes only
 `PATH`, `HOME` and `TMPDIR`. Its Cargo home and its target directory are set by the row, and its

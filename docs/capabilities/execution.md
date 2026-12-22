@@ -44,11 +44,14 @@ derivations aren't provided.
 
 ## Never waiting on the store for what it made
 
-A build asks the daemon only about store paths: its toolchain, its added inputs, its derivations,
-the outputs whose home is the store, and a generation write whose store part changed. What the owned
-sandbox makes goes to Shikumi's cache, read and written without the daemon. It reaches the store
-only when something asks the store for it: a unit built as a derivation, for its inputs, or a
+A build in the owned sandbox asks the daemon nothing before it returns, but for two things: adding a
+source one of its units may list, and adding the source a placed program names, so the program is
+ready to run. What it makes and downloads goes to Shikumi's cache, read and written without the
+daemon. It reaches the store only when something asks the store for it: what a placed program names,
+which the worktree's ingest owner adds and roots, a unit built as a derivation, for its inputs, or a
 confirmation.
+
+A build of derivations asks the daemon for everything its units read and give.
 
 While a build's compilers run, Shikumi writes nothing of its own beyond starting each unit and
 handing its output back. Its hand-over, state records and kept sessions wait until its units are

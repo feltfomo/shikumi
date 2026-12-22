@@ -1,4 +1,4 @@
-//! each package's source in the store. a registry crate is a fixed-output derivation that
+//! each package's source. a registry crate is a fixed-output derivation that
 //! downloads its `.crate` by the checksum `Cargo.lock` holds, unpacked later by a unit of the
 //! plan. every other package, the workspace's own, a path dependency or a git one Cargo has
 //! checked out, is read from disk and added by content.

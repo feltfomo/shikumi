@@ -3,11 +3,11 @@
 
 use std::path::Path;
 
-use shikumi_derivation::{Hashing, StorePath};
+use shikumi_derivation::StorePath;
 use shikumi_state::Database;
 
+use crate::Cached;
 use crate::index::{CacheRead, CacheWrite};
-use crate::{Cached, CopyStats};
 
 pub fn path(name: &str) -> StorePath {
     StorePath::from_base_name(&format!("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-{name}"))
@@ -17,16 +17,12 @@ pub fn path(name: &str) -> StorePath {
 /// records the copy at `front` as the output `name` a build handed over, with its stats and hash,
 /// as a hand-over leaves it.
 pub fn record(database: &Database, front: &Path, name: &str) -> Cached {
-    let mut hashing = Hashing::new(std::io::sink());
-    shikumi_derivation::dump_into(front, &mut hashing).expect("the test made the copy");
-    let row = Cached {
-        path: path(name),
-        nar_hash: hashing.finish().0,
-        bytes: 8,
-        references: Vec::new(),
-        stats: CopyStats::of(front).expect("the test made the copy"),
-        front: Some(front.to_owned()),
-    };
+    record_at(database, front, &path(name))
+}
+
+/// [`record`] for the output at `path`.
+pub fn record_at(database: &Database, front: &Path, path: &StorePath) -> Cached {
+    let row = Cached::hashed(path.clone(), front).expect("the test made the copy");
     database
         .write({
             let row = row.clone();
@@ -119,7 +115,7 @@ pub(crate) mod planted {
         for row in &rows {
             let copy = row.copy(&fixture.cache);
             assert!(
-                row.stats.hold(&copy),
+                row.holds(&fixture.cache),
                 "{} is recorded at {}, which doesn't hold it",
                 row.path,
                 copy.display()
@@ -138,6 +134,6 @@ pub(crate) mod planted {
     }
 
     pub(crate) fn land_one(fixture: &Fixture, path: &StorePath) -> Result<Landing, CacheError> {
-        land(&fixture.both(), std::slice::from_ref(path)).map(|mut landed| landed.remove(0))
+        land(&fixture.both(), &[], std::slice::from_ref(path)).map(|mut landed| landed.remove(0))
     }
 }

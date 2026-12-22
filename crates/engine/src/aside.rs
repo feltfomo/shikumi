@@ -53,20 +53,9 @@ pub fn remove_set_aside(parent: &Path) -> io::Result<usize> {
         return Ok(0);
     }
     let lock = shikumi_state::lock::take(&parent.join(SET_ASIDE_LOCK), |_| {})?;
-    let entries = match fs::read_dir(&aside) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error),
-    };
     let mut removed = 0;
-    for entry in entries {
-        let path = entry?.path();
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_dir() => shikumi_tree::remove_tree(&path)?,
-            Ok(_) => fs::remove_file(&path)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        }
+    for path in shikumi_state::listed(&aside)? {
+        shikumi_tree::remove_tree(&path)?;
         removed += 1;
     }
     match fs::remove_dir(&aside) {

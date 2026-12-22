@@ -1,18 +1,5 @@
 //! a lock many holders share and one worker takes whole, a chunk at a time, that keeps no sharer
 //! waiting past the chunk in progress.
-//!
-//! a bare `flock` won't do it. a worker that lets its lock go and takes it again at once is
-//! usually running when the kernel wakes the sharers waiting for it. so it gets the lock again
-//! first, chunk after chunk, and a sharer waits for all of them. so a sharer holds a second lock,
-//! the queue, shared from before it asks for the first until it has it. a worker that has the
-//! first whole checks the queue before its chunk. a sharer waiting there gets the first back, and
-//! the worker waits until every such sharer is in before it asks again. the worker never holds
-//! the queue while it waits for the first, so a sharer that comes later waits only for the chunk
-//! in progress, never for the other sharers.
-//!
-//! a worker that can stop between the steps of its chunk asks [`Whole::wanted`] before each. a
-//! worker whose steps may not run beside sharers at all holds no lock. it looks, with
-//! [`Look::idle`], before each step, and stops at the first look that finds a sharer.
 
 use std::fs::File;
 use std::io;
@@ -22,6 +9,13 @@ use std::time::{Duration, Instant};
 use crate::lock::{self, Lock, open};
 
 /// the lock at a path, and its queue beside it.
+///
+/// a bare `flock` lets a sharer wait through chunk after chunk: a worker that lets its lock go and
+/// takes it again at once is usually running when the kernel wakes the sharers. so a sharer holds
+/// the queue, shared, from before it asks for the lock until it has it. a worker that has the lock
+/// whole checks the queue before its chunk. it gives the lock back to a sharer waiting there, and
+/// waits until every such sharer is in before it asks again. it never holds the queue while it
+/// waits for the lock, so a later sharer waits only for the chunk in progress.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Turns {
     lock: PathBuf,

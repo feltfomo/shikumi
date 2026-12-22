@@ -4,11 +4,9 @@ The file work around a compiler, a run's directory and a hand-over's moves, land
 filesystem those directories are on, and a compiler beside it shares that filesystem's locks. So on
 Linux a build works in the user's memory root when it can: `/dev/shm/shikumi-<uid>/g2`, in a
 directory of the user's own, closed to everyone else, on the memory filesystem the kernel mounts
-there. It's the
-front tier of [Shikumi's cache](cache.md). A run's session isn't among it: every session works and
-rests in its worktree's slot in Shikumi's cache on disk, as
-[Rust below the crate](rust-incremental.md#lifecycle) says, bound into the run wherever its
-directory is.
+there. It's the front tier of [Shikumi's cache](cache.md). A run's session isn't in it: every
+session works and rests in its worktree's slot in Shikumi's cache on disk, as [Rust below the
+crate](rust-incremental.md#lifecycle) says, bound into the run wherever its directory is.
 
 `shikumi-state`'s `memory` module owns where things go and the root's records. The engine's `upkeep`
 module keeps the root, and runs `shikumi-cache`'s landing of the front tier in the disk tier.
@@ -19,22 +17,71 @@ What it gives you: [the memory root](../capabilities/memory-root.md).
 | --- | --- | --- |
 | A build's run directories | the state directory's engine directory under the root | the state directory's `engine/` |
 | Outputs a build hands the cache | the state directory's handed directory under the root | the state directory's `handed/` |
+| What a build downloads | the root's `fetches/`, one for all of the user's worktrees | the state directory's `fetches/` |
 
 A run's output moves into the hand-over's directory by a rename, so the handed directory is on the
 filesystem the run worked on.
 
-Every directory under the root has a record beside it naming the state directory on disk it serves.
-The record's format is `shikumi-memory 3`; a record of another format is no record, and its
-directory goes with the next sweep.
+Every directory that serves one state directory has a record beside it under the root, naming that
+state directory. The record's format is `shikumi-memory 3`; a record of another format is no record,
+and its directory goes with the next sweep. `fetches/` serves no single state directory, so it has
+no record, and [its claims](#downloads) say what in it is still wanted.
 
 ## What memory may hold
 
 Memory goes with the machine's power, so only what's scratch or redone goes there.
 
 - A run directory is scratch.
+- A download can be fetched again.
 - An output in the front tier that's gone fails the stat its row is checked by, as any copy whose
   bytes aren't there does, and its unit runs again.
 - A restart empties the root, and the next build makes again what it works in.
+
+## Downloads
+
+A build in the owned sandbox downloads each fetched input itself, and the user's builds share what
+they download. The engine's `homing` module runs the downloads, and `shikumi-cache`'s `downloads`
+module owns the directory they share.
+
+Each path has a **claim** beside its tree, a file whose lock says who holds it and whose text says
+how many bytes it takes.
+
+- **Downloading.** A build takes the path's claim whole, downloads into a directory beside it,
+  checks the bytes against the hash the fetch declares, and renames them into place. Another build
+  that wants the path waits on the claim, then reads the same tree, or downloads it itself if the
+  first build died. A tree that's there already is checked against the same hash first, since a
+  power cut can leave one on disk whose bytes never reached it.
+- **Held.** Each build that reads the tree shares its claim until the hand-over's commit has a row
+  naming the tree. From then on the row keeps it, until an owner lands it in the cache's disk tier.
+- **Bounded.** The claims' bytes together stay within the bound `Root::fetches` gives. A fetch
+  declares no size, so its claim takes a fixed share, `SHARE`, and its program can't write a file
+  past that. Once the tree is whole the claim takes its real size. A fetch that gives a directory
+  could pass its share one file at a time, so it never goes to memory.
+- **Counted.** The count is made under one lock, and costs what's running, never what's whole. A
+  claim lists only the downloads that run. One nobody holds is a dead build's and counts nothing, so
+  a killed build leaks no room.
+
+The whole trees' bytes are one record beside the claims: the bytes of all of them but one, and that
+one's name and size, which count while it's there. It's written just before that tree is renamed in
+or out, so a crash on either side of the rename leaves the count right. A lost record is made again
+from the claims.
+
+A landing gives a download's room back, with its claim held. A tree a build still holds stays, and
+counts, until a later upkeep.
+
+- One it copied goes as the sweep's do. Once its row says it landed, a rename sets it aside, and
+  it's removed.
+- One it moves goes by the landing's own rename. That's under the directory's lock, taken inside
+  [the leases' lock](cache.md#leases). Nothing takes the two the other way round.
+
+A download that has no room waits until none of the build's compilers runs, and so does every
+download of a build that works on disk. The build then downloads it to `fetches/` in the state
+directory, and says once how many waited. It never waits for an owner.
+
+The cache's sweep removes a tree and its claim once no build holds the claim and no row names the
+tree, which costs one row's read for each claim. It looks for a build before it judges each one. It
+sets a tree aside under the lock and removes it with the lock free, so a build that claims meanwhile
+waits for a rename and not for a removal.
 
 ## Placement
 
@@ -160,13 +207,14 @@ waits on that work, and the one step in progress as it starts is the only one be
 1. **The sweep**, a `memory-sweep` span. A directory under the root whose state directory on disk is
    gone, or whose record is of another format, is taken out of use and removed, with its record.
    Then each ended engine's run directories go from the engine directories still in use.
-2. **The landing**, a `landing` span. The outputs the front tier holds are copied to the cache's
-   disk tier, a batch a step, as [Shikumi's cache](cache.md#landing) says, and each front-tier copy
-   removed once it's recorded there. A disk tier that's full leaves the rest in the front tier and
-   names the filesystem.
+2. **The landing**, a `landing` span. What the front tier holds is copied to the cache's disk
+   tier, a batch a step, as [Shikumi's cache](cache.md#landing) says, and each front-tier copy
+   removed once it's recorded there. One already on that filesystem, as a build that worked on disk
+   leaves it, is moved instead. A disk tier that's full leaves the rest in the front tier and names
+   the filesystem.
 3. **The cache's sweep**, a `cache-sweep` span. What a landing that stopped left, a temporary copy
-   or a stable name no row names, and each build's directory in the front tier that no row names and
-   no hand-over holds.
+   or a stable name no row names, each build's directory in the front tier that no row names and no
+   hand-over holds, and each [download](#downloads) that no row names and no build holds.
 4. **The eviction**, an `eviction` span. The cache's least recently used outputs past its bound are
    let go, one a step, as [Shikumi's cache](cache.md#eviction) says.
 

@@ -65,7 +65,16 @@ async fn sandboxed<T: StoreTransport>(
     }
     let closure = closure(store, dir, drv).await?;
     let sandbox = Sandbox::new(root);
-    Ok(shikumi_engine::fetch(&sandbox, dir, drv, closure, &Resolver::host(), &fetched).await)
+    Ok(shikumi_engine::fetch(
+        &sandbox,
+        dir,
+        drv,
+        closure,
+        &Resolver::host(),
+        &fetched,
+        None,
+    )
+    .await)
 }
 
 /// `served` is the store path nix/conformance.nix serves the crate from, which holds the server's

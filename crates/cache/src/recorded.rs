@@ -1,18 +1,10 @@
-//! the record of what Shikumi put in the Nix store: a row per path, with who added it, committed
-//! before the add. so a crash leaves a row with no path and never a path with no row, and
-//! everything Shikumi added can be found and freed.
-//!
-//! [`Recording`] is the one way an engine or an owner reaches its store, so no add of theirs goes
-//! without its row, one another crate makes through it included.
-//!
-//! the table is `store_paths`, a path's base name and who added it, and any later generation can
-//! read it. that one frees what this one added when it retires it.
+//! the record of what Shikumi put in the Nix store, a row for each path before its add.
+//! docs/architecture/roots-and-state.md#the-record-of-store-paths says what rests on it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
-use rusqlite::types::{ToSql, ToSqlOutput};
 use shikumi_derivation::{OutputName, StoreDerivation, StorePath};
 use shikumi_state::{Database, Kind, Read, StateError, Write};
 use shikumi_transport::{
@@ -30,11 +22,7 @@ shikumi_closed::closed_set! {
     }
 }
 
-impl ToSql for Adder {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(ToSqlOutput::from(self.index() as i64))
-    }
-}
+shikumi_state::held_by_place!(Adder);
 
 /// a store whose every add has its rows first. only a path the store was found to lack gets one: a
 /// path that was there already is someone else's to free.

@@ -2,9 +2,10 @@
 //! it two things:
 //!
 //! - its runs' keeps, which make each run's session the slot's own;
-//! - a generation whose store part changed, which asks the store.
+//! - a generation whose store part changed, which asks the store, with the sources it names that
+//!   the store may lack.
 //!
-//! a build hands it nothing to add, since what the units made is in Shikumi's cache already.
+//! what the units made isn't the owner's to add, since it's in Shikumi's cache already.
 //! docs/architecture/execution.md, under "The ingest owner", and cache.md beside it say how long
 //! the owner lives, which locks keep one generation writer at a time, and what survives a crash.
 
@@ -15,13 +16,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use shikumi_derivation::{StoreDir, StoreName, StorePath};
-use shikumi_outputs::{Generation, Generations, Rooted};
+use shikumi_outputs::{Generation, Generations, NamedSource, Rooted};
 use shikumi_parallel::blocking;
 use shikumi_state::{Database, lock};
 use shikumi_trace::{Chain, Moment, Resource, Step, Trace, monotonic_ns};
-use shikumi_transport::StoreTransport;
+use shikumi_transport::{StoreTransport, TransportError};
 
-use crate::EngineError;
+use crate::{EngineError, Steps};
 
 /// beside a worktree's generations, the lock that serializes writing its generations and the set
 /// a build names for its owner.
@@ -84,16 +85,13 @@ impl Handing {
     /// recorded in `trace`. every caller that came before the grant names its wait on `chain` as a
     /// queue for ingest, held or not. taking the lock is a job on the blocking pool, and what waits
     /// behind it waited for that too.
-    pub(crate) async fn begin(
-        &self,
-        (trace, chain): (&Trace, &mut Chain),
-    ) -> Result<(), EngineError> {
+    pub(crate) async fn begin(&self, steps: Steps<'_>) -> Result<(), EngineError> {
         let called = monotonic_ns();
         let begun = self
             .begun
             .get_or_try_init(|| async {
                 let generations = self.generations.clone();
-                let on_wait = trace.waits().on_wait();
+                let on_wait = steps.trace.waits().on_wait();
                 blocking(move || {
                     std::fs::create_dir_all(generations.dir())?;
                     let ingest = lock::take(&generations.dir().join(LOCK), on_wait)?;
@@ -112,23 +110,99 @@ impl Handing {
         // a caller that came while the first was still taking the lock waited for the same grant,
         // from its own call. one that came after the grant waited for nothing.
         if called < begun.granted {
-            chain.queued(Resource::Ingest, called, begun.granted);
+            steps.chain.queued(Resource::Ingest, called, begun.granted);
         }
         Ok(())
     }
 
     /// names what the worktree's next generation roots, for its owner to write through the store.
     /// the caller holds the worktree's ingest lock.
-    pub(crate) async fn root(&self, rooted: Rooted) -> Result<(), EngineError> {
-        let generations = self.generations.clone();
-        blocking(move || generations.record_pending(&rooted))
-            .await
-            .map_err(|source| EngineError::Io {
-                path: self.generations.dir().to_owned(),
-                source,
-            })
-            .map(drop)
+    pub(crate) async fn root(
+        &self,
+        rooted: Rooted,
+        sources: Vec<NamedSource>,
+    ) -> Result<(), EngineError> {
+        owe(&self.generations, rooted, sources).await
     }
+}
+
+/// leaves `rooted` for the next owner of `generations`' worktree to write, and to add those of its
+/// `sources` the store lacks. it's a file, so it's there after a crash, and the owner clears it
+/// only once both are done. the caller holds the worktree's ingest lock.
+pub(crate) async fn owe(
+    generations: &Generations,
+    rooted: Rooted,
+    sources: Vec<NamedSource>,
+) -> Result<(), EngineError> {
+    let (at, generations) = (generations.dir().to_owned(), generations.clone());
+    blocking(move || generations.record_pending(&rooted, &sources))
+        .await
+        .map_err(|source| EngineError::Io { path: at, source })
+}
+
+/// adds each of `sources` that `valid` lacks from the tree its worktree keeps, and returns those it
+/// added. one whose tree has gone, or changed since it was addressed, isn't among them.
+pub(crate) async fn add_named<T: StoreTransport>(
+    store: &T,
+    dir: &StoreDir,
+    sources: &[NamedSource],
+    valid: &BTreeSet<StorePath>,
+) -> Result<Vec<StorePath>, EngineError> {
+    let missing: Vec<NamedSource> = sources
+        .iter()
+        .filter(|source| !valid.contains(&source.path))
+        .cloned()
+        .collect();
+    if missing.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dir = dir.clone();
+    let adding = blocking(move || {
+        let mut adding = Vec::new();
+        for source in missing {
+            let kept = lock::share(&source.lock)?;
+            let mut hashing = shikumi_derivation::Hashing::new(io::sink());
+            match shikumi_derivation::dump_into(&source.tree, &mut hashing) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                dumped => dumped?,
+            }
+            let (hash, nar_size, _) = hashing.finish();
+            let address = dir
+                .source_address(
+                    &StoreName::new(source.path.name()).map_err(io::Error::other)?,
+                    hash,
+                    shikumi_derivation::References::default(),
+                )
+                .map_err(io::Error::other)?;
+            if *address.path() != source.path {
+                continue;
+            }
+            let tree = source.tree;
+            adding.push(shikumi_transport::SourceNar {
+                address,
+                nar_size,
+                nar: shikumi_transport::produced(move |mut out| {
+                    let dumped = shikumi_derivation::dump_into(&tree, &mut out);
+                    drop(kept);
+                    dumped
+                }),
+            });
+        }
+        Ok(adding)
+    })
+    .await
+    .map_err(|source: io::Error| EngineError::Io {
+        path: "the sources a placed program names".into(),
+        source,
+    })?;
+    let added = adding
+        .iter()
+        .map(|source| source.address.path().clone())
+        .collect();
+    if !adding.is_empty() {
+        store.add_sources(adding).await?;
+    }
+    Ok(added)
 }
 
 /// writes `rooted` as the worktree's next generation, through the store where its store part
@@ -138,10 +212,12 @@ pub(crate) async fn write_generation<T: StoreTransport>(
     store: &T,
     dir: &StoreDir,
     generations: &Generations,
-    (rooted, valid): (Rooted, &BTreeSet<StorePath>),
+    rooted: Rooted,
+    valid: &BTreeSet<StorePath>,
     hold: &T::Hold,
-    (trace, chain): (&Trace, &mut Chain),
+    steps: Steps<'_>,
 ) -> Result<Generation, EngineError> {
+    let Steps { trace, chain } = steps;
     trace.rooted(rooted.store_part().iter().map(|path| dir.display(path)));
     let start = trace.now();
     let written = generations
@@ -183,8 +259,9 @@ pub(crate) async fn supersede(generations: &Generations) -> Result<(), EngineErr
 /// the lock's path, in `trace`.
 pub(crate) async fn ingest_lock(
     generations: &Generations,
-    (trace, chain): (&Trace, &mut Chain),
+    steps: Steps<'_>,
 ) -> Result<lock::Lock, EngineError> {
+    let Steps { trace, chain } = steps;
     let path = generations.dir().join(LOCK);
     let (at, on_wait) = (path.clone(), trace.waits().on_wait());
     let (file, waited) = blocking(move || {
@@ -244,6 +321,9 @@ pub struct KeptRuns {
 pub struct Ingested {
     /// the generation it wrote, if the last build named one.
     pub generation: Option<Generation>,
+    /// why the one named is still owed, where the store couldn't be reached. it stays named for the
+    /// next owner.
+    pub owed: Option<TransportError>,
     _locked: lock::Lock,
     running: File,
 }
@@ -265,6 +345,16 @@ impl Running {
 }
 
 impl Ingested {
+    /// what a person is told of a generation still owed.
+    pub fn owing(&self) -> Option<String> {
+        self.owed.as_ref().map(|why| {
+            format!(
+                "the store couldn't be reached to root what the worktree's last build placed, so \
+                 that's owed until a later build reaches it: {why}"
+            )
+        })
+    }
+
     /// lets the worktree's ingest lock go and keeps the running lock.
     pub fn into_running(self) -> Running {
         Running {
@@ -388,7 +478,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
     /// and the lock's wait on `chain`.
     pub async fn run(self, trace: &Trace, chain: &mut Chain) -> Result<Ingested, EngineError> {
         let roots = self.generations.dir().to_owned();
-        let locked = ingest_lock(&self.generations, (trace, chain)).await?;
+        let locked = ingest_lock(&self.generations, Steps::new(trace, chain)).await?;
         let named = {
             let generations = self.generations.clone();
             blocking(move || generations.pending())
@@ -398,37 +488,71 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
                     source,
                 })?
         };
-        let generation = match named.and_then(|named| named.rooted) {
-            Some(mut rooted) => {
-                let store_part: Vec<StorePath> = rooted.store_part().into_iter().collect();
-                let valid = self.store.hold(&self.hold, &store_part).await?;
-                // what the store lost since the build named it isn't rooted.
-                rooted.retain_held(|path| valid.contains(path));
-                let generation = write_generation(
-                    &self.store,
-                    &self.dir,
-                    &self.generations,
-                    (rooted, &valid),
-                    &self.hold,
-                    (trace, chain),
-                )
-                .await?;
-                Some(generation)
-            }
-            None => None,
+        let sources = named
+            .as_ref()
+            .map(|named| named.sources.clone())
+            .unwrap_or_default();
+        let writing =
+            self.write_named(named.and_then(|named| named.rooted), &sources, trace, chain);
+        let (generation, owed) = match writing.await {
+            Ok(generation) => (generation, None),
+            // what the store can't take now is the next owner's to give it. what this one does
+            // beside it needs no store.
+            Err(EngineError::Transport(error)) => (None, Some(error)),
+            Err(error) => return Err(error),
         };
-        let generations = self.generations.clone();
-        blocking(move || generations.clear_pending())
-            .await
-            .map_err(|source| EngineError::Io {
-                path: roots.clone(),
-                source,
-            })?;
+        if owed.is_none() {
+            let generations = self.generations.clone();
+            blocking(move || generations.clear_pending())
+                .await
+                .map_err(|source| EngineError::Io {
+                    path: roots.clone(),
+                    source,
+                })?;
+        }
         Ok(Ingested {
             generation,
+            owed,
             _locked: locked,
             running: self.running,
         })
+    }
+
+    /// writes `rooted`, the set a build named, once the store has those of its `sources` it lacked.
+    async fn write_named(
+        &self,
+        rooted: Option<Rooted>,
+        sources: &[NamedSource],
+        trace: &Trace,
+        chain: &mut Chain,
+    ) -> Result<Option<Generation>, EngineError> {
+        let Some(mut rooted) = rooted else {
+            return Ok(None);
+        };
+        let store_part: Vec<StorePath> = rooted.store_part().into_iter().collect();
+        let mut valid = if store_part.is_empty() {
+            BTreeSet::new()
+        } else {
+            self.store.hold(&self.hold, &store_part).await?
+        };
+        let added = add_named(&self.store, &self.dir, sources, &valid).await?;
+        if !added.is_empty() {
+            crate::added(trace, &self.dir, &added);
+            valid = self.store.hold(&self.hold, &store_part).await?;
+        }
+        // what the store lost since the build named it isn't rooted.
+        rooted.retain_held(|path| valid.contains(path));
+        write_generation(
+            &self.store,
+            &self.dir,
+            &self.generations,
+            rooted,
+            &valid,
+            &self.hold,
+            Steps::new(trace, chain),
+        )
+        .await
+        .map(Some)
     }
 }
 
@@ -842,11 +966,11 @@ mod tests {
         let (mut first, mut after) = (Chain::start(), Chain::start());
         let called = monotonic_ns();
         shikumi_testing::runtime()
-            .block_on(handing.begin((&trace, &mut first)))
+            .block_on(handing.begin(Steps::new(&trace, &mut first)))
             .unwrap();
         let returned = monotonic_ns();
         shikumi_testing::runtime()
-            .block_on(handing.begin((&trace, &mut after)))
+            .block_on(handing.begin(Steps::new(&trace, &mut after)))
             .unwrap();
         let queued = queued_for_ingest(&first);
         assert_eq!(queued.len(), 1, "the first begin named no wait: {queued:?}");
@@ -881,8 +1005,8 @@ mod tests {
             let beginning = scope.spawn(|| {
                 shikumi_testing::runtime().block_on(async {
                     let (a, b) = tokio::join!(
-                        handing.begin((&trace, &mut first)),
-                        handing.begin((&trace, &mut second)),
+                        handing.begin(Steps::new(&trace, &mut first)),
+                        handing.begin(Steps::new(&trace, &mut second)),
                     );
                     a.unwrap();
                     b.unwrap();
@@ -898,7 +1022,7 @@ mod tests {
             beginning.join().unwrap();
         });
         shikumi_testing::runtime()
-            .block_on(handing.begin((&trace, &mut after)))
+            .block_on(handing.begin(Steps::new(&trace, &mut after)))
             .unwrap();
         let (first, second) = (queued_for_ingest(&first), queued_for_ingest(&second));
         assert_eq!(first.len(), 1, "the waiting begin named no ingest queue");
@@ -930,8 +1054,7 @@ mod tests {
 
     // a generation written where the store may be asked is named by what the write did. the first
     // adds its store tree and registers the root, a `rooting` step. a second whose store part is
-    // the first's, with other local outputs, is a link and its lists, `rooting-files`. an owner's
-    // write is that too when every output the build made is the cache's.
+    // the first's, with other local outputs, is a link and its lists, `rooting-files`.
     #[test]
     fn a_write_that_may_ask_the_store_is_named_by_whether_it_did() {
         use shikumi_derivation::{NarNode, References};
@@ -939,6 +1062,8 @@ mod tests {
 
         let store = MemoryStore::default();
         let dir = StoreDir::default();
+        let stored = StorePath::from_base_name("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-stored").unwrap();
+        store.insert(stored.clone(), BTreeSet::new(), Vec::new());
         let directory = tempfile::tempdir().unwrap();
         let generations = Generations::new(
             directory.path().join("roots"),
@@ -961,7 +1086,8 @@ mod tests {
         };
         let named = |seed: u64| {
             let path = local(seed);
-            let rooted = Rooted::listed(BTreeSet::from([path.clone()]), BTreeSet::from([path]));
+            let outputs = BTreeSet::from([path.clone(), stored.clone()]);
+            let rooted = Rooted::listed(outputs, BTreeSet::from([path]));
             let trace = Trace::start();
             let mut chain = Chain::start();
             shikumi_testing::runtime()
@@ -969,9 +1095,10 @@ mod tests {
                     &store,
                     &dir,
                     &generations,
-                    (rooted, &BTreeSet::new()),
+                    rooted,
+                    &BTreeSet::new(),
                     &hold,
-                    (&trace, &mut chain),
+                    Steps::new(&trace, &mut chain),
                 ))
                 .unwrap();
             let steps: Vec<Step> = trace

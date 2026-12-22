@@ -202,6 +202,11 @@ pub(super) fn set_descriptor_limit(limit: &libc::rlimit) -> bool {
     ok(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, limit) })
 }
 
+pub(super) fn set_file_limit(limit: &libc::rlimit) -> bool {
+    // SAFETY: setrlimit reads one rlimit, which lives as long as the run.
+    ok(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, limit) })
+}
+
 pub(super) fn prctl(option: libc::c_int, value: libc::c_ulong) -> bool {
     // SAFETY: the options this module uses take plain values, no memory.
     ok(unsafe { libc::prctl(option, value, 0, 0, 0) })

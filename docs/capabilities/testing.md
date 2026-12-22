@@ -65,12 +65,14 @@ value beside the daemon's for every check.
 | --- | --- |
 | `.drv` paths and the file's exact bytes | for derivations with no inputs, input sources, input derivations two levels deep, several outputs, flat and recursive fixed outputs, a fixed output with inputs, inputs that share a hash modulo, and every string escape the `.drv` format has |
 | output paths | as a real build of each derivation reports them, with each output's NAR hash |
-| content-addressed source paths | with and without references, as the daemon registers them |
+| content-addressed source paths | with and without references, and a file by its own bytes' hash, as the daemon registers them |
 | NAR reads | a built output's NAR, streamed back, hashes as the bytes its build wrote |
 | a sandboxed fetch | a crate's download gives the same bytes at the same path from Shikumi's own sandbox as from the daemon |
 | early cutoff | a rebuild with the same bytes re-addresses to the path it had, sending no NAR bytes |
 | cancellation | a build whose future is dropped stops its builder, and its output never appears |
 | holds | a held path survives a delete until the hold is dropped |
+| open files | a path nothing roots survives a delete while a process has it open |
+| no connection | a build with no source to add opens none before it returns, cold, unchanged, edited or after a collection |
 | net zero | a build gains the store exactly the paths its trace names as added |
 | roots | a rooted manifest keeps what it names through a collection |
 | push | an asserted output is refused; a built one is uploaded and reads back |
@@ -98,6 +100,9 @@ The details each check holds:
   and its output between its build and the read that re-addresses it, still builds, and both paths
   stay. Every idle pooled connection is retired at each point. The CLI transport holds through
   `nix-store --serve --write`.
+- **No connection.** Each build reaches the daemon through a socket that counts its connections, on
+  the daemon socket's run alone. The worktree's owner, which does connect, is held back until
+  they're counted.
 - **Net zero.** A build of units new to the store, under each executor, gains the store exactly the
   paths its trace names as added. Deleting those, as a benchmark job deletes its own, leaves the
   store with the paths it had before, on the CLI and the daemon socket.

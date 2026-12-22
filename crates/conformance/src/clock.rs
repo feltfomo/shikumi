@@ -145,9 +145,22 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
             let database = Database::open(&work.join("engine").join("state.sqlite"))?;
             let cache =
                 FileCache::open(&work.join("pushed"), context.dir, Durability::Synced).await?;
+            let recording = shikumi_cache::Recording::new(
+                store.clone(),
+                database.clone(),
+                shikumi_cache::Adder::Build,
+            );
+            let cached = shikumi_cache::Cache::new(
+                shikumi_cache::CacheDir::new(work.join("engine").join("cache")),
+                database.clone(),
+            );
+            let exporting = shikumi_push::Exporting {
+                cached: &cached,
+                dir: context.dir,
+            };
             let pushed = shikumi_push::push(
-                &*store,
-                &database,
+                &recording,
+                exporting,
                 &cache,
                 Audience::Private,
                 std::slice::from_ref(&again.reader),
@@ -168,8 +181,8 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
             );
             let later = built("later").await?;
             let pushed = shikumi_push::push(
-                &*store,
-                &database,
+                &recording,
+                exporting,
                 &cache,
                 Audience::Private,
                 std::slice::from_ref(&later.reader),

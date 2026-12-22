@@ -64,11 +64,38 @@ pub fn downloads(cargo_home: &Path, dir: &StoreDir) -> Result<Vec<Download>, Str
         .collect()
 }
 
-/// sets a cold row's start in `cargo_home`: Cargo's extracted sources gone, and each download
-/// Shikumi's store lacks added there, flat, at its download's path. Shikumi unpacks its own as
-/// units, so neither side starts with the other's extraction. returns the store paths it added,
-/// which the run frees with its own. one the store had already isn't the run's.
-pub async fn start_cold(cargo_home: &Path) -> Result<Vec<String>, String> {
+/// where a build whose `XDG_STATE_HOME` and `XDG_CACHE_HOME` are these looks for its downloads.
+#[derive(Debug, Clone)]
+pub struct Homes {
+    pub state: PathBuf,
+    pub cache: PathBuf,
+}
+
+impl Homes {
+    /// puts `downloads` where the owned sandbox's build finds what it has downloaded.
+    fn give(&self, downloads: &[Download]) -> Result<(), String> {
+        let state = shikumi_state::StateDir::in_state_home(&self.state);
+        let database = shikumi_state::Database::open(&state.database())
+            .map_err(|e| format!("opening {}: {e}", state.database().display()))?;
+        let cache =
+            shikumi_cache::Cache::new(shikumi_cache::CacheDir::in_home(&self.cache), database);
+        let files: Vec<(StorePath, PathBuf)> = downloads
+            .iter()
+            .map(|download| (download.path.clone(), download.file.clone()))
+            .collect();
+        shikumi_cache::Downloads::on_disk(state.fetches())
+            .bring(&cache, &files)
+            .map_err(|e| format!("giving Shikumi's cache the downloads: {e}"))
+    }
+}
+
+/// sets a cold row's start in `cargo_home`: Cargo's extracted sources gone and, for a row of
+/// Shikumi's, whose build has `homes`, each download given to it. the owned sandbox reads them from
+/// Shikumi's cache, and a derivation from the store, where each it lacks is added flat, at its
+/// download's path. Shikumi unpacks its own as units, so neither side starts with the other's
+/// extraction. returns the store paths it added, which the run frees with its own. one the store
+/// had already isn't the run's.
+pub async fn start_cold(cargo_home: &Path, homes: Option<Homes>) -> Result<Vec<String>, String> {
     let home = cargo_home.to_owned();
     shikumi_parallel::blocking(move || {
         let src = home.join(SRC);
@@ -76,8 +103,12 @@ pub async fn start_cold(cargo_home: &Path) -> Result<Vec<String>, String> {
             shikumi_tree::remove_tree(&src)
                 .map_err(|e| format!("removing {}: {e}", src.display()))?;
         }
+        let Some(homes) = homes else {
+            return Ok(Vec::new());
+        };
         let dir = StoreDir::default();
         let downloads = downloads(&home, &dir)?;
+        homes.give(&downloads)?;
         let missing = missing(&downloads, &dir)?;
         if missing.is_empty() {
             return Ok(Vec::new());
@@ -239,7 +270,7 @@ mod tests {
     // a download's path is the flat fixed path of its bytes under its file's name, the one Nix
     // and Shikumi's download derivation both give: this crate's, as a jj build's trace named it
     // and as `nix-store --print-fixed-path sha256 <hash> ahash-0.8.12.crate` prints it. changing
-    // it means the bench gives Shikumi's store downloads at paths its plan never asks for.
+    // it means the bench gives Shikumi downloads at paths its plan never asks for.
     #[test]
     fn a_download_s_path_is_its_flat_fixed_path() {
         let path = StoreDir::default().fixed_output_path(

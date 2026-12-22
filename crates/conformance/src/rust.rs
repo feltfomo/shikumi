@@ -309,6 +309,7 @@ pub(crate) async fn rust_engine<T: StoreTransport + Send + Sync + 'static>(
                 dir: shikumi_cache::CacheDir::new(work.join("cache")),
                 handed: shikumi_engine::WorkPlace::on_disk(work.join("handed")),
                 locks: shikumi_state::locks::Locks::at(&work.join("locks")),
+                fetching: shikumi_engine::Fetching::on_disk(work.join("fetches")),
             },
             sessions,
             machine: None,
@@ -318,6 +319,26 @@ pub(crate) async fn rust_engine<T: StoreTransport + Send + Sync + 'static>(
     .await
     .map_err(engine_error)?;
     Ok(engine)
+}
+
+/// puts the `.crate` files `crates`, each beside the store path Shikumi's download of it has, where
+/// [`rust_engine`]'s owned builds under `work` find what they've downloaded, since the machine
+/// can't download them.
+pub(crate) async fn bring(
+    work: &Path,
+    crates: Vec<(StorePath, PathBuf)>,
+) -> Result<(), HarnessError> {
+    let work = work.to_owned();
+    shikumi_parallel::blocking(move || {
+        let cache = shikumi_cache::Cache::new(
+            shikumi_cache::CacheDir::new(work.join("cache")),
+            Database::open(&work.join("state.sqlite"))?,
+        );
+        shikumi_cache::Downloads::on_disk(work.join("fetches"))
+            .bring(&cache, &crates)
+            .map_err(engine_error)
+    })
+    .await
 }
 
 /// where each of `built`'s outputs is, in plan order. that's its stable name in the cache for an

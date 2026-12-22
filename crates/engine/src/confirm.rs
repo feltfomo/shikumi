@@ -6,7 +6,6 @@
 
 use std::sync::Arc;
 
-use shikumi_action::Action;
 use shikumi_derivation::StorePath;
 use shikumi_state::{Confirmation, Provenance};
 use shikumi_trace::{Chain, Resource, Step, Trace, UnitName};
@@ -17,7 +16,8 @@ use crate::{Core, EngineError};
 pub(crate) async fn confirm<T: StoreTransport + Send + Sync + 'static>(
     engine: &Core<T>,
     asserted: &StorePath,
-    action: &Action,
+    action: &shikumi_action::Action,
+    inputs: &[crate::Input],
     trace: &Arc<Trace>,
     mut chain: Chain,
 ) -> Result<(Confirmation, T::Hold), EngineError> {
@@ -27,6 +27,7 @@ pub(crate) async fn confirm<T: StoreTransport + Send + Sync + 'static>(
     let family = action.family().clone();
     let path = asserted.clone();
     let record = engine
+        .cache
         .database
         .read_blocking(move |read| Ok(read.outputs(std::slice::from_ref(&path))?.remove(&path)))
         .await?;
@@ -58,25 +59,32 @@ pub(crate) async fn confirm<T: StoreTransport + Send + Sync + 'static>(
             )
             .await?
     };
-    // the daemon builds from what the store has, so each input source the store lacks that
-    // Shikumi's cache holds is published first, from its copy. the daemon refuses a derivation
+    // the daemon builds from what the store has, so each input source the store lacks goes there
+    // first, from Shikumi's cache or from where its plan has it. the daemon refuses a derivation
     // whose sources it lacks without naming them, so one nothing has is named here.
     let hold = T::Hold::default();
     let sources: Vec<StorePath> = drv.input_sources().iter().cloned().collect();
-    let (published, missing) = trace
+    let shikumi_cache::Published {
+        added: published,
+        missing,
+    } = trace
         .time_step(
             &mut chain,
             Step::OutputAdd,
             Some(&unit),
-            shikumi_cache::publish(
-                &*engine.store,
-                (&engine.cached, &engine.dir),
-                &hold,
-                sources,
-            ),
+            shikumi_cache::publish(&*engine.store, (&engine.cache, &engine.dir), &hold, sources),
         )
         .await?;
     crate::added(trace, &engine.dir, &published);
+    let (added, missing) = crate::inputs::add_wanted(
+        &*engine.store,
+        inputs,
+        missing,
+        &hold,
+        crate::Steps::new(trace, &mut chain),
+    )
+    .await?;
+    crate::added(trace, &engine.dir, &added);
     if !missing.is_empty() {
         return Err(EngineError::Unadded {
             unit: unit.to_string(),

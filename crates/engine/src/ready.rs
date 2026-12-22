@@ -23,8 +23,8 @@ pub async fn ready_to_run<T: shikumi_transport::StoreTransport + Send + Sync + '
         .map(|input| outputs[input].clone())
         .collect();
     let core = &engine.core;
-    let (added, missing) =
-        shikumi_cache::publish(&*core.store, (&core.cached, &core.dir), hold, wanted).await?;
+    let shikumi_cache::Published { added, missing } =
+        shikumi_cache::publish(&*core.store, (&core.cache, &core.dir), hold, wanted).await?;
     if !missing.is_empty() {
         return Err(EngineError::Unrunnable {
             unit: plan.units()[unit].name.clone(),

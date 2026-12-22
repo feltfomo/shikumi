@@ -1,7 +1,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use shikumi_derivation::{PathError, SelfReference};
+use shikumi_derivation::{PathError, SelfReference, StorePath};
 use shikumi_state::StateError;
 use shikumi_transport::TransportError;
 
@@ -17,6 +17,8 @@ pub enum CacheError {
     Name(PathError),
     /// a cached output refers to its own path, which no content address can.
     SelfReference(SelfReference),
+    /// a cached path its copy's bytes don't give.
+    Unaddressed(StorePath),
 }
 
 impl CacheError {
@@ -37,6 +39,9 @@ impl fmt::Display for CacheError {
             Self::Transport(error) => error.fmt(f),
             Self::Name(error) => write!(f, "a cached path's name: {error}"),
             Self::SelfReference(error) => error.fmt(f),
+            Self::Unaddressed(path) => {
+                write!(f, "the cache's copy of {path} gives another path than that")
+            }
         }
     }
 }

@@ -32,5 +32,6 @@ pub(crate) fn cache_beside(base: &Path) -> Cache {
         dir: shikumi_cache::CacheDir::new(base.join("cache")),
         handed: WorkPlace::on_disk(base.join("handed")),
         locks: shikumi_state::locks::Locks::at(&base.join("locks")),
+        fetching: shikumi_engine::Fetching::on_disk(base.join("fetches")),
     }
 }

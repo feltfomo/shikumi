@@ -143,11 +143,19 @@ where
         .zip(&addresses)
         .map(|(output, address)| (output.clone(), address.path().clone()))
         .collect();
+    let referring: Vec<(StorePath, Vec<StorePath>)> = addresses
+        .iter()
+        .map(|address| {
+            let references = address.references().iter().cloned().collect();
+            (address.path().clone(), references)
+        })
+        .collect();
     let (seen, had) = (addresses.clone(), valid.clone());
     let within = database
         .write_blocking(move |write| {
             let within = within(write, &seen, &had)?;
             write.carry(&carried)?;
+            write.record_store_references(&referring)?;
             Ok(within)
         })
         .await?;

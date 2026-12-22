@@ -38,7 +38,7 @@ versions it ran.
 | Ubuntu 26.04 LTS | Lix's installer | Lix 2.95.1 | a process started for each | can't start: AppArmor restricts user namespaces | Limited |
 | Ubuntu 26.04 LTS | upstream's, single-user | Nix 2.36.1 | no daemon | can't start: AppArmor restricts user namespaces | Limited |
 | Debian 13 | upstream's, multi-user, `/nix` on its own filesystem and the root read-only | Nix 2.36.1 | a process started for each, `nix-daemon.worker-<pid>` | starts | Limited |
-| Fedora 45 | Determinate's installer | Determinate Nix 3.25.0 | the listening daemon forked for each | starts, under SELinux enforcing | Current, with the no-op limit below |
+| Fedora 45 | Determinate's installer | Determinate Nix 3.25.0 | the listening daemon forked for each | starts, under SELinux enforcing | Current |
 | Arch Linux, a dated Archive snapshot | pacman's `nix` | Nix 2.36.0 | a process started for each | starts | Limited |
 
 ## Limitations
@@ -48,8 +48,6 @@ fixed.
 
 | Limitation | Where it showed | Owner | What Shikumi does until then |
 | --- | --- | --- | --- |
-| A worktree moved after its build isn't rooted again from its new place: a generation write that writes only files never registers the root again | every machine whose no-op ran; seen on Arch and Ubuntu with Lix | the worktree's roots | the build succeeds, and the daemon's registration still names the old link |
-| A no-op build records a connection to the daemon whenever the daemon's greeting arrives before the build ends, since every build opens its connections at its start | Debian and Fedora | the engine's no-op path | the no-op takes no full path and builds nothing, but its trace counts the connection |
 | Without a daemon, `shikumi build` fails on the missing socket | Ubuntu, single-user | the store transport | the build fails, naming the socket |
 | Where AppArmor restricts unprivileged user namespaces, the owned sandbox can't start | Ubuntu | the owned sandbox | every unit builds as a derivation, slower, and Shikumi says which restriction stopped it and how an administrator lifts it |
 | Under that fallback, a Rust build ends on a missing sessions directory in its linking case, and hands back no compiler warnings | Ubuntu with Lix | the Rust backend | the build fails, naming the directory; warnings aren't shown |

@@ -89,13 +89,7 @@ impl Leased {
 /// removed.
 pub(crate) fn leased(cache: &CacheDir) -> io::Result<Leased> {
     let mut leased = Leased::default();
-    let entries = match std::fs::read_dir(cache.leases()) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(leased),
-        Err(error) => return Err(error),
-    };
-    for entry in entries {
-        let at = entry?.path();
+    for at in shikumi_state::listed(&cache.leases())? {
         let Ok(mut file) = File::open(&at) else {
             continue;
         };
@@ -289,13 +283,7 @@ mod tests {
         );
         assert!(cached.stats.hold(&fixture.front));
         drop(reading);
-        assert_eq!(
-            land_one(&fixture, &cached.path).unwrap(),
-            Landing::Landed {
-                front: fixture.front.clone(),
-                synced: 2,
-            }
-        );
+        assert_eq!(land_one(&fixture, &cached.path).unwrap(), Landing::Moved);
         consistent(&fixture);
     }
 
@@ -347,7 +335,7 @@ mod tests {
         reader.release();
         assert!(matches!(
             land_one(&fixture, &cached.path).unwrap(),
-            Landing::Landed { .. }
+            Landing::Moved
         ));
     }
 
@@ -397,7 +385,7 @@ mod tests {
         std::fs::write(fixture.cache.leases().join("dead"), "*\n").unwrap();
         assert!(matches!(
             land_one(&fixture, &cached.path).unwrap(),
-            Landing::Landed { .. }
+            Landing::Moved
         ));
     }
 }

@@ -18,8 +18,8 @@ use crate::{HarnessError, Salt};
 
 const CASE: &str = "push";
 
-pub(crate) async fn run<T: StoreTransport>(
-    store: &T,
+pub(crate) async fn run<T: StoreTransport + Send + Sync>(
+    store: &std::sync::Arc<T>,
     dir: &StoreDir,
     system: &str,
     salt: &Salt,
@@ -27,12 +27,12 @@ pub(crate) async fn run<T: StoreTransport>(
     report: &mut Report,
 ) -> Result<(), HarnessError> {
     let built = realise(
-        store,
+        &**store,
         &unit(dir, system, salt, "pushed", "1", "echo pushed > $out", None)?,
     )
     .await?;
     let asserted = realise(
-        store,
+        &**store,
         &unit(
             dir,
             system,
@@ -82,9 +82,19 @@ pub(crate) async fn run<T: StoreTransport>(
         Err(PushError::Refused(_)) => Ok("refused".to_owned()),
         Err(error) => Err(HarnessError::Push(error)),
     };
+    let recording =
+        shikumi_cache::Recording::new(store.clone(), database.clone(), shikumi_cache::Adder::Build);
+    let cached = shikumi_cache::Cache::new(
+        shikumi_cache::CacheDir::new(root.join("shikumi")),
+        database.clone(),
+    );
+    let exporting = shikumi_push::Exporting {
+        cached: &cached,
+        dir,
+    };
     let refused = push(
-        store,
-        &database,
+        &recording,
+        exporting,
         &cache,
         Audience::Private,
         std::slice::from_ref(&asserted),
@@ -93,8 +103,8 @@ pub(crate) async fn run<T: StoreTransport>(
     .await;
     report.push(CASE, "an asserted output", "refused", answer(refused)?);
     let uploaded = push(
-        store,
-        &database,
+        &recording,
+        exporting,
         &cache,
         Audience::Private,
         std::slice::from_ref(&built),

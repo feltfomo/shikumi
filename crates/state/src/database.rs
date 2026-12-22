@@ -6,6 +6,7 @@
 //! committer" and "Reads".
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::fmt;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -14,7 +15,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use rusqlite::config::DbConfig;
-use rusqlite::{CachedStatement, Connection, ErrorCode, TransactionBehavior};
+use rusqlite::{CachedStatement, Connection, ErrorCode, OptionalExtension, TransactionBehavior};
+use shikumi_derivation::StorePath;
 
 use crate::StateError;
 use crate::commit::Committer;
@@ -248,6 +250,38 @@ impl<'a> Read<'a> {
         } else {
             Err(self.fail(operation)(rusqlite::Error::InvalidQuery))
         }
+    }
+
+    /// what `read` takes from the row `sql` finds for each of `paths`, for those it finds one for.
+    /// `sql` finds a row by a path's base name, its one parameter, so it costs an indexed read a
+    /// path. `operation` names it in a failure.
+    pub fn each<'p, R>(
+        &self,
+        operation: &'static str,
+        sql: &str,
+        paths: impl IntoIterator<Item = &'p StorePath>,
+        read: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<R>,
+    ) -> Result<HashMap<StorePath, R>, StateError> {
+        let mut statement = self.reading(operation, sql)?;
+        let mut found = HashMap::new();
+        for path in paths {
+            let row = statement
+                .query_row([path.base_name()], &read)
+                .optional()
+                .map_err(self.fail(operation))?;
+            if let Some(row) = row {
+                found.insert(path.clone(), row);
+            }
+        }
+        Ok(found)
+    }
+
+    /// the store path the row of `of` names by its base name, `name`.
+    pub(crate) fn names(&self, of: &StorePath, name: &str) -> Result<StorePath, StateError> {
+        StorePath::from_base_name(name).map_err(|error| StateError::Row {
+            path: self.path.to_owned(),
+            detail: format!("the row of '{}' names '{name}': {error}", of.base_name()),
+        })
     }
 
     /// the error for a failed statement, naming the database and what it was doing.

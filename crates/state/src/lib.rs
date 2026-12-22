@@ -113,6 +113,11 @@ impl StateDir {
         self.0.join("engine")
     }
 
+    /// where what the user's builds download to disk goes until an owner lands it.
+    pub fn fetches(&self) -> PathBuf {
+        self.0.join("fetches")
+    }
+
     /// where a build moves what it hands the cache's owner to land. it's beside the engine's run
     /// directories, on their filesystem, so an output moves here by a rename. this is the front
     /// tier on disk. the memory root has one of its own.
@@ -125,6 +130,17 @@ impl StateDir {
 /// `.cache` in `HOME`. none where neither gives one.
 pub fn cache_home() -> Option<PathBuf> {
     cache_home_from(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME"))
+}
+
+/// where every generation of Shikumi keeps the user's caches, in [`cache_home`].
+pub fn user_caches() -> Result<PathBuf, StateError> {
+    let home = cache_home().ok_or(StateError::NoCacheDirectory)?;
+    Ok(caches_in(&home))
+}
+
+/// where the caches of a user whose cache home is `home` are.
+pub fn caches_in(home: &Path) -> PathBuf {
+    home.join("shikumi")
 }
 
 /// a relative `XDG_CACHE_HOME` is ignored, as [`StateDir`] ignores a relative state home.
@@ -149,6 +165,42 @@ pub fn beside(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)
+}
+
+/// has a column hold each variant of the closed set `$set` as its place in the set, so the set's
+/// order is the schema's too.
+#[macro_export]
+macro_rules! held_by_place {
+    ($set:ty) => {
+        impl ::rusqlite::types::ToSql for $set {
+            fn to_sql(&self) -> ::rusqlite::Result<::rusqlite::types::ToSqlOutput<'_>> {
+                Ok(::rusqlite::types::ToSqlOutput::from(self.index() as i64))
+            }
+        }
+
+        impl ::rusqlite::types::FromSql for $set {
+            fn column_result(
+                value: ::rusqlite::types::ValueRef<'_>,
+            ) -> ::rusqlite::types::FromSqlResult<Self> {
+                let place = value.as_i64()?;
+                usize::try_from(place)
+                    .ok()
+                    .and_then(|at| Self::ALL.get(at).copied())
+                    .ok_or(::rusqlite::types::FromSqlError::OutOfRange(place))
+            }
+        }
+    };
+}
+
+/// where each entry of the directory at `dir` is, in no order. one that isn't there has none.
+pub fn listed(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    match std::fs::read_dir(dir) {
+        Ok(entries) => entries
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
 }
 
 /// `prefix` and a name no other call in this process or any other mints, for each temporary or

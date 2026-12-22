@@ -1,9 +1,8 @@
 # Roots and state
 
 A worktree keeps its live outputs rooted through generations of manifests, and the daemon's
-collection takes the rest. The
-action index, provenance records and every other piece of shared state live in one per-user state
-database that every command writes through transactions.
+collection takes the rest. The action index, provenance records and every other piece of shared
+state live in one per-user state database that every command writes through transactions.
 
 What it gives you: [roots and state](../capabilities/roots-and-state.md).
 
@@ -44,6 +43,10 @@ The directory registers one indirect root, `root`, on a manifest naming the kept
 manifests. The daemon's collector walks each root's closure on its own, so one root per generation
 would walk every output they share once per generation; one root walks the union once.
 
+A directory none of whose kept generations has anything in the store has no root, and nothing is
+registered for it. It gets one with the first generation that does, and keeps it for as long as a
+kept generation does.
+
 Writers take the directory's lock file. Every link appears by a rename, and the new `root` replaces
 the old one before an older generation's link goes, so the directory always roots a whole set of
 generations.
@@ -53,34 +56,41 @@ Anything else, a root a writer that died left behind included, gets a new genera
 
 ### A build's set
 
-A build's set is its units' outputs, each local where the cache is its home. `Rooted` in
-`shikumi-outputs` is that one rule.
+A build's set is what its worktree needs kept until its next builds, each path local where the cache
+is its home:
+
+- its units' outputs;
+- the plan's fetched inputs the cache holds, so no eviction makes the next build download them
+  again;
+- what each placed output names in the store, itself or through others the cache holds.
+
+`Rooted` in `shikumi-outputs` is the set, and the one rule for what of it is local.
 
 Each generation lists its identity and the paths it holds locally in a file beside its link, written
-before the link. So the next build, a no-op among them, finds them without the store; a generation
-without one holds nothing locally. A dropped generation's list goes with its link, and what it
-listed stops being live. A list of warm-state snapshots beside a generation is nothing's, and the
-next look under the directory's lock removes it.
+before the link. So the next build, a no-op among them, finds them without the store. A dropped
+generation's list goes with its link, and what it listed stops being live.
 
 ### Writing by files alone
 
 A generation whose store tree's top is the newest generation's, and whose root over the tops that
-stay is the root the link names, is written by files alone. That's a link to the same manifest and
-its lists, and an older generation dropped by removing its link and its lists. Telling takes two
-computed paths and two links read. The trace says which a write was, `rooting-files` or `rooting`.
+stay is the root the link names and the daemon has registered, is written by files alone. So is one
+with nothing in the store, in a directory where no kept generation has anything there. That's a link
+to the same manifest and its lists, and an older generation dropped by removing its link and its
+lists. Telling takes two computed paths, two links read and the root's registration. The trace says
+which a write was, `rooting-files` or `rooting`.
 
 A write that changes the store part adds the store tree and registers the root. A build that leaves
 its runs' keeps to the worktree's ingest owner leaves that write to it too, since it starts one
-anyway: it names its set beside the generations, and the owner writes it. A named set that lists
-snapshots between its outputs and its local paths reads that listing as nothing.
+anyway: it names its set beside the generations, and the owner writes it.
 `ingest.lock` keeps one writer at a time, as [execution](execution.md#the-generation) says.
 `PendingGeneration` in `shikumi-outputs` reads the named set.
 
 ### A moved worktree
 
 A worktree moved or copied keeps its links, but the daemon's registration of its root names where
-the link was made, so the next collection would drop it and take what it roots. A build whose set is
-unchanged registers the root again when the registration doesn't point back.
+the link was made, so the next collection would drop it and take what it roots. The next build
+registers the root again when the registration doesn't point back, whether its set changed or not. A
+build in the owned sandbox leaves that to its owner, as it leaves any write that needs the store.
 
 ### The no-op guards
 
@@ -97,7 +107,8 @@ registration lost with its files still there.
 The guards take the registrations to be under `/nix/var/nix/gcroots/auto`, as CppNix 2.35.3 and Lix
 2.95.4 and 2.96.0 make them (`addIndirectRoot` in `gc.cc`). How they behave on installs outside
 NixOS, Determinate's daemon among them, isn't verified; a daemon that keeps its registrations
-elsewhere fails the registration guard, which costs the build a query.
+elsewhere fails the registration guard. That costs a build of derivations a query, and one in the
+owned sandbox its owner's registering the root again.
 
 ### Only through the local daemon
 
@@ -154,15 +165,17 @@ to a public cache. They're current, in the same record as provenance.
 ## One owner for shared state
 
 Commands run concurrently: two builds in two worktrees, or a build beside a format. The action
-index, provenance records and last-used times live in one per-user state
-database that every command writes through transactions, so the database is their single owner. Each
-worktree's root generations are written by atomic rename under a per-worktree lock. The database's
-schema is versioned, as [generations](#generations) explains.
+index, provenance records and last-used times live in one per-user state database that every command
+writes through transactions, so the database is their single owner. Each worktree's root generations
+are written by atomic rename under a per-worktree lock. The database's schema is versioned, as
+[generations of Shikumi](#generations-of-shikumi) explains.
 
 **Current:** `shikumi-state` owns the file, `state.sqlite` under `$XDG_STATE_HOME/shikumi/g2`, and
 is the only code that opens it. It holds:
 
 - provenance records, with each output's home and its non-redistributable mark;
+- what each output whose home is the store refers to, so a build that finds it there asks no
+  daemon;
 - the local action index, with each binding's origin and every output each derivation gave;
 - the source-reads index;
 - when each output was last used;
@@ -234,7 +247,7 @@ lookups in dataflow inside its decision's job on the data-parallel pool. No more
 the connections the database keeps open for them, and a read past them waits for one to come back.
 So a wide build's thousand lookups queue for a connection rather than each opening one.
 
-### Generations
+### Generations of Shikumi
 
 Every binary belongs to a generation, whose directories are its own wherever Shikumi keeps anything:
 the user's state and cache, the memory root and each worktree. `generation` in `shikumi-state` names

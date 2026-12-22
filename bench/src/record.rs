@@ -45,7 +45,7 @@ shikumi_contract::closed_set! {
         EighteenFour = "18.4": "as 18.3, with a record able to name trace 15.3, whose unit lines say the heights their claims were ordered by",
         EighteenFive = "18.5": "as 18.4, with a record able to name trace 15.4, whose held wait lines say their worker's faults and switches over the poll",
         EighteenSix = "18.6": "as 18.5, with a record able to name traces 15.5 to 15.8, and a critical path's polled stretch: a busy poll's time past what its readings show its own work ran on its CPU",
-        EighteenSeven = "18.7": "as 18.6, with a record able to name traces 15.9 and 15.10",
+        EighteenSeven = "18.7": "as 18.6, with a record able to name traces 15.9 and 15.10, and an owned build's that asked no daemon, whose steps of the store's have no bucket",
     }
 }
 
@@ -644,29 +644,30 @@ const BACKEND_NO_OP: [Step; 4] = [
     Step::DrvSynthesis,
 ];
 
-/// after an edit to a file a unit read, the build connects, holds what it reads, and adds the
-/// changed source before its units run, under either executor, since an output can name it.
-const BACKEND_EDITED: [Step; 7] = and(BACKEND_NO_OP, [Step::Connect, Step::Hold, Step::SourceAdd]);
-
-/// a build of derivations also roots the store paths it made through the store.
+/// after an edit to a file a unit read, a build of derivations connects, holds what it reads and
+/// adds the changed source before its units run, since the daemon reads it from the store. it
+/// roots the store paths it made through the store.
 const BACKEND_DERIVATIONS: [Step; 11] = and(
-    BACKEND_EDITED,
-    [Step::DrvWrite, Step::Build, Step::Readdress, Step::Rooting],
+    BACKEND_NO_OP,
+    [
+        Step::Connect,
+        Step::Hold,
+        Step::SourceAdd,
+        Step::DrvWrite,
+        Step::Build,
+        Step::Readdress,
+        Step::Rooting,
+    ],
 );
 
-/// the owned sandbox also queries its inputs' closures, which a derivation leaves to the daemon.
-/// a unit's run is a compile or, for a binary, a link, so neither is required on its own. the
-/// record's count of compiles and links together holds that every crate built ran. what it made
-/// is the cache's, so its generation is files alone or its owner's to write, and a store rooting
-/// isn't required.
-const BACKEND_OWNED: [Step; 11] = and(
-    BACKEND_EDITED,
-    [
-        Step::ValidityQuery,
-        Step::ProcessStart,
-        Step::SandboxSetup,
-        Step::OutputAdd,
-    ],
+/// after such an edit the owned sandbox runs what changed. a unit's run is a compile or, for a
+/// binary, a link, so neither is required on its own. the record's count of compiles and links
+/// together holds that every crate built ran. what it made is the cache's, and it asks no daemon
+/// but for a source a unit may list or a placed program names, so no step of the store's is
+/// required.
+const BACKEND_OWNED: [Step; 7] = and(
+    BACKEND_NO_OP,
+    [Step::ProcessStart, Step::SandboxSetup, Step::OutputAdd],
 );
 
 /// `first` followed by `then`, as one list of `N` steps.
@@ -706,19 +707,19 @@ impl Mechanism {
             Readdress,
             Rooting,
         ];
-        // the engine's too, with the path info its inputs' closure is read from: a unit's
-        // derivation names its action even when no daemon builds it.
+        // the engine's too: a unit's derivation names its action even when no daemon builds it. the
+        // bench opens the store for every such build, and the fixture's plan names no tools, so its
+        // program's closure is asked of the store. what the units made is the cache's, so nothing
+        // is held or rooted there.
         const OWNED_DO_NOTHING: &[Step] = &[
             Connect,
             State,
             ValidityQuery,
-            Hold,
             DrvSynthesis,
             ProcessStart,
             SandboxSetup,
             Compile,
             OutputAdd,
-            Rooting,
         ];
         let Some(change) = scenario.change() else {
             return match (self, scenario.kind()) {
@@ -1847,8 +1848,9 @@ impl Outcome {
                         );
                     }
                 }
-                // a build that has to add sources sends some. that's a cold build, or one after an
-                // edit to a file a unit read, never one whose every unit its reads found.
+                // a build that has to add sources sends some. that's a build of derivations from
+                // cold, or after an edit to a file a unit read, never one whose every unit its
+                // reads found.
                 let adds_sources = mechanism
                     .required_steps(scenario)
                     .is_some_and(|steps| steps.contains(&Step::SourceAdd));
@@ -3442,19 +3444,33 @@ pub(crate) mod tests {
         rejects_from(unread, without(Step::SourceScan), "SourceScan");
     }
 
-    // an edit to a file a unit read connects, holds and sends the changed source under either
-    // executor. a build of derivations roots what it made through the store, while the owned
-    // sandbox keeps what it made in the cache, so its row may root nothing through the store.
+    // a build of derivations connects, holds and sends the changed source after an edit to a file a
+    // unit read, and roots what it made through the store. the owned sandbox reads its sources from
+    // disk and keeps what it made in the cache, so its row may have none of those steps, and one
+    // from a binary that still connects has them beside its own.
     #[test]
-    fn an_executor_s_edit_pays_the_connection_the_hold_and_the_source_and_derivations_the_root() {
-        for step in [Step::Connect, Step::Hold, Step::SourceAdd] {
-            rejects_from(owned_row(), without(step), &format!("{step:?}"));
-            rejects_from(derivations_row(), without(step), &format!("{step:?}"));
+    fn an_edit_s_derivations_pay_the_store_s_steps_and_an_owned_edit_pays_none() {
+        let store = [
+            Step::Connect,
+            Step::Hold,
+            Step::SourceAdd,
+            Step::ValidityQuery,
+            Step::Rooting,
+        ];
+        for step in store {
+            if step != Step::ValidityQuery {
+                rejects_from(derivations_row(), without(step), &format!("{step:?}"));
+            }
         }
-        rejects_from(derivations_row(), without(Step::Rooting), "Rooting");
-        let mut unrooted = owned_row();
-        without(Step::Rooting)(&mut unrooted);
-        parse(&unrooted).expect("an owned build that rooted nothing through the store was refused");
+        let mut unconnected = owned_row();
+        for step in store {
+            without(step)(&mut unconnected);
+        }
+        unconnected["outcome"]["source_bytes_sent"] = json!(0);
+        parse(&unconnected).expect("an owned build that asked no daemon was refused");
+        let buckets = unconnected["buckets"].as_array_mut().unwrap();
+        buckets.extend(store.map(bucket));
+        parse(&unconnected).expect("an owned build that asked the daemon was refused");
     }
 
     // a Rust build is compared only with another of the same selection, so a row names the one it

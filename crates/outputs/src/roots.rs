@@ -156,6 +156,14 @@ impl Tree {
         &self.nodes[self.top].path
     }
 
+    /// what a generation whose store part the tree names has there.
+    pub(crate) fn stored(&self) -> Top {
+        if self.live.is_empty() {
+            return Top::Empty;
+        }
+        Top::Manifest(self.top().clone())
+    }
+
     /// the set the tree names, in path order.
     pub(crate) fn live(&self) -> &[StorePath] {
         &self.live
@@ -253,11 +261,12 @@ fn render(dir: &StoreDir, named: Vec<&StorePath>) -> (SourceAddress, Vec<u8>) {
     (address, nar.bytes)
 }
 
-/// what a build roots: its units' outputs.
+/// what a build roots: its units' outputs, and the other paths its next builds and its placed
+/// programs need kept.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Rooted {
     outputs: BTreeSet<StorePath>,
-    /// those of its outputs whose home is Shikumi's own cache. they're listed beside the
+    /// those of them whose home is Shikumi's own cache. they're listed beside the
     /// generation, where eviction finds them and the guards stat them, and never held, added or
     /// rooted in the store. always within [`Rooted::outputs`], which every way of making or
     /// changing a set keeps.
@@ -432,12 +441,48 @@ pub(crate) struct Held {
     pub(crate) root: Option<StorePath>,
 }
 
-/// a generation with the top manifest its link names, if it names a path in the store directory.
-/// one with nothing in the store names [`nothing`], which is there to compare and never in the
-/// store.
+/// a generation, and what its link names.
 pub(crate) struct Linked {
     pub(crate) generation: Generation,
-    pub(crate) top: Option<StorePath>,
+    pub(crate) top: Top,
+}
+
+/// the generation a write would leave: its set's identity, and what the set has in the store at
+/// `dir`.
+struct Writing<'a> {
+    dir: &'a StoreDir,
+    identity: &'a StorePath,
+    top: &'a Top,
+}
+
+/// what a generation has in the store, which its link names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Top {
+    /// nothing, so it asks the store nothing and needs no root.
+    Empty,
+    /// the top of its manifest tree.
+    Manifest(StorePath),
+    /// the link's gone, or names no path in the store directory.
+    Unreadable,
+}
+
+impl Top {
+    /// what the link at `link` names. an empty generation's names the manifest of no paths, which
+    /// is never in the store.
+    fn read(dir: &StoreDir, link: &Path) -> Result<Self, TransportError> {
+        Ok(match target(dir, link)? {
+            Some(path) if path == path_of(dir, Vec::new()) => Self::Empty,
+            Some(path) => Self::Manifest(path),
+            None => Self::Unreadable,
+        })
+    }
+
+    pub(crate) fn manifest(&self) -> Option<&StorePath> {
+        match self {
+            Self::Manifest(path) => Some(path),
+            Self::Empty | Self::Unreadable => None,
+        }
+    }
 }
 
 /// a generations directory as read: its numbered links, oldest first, and the temporaries a
@@ -451,16 +496,10 @@ struct Scan {
 const PREFIX: &str = "generation-";
 const LOCK: &str = "lock";
 const ROOT: &str = "root";
-/// what an older version listed each generation's warm-state snapshots in, by its number. no
-/// generation roots a snapshot, so nothing reads one, and a scan takes it as stale.
-const RETIRED_SNAPSHOTS: &str = "snapshots-";
 /// a generation's identity and local paths, by its number. the first line is the base name of the
 /// manifest path its whole set gives, store paths and local outputs alike. a line follows for each
 /// of the set's paths whose home is the cache. it's written whole under the lock before its link,
 /// so a link names a generation whose list is there.
-///
-/// a generation without one is from before the cache, when its whole set was in the store. its
-/// identity is its link's top, and it has no local paths.
 const LOCAL: &str = "local-";
 /// the links that root what a build printed for the person, a link per build, until the
 /// directory's next generation is written.
@@ -558,13 +597,7 @@ impl Generations {
     /// files, such as its lock, stay.
     pub fn release(&self) -> io::Result<()> {
         for dir in [self.dir.clone(), self.dir.join(PRINTED)] {
-            let entries = match std::fs::read_dir(&dir) {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            for entry in entries {
-                let path = entry?.path();
+            for path in shikumi_state::listed(&dir)? {
                 if !path.symlink_metadata()?.is_symlink() {
                     continue;
                 }
@@ -579,14 +612,8 @@ impl Generations {
 
     /// removes every printed link the directory has, whoever made it.
     pub fn clear_printed(&self) -> io::Result<()> {
-        let at = self.dir.join(PRINTED);
-        let entries = match std::fs::read_dir(&at) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        for entry in entries {
-            match std::fs::remove_file(entry?.path()) {
+        for link in shikumi_state::listed(&self.dir.join(PRINTED))? {
+            match std::fs::remove_file(link) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
                 _ => {}
             }
@@ -644,30 +671,6 @@ impl Generations {
             .generation)
     }
 
-    /// the newest generation's identity, and the paths of its set whose home is the cache, read
-    /// without the lock. they're what the no-op guards compare and stat.
-    pub fn newest_identity(&self, dir: &StoreDir) -> Option<(StorePath, BTreeSet<StorePath>)> {
-        let newest = self.scan().ok()?.generations.pop()?;
-        self.identity_of(dir, &newest)
-    }
-
-    /// generation `generation`'s identity and local paths, as [`Generations::newest_identity`]
-    /// reads them.
-    pub(crate) fn identity_of(
-        &self,
-        dir: &StoreDir,
-        generation: &Generation,
-    ) -> Option<(StorePath, BTreeSet<StorePath>)> {
-        match self.local_list(generation.number) {
-            Ok(Some(local)) => Some(local),
-            Ok(None) => {
-                let top = target(dir, &generation.link).ok()??;
-                Some((top, BTreeSet::new()))
-            }
-            Err(()) => None,
-        }
-    }
-
     /// every local path a kept generation lists, or the set a build named for its owner does,
     /// which eviction leaves alone. a build's just-made outputs are named before the owner writes
     /// them. a list that can't be read keeps nothing from eviction, and costs its outputs a
@@ -685,24 +688,23 @@ impl Generations {
         };
         scan.generations
             .iter()
-            .filter_map(|generation| self.local_list(generation.number).ok().flatten())
+            .filter_map(|generation| self.identity_of(generation))
             .flat_map(|(_, local)| local)
             .chain(named)
             .collect()
     }
 
-    /// generation `number`'s identity and local paths as its list has them. it's none for a
-    /// generation from before the cache, which has no list, and an error where the list doesn't
-    /// read as one [`local_list`] wrote.
-    fn local_list(&self, number: u64) -> Result<Option<(StorePath, BTreeSet<StorePath>)>, ()> {
-        let text = match std::fs::read_to_string(self.dir.join(format!("{LOCAL}{number}"))) {
-            Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(()),
-        };
+    /// `generation`'s identity and local paths, or none where its list is gone or doesn't read as
+    /// one [`local_list`] wrote.
+    pub(crate) fn identity_of(
+        &self,
+        generation: &Generation,
+    ) -> Option<(StorePath, BTreeSet<StorePath>)> {
+        let list = self.dir.join(format!("{LOCAL}{}", generation.number));
+        let text = std::fs::read_to_string(list).ok()?;
         let mut lines = text.lines();
-        let identity = StorePath::from_base_name(lines.next().ok_or(())?).map_err(drop)?;
-        Ok(Some((identity, listed(lines).map_err(drop)?)))
+        let identity = StorePath::from_base_name(lines.next()?).ok()?;
+        Some((identity, listed(lines).ok()?))
     }
 
     /// the manifests the directory's links name now: each generation's top and what `root`
@@ -713,13 +715,11 @@ impl Generations {
         let Ok(scan) = self.scan() else {
             return Vec::new();
         };
-        let nothing = nothing(dir);
         scan.generations
             .iter()
             .map(|generation| generation.link.clone())
             .chain([self.dir.join(ROOT)])
-            .filter_map(|link| target(dir, &link).ok().flatten())
-            .filter(|path| *path != nothing)
+            .filter_map(|link| Top::read(dir, &link).ok()?.manifest().cloned())
             .collect()
     }
 
@@ -740,6 +740,7 @@ impl Generations {
         // held, and another writer of the same directory waits through that hold and those adds.
         let identity = Tree::of(dir, rooted.outputs().clone()).await.top().clone();
         let tree = Tree::of(dir, rooted.store_part()).await;
+        let top = tree.stored();
         let held = self.lock(dir, on_wait).await?;
         let local = match &asking {
             Asking::Files { local } => local.clone(),
@@ -749,22 +750,20 @@ impl Generations {
             Some(_) => self.registered(local).await?,
             None => true,
         };
+        let writing = Writing {
+            dir,
+            identity: &identity,
+            top: &top,
+        };
         let unchanged = match &asking {
             Asking::Files { .. } => self
-                .newest(dir, &held, (&identity, tree.top()))
+                .newest(&held, &writing)
                 .await
                 .filter(|_| registered)
                 .map(|newest| (newest, false)),
             Asking::Store { store, hold, valid } => {
-                self.unchanged(
-                    *store,
-                    dir,
-                    (&held, registered),
-                    (&identity, tree.top()),
-                    hold,
-                    valid,
-                )
-                .await?
+                self.unchanged(*store, &held, registered, &writing, hold, valid)
+                    .await?
             }
         };
         if let Some((newest, asked)) = unchanged {
@@ -774,17 +773,12 @@ impl Generations {
                 by: WrittenBy::Unchanged { asked },
             }));
         }
-        let nothing = nothing(dir);
         let (_, kept) = self.split(&held.generations);
-        let over = root_over(dir, kept, tree.top()).await;
-        let newest = held
-            .generations
-            .last()
-            .and_then(|newest| newest.top.as_ref());
-        let there = *tree.top() == nothing || newest == Some(tree.top());
+        let over = root_over(dir, kept, &top).await;
+        let newest = held.generations.last().map(|newest| &newest.top);
+        let there = top == Top::Empty || newest == Some(&top);
         // a root that isn't registered keeps nothing, so what it named may be gone already.
         if there && (over.is_none() || registered && over == held.root) {
-            let top = tree.top().clone();
             let unrooted = over.is_none();
             let linking = self
                 .link(dir, held, &top, (&identity, rooted), unrooted)
@@ -796,14 +790,11 @@ impl Generations {
         };
         let mut added = Vec::new();
         // the hold keeps the tree until it's rooted here.
-        let top = if *tree.top() == nothing {
-            nothing
-        } else {
-            let top = add_tree(store, dir, tree, hold, &mut added).await?;
-            top.path().clone()
-        };
+        if top != Top::Empty {
+            add_tree(store, dir, tree, hold, &mut added).await?;
+        }
         let (_, kept) = self.split(&held.generations);
-        let mut tops = named(dir, kept, &top);
+        let mut tops = named(kept, &top);
         // a kept generation's manifest is held by the root being replaced, unless it's from a
         // writer that died before rooting it. the hold covers that one. if it's valid it stays so
         // until the new root names it. if it isn't, it roots nothing and goes with the next older
@@ -853,7 +844,7 @@ impl Generations {
         &self,
         dir: &StoreDir,
         held: Held,
-        top: &StorePath,
+        top: &Top,
         (identity, rooted): (&StorePath, &Rooted),
         unrooted: bool,
     ) -> Result<Linking, TransportError> {
@@ -877,7 +868,11 @@ impl Generations {
         let local = self.dir.join(format!("{LOCAL}{number}"));
         let local_text = local_list(identity, &rooted.local);
         shikumi_parallel::blocking(move || replace(&local, local_text.as_bytes())).await?;
-        make_links(vec![(link.clone(), dir.display(top))]).await?;
+        let names = match top.manifest() {
+            Some(manifest) => dir.display(manifest),
+            None => dir.display(&path_of(dir, Vec::new())),
+        };
+        make_links(vec![(link.clone(), names)]).await?;
         Ok(Linking {
             generation: Generation { number, link },
             dropped,
@@ -899,22 +894,23 @@ impl Generations {
     async fn unchanged<T: StoreTransport>(
         &self,
         store: &T,
-        dir: &StoreDir,
-        (held, registered): (&Held, bool),
-        (identity, top): (&StorePath, &StorePath),
+        held: &Held,
+        registered: bool,
+        writing: &Writing<'_>,
         hold: &T::Hold,
         valid: &BTreeSet<StorePath>,
     ) -> Result<Option<(Generation, bool)>, TransportError> {
-        let Some(newest) = self.newest(dir, held, (identity, top)).await else {
+        let Some(newest) = self.newest(held, writing).await else {
             return Ok(None);
         };
         let Some(root) = &held.root else {
             return Ok(Some((newest, false)));
         };
-        let mut asked = vec![root.clone()];
-        if *top != nothing(dir) {
-            asked.push(top.clone());
-        }
+        let asked: Vec<StorePath> = [root]
+            .into_iter()
+            .chain(writing.top.manifest())
+            .cloned()
+            .collect();
         let wanted = asked.len();
         let holding = !asked.iter().all(|path| valid.contains(path));
         let valid = held_valid(store, hold, asked, valid).await?;
@@ -935,20 +931,16 @@ impl Generations {
     /// the newest generation, when its identity is `identity` and its top `top`, the directory
     /// has none to drop and `root` names exactly the kept generations' tops. what's on disk is
     /// then what a write of the same set would leave there.
-    async fn newest(
-        &self,
-        dir: &StoreDir,
-        held: &Held,
-        (identity, top): (&StorePath, &StorePath),
-    ) -> Option<Generation> {
+    async fn newest(&self, held: &Held, writing: &Writing<'_>) -> Option<Generation> {
+        let Writing { dir, identity, top } = *writing;
         let (newest, before) = held.generations.split_last()?;
         let (stale, kept) = self.split(before);
         // a write would drop the stale ones, which is a change.
-        if newest.top.as_ref() != Some(top) || !stale.is_empty() {
+        if newest.top != *top || !stale.is_empty() {
             return None;
         }
         if self
-            .identity_of(dir, &newest.generation)
+            .identity_of(&newest.generation)
             .map(|(id, _)| id)
             .as_ref()
             != Some(identity)
@@ -985,15 +977,14 @@ impl Generations {
                 stale,
             } = generations.scan()?;
             // a temporary beside a link can only be from a writer that died holding the lock,
-            // since links are made only under it, and an older version's snapshot list is no
-            // generation's.
+            // since links are made only under it.
             for path in stale {
                 remove(&path)?;
             }
             let generations = found
                 .into_iter()
                 .map(|generation| {
-                    let top = target(&dir, &generation.link)?;
+                    let top = Top::read(&dir, &generation.link)?;
                     Ok(Linked { generation, top })
                 })
                 .collect::<Result<_, TransportError>>()?;
@@ -1009,34 +1000,23 @@ impl Generations {
 
     /// what the directory holds.
     fn scan(&self) -> Result<Scan, TransportError> {
-        let entries = match std::fs::read_dir(&self.dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(Scan::default());
-            }
-            Err(error) => return Err(TransportError::io(&self.dir)(error)),
-        };
         let mut generations = Vec::new();
         let mut stale = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(TransportError::io(&self.dir))?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
+        for at in shikumi_state::listed(&self.dir).map_err(TransportError::io(&self.dir))? {
+            let Some(name) = at.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
             if let Some(number) = name
                 .strip_prefix(PREFIX)
                 .and_then(|rest| rest.parse::<u64>().ok())
             {
-                generations.push(Generation {
-                    number,
-                    link: entry.path(),
-                });
-            } else if name.starts_with(RETIRED_SNAPSHOTS)
-                || [PREFIX, ROOT, LOCAL]
-                    .iter()
-                    .any(|kind| name.starts_with(kind))
-                    && is_temporary(name)
+                generations.push(Generation { number, link: at });
+            } else if [PREFIX, ROOT, LOCAL]
+                .iter()
+                .any(|kind| name.starts_with(kind))
+                && is_temporary(name)
             {
-                stale.push(entry.path());
+                stale.push(at);
             }
         }
         generations.sort_unstable_by_key(|generation| generation.number);
@@ -1058,32 +1038,21 @@ async fn held_valid<T: StoreTransport>(
     store.hold(hold, &asked).await
 }
 
-/// the manifest that names no path, which a generation with nothing in the store links to. nothing
-/// adds or roots it, so writing such a generation asks the store nothing.
-pub(crate) fn nothing(dir: &StoreDir) -> StorePath {
-    path_of(dir, Vec::new())
-}
-
 /// the manifests a root names when it keeps `kept` beside the generation whose top is `top`: those
 /// with something in the store.
-fn named(dir: &StoreDir, kept: &[Linked], top: &StorePath) -> BTreeSet<StorePath> {
-    let nothing = nothing(dir);
+fn named(kept: &[Linked], top: &Top) -> BTreeSet<StorePath> {
     kept.iter()
-        .filter_map(|linked| linked.top.as_ref())
+        .map(|linked| &linked.top)
         .chain([top])
-        .filter(|top| **top != nothing)
+        .filter_map(Top::manifest)
         .cloned()
         .collect()
 }
 
 /// the manifest the directory's root names when it keeps `kept` beside the generation whose top is
 /// `top`, or none where none of them has anything in the store.
-pub(crate) async fn root_over(
-    dir: &StoreDir,
-    kept: &[Linked],
-    top: &StorePath,
-) -> Option<StorePath> {
-    let tops = named(dir, kept, top);
+pub(crate) async fn root_over(dir: &StoreDir, kept: &[Linked], top: &Top) -> Option<StorePath> {
+    let tops = named(kept, top);
     if tops.is_empty() {
         return None;
     }
@@ -1117,7 +1086,7 @@ pub(crate) fn list(paths: &BTreeSet<StorePath>) -> String {
         .collect()
 }
 
-/// a generation's local list as [`Generations::local_list`] reads it: the identity's base name,
+/// a generation's local list as [`Generations::identity_of`] reads it: the identity's base name,
 /// then each local path's.
 fn local_list(identity: &StorePath, local: &BTreeSet<StorePath>) -> String {
     format!("{}\n{}", identity.base_name(), list(local))
@@ -1192,23 +1161,6 @@ mod tests {
 
     fn keep(n: usize) -> NonZeroUsize {
         NonZeroUsize::new(n).unwrap()
-    }
-
-    // an older version wrote each generation's warm-state snapshots beside its link: the next
-    // look under the directory's lock takes the list as stale and removes it, and the generations
-    // read as they were.
-    #[test]
-    fn an_older_generation_s_snapshot_list_is_swept() {
-        let worktree = tempfile::tempdir().unwrap();
-        let generations = Generations::for_worktree(worktree.path(), keep(2));
-        std::fs::create_dir_all(generations.dir()).unwrap();
-        let list = generations.dir().join(format!("{RETIRED_SNAPSHOTS}1"));
-        std::fs::write(&list, "0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-out-session\n").unwrap();
-        let held = runtime()
-            .block_on(generations.lock(&StoreDir::default(), |_| {}))
-            .unwrap();
-        assert!(held.generations.is_empty());
-        assert!(!list.exists(), "an older generation's snapshot list stayed");
     }
 
     // what the conformance checks and the earlier one-manifest root rely on: a set that fits in
@@ -1403,7 +1355,9 @@ mod tests {
             before,
             "a write by files alone asked the store"
         );
-        let (identity, listed) = generations.newest_identity(&dir).unwrap();
+        let (identity, listed) = generations
+            .identity_of(generations.list().unwrap().last().unwrap())
+            .unwrap();
         assert_eq!(listed, BTreeSet::from([local(1)]));
         let top = std::fs::read_link(&first.generation.link).unwrap();
         assert_ne!(

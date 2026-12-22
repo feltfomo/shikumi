@@ -8,6 +8,9 @@
 
 use std::io;
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
+
+use shikumi_derivation::StorePath;
 
 use crate::roots::{Generations, Rooted, list, listed, replace};
 
@@ -19,59 +22,59 @@ const KEEP: &str = "keep ";
 /// it roots. each is followed by a listing as the generations' local listings are.
 const OUTPUTS: &str = "outputs";
 const LOCAL: &str = "local";
-/// the line an older version started a listing of its warm state's snapshots with, between the
-/// two. no generation roots a snapshot, so that listing reads as nothing.
-const RETIRED_SNAPSHOTS: &str = "snapshots";
-
+/// the line that starts the sources the generation names that the store may lack, a line each: the
+/// path, the tree it's laid out in and that tree's lock, tabs between.
+const SOURCES: &str = "sources";
 /// what a worktree's generations directory says is on its way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingGeneration {
     /// how many generations the worktree keeps, as the build that named this one was told.
     pub keep: NonZeroUsize,
-    /// what the next generation roots once every pending path has landed. it's none where a build
-    /// began recording paths and died before it said. its paths are added, and no generation is
-    /// written for them.
+    /// what the next generation roots, none where the file is torn, for which no generation is
+    /// written.
     pub rooted: Option<Rooted>,
+    /// the sources it names, for the owner to add those the store lacks.
+    pub sources: Vec<NamedSource>,
+}
+
+/// a source a generation names, with where the worktree keeps its bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedSource {
+    pub path: StorePath,
+    pub tree: PathBuf,
+    /// the file whose shared lock keeps the tree.
+    pub lock: PathBuf,
+}
+
+impl NamedSource {
+    /// the source as a line of the file, if its paths can be one.
+    fn line(&self) -> Option<String> {
+        let (tree, lock) = (self.tree.to_str()?, self.lock.to_str()?);
+        let one = |text: &str| !text.contains(['\t', '\n']);
+        (one(tree) && one(lock)).then(|| format!("{}\t{tree}\t{lock}\n", self.path.base_name()))
+    }
+
+    fn of(line: &str) -> Option<Self> {
+        let mut parts = line.split('\t');
+        let source = Self {
+            path: StorePath::from_base_name(parts.next()?).ok()?,
+            tree: parts.next()?.into(),
+            lock: parts.next()?.into(),
+        };
+        parts.next().is_none().then_some(source)
+    }
 }
 
 impl Generations {
-    /// says, before a build records any path pending, that the worktree has paths on their way,
-    /// so one that dies after recording a path leaves it found. it changes nothing a build already
-    /// said it roots.
-    pub fn begin_pending(&self) -> io::Result<()> {
-        if self.has_pending() {
-            return Ok(());
-        }
-        self.write_pending(&PendingGeneration {
-            keep: self.keep(),
-            rooted: None,
-        })
-    }
-
-    /// says what the next generation roots once the pending paths have landed, replacing the file
+    /// says what the next generation roots, and which of it are `sources`, replacing the file
     /// whole.
-    pub fn record_pending(&self, rooted: &Rooted) -> io::Result<()> {
-        self.write_pending(&PendingGeneration {
-            keep: self.keep(),
-            rooted: Some(rooted.clone()),
-        })
-    }
-
-    /// forgets what an earlier build said the next generation roots, once a later build wrote
-    /// its own, and still says paths are on their way.
-    pub fn supersede_pending(&self) -> io::Result<()> {
-        self.write_pending(&PendingGeneration {
-            keep: self.keep(),
-            rooted: None,
-        })
-    }
-
-    fn write_pending(&self, pending: &PendingGeneration) -> io::Result<()> {
-        let mut text = format!("{KEEP}{}\n", pending.keep);
-        if let Some(rooted) = &pending.rooted {
-            text.push_str(&format!("{OUTPUTS}\n{}", list(rooted.outputs())));
-            text.push_str(&format!("{LOCAL}\n{}", list(rooted.local())));
-        }
+    pub fn record_pending(&self, rooted: &Rooted, sources: &[NamedSource]) -> io::Result<()> {
+        let mut text = format!("{KEEP}{}\n", self.keep());
+        text.push_str(&format!("{OUTPUTS}\n{}", list(rooted.outputs())));
+        text.push_str(&format!("{LOCAL}\n{}", list(rooted.local())));
+        text.push_str(&format!("{SOURCES}\n"));
+        // one whose tree no line can name is left for the store to have already.
+        text.extend(sources.iter().filter_map(NamedSource::line));
         std::fs::create_dir_all(self.dir())?;
         replace(&self.dir().join(PENDING), text.as_bytes()).map_err(io::Error::other)
     }
@@ -94,6 +97,7 @@ impl Generations {
         Ok(Some(parse(&bytes).unwrap_or(PendingGeneration {
             keep: self.keep(),
             rooted: None,
+            sources: Vec::new(),
         })))
     }
 
@@ -111,34 +115,26 @@ fn parse(bytes: &[u8]) -> Option<PendingGeneration> {
     let mut lines = std::str::from_utf8(bytes).ok()?.lines();
     let keep = lines.next()?.strip_prefix(KEEP)?.parse().ok()?;
     let rest: Vec<&str> = lines.collect();
-    let rooted = match rest.as_slice() {
-        [] => None,
-        [OUTPUTS, rest @ ..] => {
-            let (listing, local) = match rest.iter().position(|line| *line == LOCAL) {
-                Some(at) => (&rest[..at], &rest[at + 1..]),
-                // a file from before the cache has no `local` listing, and nothing in it was
-                // local.
-                None => (rest, &[][..]),
-            };
-            let outputs = match listing.iter().position(|line| *line == RETIRED_SNAPSHOTS) {
-                Some(at) => &listing[..at],
-                None => listing,
-            };
-            Some(Rooted::listed(
-                listed(outputs.iter().copied()).ok()?,
-                listed(local.iter().copied()).ok()?,
-            ))
-        }
-        _ => return None,
-    };
-    Some(PendingGeneration { keep, rooted })
+    let at = |name: &str| rest.iter().position(|line| *line == name);
+    let (outputs, local, sources) = (at(OUTPUTS)?, at(LOCAL)?, at(SOURCES)?);
+    let outputs = rest.get(outputs + 1..local)?;
+    let local = rest.get(local + 1..sources)?;
+    Some(PendingGeneration {
+        keep,
+        rooted: Some(Rooted::listed(
+            listed(outputs.iter().copied()).ok()?,
+            listed(local.iter().copied()).ok()?,
+        )),
+        sources: rest[sources + 1..]
+            .iter()
+            .map(|line| NamedSource::of(line))
+            .collect::<Option<_>>()?,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-
-    use shikumi_derivation::StorePath;
 
     use super::*;
 
@@ -146,30 +142,30 @@ mod tests {
         StorePath::from_base_name(&format!("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-{name}")).unwrap()
     }
 
-    // a directory says nothing is coming until a build begins recording paths pending. then it
-    // says something is, with its keep count and no set, then what the build roots, until the
-    // owner clears it. a set read back is the set written, outputs and local paths apart.
+    // a directory says nothing is coming until a build says what it roots, and then says that until
+    // the owner clears it. a set read back is the set written, outputs and local paths apart.
     #[test]
-    fn a_pending_generation_reads_back_as_each_step_left_it() {
+    fn a_pending_generation_reads_back_as_it_was_written() {
         let directory = tempfile::tempdir().unwrap();
         let keep = NonZeroUsize::new(3).unwrap();
         let generations = Generations::new(directory.path().join("roots"), keep);
         assert_eq!(generations.pending().unwrap(), None);
         assert!(!generations.has_pending());
-        generations.begin_pending().unwrap();
-        assert!(generations.has_pending());
-        let begun = PendingGeneration { keep, rooted: None };
-        assert_eq!(generations.pending().unwrap(), Some(begun));
         let rooted = Rooted::listed(
             BTreeSet::from([path("a"), path("b")]),
             BTreeSet::from([path("b")]),
         );
-        generations.record_pending(&rooted).unwrap();
-        // a later begin changes nothing the build said.
-        generations.begin_pending().unwrap();
+        let sources = vec![NamedSource {
+            path: path("b"),
+            tree: "/w/.shikumi/trees/b".into(),
+            lock: "/w/.shikumi/trees.lock".into(),
+        }];
+        generations.record_pending(&rooted, &sources).unwrap();
+        assert!(generations.has_pending());
         let named = PendingGeneration {
             keep,
             rooted: Some(rooted),
+            sources,
         };
         assert_eq!(generations.pending().unwrap(), Some(named));
         generations.clear_pending().unwrap();
@@ -187,33 +183,12 @@ mod tests {
             BTreeSet::from([path("stored"), path("local")]),
             BTreeSet::from([path("local")]),
         );
-        generations.record_pending(&rooted).unwrap();
+        generations.record_pending(&rooted, &[]).unwrap();
         assert_eq!(
             generations.kept_local(),
             BTreeSet::from([path("local")]),
             "a just-made output named for the owner can be evicted"
         );
-    }
-
-    // a set an older version named listed its warm state's snapshots between its outputs and its
-    // local paths, a snapshot among the local ones: it reads back as its outputs and their local
-    // paths alone, so an older worktree's owner roots no snapshot.
-    #[test]
-    fn an_older_set_s_snapshots_read_as_nothing() {
-        let directory = tempfile::tempdir().unwrap();
-        let generations = Generations::new(directory.path().join("roots"), NonZeroUsize::MIN);
-        std::fs::create_dir_all(generations.dir()).unwrap();
-        let (out, local, snapshot) = (path("out"), path("local"), path("out-session"));
-        let older = format!(
-            "keep 1\noutputs\n{out}\n{local}\nsnapshots\n{snapshot}\nlocal\n{local}\n{snapshot}\n",
-            out = out.base_name(),
-            local = local.base_name(),
-            snapshot = snapshot.base_name(),
-        );
-        std::fs::write(generations.dir().join(PENDING), older).unwrap();
-        let read = generations.pending().unwrap().unwrap().rooted.unwrap();
-        assert_eq!(read.outputs(), &BTreeSet::from([out, local.clone()]));
-        assert_eq!(read.local(), &BTreeSet::from([local]));
     }
 
     // a handover's writes of the pending file and the generations' lists are whole and never
@@ -224,9 +199,7 @@ mod tests {
         let generations = Generations::new(directory.path().join("roots"), NonZeroUsize::MIN);
         let rooted = Rooted::in_store(BTreeSet::from([path("a")]));
         let ((), counts) = shikumi_sandbox::count::count(|| {
-            generations.begin_pending().unwrap();
-            generations.record_pending(&rooted).unwrap();
-            generations.supersede_pending().unwrap();
+            generations.record_pending(&rooted, &[]).unwrap();
             generations.clear_pending().unwrap();
         })
         .unwrap();
@@ -236,19 +209,23 @@ mod tests {
     // a pending file an unclean end left torn, empty or holding what no build writes, says paths
     // are on their way and nothing of what's rooted, rather than failing whoever reads it.
     #[test]
-    fn a_torn_pending_file_reads_as_begun_and_unnamed() {
+    fn a_torn_pending_file_names_nothing() {
         let directory = tempfile::tempdir().unwrap();
         let keep = NonZeroUsize::new(2).unwrap();
         let generations = Generations::new(directory.path().join("roots"), keep);
         generations
-            .record_pending(&Rooted::in_store(BTreeSet::from([path("a")])))
+            .record_pending(&Rooted::in_store(BTreeSet::from([path("a")])), &[])
             .unwrap();
         let file = directory.path().join("roots").join(PENDING);
         for torn in [&b""[..], &[0u8; 64][..], &b"keep 2\noutputs\n0mdq"[..]] {
             std::fs::write(&file, torn).unwrap();
             assert_eq!(
                 generations.pending().unwrap(),
-                Some(PendingGeneration { keep, rooted: None }),
+                Some(PendingGeneration {
+                    keep,
+                    rooted: None,
+                    sources: Vec::new(),
+                }),
                 "{torn:?}"
             );
         }

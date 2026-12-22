@@ -1,24 +1,59 @@
 //! publishing to the store what something asks it for, from the cache's copies.
 //! docs/architecture/cache.md#publishing says who asks.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 
-use shikumi_derivation::StorePath;
+use shikumi_derivation::{Ingestion, SourceAddress, StoreDir, StorePath};
 use shikumi_parallel::batch::Graph;
+use shikumi_parallel::rayon::prelude::*;
+use shikumi_transport::SourceNar;
 
 use crate::{Cache, CacheDir, CacheError, Cached, Leasing};
+
+/// a path to publish, with where its bytes are.
+#[derive(Debug)]
+pub enum Publishing {
+    /// in the cache, at the copy its row names. its address is worked out from its bytes.
+    Copy(Cached),
+    /// already addressed, its bytes ready to be read.
+    Nar(SourceNar),
+}
+
+impl Publishing {
+    pub fn path(&self) -> &StorePath {
+        match self {
+            Self::Copy(row) => &row.path,
+            Self::Nar(source) => source.address.path(),
+        }
+    }
+
+    pub fn references(&self) -> Vec<StorePath> {
+        match self {
+            Self::Copy(row) => row.references.clone(),
+            Self::Nar(source) => source.address.references().iter().cloned().collect(),
+        }
+    }
+}
+
+/// what a publish came to.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Published {
+    pub added: Vec<StorePath>,
+    /// what was wanted that neither the store nor the cache has.
+    pub missing: Vec<StorePath>,
+}
 
 /// publishes in the store each of `wanted` the store lacks and Shikumi's cache holds, from its
 /// copy. what it refers to that the cache holds goes too, in one add, every path after those it
 /// refers to. `wanted` is what something asks the store for, such as a confirmation's inputs,
-/// and it's held in `hold` first. returns what it added, and what of `wanted` neither the store
-/// nor the cache has.
+/// and it's held in `hold` first.
 pub async fn publish<T: shikumi_transport::StoreTransport>(
     store: &T,
-    (cache, dir): (&Cache, &shikumi_derivation::StoreDir),
+    (cache, dir): (&Cache, &StoreDir),
     hold: &T::Hold,
     wanted: Vec<StorePath>,
-) -> Result<(Vec<StorePath>, Vec<StorePath>), CacheError> {
+) -> Result<Published, CacheError> {
     let valid = store.hold(hold, &wanted).await?;
     let mut asked: Vec<StorePath> = wanted
         .iter()
@@ -63,44 +98,68 @@ pub async fn publish<T: shikumi_transport::StoreTransport>(
             .filter(|path| !held.contains(path))
             .collect();
     }
-    let ordered = refers_first(
-        rows.into_values()
-            .map(|row| {
-                let references = row.references.iter().cloned().collect();
-                (row.path.clone(), references, row)
-            })
-            .collect(),
-    );
-    let mut sources = Vec::with_capacity(ordered.len());
-    let mut added = Vec::with_capacity(ordered.len());
-    for (path, _, row) in ordered {
-        sources.push(source_nar(&row, &cache.dir, dir)?);
-        added.push(path);
-    }
+    let publishing = rows.into_values().map(Publishing::Copy).collect();
+    let sources = sources(publishing, &cache.dir, dir).await?;
+    let added = sources
+        .iter()
+        .map(|source| source.address.path().clone())
+        .collect();
     if !sources.is_empty() {
         store.add_sources(sources).await?;
     }
     drop(leasing);
-    Ok((added, missing))
+    Ok(Published { added, missing })
+}
+
+/// `publishing` as what the store adds, each path after those among them it refers to. a copy is in
+/// `cache`, and its NAR is dumped from its tree. a downloaded file is hashed for its address, so
+/// it's the pool's work.
+pub async fn sources(
+    publishing: Vec<Publishing>,
+    cache: &CacheDir,
+    dir: &StoreDir,
+) -> Result<Vec<SourceNar>, CacheError> {
+    let (cache, dir) = (cache.clone(), dir.clone());
+    shikumi_parallel::run(move || {
+        refers_first(publishing)
+            .into_par_iter()
+            .map(|one| {
+                let row = match one {
+                    Publishing::Nar(source) => return Ok(source),
+                    Publishing::Copy(row) => row,
+                };
+                let copy = row.copy(&cache);
+                let address = address(&row, &copy, &dir)?;
+                let nar = shikumi_transport::produced(move |mut out| {
+                    shikumi_derivation::dump_into(&copy, &mut out)
+                });
+                Ok(SourceNar {
+                    address,
+                    nar_size: row.bytes,
+                    nar,
+                })
+            })
+            .collect()
+    })
+    .await
 }
 
 /// `items` with each path after those among them it refers to, and otherwise in path order, so the
 /// order doesn't depend on the order they were asked for. it's a batch's one rule for that,
 /// [`Graph`]'s. paths in a cycle, which can't be addressed, are left in path order, for the store
 /// to refuse.
-pub fn refers_first<T>(
-    mut items: Vec<(StorePath, BTreeSet<StorePath>, T)>,
-) -> Vec<(StorePath, BTreeSet<StorePath>, T)> {
-    items.sort_by(|one, other| one.0.cmp(&other.0));
+fn refers_first(mut items: Vec<Publishing>) -> Vec<Publishing> {
+    items.sort_by(|one, other| one.path().cmp(other.path()));
     let index: HashMap<&StorePath, usize> = items
         .iter()
         .enumerate()
-        .map(|(at, (path, ..))| (path, at))
+        .map(|(at, one)| (one.path(), at))
         .collect();
     let refers_to: Vec<Vec<usize>> = items
         .iter()
         .enumerate()
-        .map(|(at, (_, references, _))| {
+        .map(|(at, one)| {
+            let references = one.references();
             let among = references.iter().filter_map(|path| index.get(path));
             among.copied().filter(|&below| below != at).collect()
         })
@@ -115,50 +174,89 @@ pub fn refers_first<T>(
         .collect()
 }
 
-/// `row`'s copy in `cache` as what the store adds: the address it's cached under, and its NAR,
-/// dumped from the output's tree.
-pub fn source_nar(
-    row: &Cached,
-    cache: &CacheDir,
-    dir: &shikumi_derivation::StoreDir,
-) -> Result<shikumi_transport::SourceNar, CacheError> {
+/// the address that gives `row`'s path. it's a source's, as every output's is, or for a download
+/// the one its fetch declared, by the hash of the bytes at `copy`. a row whose path neither gives
+/// isn't one to add.
+fn address(row: &Cached, copy: &Path, dir: &StoreDir) -> Result<SourceAddress, CacheError> {
     let name = shikumi_derivation::StoreName::new(row.path.name()).map_err(CacheError::Name)?;
-    let address = dir
-        .source_address(
-            &name,
-            row.nar_hash,
-            shikumi_derivation::References::new(row.references.iter().cloned().collect()),
-        )
+    let references = shikumi_derivation::References::new(row.references.iter().cloned().collect());
+    let source = dir
+        .source_address(&name, row.nar_hash, references)
         .map_err(CacheError::SelfReference)?;
-    let copy = row.copy(cache);
-    let nar =
-        shikumi_transport::produced(move |mut out| shikumi_derivation::dump_into(&copy, &mut out));
-    Ok(shikumi_transport::SourceNar {
-        address,
-        nar_size: row.bytes,
-        nar,
-    })
+    if *source.path() == row.path {
+        return Ok(source);
+    }
+    if row.references.is_empty()
+        && let Some(sha256) = Ingestion::Flat.hash(copy).map_err(CacheError::io(copy))?
+    {
+        let flat = dir.flat_address(&name, sha256, row.nar_hash);
+        if *flat.path() == row.path {
+            return Ok(flat);
+        }
+    }
+    Err(CacheError::Unaddressed(row.path.clone()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use crate::testing::path;
+    use crate::testing::planted::fixture;
+    use crate::testing::{path, record};
+    use shikumi_derivation::{FixedHash, Sha256};
+    use shikumi_transport::{MemoryHold, MemoryStore};
+
+    // a downloaded crate's path is its own bytes' hash's, and that's the path the units built from
+    // it name, so it goes to the store under that one.
+    #[test]
+    fn a_downloaded_file_is_published_under_its_fetch_s_path() {
+        let (fixture, _) = fixture();
+        let (dir, bytes) = (StoreDir::default(), b"a crate");
+        let hash = FixedHash {
+            ingestion: Ingestion::Flat,
+            sha256: Sha256::digest(bytes),
+        };
+        let fetched = dir.fixed_output_path("served-1.0.0.crate", &hash);
+        let file = fixture.front.with_file_name("served");
+        std::fs::write(&file, bytes).unwrap();
+        crate::testing::record_at(&fixture.database, &file, &fetched);
+        let (store, hold) = (MemoryStore::default(), MemoryHold::default());
+        let cache = fixture.both();
+        let publishing = publish(&store, (&cache, &dir), &hold, vec![fetched.clone()]);
+        let published = shikumi_testing::runtime().block_on(publishing).unwrap();
+        assert_eq!(published.added, std::slice::from_ref(&fetched));
+        assert_eq!(published.missing, []);
+        assert!(store.holds(&fetched), "it went to another path");
+    }
+
+    // a row whose bytes give another path than its own never reaches the store.
+    #[test]
+    fn a_row_its_bytes_don_t_address_is_refused() {
+        let (fixture, cached) = fixture();
+        let (store, hold) = (MemoryStore::default(), MemoryHold::default());
+        let (cache, dir) = (fixture.both(), StoreDir::default());
+        let publishing = publish(&store, (&cache, &dir), &hold, vec![cached.path.clone()]);
+        let refused = shikumi_testing::runtime().block_on(publishing).unwrap_err();
+        assert!(matches!(&refused, CacheError::Unaddressed(path) if *path == cached.path));
+        assert!(store.is_empty());
+    }
 
     // what a publish sends goes after what it refers to among the same publish, whatever order it
     // was asked in, since a store takes a path only once its references are there.
     #[test]
     fn a_publish_sends_each_path_after_what_it_refers_to() {
         let (a, b, c) = (path("a"), path("b"), path("c"));
-        let items = vec![
-            (a.clone(), BTreeSet::from([b.clone()]), ()),
-            (c.clone(), BTreeSet::new(), ()),
-            (b.clone(), BTreeSet::from([c.clone()]), ()),
-        ];
+        let (fixture, _) = fixture();
+        let row = |path: &StorePath, refers_to: &[&StorePath]| {
+            let mut row = record(&fixture.database, &fixture.front, "any");
+            row.path = path.clone();
+            row.references = refers_to.iter().map(|path| (*path).clone()).collect();
+            Publishing::Copy(row)
+        };
+        let items = vec![row(&a, &[&b]), row(&c, &[]), row(&b, &[&c])];
         let order: Vec<StorePath> = refers_first(items)
-            .into_iter()
-            .map(|(path, ..)| path)
+            .iter()
+            .map(|one| one.path().clone())
             .collect();
         assert_eq!(order, [c, b, a]);
     }

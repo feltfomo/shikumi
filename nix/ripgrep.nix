@@ -2,8 +2,9 @@
 # grep_printer's warm `.rmeta` different from a fresh build's. the conformance case that asks
 # whether that costs Shikumi a cutoff builds it. the VMs have no network, so each registry crate the
 # lock names is fetched here, named and hashed as Shikumi's own download of it is
-# (crates/rust/src/source.rs, `download`), which makes it the same store path, already valid when
-# the case's build asks for it. Cargo's planning reads the same crates from `vendor`.
+# (crates/rust/src/source.rs, `download`), which makes it the same store path. a derivation build
+# finds it valid there, and the case puts it in the cache of an owned one. Cargo's planning reads
+# the same crates from `vendor`.
 { pkgs }:
 let
   source = pkgs.fetchFromGitHub {
@@ -15,7 +16,7 @@ let
 
   # every registry package of the lock at that commit, as `Cargo.lock` names it. the case compares
   # this list with the source's lock, so a list that drifts fails by name.
-  crates = [
+  packages = [
     {
       name = "aho-corasick";
       version = "1.1.3";
@@ -297,10 +298,23 @@ let
       tar -xzf ${download crate} --strip-components=1 -C $out/${crate.name}-${crate.version}
       printf '{"files":{},"package":"%s"}' ${crate.checksum} \
         > $out/${crate.name}-${crate.version}/.cargo-checksum.json
-    '') crates}
+    '') packages}
   '';
+
+  # a link to each `.crate`, by its file's name.
+  crates = pkgs.linkFarm "ripgrep-crates" (
+    map (
+      crate:
+      let
+        file = download crate;
+      in
+      {
+        inherit (file) name;
+        path = file;
+      }
+    ) packages
+  );
 in
 {
-  inherit source vendor;
-  downloads = map download crates;
+  inherit source vendor crates;
 }

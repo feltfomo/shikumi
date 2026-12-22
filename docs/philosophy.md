@@ -44,6 +44,21 @@ size of the repository runs in Rust: discovering units, writing per-unit `.drv` 
 cutoff and caching. Nix evaluation and the module system handle hundreds of project records well and
 millions of compile units badly, so nothing per unit goes through them.
 
+## Shikumi decides, and the compiler works for it
+
+What an edit reruns is Shikumi's decision, made from what it can prove about the edit. A compiler is
+a tool it drives, for compiling, for facts about the code and for writing outputs. Where a
+compiler's own rule would rerun work Shikumi can prove unaffected, Shikumi works around the rule
+rather than wait for the compiler to change. Each such decision is checked against a fresh build
+until its mechanism is proven.
+
+## Shikumi explains, and the user decides
+
+A choice that belongs in the user's files, such as which nixpkgs an input follows, is theirs.
+Shikumi says what it found, why it matters and the exact line that would change it. Making the
+change for them is something they ask for, never the default, and it writes that same line, so the
+files always say what's used.
+
 ## Few dependencies, all of them owned
 
 The Nix side depends on nixpkgs and nix-unit and nothing else: no flake frameworks, no effect

@@ -92,8 +92,13 @@ every unit is done.
 
 The one exception is a unit built as a derivation, whose daemon reads its inputs from the store. The
 gatherer publishes those first, with what they refer to, when it asks: from their run directories,
-from the copies [Shikumi's cache](cache.md) holds, or from the plan's kept inputs, in one hold and
-one add, each path after those it refers to.
+from the copies [Shikumi's cache](cache.md) holds, from the build's downloads, or from the plan's
+kept inputs, in one hold and one add, each path after those it refers to. The unit waits for that
+add.
+
+A build of derivations can find an output in the cache, where an owned build left it. If a unit that
+runs reads it, the build publishes it too. What the walk finds goes before the first unit starts,
+and what a unit finds later goes in a gap.
 
 An output is hashed and scanned for references as it streams from its run directory through a
 buffer, so no output is ever whole in memory. A node is staged the same way, and recorded nowhere,
@@ -121,9 +126,9 @@ Once its units are done, a build that ran units in the owned sandbox hands what 
 Shikumi's cache, whether or not it roots in a worktree. One type, `HandOver` in `shikumi-cache`,
 holds the order. It leases the directory the build hands its runs to in the cache's front tier, and
 each run directory that staged an output moves there by one rename. Then it writes, in one
-transaction, each output's row in the cache with the stats of its copy as its
-run left it, its provenance record with the cache as its home, its action index entry and what its
-run read.
+transaction, each output's row in the cache with the stats of its copy as its run left it, its
+provenance record with the cache as its home, its action index entry and what its run read. The rows
+of what the build downloaded go in the same transaction.
 
 So a row never names a copy that isn't there: a crash before the transaction leaves bytes no row
 names, which the cache's sweep removes once the lease is gone.
@@ -140,16 +145,17 @@ run and one commit, whatever the outputs weigh.
 ## The generation
 
 A build that roots in a worktree works out its generation as [roots and state](roots-and-state.md)
-says. The store part is the outputs whose home is the store.
-When that is what the generations that stay already root, the generation is files alone, a link and
-its local list: the trace's `rooting-files` step. Otherwise the write adds a manifest and registers
-the root, which are daemon requests: a `rooting` step.
+says. The store part is the paths of its set whose home is the store. When that is what the
+generations that stay already root, the generation is files alone, a link and its local list: the
+trace's `rooting-files` step. Otherwise the write adds a manifest and registers the root, which are
+daemon requests: a `rooting` step.
 
 A build that handed its owner runs' keeps leaves the write to the owner, which it starts anyway, so
 the write is off the build's path. Otherwise the build writes a files-alone generation itself, and
 leaves one that asks the store to the owner, or makes it itself where no owner runs. Either writer's
 step says which the write was. The build starts an owner whenever it handed the cache anything, its
-runs left sessions to keep, or an output it used is still waiting in the front tier.
+runs left sessions to keep, an output it used is still waiting in the front tier, or a generation
+named for an owner is still unwritten.
 
 The build names its set for the owner under `ingest.lock` beside the generations, the lock that
 keeps one writer of a worktree's generations at a time; a wait for it is a queue for the `ingest`
@@ -265,7 +271,8 @@ that none of them is an output whose home is the cache.
 
 An owner a build started writes its own trace beside the build's, with `.ingest` appended to its
 name. Its line names the store part of the generation it wrote, in `rooted`. It counts what the
-sessions it kept for the build reused and, in `copied`, the output bytes it copied to the disk tier.
+sessions it kept for the build reused and, in `copied`, the output bytes it copied to the disk tier,
+which an output it moved there adds nothing to.
 Each keep is a span of its run's unit, and each part of its upkeep a span of its own. The build's
 line counts only the sessions it kept itself, so the build reused the sum of the two.
 
@@ -276,12 +283,14 @@ build's timer, recording the wait beside the row, and adds the owner's count to 
 
 ## One rule
 
-Nothing on a command's wall path waits on store work whose size grows with what the build made. A
-build asks the daemon only about store paths: its toolchain, its added inputs, its derivations, the
-outputs whose home is the store, and, at a generation write whose store part changed, the store tree
-and the root. An output the owned sandbox made is found, bound, placed and kept live through
-Shikumi's own records. So no build waits for its outputs to reach the store, and the machine doesn't
-ingest outputs nobody asked the store for.
+Nothing on a command's wall path waits on store work whose size grows with what the build made. An
+output the owned sandbox made is found, bound, placed and kept live through Shikumi's own records,
+its toolchain is held open rather than asked about, and its downloads are Shikumi's own. So a build
+there opens no connection to the daemon before it returns, but for two adds: a source one of its
+units may list, and a source a placed program names that the store lacks. What the store has to hold
+beyond that, a placed program's references and the root that keeps them, is the owner's to add.
+
+The derivation executor asks the daemon about everything its units read and give.
 
 File work of Shikumi's own beside a compiler is what a unit's start and its output's return need:
 
@@ -299,6 +308,37 @@ of the slot's files.
 Any filesystem's locks slow a compiler that shares them with a writer, as btrfs's tree locks and
 rename mutex were measured slowing rustc. So the owner's copies to the disk tier run in the upkeep
 lane, only while none of the user's builds does.
+
+### What runs beside a compiler
+
+While any of a build's own compilers runs, the build writes nothing to the store, the cache or the
+state database. Its writes come after its last compiler, or in a gap: a moment when none of its
+compilers runs. The engine's `gaps` module owns that. A unit enters it before its program starts,
+and a write that needs a gap waits there and holds the next compiler back until it's done.
+
+What a unit has to have before it can run, and what it leaves, wait like this:
+
+- a download of one file goes to memory where it fits, and any other to disk in a gap;
+- what a build reads of the cache is covered by one line in its lease, written before its first
+  unit;
+- an output's row, a download's, a last use, source reads and a forgotten row go in the hand-over's
+  commit;
+- what a unit built as a derivation reads that only the cache or an owned build has goes to the
+  store in a gap.
+
+The derivation executor can't wait, since the daemon reads what a unit needs from the store. There,
+and for a unit an owned build has built as a derivation, these run beside other units' compilers:
+
+- a unit's `.drv` add;
+- the daemon's build of a fetch, with its `.drv` add;
+- re-addressing a unit's output, and the record of the re-addressed copy;
+- a written node's add;
+- the rows of the record of store paths, each before the add it's for;
+- what a unit's output is worth.
+
+`Excepted`, in the `gaps` module, is the one list of those. A test holds this page to it, and
+another holds a compiler open while a build has every kind of write to make, and fails on any write
+the list doesn't name.
 
 ## A build asked to stop
 

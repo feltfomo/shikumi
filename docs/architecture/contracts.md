@@ -191,7 +191,8 @@ the same build agree.
 ## The state database
 
 The state database isn't a contract: no other program reads it. It's the core's internal state, with
-a versioned schema that [every binary of its generation](roots-and-state.md#generations) shares.
+a versioned schema that [every binary of its
+generation](roots-and-state.md#generations-of-shikumi) shares.
 
 ## The shared locks
 

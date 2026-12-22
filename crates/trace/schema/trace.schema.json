@@ -308,7 +308,7 @@
           "default": null
         },
         "copied": {
-          "description": "what an owner copied into the cache's disk tier, by the NAR bytes of the outputs it\nlanded. null for a build, which copies nothing there.",
+          "description": "what an owner copied into the cache's disk tier, by the NAR bytes of the outputs it copied.\none it moved there, from a front tier on the same filesystem, counts none. null for a build,\nwhich copies nothing there.",
           "anyOf": [
             {
               "$ref": "#/$defs/Copied"
@@ -808,7 +808,7 @@
       ]
     },
     "Copied": {
-      "description": "what an owner landed in the cache's disk tier.",
+      "description": "what an owner copied into the cache's disk tier.",
       "type": "object",
       "properties": {
         "output_bytes": {

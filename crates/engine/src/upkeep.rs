@@ -58,8 +58,9 @@ pub struct Upkept {
     /// what went wrong or was left for a later owner, which costs memory or speed and fails
     /// nothing.
     pub warnings: Vec<String>,
-    /// the NAR bytes of the outputs it landed.
-    pub landed_bytes: u64,
+    /// the NAR bytes of the outputs it copied to the cache's disk tier. one it moved there counts
+    /// none.
+    pub copied_bytes: u64,
     pub evicted: shikumi_cache::Evicted,
 }
 
@@ -70,7 +71,7 @@ struct Kept {
     failed: Vec<String>,
     /// the part it stopped at for a later owner, if it did.
     stopped: Option<(Part, Stop)>,
-    landed_bytes: u64,
+    copied_bytes: u64,
     evicted: shikumi_cache::Evicted,
 }
 
@@ -102,10 +103,10 @@ pub fn upkeep(root: Option<Root>, locks: &Locks, caching: Caching<'_>, trace: &T
         Whose::Owner(Some(caching)),
         (&Unwatched, Some(trace)),
     );
-    let (landed_bytes, evicted) = (kept.landed_bytes, std::mem::take(&mut kept.evicted));
+    let (copied_bytes, evicted) = (kept.copied_bytes, std::mem::take(&mut kept.evicted));
     Upkept {
         warnings: kept.lines(),
-        landed_bytes,
+        copied_bytes,
         evicted,
     }
 }
@@ -178,7 +179,7 @@ fn keep_in(
     let mut chain = Chain::start();
     for &part in Part::ALL {
         let start = trace.map(Trace::now);
-        let ran = upkeep.run(part, whose, (&mut kept.landed_bytes, &mut kept.evicted));
+        let ran = upkeep.run(part, whose, &mut kept.copied_bytes, &mut kept.evicted);
         if let (Some(trace), Some(start)) = (trace, start) {
             trace.step(&mut chain, part.step(), None, start, trace.now());
         }
@@ -206,18 +207,19 @@ struct Upkeep<'a> {
 }
 
 impl Upkeep<'_> {
-    /// runs `part` for `whose` upkeep. a sweep alone keeps no cache. what a landing landed is
-    /// added to `landed`, and what eviction let go to `evicted`.
+    /// runs `part` for `whose` upkeep. a sweep alone keeps no cache. the bytes a landing
+    /// copied are added to `copied`, and what eviction let go to `evicted`.
     fn run(
         &self,
         part: Part,
         whose: Whose<'_>,
-        (landed, evicted): (&mut u64, &mut shikumi_cache::Evicted),
+        copied: &mut u64,
+        evicted: &mut shikumi_cache::Evicted,
     ) -> Result<(), Halt> {
         match (part, whose) {
             (Part::Sweep, _) => self.sweep(),
             (Part::Land, Whose::Owner(Some(caching))) => {
-                caching.land(self.quiet, |tree| self.remove(tree), landed)
+                caching.land(self.quiet, |tree| self.remove(tree), copied)
             }
             (Part::SweepCache, Whose::Owner(Some(caching))) => {
                 caching.sweep(self.quiet, |tree| self.remove(tree))
@@ -531,9 +533,13 @@ mod tests {
 
     impl Handed {
         fn new(at: &Path) -> Self {
+            Self::handing(at, at.join("handed"))
+        }
+
+        /// a cache in `at` whose front tier's directory is `handed`.
+        fn handing(at: &Path, handed: PathBuf) -> Self {
             let cache = shikumi_cache::CacheDir::new(at.join("cache"));
             let database = shikumi_state::Database::open(&at.join("state.sqlite")).unwrap();
-            let handed = at.join("handed");
             let front = handed.join("1-0").join("0");
             std::fs::create_dir_all(&front).unwrap();
             std::fs::write(front.join("lib.rlib"), "!<arch>\n").unwrap();
@@ -561,12 +567,21 @@ mod tests {
 
         /// an owner's upkeep with no memory root, letting `evicting` go.
         fn keep_evicting(&self, evicting: &[shikumi_cache::Evicting]) -> Kept {
+            self.keep_with(&[], evicting)
+        }
+
+        fn keep_with(
+            &self,
+            downloads: &[shikumi_cache::Downloads],
+            evicting: &[shikumi_cache::Evicting],
+        ) -> Kept {
             keep_in(
                 None,
                 &self.locks(),
                 Whose::Owner(Some(Caching {
                     cache: &self.both(),
                     handed: std::slice::from_ref(&self.handed),
+                    downloads,
                     evicting,
                 })),
                 (&Unwatched, None),
@@ -599,14 +614,15 @@ mod tests {
 
     // with no memory root an owner still lands what a build handed over in the disk tier, under
     // the user's build lock in the cache, and sweeps the build's directory from the front tier,
-    // so the output ends at its stable name and nothing of it is left outside the disk tier.
+    // so the output ends at its stable name and nothing of it is left outside the disk tier. on one
+    // filesystem it's moved, so the owner copied nothing.
     #[test]
     fn with_no_memory_root_a_handed_output_ends_in_the_disk_tier_alone() {
         let directory = tempfile::tempdir().unwrap();
         let handed = Handed::new(directory.path());
         let kept = handed.keep();
         assert!(kept.failed.is_empty(), "{:?}", kept.failed);
-        assert_eq!(kept.landed_bytes, 8);
+        assert_eq!(kept.copied_bytes, 0, "a move counted as a copy");
         assert_eq!(handed.front(), None, "the output wasn't landed");
         let named = handed.cache.named(&handed.row.path);
         assert_eq!(
@@ -721,12 +737,91 @@ mod tests {
             .unwrap()
             .expect("nothing else holds the test's upkeep lock");
         let kept = handed.keep();
-        assert_eq!(kept.landed_bytes, 0);
+        assert_eq!(kept.copied_bytes, 0);
         assert!(handed.front().is_some(), "an owner landed beside another");
         drop(other);
-        let kept = handed.keep();
-        assert_eq!(kept.landed_bytes, 8);
+        handed.keep();
         assert_eq!(handed.front(), None);
+    }
+
+    // an output handed over in memory is copied to the disk tier, and the owner counts its bytes.
+    #[test]
+    fn an_owner_counts_what_it_copies_from_memory() {
+        shikumi_testing::passes_with_memory(
+            "upkeep::tests::an_owner_counts_what_it_copies_from_memory_inside",
+            64 << 20,
+        );
+    }
+
+    #[test]
+    #[ignore = "run in a namespace of its own by an_owner_counts_what_it_copies_from_memory"]
+    fn an_owner_counts_what_it_copies_from_memory_inside() {
+        shikumi_testing::in_memory_of_its_own();
+        let directory = tempfile::tempdir().unwrap();
+        let memory = Path::new(shikumi_testing::MEMORY).join("handed");
+        let handed = Handed::handing(directory.path(), memory);
+        let kept = handed.keep();
+        assert!(kept.failed.is_empty(), "{:?}", kept.failed);
+        assert_eq!(kept.copied_bytes, handed.row.bytes);
+        assert_eq!(handed.front(), None, "the output wasn't landed");
+    }
+
+    /// downloads two files into `fetches`, has an owner land both in a cache in `directory`, and
+    /// asks for all the room `fetches` has. it returns the bytes the owner copied. it takes two,
+    /// since the tree the count saw moved last counts only while it's there.
+    fn landed_downloads_give_their_room_back(directory: &Path, fetches: &Path) -> u64 {
+        use shikumi_cache::{Claimed, Downloads};
+        const BOUND: u64 = 100;
+        let handed = Handed::new(directory);
+        let downloads = Downloads::in_memory(fetches, BOUND);
+        let files = ["a", "b"].map(|name| {
+            let file = directory.join(name);
+            std::fs::write(&file, [b'x'; 40]).unwrap();
+            (shikumi_cache::testing::path(name), file)
+        });
+        downloads.bring(&handed.both(), &files).unwrap();
+        let room = |name: &str| {
+            let claimed = downloads.claim(&shikumi_cache::testing::path(name), BOUND);
+            matches!(claimed.unwrap(), Claimed::Mine(_))
+        };
+        assert!(!room("before"), "two downloads took no room");
+        let kept = handed.keep_with(std::slice::from_ref(&downloads), &[]);
+        assert!(kept.failed.is_empty(), "{:?}", kept.failed);
+        assert_eq!(kept.stopped, None);
+        for (path, _) in &files {
+            let row = shikumi_cache::testing::row(&handed.database, path).unwrap();
+            assert_eq!(row.front, None, "the download wasn't landed");
+            assert!(!fetches.join(path.base_name()).exists(), "its tree stayed");
+        }
+        assert!(room("after"), "two landed downloads still take room");
+        kept.copied_bytes
+    }
+
+    #[test]
+    fn a_download_landed_by_a_copy_gives_its_room_back() {
+        shikumi_testing::passes_with_memory(
+            "upkeep::tests::a_download_landed_by_a_copy_gives_its_room_back_inside",
+            64 << 20,
+        );
+    }
+
+    #[test]
+    #[ignore = "run in a namespace of its own by a_download_landed_by_a_copy_gives_its_room_back"]
+    fn a_download_landed_by_a_copy_gives_its_room_back_inside() {
+        shikumi_testing::in_memory_of_its_own();
+        let directory = tempfile::tempdir().unwrap();
+        let fetches = Path::new(shikumi_testing::MEMORY).join("fetches");
+        let copied = landed_downloads_give_their_room_back(directory.path(), &fetches);
+        assert!(copied > 0, "the landing moved them");
+    }
+
+    // a user's cache can be on the memory filesystem too, where a landing moves what it lands.
+    #[test]
+    fn a_download_landed_by_a_move_gives_its_room_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let fetches = directory.path().join("fetches");
+        let copied = landed_downloads_give_their_room_back(directory.path(), &fetches);
+        assert_eq!(copied, 0, "the landing copied them");
     }
 
     // a build that dies leaves its run directories in its engine's directory in the root, beside

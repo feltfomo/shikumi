@@ -3,25 +3,15 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io;
 use std::path::{Path, PathBuf};
 
 use shikumi_derivation::StorePath;
 use shikumi_state::lock;
+use shikumi_tree::remove_tree;
 
-use crate::index::CacheRead;
+use crate::index::{CacheRead, links_to, moved};
 use crate::lease::leased;
 use crate::{Cache, CacheError};
-
-/// removes the file or tree at `at`, if anything is there.
-pub(crate) fn remove(at: &Path) -> io::Result<()> {
-    match std::fs::symlink_metadata(at) {
-        Ok(metadata) if metadata.is_dir() => shikumi_tree::remove_tree(at),
-        Ok(_) => std::fs::remove_file(at),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
-}
 
 /// removes what no row needs from the cache's own directories. that's what a writer that's gone
 /// left in the landing directory, and every stable name no row names, whether a crash left it
@@ -34,15 +24,7 @@ pub(crate) fn sweep(
         database,
     }: &Cache,
 ) -> Result<(), CacheError> {
-    let listed = |dir: &Path| -> Result<Vec<PathBuf>, CacheError> {
-        match std::fs::read_dir(dir) {
-            Ok(entries) => entries
-                .map(|entry| entry.map(|entry| entry.path()).map_err(CacheError::io(dir)))
-                .collect(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(error) => Err(CacheError::io(dir)(error)),
-        }
-    };
+    let listed = |dir: &Path| shikumi_state::listed(dir).map_err(CacheError::io(dir));
     cache.make().map_err(CacheError::io(cache.root()))?;
     {
         let _whole = lock::take(&cache.landing_lock(), |_| {})
@@ -58,7 +40,7 @@ pub(crate) fn sweep(
                     }
                 }
             }
-            remove(&at).map_err(CacheError::io(&at))?;
+            remove_tree(&at).map_err(CacheError::io(&at))?;
         }
     }
     let names = listed(&cache.names())?;
@@ -80,7 +62,7 @@ pub(crate) fn sweep(
             .and_then(|name| name.to_str())
             .and_then(|name| StorePath::from_base_name(name).ok())
         else {
-            remove(&at).map_err(CacheError::io(&at))?;
+            remove_tree(&at).map_err(CacheError::io(&at))?;
             continue;
         };
         if needed(&at, copies.get(&path)) {
@@ -96,18 +78,19 @@ pub(crate) fn sweep(
         if needed(&at, read(std::slice::from_ref(&path))?.get(&path)) {
             continue;
         }
-        remove(&at).map_err(CacheError::io(&at))?;
+        remove_tree(&at).map_err(CacheError::io(&at))?;
     }
     leased(cache).map_err(CacheError::io(&cache.leases()))?;
     Ok(())
 }
 
-/// whether the stable name at `at` is the copy its row, `front` as read, names. a landed row's
-/// copy is its stable name, and a row in the front tier names the link to its copy there.
+/// whether the stable name at `at` is one its row, `front` as read, needs. a landed row's copy is
+/// its stable name, and a row in the front tier has the link to its copy there, or the copy itself
+/// where a landing moved it and never recorded it.
 fn needed(at: &Path, front: Option<&Option<PathBuf>>) -> bool {
     match front {
         Some(None) => true,
-        Some(front) => std::fs::read_link(at).ok() == *front,
+        Some(Some(front)) => links_to(at, front) || moved(front, at),
         None => false,
     }
 }
@@ -133,14 +116,7 @@ fn unnamed_builds_after(
 ) -> Result<Vec<PathBuf>, CacheError> {
     let mut builds = Vec::new();
     for dir in handed {
-        let entries = match std::fs::read_dir(dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(CacheError::io(dir)(error)),
-        };
-        for entry in entries {
-            builds.push(entry.map_err(CacheError::io(dir))?.path());
-        }
+        builds.extend(shikumi_state::listed(dir).map_err(CacheError::io(dir))?);
     }
     let leased = leased(cache).map_err(CacheError::io(&cache.leases()))?;
     between();

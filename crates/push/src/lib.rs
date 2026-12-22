@@ -5,7 +5,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
-use shikumi_derivation::StorePath;
+use shikumi_cache::{CacheError, Recording};
+use shikumi_derivation::{StoreDir, StorePath};
 use shikumi_state::{Database, Evidence, Provenance, Redistribution, Reproducibility, StateError};
 use shikumi_transport::binary_cache::{CacheEntry, FileCache};
 use shikumi_transport::{BuildTarget, PathInfo, StoreTransport, TransportError};
@@ -39,6 +40,8 @@ pub enum PushError {
     Gone(Vec<StorePath>),
     State(StateError),
     Transport(TransportError),
+    /// Shikumi's cache couldn't give an input the store lacks.
+    Cache(CacheError),
 }
 
 impl fmt::Display for PushError {
@@ -78,6 +81,7 @@ impl fmt::Display for PushError {
             }
             Self::State(error) => error.fmt(f),
             Self::Transport(error) => error.fmt(f),
+            Self::Cache(error) => error.fmt(f),
         }
     }
 }
@@ -93,6 +97,16 @@ impl From<StateError> for PushError {
 impl From<TransportError> for PushError {
     fn from(error: TransportError) -> Self {
         Self::Transport(error)
+    }
+}
+
+impl From<CacheError> for PushError {
+    fn from(error: CacheError) -> Self {
+        match error {
+            CacheError::State(error) => Self::State(error),
+            CacheError::Transport(error) => Self::Transport(error),
+            error => Self::Cache(error),
+        }
     }
 }
 
@@ -147,20 +161,28 @@ impl fmt::Display for Skipped {
     }
 }
 
+/// where a push finds what its derivations read that the store lacks, and what's recorded of it.
+#[derive(Debug, Clone, Copy)]
+pub struct Exporting<'a> {
+    pub cached: &'a shikumi_cache::Cache,
+    pub dir: &'a StoreDir,
+}
+
 /// pushes `paths` and their closure to `cache`, a local file binary cache, at most `limit` NARs at
 /// once, or refuses. docs/architecture/provenance.md, under The push path, says what its walks
 /// cost. the upload sends only the paths the cache doesn't list. the closure is held from the
 /// walk's end until the upload's, so a collection meanwhile can't take a NAR the push is about to
 /// read. a collection that took a path before the hold fails the push before anything is
 /// uploaded.
-pub async fn push<T: StoreTransport>(
-    store: &T,
-    database: &Database,
+pub async fn push<T: StoreTransport + Send + Sync>(
+    store: &Recording<T>,
+    exporting: Exporting<'_>,
     cache: &FileCache,
     audience: Audience,
     paths: &[StorePath],
     limit: usize,
 ) -> Result<Pushed, PushError> {
+    let database = &exporting.cached.database;
     let closure = Closure::walk(store, paths).await?;
     // held for the whole push, so every NAR the walk found is still there when it's read.
     let walked: Vec<StorePath> = closure
@@ -263,7 +285,7 @@ pub async fn push<T: StoreTransport>(
         .flat_map(|(root, reached)| reached.iter().map(move |path| (path.clone(), root)))
         .collect();
     let cone = Cone::walk(store, database, reached).await?;
-    check(store, database, &cone).await?;
+    check(store, exporting, &cone).await?;
 
     let derivations: BTreeSet<StorePath> = cone
         .derivations
@@ -382,9 +404,9 @@ impl Cone {
 /// the build-twice check of `derivations` alone, as a push runs it over what it rests on, with
 /// nothing walked and nothing uploaded, recording what it finds in `database`. returns the outputs
 /// its builds gave, which its caller names as added when they weren't there before.
-pub async fn check_reproducibility<T: StoreTransport>(
-    store: &T,
-    database: &Database,
+pub async fn check_reproducibility<T: StoreTransport + Send + Sync>(
+    store: &Recording<T>,
+    exporting: Exporting<'_>,
     derivations: &[StorePath],
 ) -> Result<Vec<StorePath>, PushError> {
     let valid = store.query_valid(derivations).await?;
@@ -392,17 +414,49 @@ pub async fn check_reproducibility<T: StoreTransport>(
         derivations: derivations.iter().map(|drv| (drv.clone(), 0)).collect(),
         valid,
     };
-    check(store, database, &cone).await
+    check(store, exporting, &cone).await
+}
+
+/// puts in the store each input `derivations` name that it lacks and Shikumi's cache has, held in
+/// `hold`. an input neither has fails the check by name, where the daemon would refuse the build
+/// without one.
+async fn export_inputs<T: StoreTransport + Send + Sync>(
+    store: &Recording<T>,
+    exporting: Exporting<'_>,
+    derivations: &[StorePath],
+    hold: &T::Hold,
+) -> Result<(), PushError> {
+    let inputs: BTreeSet<StorePath> = store
+        .query_path_info(derivations)
+        .await?
+        .into_iter()
+        .flat_map(|info| info.references)
+        // the daemon builds what another derivation gives.
+        .filter(|input| !input.name().ends_with(".drv"))
+        .collect();
+    let shikumi_cache::Published { missing, .. } = shikumi_cache::publish(
+        store,
+        (exporting.cached, exporting.dir),
+        hold,
+        inputs.into_iter().collect(),
+    )
+    .await?;
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(PushError::Gone(missing))
+    }
 }
 
 /// the build-twice check, for each derivation in `cone` the database has no reproducibility for,
 /// whose `.drv` the store still has. docs/architecture/provenance.md, "Reproducibility", says how
 /// it builds each again and what it costs.
-async fn check<T: StoreTransport>(
-    store: &T,
-    database: &Database,
+async fn check<T: StoreTransport + Send + Sync>(
+    store: &Recording<T>,
+    exporting: Exporting<'_>,
     cone: &Cone,
 ) -> Result<Vec<StorePath>, PushError> {
+    let database = &exporting.cached.database;
     let all: Vec<StorePath> = cone
         .derivations
         .iter()
@@ -437,6 +491,10 @@ async fn check<T: StoreTransport>(
             outputs: BTreeSet::from([shikumi_action::output().clone()]),
         })
         .collect();
+    // held until both builds are done.
+    let hold = T::Hold::default();
+    export_inputs(store, exporting, &unchecked, &hold).await?;
+    // a build's outputs have had their rows since the `.drv` it builds was added.
     let built = store.build(&targets, None).await?;
     let outputs: Vec<StorePath> = built
         .iter()
@@ -554,7 +612,9 @@ mod tests {
 
     struct World {
         _directory: tempfile::TempDir,
-        store: MemoryStore,
+        store: std::sync::Arc<MemoryStore>,
+        recording: Recording<MemoryStore>,
+        cached: shikumi_cache::Cache,
         database: Database,
         cache: FileCache,
         runtime: tokio::runtime::Runtime,
@@ -574,10 +634,21 @@ mod tests {
                     Durability::Synced,
                 ))
                 .unwrap();
+            let store = std::sync::Arc::new(MemoryStore::default());
+            let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
             Self {
-                database: Database::open(&directory.path().join("state.sqlite")).unwrap(),
+                recording: Recording::new(
+                    store.clone(),
+                    database.clone(),
+                    shikumi_cache::Adder::Build,
+                ),
+                cached: shikumi_cache::Cache::new(
+                    shikumi_cache::CacheDir::new(directory.path().join("shikumi")),
+                    database.clone(),
+                ),
+                database,
                 _directory: directory,
-                store: MemoryStore::default(),
+                store,
                 cache,
                 runtime,
             }
@@ -637,8 +708,11 @@ mod tests {
         fn push(&self, audience: Audience, paths: &[&StorePath]) -> Result<Pushed, PushError> {
             let paths: Vec<StorePath> = paths.iter().map(|p| (*p).clone()).collect();
             self.runtime.block_on(push(
-                &self.store,
-                &self.database,
+                &self.recording,
+                Exporting {
+                    cached: &self.cached,
+                    dir: &StoreDir::default(),
+                },
                 &self.cache,
                 audience,
                 &paths,
@@ -899,6 +973,28 @@ mod tests {
         assert_eq!((again.uploaded, again.bytes), (0, 0));
     }
 
+    // the check builds each derivation again, and the daemon builds from what the store has. an
+    // input it has lost goes back first from Shikumi's cache, with its row, and one nothing has is
+    // named.
+    #[test]
+    fn a_push_gives_back_an_input_its_check_builds_from() {
+        let world = World::new();
+        let input = world.path("fetched", &[], None, None);
+        let drv = world.derivation("built", &[&input]);
+        let output = world.built(&drv, "built", Provenance::Built);
+        world.store.remove(&input);
+        let lost = world.push(Audience::Private, &[&output]).unwrap_err();
+        assert!(matches!(&lost, PushError::Gone(paths) if *paths == [input.clone()]));
+        let copy = world._directory.path().join("copy");
+        std::fs::write(&copy, "fetched").unwrap();
+        let row = shikumi_cache::testing::record_at(&world.database, &copy, &input);
+        assert_eq!(row.path, input);
+        world.push(Audience::Private, &[&output]).unwrap();
+        assert!(world.store.holds(&input));
+        let recorded = world.database.read(shikumi_cache::store_paths).unwrap();
+        assert!(recorded.contains(&input));
+    }
+
     // an asserted output re-addressed into a content-addressed input, through re-addressing
     // itself, so a built output referring to that input is refused for it.
     #[test]
@@ -918,7 +1014,7 @@ mod tests {
         let readdressed = world
             .runtime
             .block_on(shikumi_outputs::readdress(
-                &world.store,
+                &*world.store,
                 &StoreDir::default(),
                 &world.database,
                 std::slice::from_ref(&asserted),

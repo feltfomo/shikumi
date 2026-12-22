@@ -44,6 +44,7 @@ shikumi_closed::closed_set! {
         WorkingDirectory => { describe: "entering its working directory" },
         NoNewPrivileges => { describe: "dropping the right to gain privileges" },
         Descriptors => { describe: "keeping inherited descriptors from the program" },
+        FileLimit => { describe: "limiting how large a file the program may write" },
         DescriptorLimit => { describe: "giving the program the descriptor limit Shikumi was started with" },
     }
 }

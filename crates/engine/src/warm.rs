@@ -715,25 +715,17 @@ impl WarmStore {
         self.own.at(placement).join(shikumi_state::unique_name(""))
     }
 
-    /// tidies the sessions directories on the blocking pool after a build. the sessions an older
-    /// layout kept beside the worktree's roots are set aside there for their remover. after a
-    /// build that `ran` a unit, [`bound`] runs on the worktree's slots and on every gone
-    /// worktree's. a build that ran none kept no slot, so it can't have taken the directory past
-    /// its cap.
+    /// tidies the sessions directories on the blocking pool after a build that `ran` a unit:
+    /// [`bound`] runs on the worktree's slots and on every gone worktree's. a build that ran none
+    /// kept no slot, so it can't have taken the directory past its cap.
     pub(crate) async fn tidy(&self, ran: bool) -> io::Result<()> {
-        let Some(records) = self.records.clone() else {
+        let Some(records) = self.records.clone().filter(|_| ran) else {
             return Ok(());
         };
         blocking(move || {
-            let older = records.sessions.older();
-            if fs::symlink_metadata(&older).is_ok() {
-                crate::aside::set_aside(&records.sessions.worktree, &older)?;
-            }
-            if ran {
-                let now = records.database.now_ms();
-                bound(&records, &records.sessions.dir, (now, UNUSED, SLOTS))?;
-                bound_gone(&records, now)?;
-            }
+            let now = records.database.now_ms();
+            bound(&records, &records.sessions.dir, (now, UNUSED, SLOTS))?;
+            bound_gone(&records, now)?;
             Ok(())
         })
         .await
@@ -752,11 +744,6 @@ pub(crate) fn bound(
     (now_ms, unused, cap): (i64, Duration, usize),
 ) -> io::Result<usize> {
     let dir = &records.sessions.dir;
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error),
-    };
     let used: std::collections::HashMap<String, i64> = {
         let dir = dir.clone();
         records
@@ -769,10 +756,11 @@ pub(crate) fn bound(
     };
     let unused_ms = i64::try_from(unused.as_millis()).unwrap_or(i64::MAX);
     let mut slots = Vec::new();
-    for entry in entries {
-        let name = entry?.file_name().to_string_lossy().into_owned();
+    for at in shikumi_state::listed(dir)? {
+        let name = at.file_name().unwrap_or_default().to_string_lossy();
         if is_slot(&name) {
-            slots.push((used.get(&name).copied().unwrap_or(i64::MIN), name));
+            let used = used.get(&*name).copied().unwrap_or(i64::MIN);
+            slots.push((used, name.into_owned()));
         }
     }
     slots.sort();

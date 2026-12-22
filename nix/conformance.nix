@@ -24,7 +24,7 @@ let
   # own and not a wrapper's.
   rustc = pkgs.rustc.unwrapped;
 
-  # the warm-against-fresh case's workspace, its crates already in the VM's store.
+  # the warm-against-fresh case's workspace, its crates' files already on the VM.
   ripgrep = import ./ripgrep.nix { inherit pkgs; };
 
   # what each VM serves as crates.io's download host, which the sandbox's fetch case downloads: one
@@ -47,13 +47,11 @@ let
   # what a run needs rooted in the store it collects, beyond its own script's closure: each
   # toolchain, the busybox and rustc its cases run, and ripgrep's crates, which the machine can't
   # download.
-  rooted =
-    supportedToolchains
-    ++ ripgrep.downloads
-    ++ [
-      testBusybox
-      rustc
-    ];
+  rooted = supportedToolchains ++ [
+    ripgrep.crates
+    testBusybox
+    rustc
+  ];
 
   # each transport's run gets a machine, and so a store, of its own, so the three run side by side.
   # in one store they couldn't, since each run reads the whole store and collects it (the
@@ -124,6 +122,7 @@ let
             lib.concatMapStringsSep " " (toolchain: "--rust-toolchain ${toolchain}") supportedToolchains
           } \
           --ripgrep ${ripgrep.source} --ripgrep-vendor ${ripgrep.vendor} \
+          --ripgrep-crates ${ripgrep.crates} \
           --expect ${lib.escapeShellArg expect} \
           --expect-options ${lib.escapeShellArg "max-silent-time=${toString clientOptions.max-silent-time} substitute=${lib.boolToString clientOptions.substitute}"} \
           --expect-daemon-cores ${toString daemonCores} \
@@ -250,8 +249,10 @@ let
             )
             node.copy_from_machine(f"/home/alice/report-{transport}.json")
             node.copy_from_machine(f"/home/alice/stderr-{transport}.txt")
+            # before the report, which a run that failed early hasn't written.
+            print(node.succeed(f"cat /home/alice/stderr-{transport}.txt"))
             report = json.loads(node.succeed(f"cat /home/alice/report-{transport}.json"))
-            print(json.dumps(report, indent=1) + node.succeed(f"cat /home/alice/stderr-{transport}.txt"))
+            print(json.dumps(report, indent=1))
             peak = int(node.succeed("cat /run/memory-peak-kib"))
             print(f"memory peak {transport}: {peak} KiB of {node.succeed('grep MemTotal /proc/meminfo').split()[1]} KiB")
             return status, report

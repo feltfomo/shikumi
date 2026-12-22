@@ -222,6 +222,8 @@ fn leaves_the_older_one_alone(memory: Option<&Path>) {
         disk: placed.work.disk().map(|disk| which(disk).clone()),
     };
     let handed = at(|dirs| &dirs.handed);
+    let fetching = shikumi_engine::Fetching::of(&state, root.as_ref(), &placed.work);
+    let downloads = shikumi_engine::Fetching::every(&state, root.as_ref());
     let store = common::Store::new();
     runtime().block_on(async {
         let (engine, fallback) = Engine::new(
@@ -233,6 +235,7 @@ fn leaves_the_older_one_alone(memory: Option<&Path>) {
                     dir: cache.clone(),
                     handed: handed.clone(),
                     locks: locks.clone(),
+                    fetching: fetching.clone(),
                 },
                 sessions: Some(shikumi_engine::Sessions::of(&cache, generations.dir())),
                 machine: Some(Machine::at(&meminfo)),
@@ -270,14 +273,19 @@ fn leaves_the_older_one_alone(memory: Option<&Path>) {
         root,
         &locks,
         shikumi_cache::Caching {
-            cache: &shikumi_cache::Cache::new(cache, database),
+            cache: &shikumi_cache::Cache::new(cache, database.clone()),
             handed: &handed,
+            downloads: &downloads,
             evicting: &[],
         },
         &Trace::start(),
     );
     assert_eq!(kept.warnings, Vec::<String>::new());
-    assert!(kept.landed_bytes > 0, "the owner landed nothing");
+    let rows = shikumi_cache::testing::rows(&database);
+    assert!(
+        rows.len() == 1 && rows[0].front.is_none(),
+        "the owner landed nothing"
+    );
 
     let after = places.seen();
     let changed: Vec<&PathBuf> = before

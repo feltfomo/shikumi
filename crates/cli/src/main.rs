@@ -146,16 +146,20 @@ mod tests {
 
     // a thread writing to stderr while `shikumi build` runs, as a worker's panic message does,
     // finishes while the build is still waiting on its daemon. the build runs in this test
-    // binary's own process, so it would read the state of whoever runs the tests. the check runs
-    // in a child given a state directory of its own, and a home planted for it to find, which has
-    // to stay empty.
+    // binary's own process, so it would read the state of whoever runs the tests, and the Cargo
+    // config above where they run. the check runs in a child given a directory, a state directory
+    // and a memory filesystem of its own, and a home planted for it to find, which has to stay
+    // empty. the memory filesystem has room for a build to work there.
     #[test]
     fn a_thread_writing_to_stderr_mid_build_never_waits_for_the_build() {
         let directory = tempfile::tempdir().unwrap();
         let home = directory.path().join("home");
         std::fs::create_dir(&home).unwrap();
-        let output = shikumi_testing::rerun("tests::a_build_waiting_on_its_daemon_lets_stderr_go")
+        let test = "tests::a_build_waiting_on_its_daemon_lets_stderr_go";
+        let output = shikumi_testing::rerun_with_memory(test, 4 << 30)
+            .current_dir(directory.path())
             .env("HOME", &home)
+            .env("CARGO_HOME", directory.path().join("cargo"))
             .env("XDG_STATE_HOME", directory.path().join("state"))
             .output()
             .unwrap();
@@ -180,7 +184,8 @@ mod tests {
     }
 
     // the check above, in a process of its own: a socket that takes the build's connections and
-    // never answers them keeps the build at its handshake.
+    // never answers them keeps the build at its handshake. it's a build of derivations, since one
+    // in the owned sandbox asks no daemon for what this package needs.
     #[test]
     #[ignore = "run by a_thread_writing_to_stderr_mid_build_never_waits_for_the_build"]
     fn a_build_waiting_on_its_daemon_lets_stderr_go() {
@@ -189,19 +194,37 @@ mod tests {
         use std::sync::mpsc;
         use std::time::Duration;
 
+        shikumi_testing::in_memory_of_its_own();
         let toolchain = std::env::var_os("SHIKUMI_RUST_TOOLCHAIN")
             .expect("SHIKUMI_RUST_TOOLCHAIN isn't set; run the tests in `nix develop`");
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("daemon.socket");
         let listener = UnixListener::bind(&socket).unwrap();
+        let package = directory.path().join("package");
+        std::fs::create_dir_all(package.join("src")).unwrap();
+        for (file, text) in [
+            (
+                "Cargo.toml",
+                "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "Cargo.lock",
+                "version = 4\n\n[[package]]\nname = \"p\"\nversion = \"0.1.0\"\n",
+            ),
+            ("src/lib.rs", "pub fn f() {}\n"),
+        ] {
+            std::fs::write(package.join(file), text).unwrap();
+        }
+        // what comes first: a connection, or the build's end with what it said.
         let (connected, accepting) = mpsc::channel();
+        let ending = connected.clone();
         // holds every connection the build makes, unanswered, until the listener goes.
         let daemon = std::thread::spawn(move || {
             let mut held = Vec::new();
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { break };
                 held.push(stream);
-                if connected.send(()).is_err() {
+                if connected.send(None).is_err() {
                     break;
                 }
             }
@@ -214,15 +237,23 @@ mod tests {
             toolchain,
             "--socket".into(),
             socket.clone().into_os_string(),
+            "--executor".into(),
+            "derivations".into(),
             "--manifest-path".into(),
-            directory.path().join("Cargo.toml").into_os_string(),
+            package.join("Cargo.toml").into_os_string(),
         ])
         .unwrap()
         .command;
-        let build = std::thread::spawn(move || run(command, &shikumi_rust::Machine::none()));
-        accepting
-            .recv_timeout(Duration::from_secs(30))
-            .expect("the build never connected to its daemon");
+        let build = std::thread::spawn(move || {
+            let ended = run(command, &shikumi_rust::Machine::none());
+            let _ = ending.send(Some(ended.clone()));
+            ended
+        });
+        match accepting.recv_timeout(Duration::from_secs(30)) {
+            Ok(None) => {}
+            Ok(Some(ended)) => panic!("the build ended before it asked its daemon: {ended:?}"),
+            Err(error) => panic!("the build neither asked its daemon nor ended: {error}"),
+        }
         let (written, said) = mpsc::channel();
         std::thread::spawn(move || {
             writeln!(std::io::stderr(), "a worker's line, mid-build").unwrap();

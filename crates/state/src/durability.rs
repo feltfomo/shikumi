@@ -137,8 +137,8 @@ mod tests {
                 statements
                     .prepare(
                         "prepare a cache row",
-                        "INSERT INTO cached (path, kind, nar_hash, bytes, refs, stats, front)
-                         VALUES (?1, 0, ?2, 1, '', '{}', NULL)",
+                        "INSERT INTO cached (path, nar_hash, bytes, refs, stats, front)
+                         VALUES (?1, ?2, 1, '', '{}', NULL)",
                     )?
                     .execute(rusqlite::params![
                         path("cached").base_name(),

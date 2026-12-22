@@ -49,6 +49,7 @@ pub(crate) fn spec(args: &[&str], mut binds: Vec<Bind>) -> Spec {
         hostname: "localhost".to_owned(),
         uid: 1000,
         gid: 100,
+        file_bytes: None,
     }
 }
 

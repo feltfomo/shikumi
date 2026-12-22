@@ -106,20 +106,31 @@ engine gives it the outputs of the unit's inputs. A build then runs in three ste
    read, while the groups other answers released go on.
 2. For a build that roots its outputs in a worktree, the [no-op
    guards](roots-and-state.md#the-no-op-guards) come next, which read files and nothing of the
-   store's: when they hold, every unit is reused and the store is never opened. Otherwise there's
-   one hold over the plan's inputs, everything the walk found, and the manifests the worktree's
-   generations name, which is one batched query; a unit whose output is still valid, with all its
-   inputs valid too, is reused, and a no-op roots from that answer without asking again. The inputs
-   it found missing are added or built beside the units, each download a build of its own, at most
-   half the store's operations at once, since each holds one for its whole download, and a unit
-   waits only for the inputs it reads, each as it lands, once it would run its program. The sources
-   a program may list, such as those a build script's run reads, are the exception: those the store
-   lacks go in one add with the outputs of the units that make them, which run first, and no compile
-   starts until it lands. So every unit reads them at their store paths, which list as a
-   derivation's do on every filesystem.
+   store's: when they hold, every unit is reused and the store is never opened. Otherwise what the
+   walk found is checked where it lives, as [below](#checking-what-the-walk-found), and a unit whose
+   output and inputs are all there is reused.
 3. The rest run as dataflow, each unit a task that starts once its own inputs are done. It looks
    itself up again first, since an input it waited for may have given the bytes it had before, which
    is early cutoff, and takes a build slot only to run, as [scheduling](scheduling.md) says.
+
+### Checking what the walk found
+
+In the owned sandbox an output is checked against its record in [Shikumi's cache](cache.md#trust),
+and one whose home is the store by whether it's on disk with its references recorded. The build
+holds that one open, which keeps it from a collection. An input the build lacks is downloaded,
+beside the units where [memory has room](memory-root.md#downloads), and a unit waits only for the
+inputs it reads.
+
+In a build of derivations there's one hold over the plan's inputs, everything the walk found, and
+the manifests the worktree's generations name, which is one batched query, and a no-op roots from
+that answer without asking again. The inputs it found missing are added before any unit starts, or
+built beside the units. Each download is a build of its own, at most half the store's operations at
+once, since each holds one for its whole download.
+
+The sources a program may list, such as those a build script's run reads, are in the store under
+both. Those it lacks go in one add with the outputs of the units that make them, which run first,
+and no compile starts until it lands. So every unit reads them at their store paths, which list as a
+derivation's do on every filesystem.
 
 ## The source-reads index
 

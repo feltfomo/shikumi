@@ -6,13 +6,8 @@
 //!
 //! a record also names the output's one home, the store or Shikumi's own cache, which holds what
 //! the owned sandbox made without the daemon.
-//!
-//! a record only ever moves towards built and towards not redistributable. asserted becomes built
-//! when a sandboxed build in the same output family produces the same bytes, which is
-//! confirmation ([`Facts::confirmable_by`]). nothing makes a built output asserted again, and a
-//! mark once set stays.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use rusqlite::OptionalExtension;
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
@@ -30,7 +25,7 @@ pub enum Redistribution {
     Forbidden,
 }
 
-// the columns' encodings, which the schema's migrations fixed. `provenance` is 0 for built, and
+// the columns' encodings, which the schema's checks hold. `provenance` is 0 for built, and
 // `redistributable` is 1 for allowed.
 
 /// [`Provenance`] as its column holds it. the enum is the contract crate's, so its encoding lives
@@ -81,16 +76,15 @@ impl FromSql for Redistribution {
 /// eviction puts it in the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Home {
-    /// the Nix store, which a derivation built it in, a substitution fetched it to, or a build
-    /// from before Shikumi's cache added it to.
+    /// the Nix store, which a derivation built it in, a substitution fetched it to, or an eviction
+    /// put it in.
     Store,
     /// Shikumi's own cache, where the owned sandbox's outputs stay until something asks the store
     /// for them.
     Cache,
 }
 
-// the column's encoding, which the schema's migration fixed. `home` is 0 for the store, which a
-// row from before the column reads as.
+// the column's encoding, which the schema's check holds. `home` is 0 for the store.
 
 impl ToSql for Home {
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
@@ -158,6 +152,24 @@ pub enum Confirmation {
 }
 
 impl Read<'_> {
+    /// what each of `paths` that's recorded in the store refers to there.
+    pub fn store_references(
+        &self,
+        paths: &[StorePath],
+    ) -> Result<HashMap<StorePath, BTreeSet<StorePath>>, StateError> {
+        let sql = "SELECT refs FROM store_refs WHERE path = ?1";
+        self.each("read a store path's references", sql, paths, |row| {
+            row.get::<_, String>(0)
+        })?
+        .into_iter()
+        .map(|(path, refs)| {
+            let references = refs.lines().map(|name| self.names(&path, name));
+            let references = references.collect::<Result<_, _>>()?;
+            Ok((path, references))
+        })
+        .collect()
+    }
+
     /// the records of whichever of `paths` have one. one indexed lookup per path, so the cost is
     /// linear in the batch and logarithmic in the table.
     pub fn outputs<'p>(
@@ -244,8 +256,9 @@ impl Read<'_> {
 }
 
 impl Write<'_> {
-    /// records each output, merging with what's already recorded for it. built wins over
-    /// asserted, and a forbidden mark stays. a second NAR hash for one path is refused, and with
+    /// records each output, merging with what's already recorded for it. built wins over asserted,
+    /// within one output family ([`Facts::confirmable_by`]), and nothing makes a built output
+    /// asserted again. a forbidden mark stays. a second NAR hash for one path is refused, and with
     /// it the whole batch, since a store path's bytes never change once it's valid.
     pub fn record_outputs(&self, records: &[OutputRecord]) -> Result<(), StateError> {
         self.writing(crate::durability::Kind::Outputs, |_| {
@@ -416,18 +429,41 @@ impl Write<'_> {
         })
     }
 
-    /// makes each of `paths` that's recorded store-homed, as eviction does once the store holds an
-    /// output the cache let go of. a path with no record is left alone.
-    pub fn home_in_store(&self, paths: &[StorePath]) -> Result<(), StateError> {
+    /// makes each path that's recorded store-homed, with what it refers to, as eviction does once
+    /// the store holds an output the cache let go of. a path with no record is left alone.
+    pub fn home_in_store(&self, paths: &[(StorePath, Vec<StorePath>)]) -> Result<(), StateError> {
         self.writing(crate::durability::Kind::Outputs, |statements| {
             let mut statement = statements.prepare(
                 "prepare a home's change",
                 "UPDATE outputs SET home = ?2 WHERE path = ?1",
             )?;
-            for path in paths {
+            for (path, _) in paths {
                 statement
                     .execute(rusqlite::params![path.base_name(), Home::Store])
                     .map_err(self.fail("change an output's home"))?;
+            }
+            Ok(())
+        })?;
+        self.record_store_references(paths)
+    }
+
+    /// records what each path whose home is the store refers to, so a build that finds one there
+    /// needs no daemon to say it. what a path in the cache refers to is its row's to say.
+    pub fn record_store_references(
+        &self,
+        paths: &[(StorePath, Vec<StorePath>)],
+    ) -> Result<(), StateError> {
+        self.writing(crate::durability::Kind::Outputs, |statements| {
+            let mut statement = statements.prepare(
+                "prepare a store path's references",
+                "INSERT INTO store_refs (path, refs) VALUES (?1, ?2)
+                     ON CONFLICT (path) DO UPDATE SET refs = excluded.refs",
+            )?;
+            for (path, references) in paths {
+                let names: Vec<&str> = references.iter().map(StorePath::base_name).collect();
+                statement
+                    .execute(rusqlite::params![path.base_name(), names.join("\n")])
+                    .map_err(self.fail("record a store path's references"))?;
             }
             Ok(())
         })
@@ -477,6 +513,10 @@ impl Write<'_> {
                 "prepare an output's derivation's removal",
                 "DELETE FROM gave WHERE output = ?1",
             )?;
+            let mut references = statements.prepare(
+                "prepare a store path's references' removal",
+                "DELETE FROM store_refs WHERE path = ?1",
+            )?;
             let mut partners = statements.prepare(
                 "prepare a codegen output's partner's removal",
                 "DELETE FROM partners WHERE codegen = ?1",
@@ -493,6 +533,9 @@ impl Write<'_> {
                     .map_err(self.fail("forget an output's actions"))?;
                 gave.execute([path.base_name()])
                     .map_err(self.fail("forget an output's derivation"))?;
+                references
+                    .execute([path.base_name()])
+                    .map_err(self.fail("forget a store path's references"))?;
             }
             Ok(())
         })

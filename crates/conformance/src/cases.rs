@@ -274,7 +274,16 @@ fn sources(dir: &StoreDir, salt: &Salt) -> Result<Vec<Source>, HarnessError> {
             tree.address.path().clone(),
         ])),
     )?;
-    Ok(vec![plain, tree, referring])
+    // a downloaded crate goes to the store like this, under the path its fetch would have given it.
+    let bytes = b"a file by its own hash\n".to_vec();
+    let sha256 = Sha256::digest(&bytes);
+    let nar = NarNode::regular(false, bytes).to_nar()?;
+    let flat = Source {
+        case: "source-flat",
+        address: dir.flat_address(&salt.name("flat-source")?, sha256, nar.hash),
+        nar: nar.bytes,
+    };
+    Ok(vec![plain, tree, referring, flat])
 }
 
 /// an address computed for another store directory is a wrong path for this one, and adding it
@@ -413,8 +422,8 @@ fn derivations(
     drv.arg("-c").arg("echo hello > $out");
     let no_inputs = dir.synthesize(drv)?;
 
-    let [plain, _, referring] = sources else {
-        unreachable!("sources() returns three");
+    let [plain, _, referring, ..] = sources else {
+        unreachable!("sources() returns at least three");
     };
     let mut drv = ia("input-sources", &["out"])?;
     drv.input_source(plain.address.path().clone())

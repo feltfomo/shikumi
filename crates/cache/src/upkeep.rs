@@ -11,7 +11,7 @@ use crate::evict::evict_one;
 use crate::index::CacheRead;
 use crate::landing::{Landing, land};
 use crate::sweep::{sweep, unnamed_builds};
-use crate::{Cache, Evicted, Evicting};
+use crate::{Cache, Downloads, Evicted, Evicting};
 
 /// the cache an owner's upkeep lands, sweeps and evicts from.
 #[derive(Debug, Clone, Copy)]
@@ -19,20 +19,23 @@ pub struct Caching<'a> {
     pub cache: &'a Cache,
     /// the front tier's directories, each holding each build's handed copies in one of its own.
     pub handed: &'a [PathBuf],
+    /// where the user's builds put what they download, on each filesystem.
+    pub downloads: &'a [Downloads],
     /// what [`crate::plan_eviction`] chose to let go.
     pub evicting: &'a [Evicting],
 }
 
 impl Caching<'_> {
-    /// lands each output the cache holds in its front tier in its disk tier, a batch a step, as
-    /// [`land`] does, and removes each front-tier copy it landed through `remove`. one a live
-    /// build's lease names stays in the front tier for a later upkeep. a disk tier that's full
-    /// leaves the rest in the front tier, said by name. what it landed is added to `landed`.
+    /// lands each path the cache holds in its front tier in its disk tier, a batch a step, as
+    /// [`land`] does, and removes each front-tier copy it landed through `remove`, a download's
+    /// as the downloads' sweep does. one a live build's lease names stays in the front tier for a
+    /// later upkeep. a disk tier that's full leaves the rest in the front tier, said by name. the
+    /// NAR bytes it copied are added to `copied`, and one it moved there adds none.
     pub fn land(
         &self,
         quiet: &Quiet,
         remove: impl Fn(&Path) -> Result<(), Halt>,
-        landed: &mut u64,
+        copied: &mut u64,
     ) -> Result<(), Halt> {
         let rows = quiet.step(|| {
             self.cache
@@ -40,16 +43,22 @@ impl Caching<'_> {
                 .read(|read| read.cached_in_front())
                 .map_err(io::Error::other)
         })?;
-        // a batch per step, one copy for each of the pool's threads, so a build that starts
-        // waits for no more than one batch's copies.
+        // a batch per step, one copy for each of the pool's threads. a build that starts meanwhile
+        // finds at most one batch beside it.
         for batch in rows.chunks(shikumi_parallel::threads()) {
             let paths: Vec<StorePath> = batch.iter().map(|row| row.path.clone()).collect();
-            let landings = quiet.step(|| land(self.cache, &paths).map_err(io::Error::other))?;
+            let landings = quiet
+                .step(|| land(self.cache, self.downloads, &paths).map_err(io::Error::other))?;
             for (row, landing) in batch.iter().zip(landings) {
                 match landing {
-                    Landing::Landed { front, .. } => {
-                        *landed = landed.saturating_add(row.bytes);
-                        remove(&front)?;
+                    Landing::Copied { front } => {
+                        *copied = copied.saturating_add(row.bytes);
+                        match Downloads::holding(self.downloads, &front) {
+                            Some(downloads) => {
+                                downloads.let_go(self.cache, quiet, &front, &remove)?;
+                            }
+                            None => remove(&front)?,
+                        }
                     }
                     Landing::Full(at) => {
                         return Err(Halt::Failed(io::Error::other(format!(
@@ -57,7 +66,7 @@ impl Caching<'_> {
                             at.display()
                         ))));
                     }
-                    Landing::Changed | Landing::Nothing => {}
+                    Landing::Moved | Landing::Changed | Landing::Nothing => {}
                 }
             }
         }
@@ -93,6 +102,9 @@ impl Caching<'_> {
             quiet.step(|| unnamed_builds(self.cache, self.handed).map_err(io::Error::other))?;
         for build in unnamed {
             remove(&build)?;
+        }
+        for downloads in self.downloads {
+            downloads.sweep(self.cache, quiet, &remove)?;
         }
         Ok(())
     }

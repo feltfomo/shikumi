@@ -28,6 +28,7 @@ shikumi-tree.workspace = true
 tokio = { workspace = true, features = ["net", "signal", "time"] }
 
 [dev-dependencies]
+rusqlite.workspace = true
 rustix.workspace = true
 shikumi-cache = { workspace = true, features = ["testing"] }
 shikumi-testing.workspace = true

@@ -1,22 +1,25 @@
 //! the engine driving the owned sandbox, against a store held in memory that keeps its paths on
 //! disk, where a unit binds them as it would a daemon's. the tests here cover the schedule, reuse,
-//! early cutoff, cancellation, what the build keeps on disk, and the fallback's report. what a
-//! daemon's sandbox gives a derivation, and confirmation, are checked in the conformance VMs.
+//! early cutoff, cancellation, downloads, what the build keeps on disk or puts in the store, and
+//! the fallback's report. what a daemon's sandbox gives a derivation, and confirmation, are checked
+//! in the conformance VMs.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use shikumi_action::{Action, Family, Program, Template, Work, Writes};
-use shikumi_derivation::{StoreName, StorePath};
+use shikumi_derivation::{
+    Derivation, FixedHash, Ingestion, Outputs, Sha256, StoreDerivation, StoreName, StorePath,
+};
 use shikumi_engine::layout::{ENGINES, JOBSERVER, LOCK, STAGING};
 use shikumi_engine::{Choice, Engine, EngineError, Executor, Input, Node, Pair, Plan, Unit};
 use shikumi_state::{Database, Provenance};
 use shikumi_testing::{assert_all_gone, running, runtime};
 use shikumi_trace::{Line, Outcome, Run, Step, Trace};
-use shikumi_transport::MemoryStore;
+use shikumi_transport::{MemoryStore, StoreTransport};
 
 mod common;
 #[path = "common/config.rs"]
@@ -25,6 +28,8 @@ mod config;
 mod memory;
 #[path = "common/programs.rs"]
 mod programs;
+#[path = "common/writes.rs"]
+mod writes;
 
 use config::{CORES, cache_beside, config};
 
@@ -42,13 +47,19 @@ struct Shells {
     nodes: BTreeSet<usize>,
     /// a fault planted in a node's first input, by the node's unit.
     planted: Vec<(usize, Plant)>,
-    /// the plan's one input, if it has one, which its first unit reads and a script names as
-    /// `{source}`.
+    /// what the plan reads that no unit makes. its first unit reads the source among them, which a
+    /// script names as `{source}`.
     inputs: Vec<Input>,
+    /// a fetch of the plan's, whose output its last unit reads and a script names as `{fetched}`.
+    fetch: Option<StoreDerivation>,
     /// the units whose actions write a file as their output, as written.
     files: BTreeSet<usize>,
     /// each unit's inputs whose outputs it runs when it's run, as a test runs its binaries.
     runs: Vec<(usize, usize)>,
+    /// the units whose outputs the build places for a person.
+    placed: Vec<usize>,
+    /// busybox, which every unit runs, and what it refers to, which is nothing.
+    tools: (Vec<StorePath>, BTreeMap<StorePath, BTreeSet<StorePath>>),
 }
 
 /// a fault a backend could make in a node, about the node's first input.
@@ -85,14 +96,89 @@ impl Shells {
             nodes: BTreeSet::new(),
             planted: Vec::new(),
             inputs: Vec::new(),
+            fetch: None,
             files: BTreeSet::new(),
             runs: Vec::new(),
+            placed: Vec::new(),
+            tools: (
+                vec![world.store.busybox.clone()],
+                BTreeMap::from([(world.store.busybox.clone(), BTreeSet::new())]),
+            ),
         }
     }
 
     /// the same units, with `unit` running `input`'s output when it's run.
     fn running(mut self, unit: usize, input: usize) -> Self {
         self.runs.push((unit, input));
+        self
+    }
+
+    /// the same units, the last reading a fetch that gives `text` and declares the hash of
+    /// `declared`.
+    fn fetching(self, text: &str, declared: &str) -> Self {
+        self.fetching_by(&format!("printf %s '{text}'"), declared)
+    }
+
+    /// the same units, the last reading a fetch that gives what `script` prints and declares the
+    /// hash of `declared`.
+    fn fetching_by(self, script: &str, declared: &str) -> Self {
+        let output = shikumi_action::output().placeholder();
+        self.fetched_as(
+            format!("{{ {script}; }} > {output}"),
+            FixedHash {
+                ingestion: Ingestion::Flat,
+                sha256: Sha256::digest(declared.as_bytes()),
+            },
+        )
+    }
+
+    /// the same units, the last reading a fetch that gives a directory of `files`, each with its
+    /// text.
+    fn fetching_a_directory(self, files: &[(&str, &str)]) -> Self {
+        let output = shikumi_action::output().placeholder();
+        let bb = self.store.busybox_program();
+        let mut script = format!("{bb} mkdir {output}");
+        for (name, text) in files {
+            script.push_str(&format!("; printf %s '{text}' > {output}/{name}"));
+        }
+        let nar = shikumi_derivation::NarNode::directory_of(
+            files
+                .iter()
+                .map(|(name, text)| (*name, text.as_bytes().to_vec())),
+        )
+        .to_nar()
+        .unwrap();
+        let declared = FixedHash {
+            ingestion: Ingestion::Recursive,
+            sha256: nar.hash,
+        };
+        self.fetched_as(script, declared)
+    }
+
+    /// the same units, the last reading a fetch that runs `script` and declares `declared`.
+    fn fetched_as(mut self, script: String, declared: FixedHash) -> Self {
+        let mut fetch = Derivation::new(
+            StoreName::new("fetched").unwrap(),
+            Outputs::Fixed(declared),
+            "x86_64-linux",
+            self.store.busybox_program(),
+        );
+        fetch
+            .arg("sh")
+            .arg("-c")
+            .arg(script)
+            // a shell's name for itself, which it does nothing with.
+            .arg(SERVED_AT)
+            .input_source(self.store.busybox.clone());
+        let fetch = self.store.dir().synthesize(fetch).unwrap();
+        self.inputs.push(Input::Fetched(Box::new(fetch.clone())));
+        self.fetch = Some(fetch);
+        self
+    }
+
+    /// the same units, with `unit`'s output placed for a person, as an executable's is.
+    fn placing(mut self, unit: usize) -> Self {
+        self.placed.push(unit);
         self
     }
 
@@ -132,16 +218,16 @@ impl Shells {
             tree: Some(shikumi_engine::Tree::new(
                 dir.to_owned(),
                 Arc::new(()),
-                dir.join("lock"),
+                dir.with_extension("lock"),
             )),
         });
         self
     }
 
     fn source(&self) -> Option<&StorePath> {
-        self.inputs.first().map(|input| match input {
-            Input::Added { address, .. } => address.path(),
-            Input::Fetched(_) => unreachable!("the plan only adds"),
+        self.inputs.iter().find_map(|input| match input {
+            Input::Added { address, .. } => Some(address.path()),
+            Input::Fetched(_) => None,
         })
     }
 
@@ -175,6 +261,9 @@ impl Shells {
         self
     }
 }
+
+/// the URL a test's fetch has among its arguments.
+const SERVED_AT: &str = "https://example.invalid/served";
 
 const RELEASED: &str = "metadata written";
 
@@ -212,6 +301,17 @@ impl Plan for Shells {
 
     fn inputs(&self) -> &[Input] {
         &self.inputs
+    }
+
+    fn placed(&self) -> &[usize] {
+        &self.placed
+    }
+
+    fn tools(&self) -> shikumi_engine::Tools<'_> {
+        shikumi_engine::Tools {
+            paths: &self.tools.0,
+            references: &self.tools.1,
+        }
     }
 
     fn node(&self, unit: usize, inputs: &[StorePath]) -> Result<Option<Node>, String> {
@@ -269,6 +369,10 @@ impl Plan for Shells {
         if let Some(source) = source {
             script = script.replace("{source}", &dir.display(source));
         }
+        let fetched = self.fetch.as_ref().and_then(|fetch| fetch.output("out"));
+        if let Some(fetched) = fetched {
+            script = script.replace("{fetched}", &dir.display(fetched));
+        }
         let mut action = Action::new(
             StoreName::new(self.names[unit].clone()).map_err(|e| e.to_string())?,
             Family::new("test").map_err(|e| e.to_string())?,
@@ -287,7 +391,8 @@ impl Plan for Shells {
         .arg("sh")
         .arg("-c")
         .arg(Template::text(script));
-        for input in source.into_iter().chain(inputs) {
+        let fetched = fetched.filter(|_| unit + 1 == self.units.len());
+        for input in source.into_iter().chain(fetched).chain(inputs) {
             action = action.input(input.clone());
         }
         Ok(action)
@@ -932,7 +1037,7 @@ fn a_ran_unit_s_line_carries_what_it_held_and_when() {
 }
 
 // a chain builds in order, each unit reading its input's output, and every output is asserted,
-// recorded in its family and added to the store. the trace the build wrote validates against its
+// recorded in its family and the cache's alone. the trace the build wrote validates against its
 // published contract, and names a compile for every unit.
 #[test]
 fn a_chain_builds_with_asserted_outputs_and_a_valid_trace() {
@@ -988,8 +1093,8 @@ fn a_chain_builds_with_asserted_outputs_and_a_valid_trace() {
     });
 }
 
-// a build with nothing changed runs nothing. the index names every output and one hold finds
-// them all still valid.
+// a build with nothing changed runs nothing. the index names every output and the cache still holds
+// each.
 #[test]
 fn a_no_op_build_runs_nothing() {
     let world = World::new();
@@ -1179,53 +1284,153 @@ fn a_cached_copy_changed_between_two_builds_is_never_bound() {
     });
 }
 
-// a collection that lands right after the store answers that an output is valid, with nothing
-// rooting it, must not take an output the build then reuses. the answer comes from a hold, so
-// the paths it finds stay until the build is dropped.
+// an owner that died once it had moved a copy to its stable name, before its row said so, costs the
+// next build nothing: the row's bytes are found where they are.
 #[test]
-fn an_output_found_valid_survives_a_collection_right_after() {
+fn a_copy_an_owner_moved_and_never_recorded_is_reused() {
     let world = World::new();
-    let plan = Arc::new(world.shells(&[
-        ("a", &[], "echo a > $out"),
-        ("b", &[0], "{bb} cat {input} > $out"),
-    ]));
+    let plan = Arc::new(world.shells(&[("a", &[], "echo a > $out")]));
     runtime().block_on(async {
         let engine = world.engine().await;
-        let first = engine
-            .build(
-                plan.clone(),
-                &Arc::new(Trace::start()),
-                shikumi_trace::Chain::start(),
-            )
-            .await
-            .unwrap();
-        let outputs = first.outputs();
+        let build = || async {
+            let (plan, trace) = (plan.clone(), Arc::new(Trace::start()));
+            let start = shikumi_trace::Chain::start();
+            engine.build(plan, &trace, start).await.unwrap()
+        };
+        let first = build().await;
+        let row = first.cached[&first.units[0].output].clone();
         drop(first);
-        world.store.collect_after_next_query();
-        let second = engine
-            .build(
-                plan.clone(),
-                &Arc::new(Trace::start()),
-                shikumi_trace::Chain::start(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            !world.store.holds(&world.store.busybox),
-            "the collection never ran"
-        );
-        assert!(
-            second
-                .units
-                .iter()
-                .all(|unit| unit.outcome == Outcome::Reused)
-        );
-        for output in &outputs {
-            assert!(
-                second.cached.contains_key(output) || world.store.holds(output),
-                "{output:?} was reused and then lost"
-            );
+        let cache = cache_beside(world.directory.path()).dir;
+        std::fs::create_dir_all(cache.names()).unwrap();
+        std::fs::rename(row.front.as_ref().unwrap(), cache.named(&row.path)).unwrap();
+        let again = build().await;
+        assert_eq!(again.units[0].outcome, Outcome::Reused);
+        let read = std::fs::read_to_string(world.copy_of(&again, &row.path) + "/out").unwrap();
+        assert_eq!(read, "a\n");
+    });
+}
+
+// an output whose home is the store, as an earlier build of derivations leaves it, is reused from
+// there with nothing asked, and a unit reading it binds what it refers to from its record. one the
+// store has lost runs again.
+#[test]
+fn an_output_the_store_is_home_to_is_reused_while_it_s_there() {
+    let world = World::new();
+    let plan = Arc::new(world.shells(&[("a", &[], "echo a > $out")]));
+    runtime().block_on(async {
+        let (derivations, _) = Engine::new(
+            world.store.shared(),
+            world.database.clone(),
+            config(
+                world.store.dir().clone(),
+                world.directory.path(),
+                CORES,
+                Choice::Derivations,
+            ),
+        )
+        .await
+        .unwrap();
+        let build = |engine: Engine<MemoryStore>| {
+            let plan = plan.clone();
+            async move {
+                engine
+                    .build(
+                        plan,
+                        &Arc::new(Trace::start()),
+                        shikumi_trace::Chain::start(),
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let output = build(derivations).await.units[0].output.clone();
+        world.store.unreachable(true);
+        let reused = build(world.engine().await).await;
+        assert_eq!(reused.units[0].outcome, Outcome::Reused);
+        drop(reused);
+        world.store.remove(&output);
+        let ran = build(world.engine().await).await;
+        assert!(matches!(ran.units[0].outcome, Outcome::Ran { .. }));
+    });
+}
+
+/// builds `plan` in the owned sandbox, or as derivations, with an engine of its own, and gives what
+/// each unit came to.
+async fn built_with(world: &World, choice: Choice, plan: Shells) -> Vec<shikumi_engine::Produced> {
+    let (engine, _) = Engine::new(
+        world.store.shared(),
+        world.database.clone(),
+        config(
+            world.store.dir().clone(),
+            world.directory.path(),
+            CORES,
+            choice,
+        ),
+    )
+    .await
+    .unwrap();
+    let (trace, start) = (Arc::new(Trace::start()), shikumi_trace::Chain::start());
+    let built = engine.build(Arc::new(plan), &trace, start).await;
+    built.expect("the build failed").units.clone()
+}
+
+// a build of derivations reuses what a build in the owned sandbox left in the cache. the daemon
+// reads a unit's inputs from the store, so each such output one of its units reads goes there
+// first, a node with what it names, and one no unit reads stays the cache's alone.
+#[test]
+fn a_derivation_reads_what_an_owned_build_left_in_the_cache() {
+    let world = World::new();
+    let plan = |reader: &str, direct: &str| {
+        world
+            .shells(&[
+                ("lib", &[], "echo lib > $out"),
+                ("lib-node", &[0], ""),
+                ("alone", &[], "echo alone > $out"),
+                ("reader", &[1], reader),
+                ("direct", &[0], direct),
+            ])
+            .node(1)
+    };
+    runtime().block_on(async {
+        let first = plan("echo one > $out", "echo one > $out");
+        let second = plan("echo two > $out", "echo two > $out");
+        built_with(&world, Choice::Edit, first).await;
+        let units = built_with(&world, Choice::Derivations, second).await;
+        for reused in &units[..3] {
+            assert_eq!(reused.outcome, Outcome::Reused);
         }
+        assert!(world.store.holds(&units[0].output));
+        assert!(world.store.holds(&units[1].output));
+        assert!(!world.store.holds(&units[2].output), "nothing reads it");
+        let recorded = world.database.read(shikumi_cache::store_paths).unwrap();
+        assert!(recorded.contains(&units[0].output) && recorded.contains(&units[1].output));
+    });
+}
+
+// the store lost an output between two builds, so it's built again and gives the bytes it had, and
+// what reads it is then found in the cache, once units are already running. it goes to the store
+// before the derivation that reads it.
+#[test]
+fn a_derivation_reads_what_was_found_in_the_cache_as_units_ran() {
+    let world = World::new();
+    let plan = |units: usize| {
+        let all: [(&str, &[usize], &str); 3] = [
+            ("a", &[], "echo a > $out"),
+            ("b", &[0], "echo {input} > $out"),
+            ("c", &[1], "echo c > $out"),
+        ];
+        world.shells(&all[..units])
+    };
+    runtime().block_on(async {
+        let a = built_with(&world, Choice::Derivations, plan(1)).await;
+        let b = built_with(&world, Choice::Edit, plan(2)).await;
+        assert_eq!(b[0].outcome, Outcome::Reused);
+        world.store.remove(&a[0].output);
+        let units = built_with(&world, Choice::Derivations, plan(3)).await;
+        assert!(matches!(units[0].outcome, Outcome::Ran { .. }));
+        assert_eq!(units[1].outcome, Outcome::Reused);
+        assert_eq!(units[1].output, b[1].output);
+        assert!(world.store.holds(&units[1].output));
     });
 }
 
@@ -3072,11 +3277,10 @@ fn two_engines_with_one_pid_build_side_by_side() {
 }
 
 // a unit that reads a node is shown, at its named path, each input the node names, though its
-// action names only the node. the node stands for them. the node is written, not run, and it
-// reaches the store after what it names. a daemon refuses a path whose references it doesn't
-// hold, as this store does, so every output landing shows the order held.
+// action names only the node. the node stands for them. it's written, not run, and it's the cache's
+// as an output is, its row naming what it refers to.
 #[test]
-fn a_node_shows_what_it_names_and_reaches_the_store_after_it() {
+fn a_node_shows_what_it_names_and_is_the_cache_s() {
     let world = World::new();
     let plan = Arc::new(
         world
@@ -3093,7 +3297,7 @@ fn a_node_shows_what_it_names_and_reaches_the_store_after_it() {
         let built = engine
             .build(plan.clone(), &trace, shikumi_trace::Chain::start())
             .await;
-        let built = built.expect("the node is added once what it names is");
+        let built = built.expect("a reader through a node builds");
         assert_eq!(built.units[1].outcome, Outcome::Written);
         let read = std::fs::read_to_string(world.copy_of(&built, &built.units[2].output) + "/out");
         assert_eq!(
@@ -3394,55 +3598,482 @@ fn a_unit_writing_into_its_source_fails_and_leaves_the_tree_as_it_was() {
     assert_eq!(kept, "fn f() {}\n", "the tree was written");
 }
 
-// an output the cache keeps can name a changed source the build showed its unit from disk, as a
-// test executable names its package through `CARGO_MANIFEST_DIR`, and a program run right after the
-// build reads it there. so the source is in the store when the build returns, added at the start,
-// before any unit ran, rather than by a publish nothing asks for.
+/// a plan of one unit whose output names its source, laid out in `tree`, as a program that keeps
+/// `CARGO_MANIFEST_DIR` does.
+fn naming_its_source(world: &World, tree: &Path) -> Shells {
+    world
+        .shells(&[("named", &[], "echo {source} > $out")])
+        .sourced(tree, &[("src/lib.rs", "fn f() {}\n")])
+}
+
+// a person may run a placed program the moment its build returns, so the source it names is in the
+// store by then, with its row, added once no unit runs. an output nobody places is Shikumi's own,
+// and asks nothing of the store.
 #[test]
-fn a_changed_source_an_output_names_is_in_the_store_before_the_units_run() {
+fn a_placed_program_s_source_is_in_the_store_once_its_build_returns() {
+    for placed in [true, false] {
+        let world = World::new();
+        let tree = tempfile::tempdir().unwrap();
+        let mut plan = naming_its_source(&world, tree.path());
+        if placed {
+            plan = plan.placing(0);
+        }
+        let source = plan.source().unwrap().clone();
+        runtime().block_on(async {
+            let engine = world.engine().await;
+            let trace = Arc::new(Trace::start());
+            let built = engine
+                .build_rooted(
+                    Arc::new(plan),
+                    &trace,
+                    shikumi_trace::Chain::start(),
+                    &worktree_rooting(&world),
+                )
+                .await
+                .unwrap();
+            assert_eq!(built.warnings, Vec::<String>::new());
+            drop(built);
+            assert_eq!(world.store.holds(&source), placed);
+            let recorded = world.database.read(shikumi_cache::store_paths).unwrap();
+            assert_eq!(recorded.contains(&source), placed);
+            if !placed {
+                assert_eq!(world.store.opens(), 0);
+                return;
+            }
+            let lines = lines(trace);
+            let ran = spans(&lines, Step::Compile, "named")
+                .iter()
+                .map(|span| span.end_ns())
+                .max()
+                .expect("the unit ran");
+            let added = lines
+                .iter()
+                .find_map(|line| match line {
+                    Line::Span(span) if span.step() == Step::SourceAdd => Some(span.start_ns()),
+                    _ => None,
+                })
+                .expect("the source's add is a step");
+            assert!(ran <= added, "the source was added beside a unit");
+        });
+    }
+}
+
+// a store that can't be reached fails nothing the owned sandbox made. the build says which source a
+// placed program will miss, and leaves the push owed in a file, so a crash loses none of it. an
+// owner that can't reach the store either leaves it owed, and the first that can makes it.
+#[test]
+fn a_push_the_store_can_t_take_stays_owed_until_an_owner_makes_it() {
+    let world = World::new();
+    let tree = tempfile::tempdir().unwrap();
+    let plan = Arc::new(naming_its_source(&world, tree.path()).placing(0));
+    let source = plan.source().unwrap().clone();
+    let rooting = worktree_rooting(&world);
+    runtime().block_on(async {
+        world.store.unreachable(true);
+        let build = || async {
+            world
+                .engine()
+                .await
+                .build_rooted(
+                    plan.clone(),
+                    &Arc::new(Trace::start()),
+                    shikumi_trace::Chain::start(),
+                    &rooting,
+                )
+                .await
+                .unwrap()
+        };
+        let built = build().await;
+        assert!(built.owed);
+        let shown = world.store.dir().display(&source);
+        assert!(
+            built.warnings.iter().any(|said| said.contains(&shown)),
+            "{:?}",
+            built.warnings
+        );
+        drop(built);
+        // a later build finds everything made and the push still owed.
+        let again = build().await;
+        assert_eq!(again.units[0].outcome, Outcome::Reused);
+        assert!(again.owed);
+        drop(again);
+        let own = || async {
+            let owner = shikumi_engine::Owner::hold(
+                world.store.shared(),
+                world.database.clone(),
+                world.store.dir().clone(),
+                rooting.generations.dir(),
+                shikumi_transport::MemoryHold::default(),
+            )
+            .await
+            .unwrap();
+            let mut chain = shikumi_trace::Chain::start();
+            owner.run(&Trace::start(), &mut chain).await.unwrap()
+        };
+        let kept = own().await;
+        assert!(kept.owed.is_some() && rooting.generations.has_pending());
+        drop(kept);
+        world.store.unreachable(false);
+        let made = own().await;
+        assert!(made.owed.is_none() && made.generation.is_some());
+        drop(made);
+        assert!(!rooting.generations.has_pending());
+        world.store.collect_garbage();
+        assert!(world.store.holds(&source), "the source isn't rooted");
+    });
+}
+
+// a unit whose action writes a file is a derivation's to build, so what it reads goes to the store
+// first. that's a write of the build's own, which waits until none of its compilers runs. the one
+// here runs until the build has nothing left to do but wait for it.
+#[test]
+fn what_a_derivation_reads_in_the_owned_sandbox_waits_for_a_gap_to_be_added() {
+    let world = World::new();
+    let plan = world
+        .shells(&[
+            ("lib", &[], "echo lib > $out"),
+            ("held", &[], HELD),
+            ("file", &[0], "{bb} cat {input} > $out"),
+        ])
+        .writing_a_file(2);
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let (trace, start) = (Arc::new(Trace::start()), shikumi_trace::Chain::start());
+        let had = world.store.paths();
+        let acting = tokio::spawn({
+            let (work, store) = (world.work(), world.store.shared());
+            async move {
+                let started = || files_named(&work, "started");
+                let lib = || files_named(&work, "out");
+                let ready = || !started().is_empty() && !lib().is_empty();
+                assert!(yielding_until(ready).await, "the units never ran");
+                settled().await;
+                assert_eq!(store.paths(), had, "added beside a compiler");
+                std::fs::write(started()[0].with_file_name("go"), "").unwrap();
+            }
+        });
+        let built = beside(engine.build(Arc::new(plan), &trace, start), acting)
+            .await
+            .unwrap();
+        let lib = built.units[0].output.clone();
+        drop(built);
+        assert!(
+            world.store.holds(&lib),
+            "the derivation's input was never added"
+        );
+        let recorded = world.database.read(shikumi_cache::store_paths).unwrap();
+        assert!(recorded.contains(&lib));
+    });
+}
+
+// an input a build found in the cache is one its derivation waits for too. the add waits for the
+// compiler here, so a derivation that didn't wait for the add would go first and be refused.
+#[test]
+fn a_derivation_in_the_owned_sandbox_waits_for_an_input_found_in_the_cache() {
+    let world = World::new();
+    let first = world.shells(&[("lib", &[], "echo lib > $out")]);
+    let second = world
+        .shells(&[
+            ("lib", &[], "echo lib > $out"),
+            ("held", &[], HELD),
+            ("before", &[], "echo before > $out"),
+            ("file", &[0, 2], "{bb} cat {input} > $out"),
+        ])
+        .writing_a_file(2)
+        .writing_a_file(3);
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let (trace, start) = (Arc::new(Trace::start()), shikumi_trace::Chain::start());
+        let lib = {
+            let built = engine.build(Arc::new(first), &trace, start).await.unwrap();
+            built.units[0].output.clone()
+        };
+        // `before` ends only once the compiler runs, so the add `file` asks for comes beside it.
+        let before = world.store.pause(shikumi_transport::Operation::Build);
+        let acting = tokio::spawn({
+            let (work, store) = (world.work(), world.store.shared());
+            async move {
+                before.entered.notified().await;
+                let started = || files_named(&work, "started");
+                assert!(yielding_until(|| !started().is_empty()).await);
+                before.release.notify_one();
+                settled().await;
+                // a build that has failed took its compiler with it, and says why itself.
+                let Some(running) = started().pop() else {
+                    return;
+                };
+                assert!(!store.holds(&lib), "added beside a compiler");
+                std::fs::write(running.with_file_name("go"), "").unwrap();
+            }
+        });
+        let (trace, start) = (Arc::new(Trace::start()), shikumi_trace::Chain::start());
+        let built = beside(engine.build(Arc::new(second), &trace, start), acting)
+            .await
+            .expect("the derivation went before its input");
+        assert_eq!(built.units[0].outcome, Outcome::Reused);
+        assert!(world.store.holds(&built.units[0].output));
+    });
+}
+
+// what a unit built as a derivation reads may be a source the plan keeps on disk or a download, and
+// neither is in the store in an owned build. each goes there first, with its row.
+#[test]
+fn a_derivation_in_the_owned_sandbox_reads_a_source_and_a_download() {
     let world = World::new();
     let tree = tempfile::tempdir().unwrap();
     let plan = world
-        .shells(&[("named", &[], "echo {source} > $out")])
-        .sourced(tree.path(), &[("src/lib.rs", "fn f() {}\n")]);
+        .shells(&[("file", &[], "{bb} cat {source}/a {fetched} > $out")])
+        .writing_a_file(0)
+        .sourced(tree.path(), &[("a", "a source\n")])
+        .fetching("served", "served");
     let source = plan.source().unwrap().clone();
-    let plan = Arc::new(plan);
+    let fetched = plan.fetch.as_ref().unwrap().output("out").unwrap().clone();
     runtime().block_on(async {
         let engine = world.engine().await;
-        let trace = Arc::new(Trace::start());
-        let built = engine
-            .build(plan, &trace, shikumi_trace::Chain::start())
-            .await
-            .unwrap();
+        let (trace, start) = (Arc::new(Trace::start()), shikumi_trace::Chain::start());
+        let built = engine.build(Arc::new(plan), &trace, start).await;
+        drop(built.expect("the store lacked what the derivation reads"));
+        let recorded = world.database.read(shikumi_cache::store_paths).unwrap();
+        for path in [&source, &fetched] {
+            assert!(world.store.holds(path) && recorded.contains(path), "{path}");
+        }
+    });
+}
+
+/// waits until a build has nothing left to do but wait: every thread but the test's own, which runs
+/// its tasks between looks, is asleep over many looks in a row.
+async fn settled() {
+    let looks = std::sync::Mutex::new((0, Vec::new()));
+    let asleep = || {
+        let (quiet, seen) = &mut *looks.lock().unwrap();
+        // a slot's thread waits for the program it started without being interruptible, so it reads
+        // as awake for as long as the program runs.
+        let mut awake = shikumi_testing::awake();
+        awake.retain(|thread| thread != "shikumi-slot (D)");
+        *quiet = if awake.is_empty() { *quiet + 1 } else { 0 };
+        if !awake.is_empty() {
+            *seen = awake;
+        }
+        *quiet == 40
+    };
+    let settled = yielding_until(asleep).await;
+    assert!(settled, "still awake last: {:?}", looks.lock().unwrap().1);
+}
+
+/// a program that runs until `go` is put beside its output's `started`.
+const HELD: &str = "{bb} touch $out/started; until [ -e $out/go ]; do {bb} sleep 0.01; done; \
+                    {bb} rm $out/started $out/go; echo held > $out/out";
+
+/// each file named `name` under `dir`.
+fn files_named(dir: &Path, name: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let (path, kind) = (entry.path(), entry.file_type());
+        if kind.is_ok_and(|kind| kind.is_dir()) {
+            found.extend(files_named(&path, name));
+        } else if entry.file_name() == name {
+            found.push(path);
+        }
+    }
+    found
+}
+
+// a build in the owned sandbox writes nothing of its own to the cache, the state or the store while
+// one of its compilers runs. the compiler here runs until the test lets it go, by which time the
+// build has something of each kind to write: a download with no memory to go to, an input of a
+// unit built as a derivation, a use of an output it found, a row whose copy is gone, and what two
+// units made.
+#[test]
+fn an_owned_build_writes_nothing_beside_its_compiler() {
+    let world = World::new();
+    let first = world.shells(&[
+        ("found", &[], "echo found > $out"),
+        ("lost", &[], "echo lost > $out"),
+    ]);
+    let second = world
+        .shells(&[
+            ("found", &[], "echo found > $out"),
+            ("lost", &[], "echo lost > $out"),
+            ("held", &[], HELD),
+            ("lib", &[], "echo lib > $out"),
+            ("file", &[3], "{bb} cat {input} > $out"),
+            ("reads", &[0], "{bb} cat {fetched} > $out"),
+        ])
+        .writing_a_file(4)
+        .fetching("served", "served");
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let rooting = worktree_rooting(&world);
+        let build = |plan: Shells| {
+            let (engine, rooting) = (&engine, &rooting);
+            async move {
+                let (trace, start) = (Arc::new(Trace::start()), shikumi_trace::Chain::start());
+                engine
+                    .build_rooted(Arc::new(plan), &trace, start, rooting)
+                    .await
+                    .unwrap()
+            }
+        };
+        let built = build(first).await;
+        let lost = built.cached[&built.units[1].output].front.clone().unwrap();
+        drop(built);
+        shikumi_tree::remove_tree(&lost).unwrap();
+
+        let work = world.work();
+        let store = PathBuf::from(world.store.dir().as_str());
+        let mut writes = writes::Writes::under(&[world.directory.path(), &store], &[&work]);
+        let beside_it = Arc::new(std::sync::Mutex::new(None));
+        let acting = tokio::spawn({
+            let beside_it = beside_it.clone();
+            async move {
+                let started = || files_named(&work, "started");
+                assert!(
+                    yielding_until(|| !started().is_empty()).await,
+                    "it never ran"
+                );
+                writes.taken();
+                let made = |text: &str| {
+                    files_named(&work, "out")
+                        .iter()
+                        .any(|out| std::fs::read_to_string(out).is_ok_and(|is| is == text))
+                };
+                let others = || made("lib\n") && made("lost\n");
+                assert!(yielding_until(others).await, "the others never ran");
+                settled().await;
+                *beside_it.lock().unwrap() = Some(writes.taken());
+                std::fs::write(started()[0].with_file_name("go"), "").unwrap();
+            }
+        });
+        let built = beside(build(second), acting).await;
+        assert_eq!(built.units[0].outcome, Outcome::Reused);
         assert!(
-            built.cached.contains_key(&built.units[0].output),
-            "the output isn't the cache's, so the test can't fail"
-        );
-        assert!(
-            world.store.holds(&source),
-            "the build returned with its output naming a source the store lacks"
+            matches!(built.units[1].outcome, Outcome::Ran { .. }),
+            "no row was forgotten"
         );
         drop(built);
-        let lines = lines(trace);
-        let added: Vec<&shikumi_trace::Span> = lines
+        let written = beside_it.lock().unwrap().take().unwrap();
+        assert!(written.is_empty(), "written beside a compiler: {written:?}");
+    });
+}
+
+/// each of the state database's tables, with its rows as text.
+fn tables(database: &Database) -> BTreeMap<String, Vec<String>> {
+    let text = |row: &rusqlite::Row<'_>, columns: usize| {
+        (0..columns)
+            .map(|at| row.get_ref(at).map(|value| format!("{value:?}")))
+            .collect::<Result<Vec<_>, _>>()
+            .map(|columns| columns.join(" "))
+    };
+    database
+        .read(|read| {
+            let listed: Vec<String> = read
+                .reading(
+                    "list tables",
+                    "SELECT name FROM sqlite_master WHERE type = 'table'",
+                )?
+                .query_map([], |row| row.get(0))
+                .and_then(Iterator::collect)
+                .map_err(read.fail("list tables"))?;
+            listed
+                .into_iter()
+                .map(|name| {
+                    let mut all = read.reading("read a table", &format!("SELECT * FROM {name}"))?;
+                    let columns = all.column_count();
+                    let rows = all
+                        .query_map([], |row| text(row, columns))
+                        .and_then(Iterator::collect)
+                        .map_err(read.fail("read a table"))?;
+                    Ok((name, rows))
+                })
+                .collect()
+        })
+        .unwrap()
+}
+
+// a build of derivations has the daemon read what a unit needs from the store, so some of its
+// writes can't wait. while one unit builds, the others' go on, and what they write is what the list
+// of exceptions names, and nothing in the cache.
+#[test]
+fn a_build_of_derivations_writes_only_what_s_excepted_beside_a_compiler() {
+    let world = World::new();
+    let plan = Arc::new(
+        world
+            .shells(&[
+                ("a", &[], "echo a > $out"),
+                ("b", &[], "echo b > $out"),
+                ("a-node", &[0], ""),
+                ("b-node", &[1], ""),
+                ("reads-a", &[2], "echo a > $out"),
+                ("reads-b", &[3], "echo b > $out"),
+            ])
+            .node(2)
+            .node(3),
+    );
+    runtime().block_on(async {
+        let (engine, _) = Engine::new(
+            world.store.shared(),
+            world.database.clone(),
+            config(
+                world.store.dir().clone(),
+                world.directory.path(),
+                CORES,
+                Choice::Derivations,
+            ),
+        )
+        .await
+        .unwrap();
+        let work = world.work();
+        let database = world.directory.path().join("state.sqlite");
+        let journals = ["-wal", "-shm"].map(|end| shikumi_state::beside(&database, end));
+        let mut writes = writes::Writes::under(
+            &[world.directory.path()],
+            &[&work, &database, &journals[0], &journals[1]],
+        );
+        // the first unit to build is held, and the other chain goes on to its end.
+        let held = world.store.pause(shikumi_transport::Operation::Build);
+        let builds = {
+            let store = world.store.shared();
+            move || store.calls(shikumi_transport::Operation::Build)
+        };
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let acting = tokio::spawn({
+            let (seen, database) = (seen.clone(), world.database.clone());
+            async move {
+                held.entered.notified().await;
+                writes.taken();
+                let before = tables(&database);
+                assert!(
+                    yielding_until(|| builds() == 3).await,
+                    "the others never built"
+                );
+                settled().await;
+                *seen.lock().unwrap() = Some((writes.taken(), before, tables(&database)));
+                held.release.notify_one();
+            }
+        });
+        let start = shikumi_trace::Chain::start();
+        let trace = Arc::new(Trace::start());
+        beside(engine.build(plan, &trace, start), acting)
+            .await
+            .unwrap();
+        let (written, before, after) = seen.lock().unwrap().take().unwrap();
+        assert!(written.is_empty(), "written beside a compiler: {written:?}");
+        let changed: BTreeSet<&str> = after
             .iter()
-            .filter_map(|line| match line {
-                Line::Span(span) if span.step() == Step::SourceAdd && span.unit().is_none() => {
-                    Some(span)
-                }
-                _ => None,
-            })
+            .filter(|(name, rows)| before.get(*name) != Some(rows))
+            .map(|(name, _)| name.as_str())
             .collect();
-        let first_run = [Step::ProcessStart, Step::SandboxSetup, Step::Compile]
-            .into_iter()
-            .flat_map(|step| spans(&lines, step, "named"))
-            .map(shikumi_trace::Span::start_ns)
-            .min()
-            .expect("the unit ran");
-        assert_eq!(added.len(), 1, "the source's add isn't a step of its own");
+        let excepted: BTreeSet<&str> = shikumi_engine::Excepted::ALL
+            .iter()
+            .flat_map(|one| one.tables().iter().copied())
+            .collect();
         assert!(
-            added[0].end_ns() <= first_run,
-            "the source was added while a unit ran"
+            changed.contains("store_paths"),
+            "nothing was written: {changed:?}"
+        );
+        assert!(
+            changed.is_subset(&excepted),
+            "{changed:?} isn't all of {excepted:?}"
         );
     });
 }
@@ -3471,7 +4102,13 @@ fn confirming_what_reads_an_unadded_source_names_the_source() {
         drop(built);
         world.store.remove(&source);
         let refused = engine
-            .confirm(&asserted, &action, &trace, shikumi_trace::Chain::start())
+            .confirm(
+                &asserted,
+                &action,
+                &[],
+                &trace,
+                shikumi_trace::Chain::start(),
+            )
             .await
             .expect_err("a confirmation built a derivation whose source the store lacks");
         match &refused {
@@ -3609,23 +4246,6 @@ async fn beside<B>(build: impl Future<Output = B>, acting: tokio::task::JoinHand
             build.await
         }
     }
-}
-
-// a part of a test that fails while the build waits on its program ends the test, with the part's
-// own message, rather than leaving both to wait for each other.
-#[test]
-fn a_test_s_part_that_fails_ends_its_build() {
-    let build = async {
-        let acting = tokio::spawn(async { panic!("the part's own message") });
-        beside(std::future::pending::<()>(), acting).await;
-    };
-    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        runtime().block_on(async { tokio::time::timeout(Duration::from_secs(30), build).await })
-    }));
-    assert!(
-        ended.is_err(),
-        "the build went on without the part that would end it"
-    );
 }
 
 /// waits until `done` holds, for 30 s at most, and says whether it did. it yields to the runtime
@@ -3940,4 +4560,343 @@ fn worktree_rooting(world: &World) -> shikumi_engine::Rooting {
         interrupt: None,
         owner: true,
     }
+}
+
+/// how many fetches a build's trace says it ran.
+fn fetches(lines: &[Line]) -> usize {
+    lines
+        .iter()
+        .filter(|line| {
+            matches!(line, Line::Span(span) if span.step() == Step::Build && span.unit().is_none())
+        })
+        .count()
+}
+
+// what a build fetches is the cache's, so a later build of another unit reads it from there, and
+// neither asks the store. with no memory to download to, it waits for a gap in the build's
+// compilers, which the build says.
+#[test]
+fn a_fetched_input_is_the_cache_s_and_fetched_once() {
+    let world = World::new();
+    let plan = |name: &str| {
+        Arc::new(
+            world
+                .shells(&[
+                    ("slow", &[], "{bb} sleep 1; echo slow > $out"),
+                    (name, &[], "{bb} cat {fetched} > $out"),
+                ])
+                .fetching("served", "served"),
+        )
+    };
+    runtime().block_on(async {
+        world.store.unreachable(true);
+        let engine = world.engine().await;
+        let rooting = worktree_rooting(&world);
+        let build = |plan: Arc<Shells>| {
+            let (engine, rooting) = (&engine, &rooting);
+            async move {
+                let trace = Arc::new(Trace::start());
+                let start = shikumi_trace::Chain::start();
+                let built = engine.build_rooted(plan, &trace, start, rooting).await;
+                (built.unwrap(), trace)
+            }
+        };
+        let first = plan("first");
+        let fetched = first.fetch.as_ref().unwrap().output("out").unwrap().clone();
+        let (built, trace) = build(first).await;
+        let copy = PathBuf::from(world.copy_of(&built, &built.units[1].output)).join("out");
+        assert_eq!(std::fs::read_to_string(copy).unwrap(), "served");
+        assert!(
+            built.warnings.iter().any(|said| said.starts_with("1 of")),
+            "{:?}",
+            built.warnings
+        );
+        drop(built);
+        let traced = lines(trace);
+        assert_eq!(fetches(&traced), 1);
+        let slow = spans(&traced, Step::Compile, "slow")[0].end_ns();
+        let read = spans(&traced, Step::Compile, "first")[0].start_ns();
+        assert!(slow <= read, "the download didn't wait for the compiler");
+        // eviction reads this list, so a collection of the cache leaves the next build its input.
+        assert!(rooting.generations.kept_local().contains(&fetched));
+
+        let (built, trace) = build(plan("second")).await;
+        assert!(matches!(built.units[1].outcome, Outcome::Ran { .. }));
+        drop(built);
+        assert_eq!(fetches(&lines(trace)), 0, "it was fetched again");
+        let (built, trace) = build(plan("second")).await;
+        assert!(
+            built
+                .units
+                .iter()
+                .all(|unit| unit.outcome == Outcome::Reused)
+        );
+        drop(built);
+        assert_eq!(fetches(&lines(trace)), 0);
+    });
+}
+
+// what a kept generation was built from isn't the store's to lose, so once a collection has run, a
+// build with nothing to do fetches nothing and asks the store nothing.
+#[test]
+fn a_no_op_after_a_collection_fetches_nothing_and_asks_nothing() {
+    let world = World::new();
+    let plan = Arc::new(
+        world
+            .shells(&[("reads", &[], "{bb} cat {fetched} > $out")])
+            .fetching("served", "served"),
+    );
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let rooting = worktree_rooting(&world);
+        let build = || async {
+            let (plan, trace) = (plan.clone(), Arc::new(Trace::start()));
+            let start = shikumi_trace::Chain::start();
+            let built = engine.build_rooted(plan, &trace, start, &rooting).await;
+            (built.unwrap(), trace)
+        };
+        drop(build().await);
+        // whoever provides a toolchain keeps it.
+        let kept = shikumi_transport::MemoryHold::default();
+        let tools = [world.store.busybox.clone()];
+        world.store.hold(&kept, &tools).await.unwrap();
+        world.store.collect_garbage();
+        world.store.unreachable(true);
+        let (built, trace) = build().await;
+        assert_eq!(built.units[0].outcome, Outcome::Reused);
+        drop(built);
+        assert_eq!(fetches(&lines(trace)), 0, "it was fetched again");
+    });
+}
+
+// a tool a collection took is named, whether or not the build has anything to run with it, since
+// what it would call done couldn't be built again.
+#[test]
+fn a_build_whose_tool_is_gone_names_it() {
+    let world = World::new();
+    let plan = Arc::new(world.shells(&[("a", &[], "echo a > $out")]));
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let build = || async {
+            let (plan, trace) = (plan.clone(), Arc::new(Trace::start()));
+            engine
+                .build(plan, &trace, shikumi_trace::Chain::start())
+                .await
+        };
+        drop(build().await.unwrap());
+        world.store.remove(&world.store.busybox);
+        let refused = build().await.expect_err("a build with no tool went on");
+        let tool = world.store.dir().display(&world.store.busybox);
+        assert!(refused.to_string().contains(&tool), "{refused}");
+    });
+}
+
+// a power cut can leave a download on disk under its own name with bytes that never reached it, and
+// no row. the next build checks what it finds against the declared hash and downloads it again.
+#[test]
+fn a_download_a_power_cut_tore_is_downloaded_again() {
+    let world = World::new();
+    let plan = world
+        .shells(&[("reads", &[], "{bb} cat {fetched} > $out")])
+        .fetching("served", "served");
+    let fetched = plan.fetch.as_ref().unwrap().output("out").unwrap().clone();
+    let downloads = world.directory.path().join("fetches");
+    std::fs::create_dir_all(&downloads).unwrap();
+    std::fs::write(downloads.join(fetched.base_name()), "").unwrap();
+    runtime().block_on(async {
+        let (trace, start) = (Arc::new(Trace::start()), shikumi_trace::Chain::start());
+        let engine = world.engine().await;
+        let built = engine.build(Arc::new(plan), &trace, start).await.unwrap();
+        let copy = world.copy_of(&built, &built.units[0].output) + "/out";
+        assert_eq!(std::fs::read_to_string(copy).unwrap(), "served");
+    });
+}
+
+// with memory to go to, a download doesn't wait for the build's compilers. it's fetched, checked
+// and read beside the one here, which runs until its reader is done, and nothing of it is on disk.
+#[test]
+fn a_download_with_room_in_memory_goes_there_beside_a_compiler() {
+    in_memory("a_download_with_room_in_memory_goes_there_inside", 8 << 20);
+}
+
+#[test]
+#[ignore = "run in a namespace of its own by a_download_with_room_in_memory_goes_there_beside_a_compiler"]
+fn a_download_with_room_in_memory_goes_there_inside() {
+    shikumi_testing::in_memory_of_its_own();
+    let world = World::new();
+    let work = Path::new(MEMORY).join("work");
+    let plan = world
+        .shells(&[
+            ("held", &[], HELD),
+            ("reads", &[], "{bb} cat {fetched} > $out"),
+        ])
+        .fetching("served", "served");
+    let fetched = plan.fetch.as_ref().unwrap().output("out").unwrap().clone();
+    runtime().block_on(async {
+        let engine = world.engine_in_memory(&work).await;
+        let (trace, start) = (Arc::new(Trace::start()), shikumi_trace::Chain::start());
+        let (on_disk, disk) = (world.directory.path().to_owned(), world.work());
+        let acting = tokio::spawn(async move {
+            let started = || files_named(&work, "started");
+            assert!(
+                yielding_until(|| !started().is_empty()).await,
+                "it never ran"
+            );
+            let mut writes = writes::Writes::under(&[&on_disk], &[&disk]);
+            let read = || {
+                files_named(&work, "out")
+                    .iter()
+                    .any(|out| std::fs::read_to_string(out).is_ok_and(|is| is == "served"))
+            };
+            assert!(
+                yielding_until(read).await,
+                "the download waited for the compiler"
+            );
+            settled().await;
+            assert_eq!(writes.taken(), Vec::<PathBuf>::new(), "written to disk");
+            std::fs::write(started()[0].with_file_name("go"), "").unwrap();
+        });
+        let built = beside(engine.build(Arc::new(plan), &trace, start), acting)
+            .await
+            .unwrap();
+        assert_eq!(built.warnings, Vec::<String>::new());
+    });
+    let rows = shikumi_cache::testing::rows(&world.database);
+    let row = rows.iter().find(|row| row.path == fetched).unwrap();
+    assert!(row.front.as_ref().unwrap().starts_with(MEMORY));
+}
+
+// a fetch's program is held to its share of memory one file at a time, so one that gives a
+// directory could pass it however small each file is. it goes to disk with memory to spare.
+#[test]
+fn a_fetched_directory_never_goes_to_memory() {
+    in_memory("a_fetched_directory_never_goes_to_memory_inside", 8 << 20);
+}
+
+#[test]
+#[ignore = "run in a namespace of its own by a_fetched_directory_never_goes_to_memory"]
+fn a_fetched_directory_never_goes_to_memory_inside() {
+    shikumi_testing::in_memory_of_its_own();
+    let world = World::new();
+    let plan = world
+        .shells(&[("reads", &[], "{bb} cat {fetched}/a {fetched}/b > $out")])
+        .fetching_a_directory(&[("a", "one"), ("b", "two")]);
+    let fetched = plan.fetch.as_ref().unwrap().output("out").unwrap().clone();
+    runtime().block_on(async {
+        let engine = world
+            .engine_in_memory(&Path::new(MEMORY).join("work"))
+            .await;
+        let (trace, start) = (Arc::new(Trace::start()), shikumi_trace::Chain::start());
+        let built = engine.build(Arc::new(plan), &trace, start).await.unwrap();
+        assert!(
+            built.warnings.iter().any(|said| said.starts_with("1 of")),
+            "{:?}",
+            built.warnings
+        );
+    });
+    let rows = shikumi_cache::testing::rows(&world.database);
+    let row = rows.iter().find(|row| row.path == fetched).unwrap();
+    let front = row.front.as_ref().unwrap();
+    assert!(
+        !front.starts_with(MEMORY),
+        "{} is in memory",
+        front.display()
+    );
+}
+
+// what a build downloaded goes into its hand-over's one commit, so it costs no commit of its own. a
+// build that fails has no hand-over, and still leaves the next one its downloads.
+#[test]
+fn a_build_records_its_downloads_in_its_hand_over() {
+    let world = World::new();
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let build = async |plan: Shells| {
+            let before = world.database.writes();
+            let (trace, start) = (Arc::new(Trace::start()), shikumi_trace::Chain::start());
+            let built = engine.build(Arc::new(plan), &trace, start).await.map(drop);
+            (built, world.database.writes() - before)
+        };
+        let unit = |name: &str, script: &str| world.shells(&[(name, &[], script)]);
+        build(unit("first", "echo first > $out")).await.0.unwrap();
+        let (built, without) = build(unit("plain", "echo plain > $out")).await;
+        built.unwrap();
+        let reads = unit("reads", "{bb} cat {fetched} > $out").fetching("served", "served");
+        let (built, with) = build(reads).await;
+        built.unwrap();
+        assert_eq!(with, without, "a build's downloads were written apart");
+
+        let fails =
+            unit("fails", "{bb} cat {fetched} > $out; exit 1").fetching("another", "another");
+        let fetched = fails.fetch.as_ref().unwrap().output("out").unwrap().clone();
+        assert!(build(fails).await.0.is_err());
+        let rows = shikumi_cache::testing::rows(&world.database);
+        assert!(
+            rows.iter().any(|row| row.path == fetched),
+            "a failed build lost what it downloaded"
+        );
+    });
+}
+
+// a fetch's program is shown none of the user's files, such as a `.curlrc` that would change what a
+// download gives or where it comes from.
+#[test]
+fn a_fetch_sees_none_of_the_user_s_files() {
+    let world = World::new();
+    let settings = world.directory.path().join(".curlrc");
+    std::fs::write(&settings, "insecure\n").unwrap();
+    let script = format!(
+        "if [ -e {} ] || [ -e ~/.curlrc ]; then printf seen; else printf unseen; fi",
+        settings.display()
+    );
+    let plan = world
+        .shells(&[("reads", &[], "{bb} cat {fetched} > $out")])
+        .fetching_by(&script, "unseen");
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let (trace, start) = (Arc::new(Trace::start()), shikumi_trace::Chain::start());
+        drop(engine.build(Arc::new(plan), &trace, start).await.unwrap());
+    });
+}
+
+// a fetch that gives other bytes than its hash declares fails the build with its URL and both
+// hashes, and leaves nothing for a later build to find.
+#[test]
+fn a_fetch_with_other_bytes_fails_naming_its_url_and_both_hashes_and_lands_nothing() {
+    let world = World::new();
+    let plan = world
+        .shells(&[("reads", &[], "{bb} cat {fetched} > $out")])
+        .fetching("served", "declared");
+    let fetched = plan.fetch.as_ref().unwrap().output("out").unwrap().clone();
+    runtime().block_on(async {
+        let refused = world
+            .engine()
+            .await
+            .build(
+                Arc::new(plan),
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+            )
+            .await
+            .expect_err("a fetch with another hash was taken")
+            .to_string();
+        assert!(refused.contains(SERVED_AT), "{refused}");
+        for text in ["served", "declared"] {
+            let hash = Sha256::digest(text.as_bytes()).to_sri();
+            assert!(refused.contains(&hash), "{refused} doesn't name {hash}");
+        }
+    });
+    assert!(
+        !world
+            .directory
+            .path()
+            .join("fetches")
+            .join(fetched.base_name())
+            .exists()
+    );
+    assert!(
+        !shikumi_cache::testing::rows(&world.database)
+            .iter()
+            .any(|row| row.path == fetched)
+    );
 }

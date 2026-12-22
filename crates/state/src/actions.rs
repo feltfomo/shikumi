@@ -6,7 +6,6 @@
 
 use std::collections::HashMap;
 
-use rusqlite::OptionalExtension;
 use shikumi_derivation::StorePath;
 
 use crate::database::{Read, Write};
@@ -18,21 +17,12 @@ impl Read<'_> {
         &self,
         derivations: impl IntoIterator<Item = &'p StorePath>,
     ) -> Result<HashMap<StorePath, Origin>, StateError> {
-        let mut statement = self
-            .connection
-            .prepare_cached("SELECT origin FROM actions WHERE derivation = ?1")
-            .map_err(self.fail("prepare an origin lookup"))?;
-        let mut found = HashMap::new();
-        for derivation in derivations {
-            let origin = statement
-                .query_row([derivation.base_name()], |row| row.get(0))
-                .optional()
-                .map_err(self.fail("look up a binding's origin"))?;
-            if let Some(origin) = origin {
-                found.insert(derivation.clone(), origin);
-            }
-        }
-        Ok(found)
+        self.each(
+            "look up a binding's origin",
+            "SELECT origin FROM actions WHERE derivation = ?1",
+            derivations,
+            |row| row.get(0),
+        )
     }
 
     /// the output each of `derivations` gave, for those the index has.
@@ -40,91 +30,57 @@ impl Read<'_> {
         &self,
         derivations: impl IntoIterator<Item = &'p StorePath>,
     ) -> Result<HashMap<StorePath, StorePath>, StateError> {
-        let mut statement = self
-            .connection
-            .prepare_cached("SELECT output FROM actions WHERE derivation = ?1")
-            .map_err(self.fail("prepare an action lookup"))?;
-        let mut found = HashMap::new();
-        for derivation in derivations {
-            let output: Option<String> = statement
-                .query_row([derivation.base_name()], |row| row.get(0))
-                .optional()
-                .map_err(self.fail("look up an action"))?;
-            if let Some(output) = output {
-                let output =
-                    StorePath::from_base_name(&output).map_err(|error| StateError::Row {
-                        path: self.path.to_owned(),
-                        detail: format!(
-                            "the action '{}' names '{output}': {error}",
-                            derivation.base_name()
-                        ),
-                    })?;
-                found.insert(derivation.clone(), output);
-            }
-        }
-        Ok(found)
+        self.each_named(
+            "look up an action",
+            "SELECT output FROM actions WHERE derivation = ?1",
+            derivations,
+        )
     }
 
-    /// the derivation that gave each of `outputs`, for those recorded, whether or not the index
-    /// still names the output.
+    /// the derivation that gave each of `outputs`, for those recorded, in their order, whether or
+    /// not the index still names the output.
     pub fn derivations_of<'p>(
         &self,
         outputs: impl IntoIterator<Item = &'p StorePath>,
     ) -> Result<Vec<(StorePath, StorePath)>, StateError> {
-        let mut statement = self
-            .connection
-            .prepare_cached("SELECT derivation FROM gave WHERE output = ?1")
-            .map_err(self.fail("prepare a derivation lookup"))?;
-        let mut found = Vec::new();
-        for output in outputs {
-            let rows = statement
-                .query_map([output.base_name()], |row| row.get::<_, String>(0))
-                .map_err(self.fail("look up an output's derivations"))?;
-            for row in rows {
-                let name = row.map_err(self.fail("read an output's derivation"))?;
-                let derivation =
-                    StorePath::from_base_name(&name).map_err(|error| StateError::Row {
-                        path: self.path.to_owned(),
-                        detail: format!(
-                            "the action '{name}' for '{}': {error}",
-                            output.base_name()
-                        ),
-                    })?;
-                found.push((output.clone(), derivation));
-            }
-        }
-        Ok(found)
+        let outputs: Vec<&StorePath> = outputs.into_iter().collect();
+        let mut found = self.each_named(
+            "look up an output's derivation",
+            "SELECT derivation FROM gave WHERE output = ?1",
+            outputs.iter().copied(),
+        )?;
+        Ok(outputs
+            .into_iter()
+            .filter_map(|output| found.remove_entry(output))
+            .collect())
     }
 
-    /// the metadata output each of `codegens`' compile released, for those recorded. it costs one
-    /// indexed read per codegen output.
+    /// the metadata output each of `codegens`' compile released, for those recorded.
     pub fn partners<'p>(
         &self,
         codegens: impl IntoIterator<Item = &'p StorePath>,
     ) -> Result<HashMap<StorePath, StorePath>, StateError> {
-        let mut statement = self
-            .connection
-            .prepare_cached("SELECT metadata FROM partners WHERE codegen = ?1")
-            .map_err(self.fail("prepare a partner lookup"))?;
-        let mut found = HashMap::new();
-        for codegen in codegens {
-            let metadata: Option<String> = statement
-                .query_row([codegen.base_name()], |row| row.get(0))
-                .optional()
-                .map_err(self.fail("look up a partner"))?;
-            if let Some(metadata) = metadata {
-                let metadata =
-                    StorePath::from_base_name(&metadata).map_err(|error| StateError::Row {
-                        path: self.path.to_owned(),
-                        detail: format!(
-                            "the codegen output '{}' names '{metadata}': {error}",
-                            codegen.base_name()
-                        ),
-                    })?;
-                found.insert(codegen.clone(), metadata);
-            }
-        }
-        Ok(found)
+        self.each_named(
+            "look up a partner",
+            "SELECT metadata FROM partners WHERE codegen = ?1",
+            codegens,
+        )
+    }
+
+    /// [`Read::each`] for a row that names a store path.
+    fn each_named<'p>(
+        &self,
+        operation: &'static str,
+        sql: &str,
+        paths: impl IntoIterator<Item = &'p StorePath>,
+    ) -> Result<HashMap<StorePath, StorePath>, StateError> {
+        self.each(operation, sql, paths, |row| row.get::<_, String>(0))?
+            .into_iter()
+            .map(|(path, name)| {
+                let named = self.names(&path, &name)?;
+                Ok((path, named))
+            })
+            .collect()
     }
 
     /// every derivation in the index with the output it gave, in derivation order.

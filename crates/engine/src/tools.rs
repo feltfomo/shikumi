@@ -1,8 +1,8 @@
 //! the store paths a plan's programs run from, held open for a build. a garbage collector takes a
-//! path an open file is in as live, reading `/proc/<pid>/fd` on Linux, so none goes from under a
-//! compile, and no daemon is asked to keep one.
+//! path an open file is in as live, so none goes from under a compile, and no daemon is asked to
+//! keep one. the conformance harness's `open-tool` case holds each Nix to that.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 
 use shikumi_derivation::{StoreDir, StorePath};
@@ -39,15 +39,36 @@ pub(crate) struct Open {
 pub(crate) fn open(paths: &[StorePath], dir: &StoreDir) -> Result<Open, EngineError> {
     let open = paths
         .iter()
-        .map(|path| {
-            File::open(dir.display(path)).map_err(|source| match source.kind() {
-                std::io::ErrorKind::NotFound => EngineError::ToolGone(dir.display(path)),
-                _ => EngineError::Io {
-                    path: dir.display(path).into(),
-                    source,
-                },
-            })
-        })
+        .map(|path| one(path, dir)?.ok_or_else(|| EngineError::ToolGone(dir.display(path))))
         .collect::<Result<_, _>>()?;
     Ok(Open { _paths: open })
+}
+
+/// each of `paths` that's in the store, open.
+pub(crate) fn open_there(
+    paths: impl Iterator<Item = StorePath>,
+    dir: &StoreDir,
+) -> Result<HashMap<StorePath, File>, EngineError> {
+    paths
+        .filter_map(|path| match one(&path, dir) {
+            Ok(file) => file.map(|file| Ok((path, file))),
+            Err(error) => Some(Err(error)),
+        })
+        .collect()
+}
+
+/// `path`, open, or none where it isn't in the store.
+///
+/// a collector finds it by reading each process's `/proc/<pid>/fd`: `findRuntimeRootsUnchecked` in
+/// CppNix 2.35.3 src/libstore/local-gc.cc, and `LinuxLocalStore::findPlatformRoots` in Lix 2.96.0
+/// lix/libstore/platform/linux.cc.
+fn one(path: &StorePath, dir: &StoreDir) -> Result<Option<File>, EngineError> {
+    match File::open(dir.display(path)) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(EngineError::Io {
+            path: dir.display(path).into(),
+            source,
+        }),
+    }
 }

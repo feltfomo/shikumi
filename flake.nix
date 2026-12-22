@@ -43,6 +43,8 @@
           ./docs/architecture/contracts.md
           # the state's tests hold the page's table of origins to `Origin`.
           ./docs/architecture/provenance.md
+          # the engine's tests hold the page's list of writes beside a compiler to `Excepted`.
+          ./docs/architecture/execution.md
           # the Rust backend's tests hold the page's table of selections to `Selection`.
           ./docs/capabilities/rust-backend.md
           # the platform matrix's tests hold the page's tables of names to the result's sets.

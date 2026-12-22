@@ -3,12 +3,12 @@
 //! memory filesystem lists a directory newest first. a derivation's build lists the store path
 //! instead, which the daemon made in its NAR's order.
 //!
-//! two crates of the case's own stand in for a registry. `listed`'s build script and its macro
-//! call each name the entries of its directory in the order the directory gives, and `lister` is
-//! the macro. each is packed with its entries in an order that is neither its names' nor their
-//! reverse. it's added to the store where Shikumi's download of it would put it, and given to
-//! Cargo as a directory source. the case runs in the memory child, which mounts the memory
-//! filesystem.
+//! two crates of the case's own stand in for a registry. `listed`'s build script and its macro call
+//! each name the entries of its directory in the order the directory gives, and `lister` is the
+//! macro. each is packed with its entries in an order that is neither its names' nor their reverse.
+//! it's put where Shikumi's download of it would go, in the store for the derivation build and in
+//! the cache for the owned one, and given to Cargo as a directory source. the case runs in the
+//! memory child, which mounts the memory filesystem.
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -150,6 +150,8 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
     .await?;
     crate::rust::lock(toolchain, &root).await?;
     let plan = crate::rust::plan(context, toolchain, &root).await?;
+    let brought = downloads.into_iter().zip(files).collect();
+    crate::rust::bring(&case.join("owned"), brought).await?;
     let owned = owned_engine(&store, &case.join("owned"), &tag).await?;
     let sandboxed = owned
         .build(
@@ -289,8 +291,8 @@ async fn pack(
 }
 
 /// adds each of `files` to the store by its flat SHA-256 under its own name, the path a
-/// fixed-output download of the same bytes and name has, so Shikumi's download of each is valid
-/// before any build asks for it. returns the paths, in `files`' order.
+/// fixed-output download of the same bytes and name has, so the daemon never builds the download.
+/// returns the paths, in `files`' order.
 async fn add_fixed(files: &[PathBuf]) -> Result<Vec<StorePath>, HarnessError> {
     let mut adding = std::process::Command::new("nix-store");
     adding.args(["--add-fixed", "sha256"]).args(files);
@@ -343,6 +345,7 @@ async fn owned_engine<T: StoreTransport + Send + Sync + 'static>(
                     disk: Some(dir.join("handed")),
                 },
                 locks: shikumi_state::locks::Locks::at(&dir.join("locks")),
+                fetching: shikumi_engine::Fetching::on_disk(dir.join("fetches")),
             },
             sessions: None,
             machine: None,

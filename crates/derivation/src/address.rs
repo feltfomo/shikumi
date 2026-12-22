@@ -20,6 +20,26 @@ pub enum Ingestion {
     Recursive,
 }
 
+impl Ingestion {
+    /// the hash of what's at `at`, taken this way. a flat one is none for anything but a plain file
+    /// that isn't executable, which is all a daemon takes a flat hash for.
+    pub fn hash(self, at: &std::path::Path) -> std::io::Result<Option<Sha256>> {
+        use std::os::unix::fs::PermissionsExt;
+        let mut hashing = crate::Hashing::new(std::io::sink());
+        match self {
+            Self::Flat => {
+                let metadata = std::fs::symlink_metadata(at)?;
+                if !metadata.is_file() || metadata.permissions().mode() & 0o100 != 0 {
+                    return Ok(None);
+                }
+                std::io::copy(&mut std::fs::File::open(at)?, &mut hashing)?;
+            }
+            Self::Recursive => crate::dump_into(at, &mut hashing)?,
+        }
+        Ok(Some(hashing.finish().0))
+    }
+}
+
 /// a fixed-output derivation's declared output hash. only sha256 is supported, the algorithm every
 /// implementation and every lock entry Shikumi writes uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -78,12 +98,13 @@ impl References {
     }
 }
 
-/// a content-addressed source path: NAR bytes with their recursive sha256, a name and references,
-/// registered the way the daemon registers a `source`-type path. it can only be built by
-/// [`StoreDir::source_address`], so its path always matches its hash and references.
+/// a content-addressed path to add: its NAR's hash, its name and references, and what the daemon is
+/// told its content is. it can only be built by [`StoreDir::source_address`] and
+/// [`StoreDir::flat_address`], so its path always matches its content and references.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceAddress {
     path: StorePath,
+    content: ContentAddress,
     nar_hash: Sha256,
     references: BTreeSet<StorePath>,
 }
@@ -95,7 +116,7 @@ impl SourceAddress {
 
     /// what the daemon is told this path's content is, which it recomputes the path from.
     pub fn content_address(&self) -> ContentAddress {
-        ContentAddress::Recursive(self.nar_hash)
+        self.content
     }
 
     pub fn nar_hash(&self) -> &Sha256 {
@@ -118,6 +139,8 @@ pub enum ContentAddress {
     Text(Sha256),
     /// NAR bytes hashed recursively, as a source is: `fixed:r:sha256:<nix32>`.
     Recursive(Sha256),
+    /// a file's own bytes, as a flat fixed output's are: `fixed:sha256:<nix32>`.
+    Flat(Sha256),
 }
 
 impl fmt::Display for ContentAddress {
@@ -125,6 +148,7 @@ impl fmt::Display for ContentAddress {
         match self {
             Self::Text(hash) => write!(f, "text:sha256:{}", hash.to_base32()),
             Self::Recursive(hash) => write!(f, "fixed:r:sha256:{}", hash.to_base32()),
+            Self::Flat(hash) => write!(f, "fixed:sha256:{}", hash.to_base32()),
         }
     }
 }
@@ -167,9 +191,30 @@ impl StoreDir {
         }
         Ok(SourceAddress {
             path: self.make_store_path("source", &references.others, &nar_hash, name.as_str()),
+            content: ContentAddress::Recursive(nar_hash),
             nar_hash,
             references: references.others,
         })
+    }
+
+    /// the path of a plain file that isn't executable, addressed by its own bytes' hash `sha256`
+    /// as a flat fixed output is, whose NAR's hash is `nar_hash`. it refers to nothing.
+    pub fn flat_address(
+        &self,
+        name: &StoreName,
+        sha256: Sha256,
+        nar_hash: Sha256,
+    ) -> SourceAddress {
+        let hash = FixedHash {
+            ingestion: Ingestion::Flat,
+            sha256,
+        };
+        SourceAddress {
+            path: self.fixed_output_path(name.as_str(), &hash),
+            content: ContentAddress::Flat(sha256),
+            nar_hash,
+            references: BTreeSet::new(),
+        }
     }
 
     /// the path of a text file added with these references, which is how a `.drv` file is
@@ -339,6 +384,29 @@ mod tests {
             ContentAddress::Text(hash).to_string(),
             "text:sha256:1lr187v6dck1rjh2j6svpikcfz53wyl3qrlcbb405zlh13x0khhh"
         );
+        assert_eq!(
+            ContentAddress::Flat(hash).to_string(),
+            "fixed:sha256:1lr187v6dck1rjh2j6svpikcfz53wyl3qrlcbb405zlh13x0khhh"
+        );
+    }
+
+    // `nix-store --print-fixed-path sha256` of a crate's checksum and file name. a change here
+    // exports a downloaded crate under a path no derivation names.
+    #[test]
+    fn a_flat_file_has_its_fixed_output_s_path() {
+        let sha256 =
+            Sha256::parse_hex("5a15f179cd60c4584b8a8c596927aadc462e27f2ca70c04e0071964a73ba7a75")
+                .unwrap();
+        let address = StoreDir::default().flat_address(
+            &name("ahash-0.8.12.crate"),
+            sha256,
+            Sha256::digest(b"nar"),
+        );
+        assert_eq!(
+            address.path().base_name(),
+            "303g03yzxkfh4kiy8p2hb3r0ybcaawjj-ahash-0.8.12.crate"
+        );
+        assert_eq!(address.content_address(), ContentAddress::Flat(sha256));
     }
 
     #[test]
