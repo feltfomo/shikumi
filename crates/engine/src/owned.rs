@@ -1022,7 +1022,7 @@ impl Staging {
                 let at = match state.staged_at(path) {
                     Some((_, output)) => output.clone(),
                     None => match cached.get(path) {
-                        Some(row) => row.copy(self.leasing.cache()),
+                        Some(row) => row.copy(self.leasing.dir()),
                         None => self.on_disk.get(path)?.clone(),
                     },
                 };
@@ -2281,19 +2281,23 @@ mod tests {
         assert_eq!(changed.added[0].source, PathBuf::from("/nix/store/y-lib"));
     }
 
+    /// a build's lease on a cache with nothing in it, with the directory its database is in.
+    fn leasing() -> (tempfile::TempDir, Arc<shikumi_cache::Leasing>) {
+        let directory = tempfile::tempdir().unwrap();
+        let database =
+            shikumi_state::Database::open(&directory.path().join("state.sqlite")).unwrap();
+        let cache = shikumi_cache::CacheDir::new(directory.path().join("cache"));
+        let leasing = shikumi_cache::Leasing::new(shikumi_cache::Cache::new(cache, database));
+        (directory, Arc::new(leasing))
+    }
+
     // a build's runs and outputs never grow the staging's maps under its lock, however many there
     // are. every unit's task waits on that lock, and a table grown there allocates, which can fault
     // in a huge page with the lock held, as `in_room` says.
     #[test]
     fn staging_many_runs_grows_no_map_under_the_lock() {
-        let mut staging = Staging::new(
-            None,
-            Arc::default(),
-            Arc::new(shikumi_cache::Leasing::new(shikumi_cache::CacheDir::new(
-                "",
-            ))),
-            3,
-        );
+        let (_database, leasing) = leasing();
+        let mut staging = Staging::new(None, Arc::default(), leasing, 3);
         staging.dirs = Some(crate::WorkPlace::on_disk(BuildDir {
             dir: PathBuf::from("/run"),
             root: PathBuf::from("/"),
@@ -2315,14 +2319,8 @@ mod tests {
     // export. a run that staged nothing new isn't handed.
     #[test]
     fn a_published_output_is_handed_over_as_the_cache_s() {
-        let mut staging = Staging::new(
-            None,
-            Arc::default(),
-            Arc::new(shikumi_cache::Leasing::new(shikumi_cache::CacheDir::new(
-                "",
-            ))),
-            3,
-        );
+        let (_database, leasing) = leasing();
+        let mut staging = Staging::new(None, Arc::default(), leasing, 3);
         staging.dirs = Some(crate::WorkPlace::on_disk(BuildDir {
             dir: PathBuf::from("/run"),
             root: PathBuf::from("/"),
@@ -2353,14 +2351,8 @@ mod tests {
     // the first.
     #[test]
     fn a_staged_output_is_read_from_its_run_directory_until_the_build_returns() {
-        let mut staging = Staging::new(
-            None,
-            Arc::default(),
-            Arc::new(shikumi_cache::Leasing::new(shikumi_cache::CacheDir::new(
-                "",
-            ))),
-            3,
-        );
+        let (_database, leasing) = leasing();
+        let mut staging = Staging::new(None, Arc::default(), leasing, 3);
         staging.dirs = Some(crate::WorkPlace::on_disk(BuildDir {
             dir: PathBuf::from("/run"),
             root: PathBuf::from("/"),
@@ -2392,14 +2384,8 @@ mod tests {
     fn a_returning_build_sets_its_run_directories_aside_whole() {
         let work = tempfile::tempdir().unwrap();
         let build = work.path().join("engines/e/staging/0");
-        let mut staging = Staging::new(
-            None,
-            Arc::default(),
-            Arc::new(shikumi_cache::Leasing::new(shikumi_cache::CacheDir::new(
-                "",
-            ))),
-            3,
-        );
+        let (_database, leasing) = leasing();
+        let mut staging = Staging::new(None, Arc::default(), leasing, 3);
         staging.dirs = Some(crate::WorkPlace::on_disk(BuildDir {
             dir: build.clone(),
             root: work.path().to_owned(),
@@ -2430,14 +2416,8 @@ mod tests {
             0,
         )
         .unwrap();
-        let mut staging = Staging::new(
-            None,
-            Arc::default(),
-            Arc::new(shikumi_cache::Leasing::new(shikumi_cache::CacheDir::new(
-                "",
-            ))),
-            3,
-        );
+        let (_database, leasing) = leasing();
+        let mut staging = Staging::new(None, Arc::default(), leasing, 3);
         staging.dirs = Some(crate::WorkPlace::on_disk(BuildDir {
             dir: directory.path().join("build"),
             root: directory.path().to_owned(),

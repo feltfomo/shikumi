@@ -1,7 +1,5 @@
-//! the warm manifest's last-used times, one row per output a command recently hit, shared by every
-//! worktree. so an output one worktree used stays rooted for another until it goes unused for long
-//! enough. Shikumi keeps these because Nix's collector has no notion of recent use. expiring is a
-//! range delete on the time index. what each operation costs is in docs/architecture/scale.md.
+//! when each output was last used, one row per output, shared by every worktree. the cache's
+//! eviction ranks outputs by it.
 
 use shikumi_derivation::StorePath;
 
@@ -33,19 +31,6 @@ impl Write<'_> {
         })
     }
 
-    /// drops every output last used before `cutoff_ms` and returns how many went.
-    pub fn expire_warm(&self, cutoff_ms: i64) -> Result<usize, StateError> {
-        self.writing(crate::durability::Kind::ExpireWarm, |statements| {
-            statements
-                .prepare(
-                    "expire warm outputs",
-                    "DELETE FROM warm WHERE last_used_ms < ?1",
-                )?
-                .execute([cutoff_ms])
-                .map_err(self.fail("expire warm outputs"))
-        })
-    }
-
     /// drops these outputs whatever their time, such as ones the store no longer holds.
     pub fn forget_warm(&self, paths: &[StorePath]) -> Result<(), StateError> {
         self.writing(crate::durability::Kind::ForgetWarm, |statements| {
@@ -62,19 +47,6 @@ impl Write<'_> {
 }
 
 impl Read<'_> {
-    /// every output in the warm manifest, in path order.
-    pub fn warm_paths(&self) -> Result<Vec<StorePath>, StateError> {
-        let mut statement = self
-            .connection
-            .prepare_cached("SELECT path FROM warm ORDER BY path")
-            .map_err(self.fail("prepare a warm listing"))?;
-        let rows = statement
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(self.fail("list warm outputs"))?;
-        rows.map(|row| self.warm_path(row.map_err(self.fail("read a warm output"))?))
-            .collect()
-    }
-
     /// which of `paths` have no use recorded within [`USE_GRAIN_MS`] of `now_ms`. a build that
     /// reused them records a use for these.
     pub fn stale_uses(
@@ -94,7 +66,7 @@ impl Read<'_> {
         Ok(stale)
     }
 
-    /// `path`'s last-used time, if the warm manifest has one.
+    /// `path`'s last-used time, if it has one.
     pub fn last_used(&self, path: &StorePath) -> Result<Option<i64>, StateError> {
         let mut statement = self
             .connection
@@ -110,7 +82,7 @@ impl Read<'_> {
             .map_err(self.fail("read a warm output's time"))
     }
 
-    /// every output in the warm manifest, in path order, with its last-used time.
+    /// every output with a recorded use, in path order, with its last-used time.
     pub fn warm(&self) -> Result<Vec<(StorePath, i64)>, StateError> {
         let mut statement = self
             .connection
@@ -147,7 +119,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hit_refreshes_and_an_old_entry_expires() {
+    fn a_later_use_replaces_an_earlier_one_and_never_the_reverse() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
         let (a, b, c) = (path("a"), path("b"), path("c"));
@@ -165,21 +137,14 @@ mod tests {
                 }
             })
             .unwrap();
-        let expired = database.write(|write| write.expire_warm(200)).unwrap();
-        assert_eq!(expired, 2);
         assert_eq!(
             database.read(|read| read.warm()).unwrap(),
-            vec![(a.clone(), 300)]
+            [(a.clone(), 300), (b.clone(), 100), (c.clone(), 100)]
         );
-        assert_eq!(
-            database.read(|read| read.warm_paths()).unwrap(),
-            vec![a.clone()]
-        );
-
-        let forgotten = a.clone();
+        let forgotten = [a, b];
         database
-            .write(move |write| write.forget_warm(std::slice::from_ref(&forgotten)))
+            .write(move |write| write.forget_warm(&forgotten))
             .unwrap();
-        assert!(database.read(|read| read.warm()).unwrap().is_empty());
+        assert_eq!(database.read(|read| read.warm()).unwrap(), [(c, 100)]);
     }
 }

@@ -4,12 +4,13 @@
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::panic::Location;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use shikumi_action::{Action, Family, Program, Template, Work, Writes};
 use shikumi_derivation::{Sha256, StoreName, StorePath};
 use shikumi_engine::{Built, Choice, Engine, Pair, Plan, Unit};
-use shikumi_state::{Database, Provenance};
+use shikumi_state::{Database, Provenance, WallClock};
 use shikumi_testing::runtime;
 use shikumi_trace::{Outcome, Run, Trace};
 use shikumi_transport::{MemoryHold, MemoryStore};
@@ -144,8 +145,14 @@ impl World {
     }
 
     async fn with(choice: Choice) -> Self {
+        Self::at(choice, WallClock::host()).await
+    }
+
+    async fn at(choice: Choice, clock: WallClock) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+        let database = Database::open(&directory.path().join("state.sqlite"))
+            .unwrap()
+            .with_clock(clock);
         let store = common::Store::new();
         let (engine, fallback) = Engine::new(
             store.shared(),
@@ -237,6 +244,34 @@ fn reusing_freshly_recorded_reads_writes_nothing() {
             before,
             "a build that reused fresh reads wrote to the database"
         );
+    });
+}
+
+// reads go once nothing has used them for thirty days, however long ago their run was. each round
+// here, eight days after the last, records a run of its own, which is when old reads go.
+#[test]
+fn reads_a_build_keeps_reusing_never_expire() {
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+    runtime().block_on(async {
+        let day = Arc::new(AtomicI64::new(0));
+        let clock = WallClock::reading({
+            let day = Arc::clone(&day);
+            move || day.load(Ordering::Relaxed) * DAY_MS
+        });
+        let world = World::at(Choice::Edit, clock).await;
+        let plan = Arc::new(Exposing::new(world.store.clone(), true));
+        drop(world.build(&plan).await);
+        for round in 1..=6 {
+            day.store(round * 8, Ordering::Relaxed);
+            plan.set(&format!("round {round}"), "a");
+            assert!(ran(&world.build(&plan).await)[0]);
+            plan.set("one", &format!("round {round}"));
+            assert!(
+                !ran(&world.build(&plan).await)[0],
+                "reads reused eight days before were gone on day {}",
+                round * 8
+            );
+        }
     });
 }
 
@@ -505,7 +540,11 @@ fn a_pair_the_index_names_from_two_runs_runs_as_one() {
         );
         drop(second);
         // the first writer's codegen entry lands last.
-        let late = [(codegen, first_codegen)];
+        let late = [shikumi_state::Binding {
+            derivation: codegen,
+            output: first_codegen,
+            origin: shikumi_state::Origin::Asserted,
+        }];
         world
             .database
             .write_blocking(move |write| write.record_actions(&late))

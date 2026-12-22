@@ -129,9 +129,12 @@ impl World {
     /// `path`'s NAR where its home keeps it. that's the cache's copy, read under a lease so the
     /// owner can't release it meanwhile, or else the store.
     pub(crate) async fn nar(&self, path: &StorePath) -> Vec<u8> {
-        let reading = shikumi_cache::Leasing::new(self.cache());
+        let reading = shikumi_cache::Leasing::new(shikumi_cache::Cache::new(
+            self.cache(),
+            self.database.clone(),
+        ));
         let at = reading
-            .located(&self.database, self.store.dir(), std::slice::from_ref(path))
+            .located(self.store.dir(), std::slice::from_ref(path))
             .unwrap();
         shikumi_derivation::dump(&at[0]).unwrap()
     }

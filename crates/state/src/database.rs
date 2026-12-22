@@ -53,6 +53,7 @@ pub struct Database {
     inner: Arc<Inner>,
     /// the boot a kept session's record is taken and checked in.
     boot: crate::Boot,
+    clock: crate::WallClock,
 }
 
 struct Inner {
@@ -293,6 +294,7 @@ impl Database {
         Ok(Self {
             inner: Arc::new(inner),
             boot: crate::Boot::unknown(),
+            clock: crate::WallClock::host(),
         })
     }
 
@@ -305,6 +307,17 @@ impl Database {
     /// the boot a kept session's record is taken and checked in.
     pub fn boot(&self) -> &crate::Boot {
         &self.boot
+    }
+
+    /// this database with its rows dated by `clock`, a test's own.
+    pub fn with_clock(mut self, clock: crate::WallClock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// the time now, in milliseconds since the Unix epoch, as the state's rows are dated.
+    pub fn now_ms(&self) -> i64 {
+        self.clock.now_ms()
     }
 
     pub fn path(&self) -> &Path {
@@ -1187,10 +1200,10 @@ mod tests {
             "the first write and four queued behind it took {commits} commits"
         );
         let warm: Vec<String> = database
-            .read(|read| read.warm_paths())
+            .read(|read| read.warm())
             .unwrap()
             .iter()
-            .map(|path| path.store_name().as_str().to_owned())
+            .map(|(path, _)| path.store_name().as_str().to_owned())
             .collect();
         assert_eq!(warm, ["b", "d", "e", "first"]);
     }
@@ -1352,7 +1365,7 @@ mod tests {
         let reopened = Database::open(&path).unwrap();
         let drained = (0..500).any(|_| {
             std::thread::sleep(Duration::from_millis(20));
-            reopened.read(|read| read.warm_paths()).unwrap().len() == 1
+            reopened.read(|read| read.warm()).unwrap().len() == 1
         });
         assert!(
             drained,

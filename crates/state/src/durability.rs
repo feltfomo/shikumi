@@ -35,11 +35,9 @@ shikumi_closed::closed_set! {
         Session => { durability: Durability::Lossy },
         /// a kept session gone from its slot.
         ForgetSession => { durability: Durability::Lossy },
-        /// when warm paths were last used.
+        /// when outputs were last used.
         TouchWarm => { durability: Durability::Lossy },
-        /// warm paths unused past their bound.
-        ExpireWarm => { durability: Durability::Lossy },
-        /// warm paths the store lost.
+        /// outputs' last uses forgotten.
         ForgetWarm => { durability: Durability::Lossy },
         /// an output's records forgotten, or its home changed to the store, by eviction. it changes
         /// provenance records, so it waits for the disk.
@@ -48,6 +46,9 @@ shikumi_closed::closed_set! {
         /// a home whose copy no row says where to find, or a front-tier copy the owner already
         /// removed, so it waits for the disk.
         Cached => { durability: Durability::Synchronous },
+        /// a path about to be added to the store. the store keeps the path through a power cut, so
+        /// a row lost to one would leave a path nothing frees, and it waits for the disk.
+        StorePaths => { durability: Durability::Synchronous },
         /// the worktrees eviction reads. lost, a worktree registers again at its next build.
         Worktrees => { durability: Durability::Lossy },
     }
@@ -105,7 +106,11 @@ mod tests {
             Kind::Confirm => write
                 .confirm(&family(), &[(path("out"), Sha256::from_bytes([1; 32]))])
                 .map(drop),
-            Kind::Actions => write.record_actions(&[(path("drv"), path("out"))]),
+            Kind::Actions => write.record_actions(&[crate::Binding {
+                derivation: path("drv"),
+                output: path("out"),
+                origin: crate::Origin::Asserted,
+            }]),
             Kind::Reproducibility => {
                 write.mark_irreproducible(&path("drv"), crate::Evidence::Rebuilt)
             }
@@ -124,7 +129,6 @@ mod tests {
             }),
             Kind::ForgetSession => write.forget_session(std::path::Path::new("/sessions"), &key),
             Kind::TouchWarm => write.touch_warm(&[path("out")], 1),
-            Kind::ExpireWarm => write.expire_warm(2).map(drop),
             Kind::ForgetWarm => write.forget_warm(&[path("out")]),
             Kind::Evict => write.forget_outputs(&[path("out")]),
             // the cache's rows are written by the cache's own crate, so these two write a row of
@@ -142,6 +146,16 @@ mod tests {
                     ])
                     .map(drop)
                     .map_err(write.fail("record a cache row"))
+            }),
+            Kind::StorePaths => write.writing(kind, |statements| {
+                statements
+                    .prepare(
+                        "prepare a store path's record",
+                        "INSERT INTO store_paths (path, adder) VALUES (?1, 0)",
+                    )?
+                    .execute([path("added").base_name()])
+                    .map(drop)
+                    .map_err(write.fail("record a store path"))
             }),
             Kind::Worktrees => write.writing(kind, |statements| {
                 statements

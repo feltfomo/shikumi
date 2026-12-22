@@ -104,8 +104,7 @@ The details each check holds:
 - **Roots.** A manifest rooted through an indirect root keeps itself and everything it names through
   a collection that takes an unrooted control added the same way. Of three root generations in a
   worktree that keeps two, the oldest's own paths are collected. A deleted worktree's dangling root
-  goes, taking only what nothing else roots. In the warm manifest, an output hit again stays and an
-  expired one is collected; over `ssh-ng` the root is refused.
+  goes, taking only what nothing else roots. Over `ssh-ng` the root is refused.
 - **Push.** An asserted output is refused and stays out of the cache. A built one is uploaded to a
   local binary cache, and the implementation's own `nix store verify` reads it back.
 - **Executors.** The overhead fixture's empty output, a unit reading it, a unit writing everything a

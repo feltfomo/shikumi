@@ -48,7 +48,7 @@ contract_version!(
     /// the trace contract's version.
     TraceVersion,
     15,
-    9,
+    10,
     reads_minors_from = 0
 );
 
@@ -2168,6 +2168,13 @@ pub struct BuildLine {
     /// asked the store for them. null for a build that handed none over.
     #[serde(deserialize_with = "Option::deserialize")]
     pub handed: Option<Handed>,
+    /// the outputs earlier builds handed the cache that this one used while their copies still
+    /// waited in the front tier for an owner to land them, as `handed` names its own. null for a
+    /// build that used none, and left out by a trace from before 15.10, whose `handed` names them
+    /// too.
+    #[serde(default)]
+    #[schemars(extend("default" = null))]
+    pub waiting: Option<Handed>,
     /// what an owner copied into the cache's disk tier, by the NAR bytes of the outputs it
     /// landed. null for a build, which copies nothing there.
     #[serde(deserialize_with = "Option::deserialize")]
@@ -2803,7 +2810,7 @@ pub struct Finished {
 /// how a whole build ended, as its trace's last line says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum End {
-    Built(BuildLine),
+    Built(Box<BuildLine>),
     Failed(FailedLine),
 }
 
@@ -2818,7 +2825,7 @@ impl End {
 
     fn line(&self) -> Line {
         match self {
-            Self::Built(build) => Line::Build(build.clone()),
+            Self::Built(build) => Line::Build((**build).clone()),
             Self::Failed(failed) => Line::Failed(failed.clone()),
         }
     }
@@ -3496,7 +3503,7 @@ impl Trace {
                 (true, _) => Some(End::Failed(FailedLine {
                     added: recorded.added.into_iter().collect(),
                 })),
-                (false, Some(build)) => Some(End::Built(BuildLine {
+                (false, Some(build)) => Some(End::Built(Box::new(BuildLine {
                     added: recorded.added.into_iter().collect(),
                     held: recorded.held.into_iter().collect(),
                     rooted: recorded.rooted.into_iter().collect(),
@@ -3504,7 +3511,7 @@ impl Trace {
                     threads: build.threads.or(recorded.threads),
                     records: build.records.or(recorded.committed.map(Box::new)),
                     ..build
-                })),
+                }))),
                 (false, None) => None,
             },
         })

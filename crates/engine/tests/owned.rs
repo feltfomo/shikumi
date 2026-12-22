@@ -343,13 +343,10 @@ impl World {
     /// from under the dump, or else from the store's path.
     fn nar_of(&self, output: &StorePath) -> Vec<u8> {
         let cache = cache_beside(self.directory.path()).dir;
-        let reading = shikumi_cache::Leasing::new(cache);
+        let reading =
+            shikumi_cache::Leasing::new(shikumi_cache::Cache::new(cache, self.database.clone()));
         let at = reading
-            .located(
-                &self.database,
-                self.store.dir(),
-                std::slice::from_ref(output),
-            )
+            .located(self.store.dir(), std::slice::from_ref(output))
             .unwrap();
         shikumi_derivation::dump(&at[0]).unwrap()
     }
@@ -3251,10 +3248,10 @@ fn a_node_naming_an_input_by_what_isn_t_a_store_name_is_refused() {
     }
 }
 
-// a build says how many outputs it handed the cache. one an earlier build handed over and no owner
-// has landed yet is still in the front tier, as what this build made is, and isn't counted.
+// a build names the outputs it handed the cache. one an earlier build handed over and no owner has
+// landed yet is still in the front tier, as what this build made is, and isn't among them.
 #[test]
-fn a_build_counts_only_the_outputs_it_handed_the_cache_itself() {
+fn a_build_names_only_the_outputs_it_handed_the_cache_itself() {
     let world = World::new();
     let first = Arc::new(world.shells(&[("a", &[], "echo a > $out")]));
     let second =
@@ -3272,13 +3269,17 @@ fn a_build_counts_only_the_outputs_it_handed_the_cache_itself() {
                 .await
                 .unwrap();
             let in_front = built.cached.values().filter(|row| row.front.is_some());
-            handed.push((built.handed, in_front.count()));
+            let names: Vec<_> = built
+                .handed
+                .iter()
+                .map(|path| path.name().to_owned())
+                .collect();
+            handed.push((names.join(" "), in_front.count()));
         }
         assert_eq!(
             handed,
-            [(1, 1), (1, 2), (0, 2)],
-            "each build's count of what it handed over, beside the outputs its result names in the \
-             front tier"
+            [("a".to_owned(), 1), ("b".to_owned(), 2), (String::new(), 2)],
+            "what each build handed over, beside the outputs its result has in the front tier"
         );
     });
 }
@@ -3592,6 +3593,41 @@ fn a_unit_runs_again_on_disk_at_most_once_inside() {
     });
 }
 
+/// what `build` gives, with `acting`, the test's own part, run beside it. a part that fails ends
+/// the test there with its own message, and dropping the build ends its programs. awaited only
+/// after the build, a failed part would leave a program waiting to be let go, and the build waiting
+/// on that.
+async fn beside<B>(build: impl Future<Output = B>, acting: tokio::task::JoinHandle<()>) -> B {
+    let (mut build, mut acting) = (std::pin::pin!(build), acting);
+    tokio::select! {
+        built = &mut build => {
+            acting.await.unwrap();
+            built
+        }
+        ended = &mut acting => {
+            ended.unwrap();
+            build.await
+        }
+    }
+}
+
+// a part of a test that fails while the build waits on its program ends the test, with the part's
+// own message, rather than leaving both to wait for each other.
+#[test]
+fn a_test_s_part_that_fails_ends_its_build() {
+    let build = async {
+        let acting = tokio::spawn(async { panic!("the part's own message") });
+        beside(std::future::pending::<()>(), acting).await;
+    };
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        runtime().block_on(async { tokio::time::timeout(Duration::from_secs(30), build).await })
+    }));
+    assert!(
+        ended.is_err(),
+        "the build went on without the part that would end it"
+    );
+}
+
 /// waits until `done` holds, for 30 s at most, and says whether it did. it yields to the runtime
 /// between looks, for a test whose build runs on the same thread.
 async fn yielding_until(done: impl Fn() -> bool) -> bool {
@@ -3680,11 +3716,10 @@ fn a_build_started_at_the_near_reserve_line_places_in_memory_then_drains_inside(
             );
             programs::let_go(token);
         });
-        let built = engine
-            .build(plan, &trace, shikumi_trace::Chain::start())
+        let building = engine.build(plan, &trace, shikumi_trace::Chain::start());
+        let built = beside(building, reacting)
             .await
             .expect("a build drained near the reserve failed");
-        reacting.await.unwrap();
         assert_eq!(
             built.drained,
             Some(shikumi_engine::Drained::Reserve),
@@ -3819,11 +3854,10 @@ fn a_run_writing_in_memory_is_stopped_before_the_reserve_inside() {
             assert!(used() < 64 << 20, "the run again wrote in memory");
             programs::let_go(token);
         });
-        let built = engine
-            .build(plan, &trace, shikumi_trace::Chain::start())
+        let building = engine.build(plan, &trace, shikumi_trace::Chain::start());
+        let built = beside(building, reacting)
             .await
             .expect("a build whose run was stopped in memory failed");
-        reacting.await.unwrap();
         assert_eq!(
             built.drained,
             Some(shikumi_engine::Drained::Reserve),

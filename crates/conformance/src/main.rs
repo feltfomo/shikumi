@@ -34,7 +34,6 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Parser, ValueEnum};
-use shikumi_cache::EvictionError;
 use shikumi_derivation::{
     DerivationError, NarError, PathError, SelfReference, StoreDir, StoreName,
 };
@@ -167,7 +166,6 @@ pub(crate) enum HarnessError {
     Nar(NarError),
     SelfReference(SelfReference),
     State(StateError),
-    Eviction(EvictionError),
     Push(PushError),
     /// a write to `stream` failed, as one to a full disk does.
     Output {
@@ -193,7 +191,6 @@ impl fmt::Display for HarnessError {
             Self::Nar(error) => write!(f, "building a case's tree: {error}"),
             Self::SelfReference(error) => write!(f, "addressing a case: {error}"),
             Self::State(error) => write!(f, "state database: {error}"),
-            Self::Eviction(error) => write!(f, "eviction: {error}"),
             Self::Push(error) => write!(f, "pushing: {error}"),
             Self::Output { stream, error } => write!(f, "writing {stream}: {error}"),
             Self::Marker { path, error } => {
@@ -236,12 +233,6 @@ impl From<SelfReference> for HarnessError {
 impl From<StateError> for HarnessError {
     fn from(error: StateError) -> Self {
         Self::State(error)
-    }
-}
-
-impl From<EvictionError> for HarnessError {
-    fn from(error: EvictionError) -> Self {
-        Self::Eviction(error)
     }
 }
 

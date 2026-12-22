@@ -6,19 +6,14 @@ use std::collections::BTreeSet;
 use std::io::Cursor;
 use std::num::NonZeroUsize;
 use std::path::Path;
-use std::time::Duration;
 
-use shikumi_cache::WarmManifest;
 use shikumi_derivation::{NarNode, References, StoreDir, StorePath};
 use shikumi_outputs::{Generations, add_manifest, root_manifest};
-use shikumi_state::{Database, StateDir};
 use shikumi_transport::{SourceNar, StoreTransport};
 
 use crate::cutoff::{realise, unit};
 use crate::report::Report;
 use crate::{HarnessError, Salt};
-
-const MINUTE: i64 = 60_000;
 
 /// one path a case expects kept or collected.
 #[derive(Debug)]
@@ -33,8 +28,6 @@ struct Expected {
 #[derive(Debug, Default)]
 pub(crate) struct Rooted {
     expected: Vec<Expected>,
-    /// values a case computed while rooting, beside the value it needed, reported with the rest.
-    compared: Vec<(&'static str, &'static str, String, String)>,
 }
 
 impl Rooted {
@@ -78,7 +71,7 @@ impl Sources<'_> {
 }
 
 /// adds every case's paths and roots them under `work_dir`, or with `rooting` false adds the
-/// manifests unrooted and refreshes no warm set, to show the checks fail without the roots.
+/// manifests unrooted, to show the checks fail without the roots.
 pub(crate) async fn prepare<T: StoreTransport>(
     store: &T,
     dir: &StoreDir,
@@ -118,8 +111,6 @@ pub(crate) async fn prepare<T: StoreTransport>(
         .collect::<Result<_, _>>()?;
     let shared = sources.add("shared")?;
     let removed_only = sources.add("removed-only")?;
-    let hit = sources.add("warm-hit")?;
-    let expired = sources.add("warm-expired")?;
     store.add_sources(sources.batch).await?;
 
     // indirect-root: tried first, so a transport that refuses roots refuses here. live paths are
@@ -206,35 +197,6 @@ pub(crate) async fn prepare<T: StoreTransport>(
         true,
     );
 
-    // warm-manifest: both are hit at 0 and rooted at 1 min, one is hit again at 15 min, and the
-    // set is refreshed at 20 min with a 10 min expiry. the refresh expires exactly one. the one
-    // hit again stays, and the other goes.
-    const WARM: &str = "warm-manifest";
-    let state = StateDir::new(work_dir.join(format!("state-{}", salt.as_str())));
-    let database = Database::open(&state.database())?;
-    let warm = WarmManifest::new(database, &state, Duration::from_secs(10 * 60));
-    warm.hit(vec![hit.clone(), expired.clone()], 0).await?;
-    let expired_count = if rooting {
-        warm.refresh(store, dir, MINUTE).await?;
-        warm.hit(vec![hit.clone()], 15 * MINUTE).await?;
-        let refreshed = warm.refresh(store, dir, 20 * MINUTE).await?;
-        refreshed.expired.to_string()
-    } else {
-        "not refreshed".to_owned()
-    };
-    rooted.compared.push((
-        WARM,
-        "outputs the refresh expired",
-        "1".to_owned(),
-        expired_count,
-    ));
-    rooted.expect(WARM, "an output hit again before its expiry", &hit, true);
-    rooted.expect(
-        WARM,
-        "an output last hit before its expiry",
-        &expired,
-        false,
-    );
     Ok(rooted)
 }
 
@@ -263,9 +225,6 @@ pub(crate) async fn check<T: StoreTransport>(
 ) -> Result<(), HarnessError> {
     let all: Vec<StorePath> = rooted.expected.iter().map(|e| e.path.clone()).collect();
     let valid = store.query_valid(&all).await?;
-    for (case, check, needed, computed) in &rooted.compared {
-        report.push(*case, *check, needed.clone(), computed.clone());
-    }
     let state = |kept: bool| if kept { "kept" } else { "collected" };
     for expected in &rooted.expected {
         report.push(

@@ -65,7 +65,7 @@ daemon, runs the host's evaluator, and drives unmodified compilers.
 | [The memory root](memory-root.md) | placement in memory, its bound and its upkeep |
 | [Shikumi's cache](cache.md) | the front and disk tiers, stable names, leases, landing and eviction |
 | [Provenance](provenance.md) | built and asserted outputs, confirmation and the push path |
-| [Roots and state](roots-and-state.md) | the action index, GC roots, the warm manifest and the state database |
+| [Roots and state](roots-and-state.md) | the action index, GC roots, the record of store paths and the state database |
 | [The store transport](store-transport.md) | the worker protocol and the CLI, and what works untrusted |
 | [Environment features](environment.md) | the task engine, services, hooks, formatting, shells and queries |
 | [Contracts](contracts.md) | every machine contract, and the build trace's lines |

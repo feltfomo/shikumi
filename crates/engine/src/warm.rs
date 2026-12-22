@@ -10,7 +10,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use shikumi_derivation::{Sha256, StoreName};
 use shikumi_parallel::blocking;
@@ -475,15 +475,6 @@ fn read_if_there(file: &Path) -> io::Result<Option<String>> {
     }
 }
 
-/// the time now in milliseconds since the epoch, which orders a key's slots and their uses.
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |since| {
-            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
-        })
-}
-
 fn state(error: shikumi_state::StateError) -> io::Error {
     io::Error::other(error)
 }
@@ -588,7 +579,7 @@ impl Records {
     }
 
     fn used(&self, key: &Sha256) -> io::Result<()> {
-        let (dir, key, now) = (self.sessions.dir.clone(), *key, now_ms());
+        let (dir, key, now) = (self.sessions.dir.clone(), *key, self.database.now_ms());
         self.database
             .write(move |write| write.use_session(&dir, &key, now))
             .map_err(state)
@@ -739,7 +730,7 @@ impl WarmStore {
                 crate::aside::set_aside(&records.sessions.worktree, &older)?;
             }
             if ran {
-                let now = SystemTime::now();
+                let now = records.database.now_ms();
                 bound(&records, &records.sessions.dir, (now, UNUSED, SLOTS))?;
                 bound_gone(&records, now)?;
             }
@@ -750,7 +741,7 @@ impl WarmStore {
 }
 
 /// sets aside the slots in `records`' sessions directory nothing took, linked from or kept
-/// within `unused` of `now`. past `cap`, the ones used longest ago go too. each goes under its
+/// within `unused` of `now_ms`. past `cap`, the ones used longest ago go too. each goes under its
 /// key's lock into `aside`, a sessions directory on the same filesystem, with its record
 /// forgotten and its lock file removed. a slot whose lock a run holds is in use, and stays. a
 /// slot's use is its record's, and one with none was never kept, so it's the oldest. returns how
@@ -758,7 +749,7 @@ impl WarmStore {
 pub(crate) fn bound(
     records: &Records,
     aside: &Path,
-    (now, unused, cap): (SystemTime, Duration, usize),
+    (now_ms, unused, cap): (i64, Duration, usize),
 ) -> io::Result<usize> {
     let dir = &records.sessions.dir;
     let entries = match fs::read_dir(dir) {
@@ -776,11 +767,6 @@ pub(crate) fn bound(
             .map(|(key, used)| (key.to_hex(), used))
             .collect()
     };
-    let now_ms = now
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |since| {
-            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
-        });
     let unused_ms = i64::try_from(unused.as_millis()).unwrap_or(i64::MAX);
     let mut slots = Vec::new();
     for entry in entries {
@@ -816,7 +802,7 @@ pub(crate) fn bound(
 /// `records`' own sessions directory's set-aside, since no build of a gone worktree removes
 /// anything. its slots are there to be adopted until they're too old, and the directory goes
 /// once they have.
-fn bound_gone(records: &Records, now: SystemTime) -> io::Result<()> {
+fn bound_gone(records: &Records, now_ms: i64) -> io::Result<()> {
     let directories = records
         .database
         .read(|read| read.session_directories())
@@ -826,7 +812,7 @@ fn bound_gone(records: &Records, now: SystemTime) -> io::Result<()> {
             continue;
         }
         let gone = Records::new(crate::Sessions { dir, worktree }, records.database.clone());
-        bound(&gone, &records.sessions.dir, (now, UNUSED, SLOTS))?;
+        bound(&gone, &records.sessions.dir, (now_ms, UNUSED, SLOTS))?;
         // a directory whose slots all went holds nothing a build reads.
         let _ = fs::remove_dir(&gone.sessions.dir);
     }
@@ -1559,7 +1545,7 @@ fn keep_slot(
         files,
         hashed,
         mut parts,
-    } = records.record(key, clock, &seeded.known, now_ms())?;
+    } = records.record(key, clock, &seeded.known, records.database.now_ms())?;
     start_writeback(&slot.join(SESSION), &hashed);
     parts.writeback.1 = shikumi_trace::monotonic_ns();
     drop(lock);
@@ -1854,7 +1840,12 @@ impl HandedKeep {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => {}
         }
-        let (recorded, row) = records.hashed(&key, clock, (&seeded.known, counters), now_ms())?;
+        let (recorded, row) = records.hashed(
+            &key,
+            clock,
+            (&seeded.known, counters),
+            records.database.now_ms(),
+        )?;
         Ok(Some(Prepared {
             lock,
             keeping,
@@ -2056,7 +2047,7 @@ mod tests {
     fn recorded(records: &Records, key: &Sha256) {
         let clock = records.clock().unwrap();
         records
-            .record(key, &clock, &Known::default(), now_ms())
+            .record(key, &clock, &Known::default(), records.database.now_ms())
             .unwrap();
     }
 
@@ -2514,7 +2505,7 @@ mod tests {
         let (placed, found) = placing().unwrap();
         assert!(matches!(placed, Place::Own { .. }));
         assert!(matches!(found[..], [Ok(Found::Held)]));
-        let past = (SystemTime::now(), Duration::ZERO, 0);
+        let past = (records.database.now_ms(), Duration::ZERO, 0);
         assert_eq!(bound(&records, &records.sessions.dir, past).unwrap(), 0);
         assert!(records.slot(&key).exists());
         holder.kill().unwrap();
@@ -2531,11 +2522,10 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let records = records_in(directory.path(), "w", "one");
         let keys: Vec<Sha256> = (0..4u8).map(key).collect();
-        let now = SystemTime::now();
-        let now_ms = now_ms();
+        let now = records.database.now_ms();
         for (age, key) in keys.iter().enumerate() {
             slot(&records, key, "s");
-            let used = now_ms - 60_000 * (4 - age as i64);
+            let used = now - 60_000 * (4 - age as i64);
             let (dir, key) = (records.sessions.dir.clone(), *key);
             records
                 .database
@@ -2565,7 +2555,7 @@ mod tests {
         let records = records_in(directory.path(), "w", "one");
         let key = key(7);
         slot(&records, &key, "s");
-        let old = now_ms() - i64::try_from(UNUSED.as_millis()).unwrap() - 60_000;
+        let old = records.database.now_ms() - i64::try_from(UNUSED.as_millis()).unwrap() - 60_000;
         let dir = records.sessions.dir.clone();
         records
             .database

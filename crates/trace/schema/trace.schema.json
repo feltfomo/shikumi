@@ -425,6 +425,18 @@
             }
           ],
           "default": null
+        },
+        "waiting": {
+          "description": "the outputs earlier builds handed the cache that this one used while their copies still\nwaited in the front tier for an owner to land them, as `handed` names its own. null for a\nbuild that used none, and left out by a trace from before 15.10, whose `handed` names them\ntoo.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Handed"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "additionalProperties": false,
@@ -2220,7 +2232,7 @@
         },
         "minor": {
           "type": "integer",
-          "maximum": 9,
+          "maximum": 10,
           "minimum": 0
         }
       },

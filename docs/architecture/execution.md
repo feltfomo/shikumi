@@ -118,9 +118,10 @@ working out what it hands back.
 ## The hand-over
 
 Once its units are done, a build that ran units in the owned sandbox hands what they made to
-Shikumi's cache, whether or not it roots in a worktree. It leases the directory it hands its runs to
-in the cache's front tier, and moves each run directory that staged an output there by one rename.
-Then it writes, in one transaction, each output's row in the cache with the stats of its copy as its
+Shikumi's cache, whether or not it roots in a worktree. One type, `HandOver` in `shikumi-cache`,
+holds the order. It leases the directory the build hands its runs to in the cache's front tier, and
+each run directory that staged an output moves there by one rename. Then it writes, in one
+transaction, each output's row in the cache with the stats of its copy as its
 run left it, its provenance record with the cache as its home, its action index entry and what its
 run read.
 
@@ -147,8 +148,8 @@ the root, which are daemon requests: a `rooting` step.
 A build that handed its owner runs' keeps leaves the write to the owner, which it starts anyway, so
 the write is off the build's path. Otherwise the build writes a files-alone generation itself, and
 leaves one that asks the store to the owner, or makes it itself where no owner runs. Either writer's
-step says which the write was. The build starts an owner whenever it handed the cache anything or
-its runs left sessions to keep.
+step says which the write was. The build starts an owner whenever it handed the cache anything, its
+runs left sessions to keep, or an output it used is still waiting in the front tier.
 
 The build names its set for the owner under `ingest.lock` beside the generations, the lock that
 keeps one writer of a worktree's generations at a time; a wait for it is a queue for the `ingest`
@@ -257,8 +258,9 @@ instead, which the build says by name.
 
 ## What the trace names of the hand-over
 
-A build's line names the outputs it handed the cache, in `handed`, the store paths its walk's hold
-named, in `held`, and the store part of a generation it wrote, in `rooted`. So a reader can check
+A build's line names the outputs it handed the cache, in `handed`, the ones earlier builds handed
+over that it found still waiting to be landed, in `waiting`, the store paths its walk's hold named,
+in `held`, and the store part of a generation it wrote, in `rooted`. So a reader can check
 that none of them is an output whose home is the cache.
 
 An owner a build started writes its own trace beside the build's, with `.ingest` appended to its

@@ -18,12 +18,12 @@ use crate::generation::COMPATIBILITY;
 const CHANGES: &[&str] = &[
     // the generation's base.
     //
-    // - `outputs` has a row per output Shikumi produced or reused: whether it's asserted (0) or
-    //   built (1), the NAR hash it had then, whether it may be redistributed, the family it was
+    // - `outputs` has a row per output Shikumi produced or reused: whether it's built (0) or
+    //   asserted (1), the NAR hash it had then, whether it may be redistributed, the family it was
     //   made in, which confirmation has to match, and its home, the store (0) or Shikumi's cache
     //   (1).
     // - `warm` has each output's last use.
-    // - `actions` names the output each unit's derivation gave.
+    // - `actions` has each binding: the output a unit's derivation gave, and its `Origin`.
     // - `gave` names the derivation behind each output, an older one's too, which `actions` forgets
     //   once a rebuild replaces it. the push reads it.
     // - `source_reads` has, per key, what each run of it read, with what it gave and when it was
@@ -31,7 +31,10 @@ const CHANGES: &[&str] = &[
     // - `cached` is where the cache holds each path it's home to, with the stats its copy was
     //   recorded with and its copy in the front tier until it's landed. the owner's landing finds
     //   those by `cached_in_front`.
-    // - `worktrees` names each worktree whose kept generations eviction leaves alone.
+    // - `store_paths` names every path Shikumi put in the store, with who added it, before the add.
+    // - `worktrees` names each worktree whose kept generations eviction leaves alone, by the
+    //   directory its roots are in. a later generation reads this and `store_paths` to retire this
+    //   one, so neither's columns ever change their meaning.
     // - `reproducibility` says of a derivation that the build-twice check found it reproducible
     //   (0), that a rebuild met another output in the action index (1), or that the check found
     //   other bytes (2).
@@ -55,7 +58,8 @@ const CHANGES: &[&str] = &[
     CREATE INDEX warm_by_last_use ON warm (last_used_ms);
     CREATE TABLE actions (
         derivation TEXT PRIMARY KEY NOT NULL,
-        output TEXT NOT NULL
+        output TEXT NOT NULL,
+        origin INTEGER NOT NULL CHECK (origin IN (0, 1, 2, 3))
     ) STRICT, WITHOUT ROWID;
     CREATE TABLE gave (
         output TEXT PRIMARY KEY NOT NULL,
@@ -80,6 +84,10 @@ const CHANGES: &[&str] = &[
         front TEXT CHECK (front IS NULL OR (kind = 0 AND length(front) > 0))
     ) STRICT, WITHOUT ROWID;
     CREATE INDEX cached_in_front ON cached (front) WHERE front IS NOT NULL;
+    CREATE TABLE store_paths (
+        path TEXT PRIMARY KEY NOT NULL,
+        adder INTEGER NOT NULL CHECK (adder IN (0, 1))
+    ) STRICT, WITHOUT ROWID;
     CREATE TABLE worktrees (
         roots TEXT PRIMARY KEY NOT NULL
     ) STRICT, WITHOUT ROWID;
@@ -198,7 +206,11 @@ mod tests {
                 let (drv, output) = (drv.clone(), output.clone());
                 move |write| {
                     write.touch_warm(std::slice::from_ref(&output), 10)?;
-                    write.record_actions(&[(drv, output)])
+                    write.record_actions(&[crate::Binding {
+                        derivation: drv,
+                        output,
+                        origin: crate::Origin::Asserted,
+                    }])
                 }
             })
             .unwrap();

@@ -92,7 +92,8 @@ generations' union once.
 | provenance | output |
 | action | unit's derivation |
 | source-reads | run of a unit with a source-reads key |
-| warm | recently hit output |
+| warm | output used |
+| store paths | path Shikumi put in the store |
 | sessions | worktree's sessions directory and session key, and session key alone |
 
 Each is looked up or written by its indexed path, so a batch costs what it touches.
@@ -105,11 +106,6 @@ each.
 
 A unit's build records itself in one write, and writes queued together share one commit, so the
 fsyncs a build pays grow with how far its units' finishes are spread, not with their count.
-
-Expiring the warm set costs what it removes. Refreshing its manifest reads the whole warm set and
-the whole action index, holds their outputs in one batched check and deletes what's gone by primary
-key. So it's linear in warm rows plus action rows, and runs in an eviction pass rather than on every
-build.
 
 ## Lock
 

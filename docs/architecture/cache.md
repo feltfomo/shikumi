@@ -35,9 +35,9 @@ graph LR
 ## One home per output
 
 An output's provenance record names its home, the cache or the store, and a build looks in that one
-place. One read of the state database resolves it for every reader, the walk and the warm manifest's
-refresh alike. It's the record's home where there's a record, and otherwise the cache where the path
-has a row, as a node does, and the store where it doesn't.
+place. One read of the state database resolves it for every reader. It's the record's home where
+there's a record, and otherwise the cache where the path has a row, as a node does, and the store
+where it doesn't.
 
 The hand-over writes the cache, and the derivation executor, a confirmation among its builds, writes
 the store. The state database's migration gives the store as home to every record that has none, and
@@ -51,8 +51,8 @@ is the cache is usable when its row's copy holds its recorded stats, which costs
 home is the store is usable when the build's hold says it's valid, in the request the build makes
 for its inputs anyway.
 
-The warm manifest's refresh, and the walk's forgetting of a row whose output it couldn't use, ask
-the store only about store-homed outputs: a cache-homed row goes only at eviction.
+The walk's forgetting of a row whose output it couldn't use asks the store only about store-homed
+outputs: a cache-homed row goes only at eviction.
 
 ## Stable names
 
@@ -126,8 +126,8 @@ live writer is making.
 Each copy that holds its hash is synced in the thread that made it: every file and directory of it,
 deepest first, a symlink through the directory holding it. Nothing syncs the whole filesystem, which
 would wait on every other program's writes. The landing says, for each landed copy, how many entries
-it synced before its name, and that no whole-filesystem sync ran. The count says the landing reached
-each sync, not that the kernel wrote it.
+it synced before its name. The count says the landing reached each sync, not that the kernel wrote
+it.
 
 Then it renames each copy to its stable name, syncs the names directory so the renames are on disk,
 and only then records the batch landed, in one commit, and removes the front-tier copies. A crash

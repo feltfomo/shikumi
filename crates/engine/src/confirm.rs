@@ -70,7 +70,7 @@ pub(crate) async fn confirm<T: StoreTransport + Send + Sync + 'static>(
             Some(&unit),
             shikumi_cache::publish(
                 &*engine.store,
-                (&engine.database, &engine.cache.dir, &engine.dir),
+                (&engine.cached, &engine.dir),
                 &hold,
                 sources,
             ),

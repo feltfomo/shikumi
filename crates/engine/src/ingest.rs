@@ -221,7 +221,7 @@ pub async fn wait(generations: &Generations) -> Result<(), EngineError> {
 /// the build handed it across its exec.
 #[derive(Debug)]
 pub struct Owner<T: StoreTransport> {
-    store: Arc<T>,
+    store: shikumi_cache::Recording<T>,
     database: Database,
     dir: StoreDir,
     generations: Generations,
@@ -316,7 +316,11 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
             })?
         };
         Ok(Self {
-            store,
+            store: shikumi_cache::Recording::new(
+                store,
+                database.clone(),
+                shikumi_cache::Adder::Owner,
+            ),
             database,
             dir,
             generations,
@@ -401,7 +405,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
                 // what the store lost since the build named it isn't rooted.
                 rooted.retain_held(|path| valid.contains(path));
                 let generation = write_generation(
-                    &*self.store,
+                    &self.store,
                     &self.dir,
                     &self.generations,
                     (rooted, &valid),

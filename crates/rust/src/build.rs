@@ -273,6 +273,10 @@ fn recording(trace: &Trace) -> shikumi_state::Contention {
     })
 }
 
+/// what a user's first build of this generation says, where an older version built before.
+const STARTS_OVER: &str = "this version of Shikumi keeps a cache of its own and reads nothing an \
+     older version built, so this build started cold; the builds after it don't";
+
 /// [`build`], recording into `trace`.
 async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, RustError> {
     let dir = StoreDir::default();
@@ -310,8 +314,9 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
                     let (trace, boot) = (Arc::clone(trace), boot.clone());
                     move || {
                         let state = StateDir::for_user()?;
+                        let starts_over = state.starts_over();
                         let database = traced_database(&state.database(), &trace)?.with_boot(boot);
-                        Ok::<_, shikumi_state::StateError>((state, database))
+                        Ok::<_, shikumi_state::StateError>((state, database, starts_over))
                     }
                 }),
             )
@@ -323,7 +328,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
     };
     // each part the root joins is watched on its own, so a poll that holds the runtime's thread
     // names the part whose own work held it, not the whole build.
-    let (made, ((state, database), opened)) =
+    let (made, ((state, database, starts_over), opened)) =
         tokio::try_join!(trace.watched(planning), trace.watched(opening))?;
     let crate::Made {
         plan,
@@ -429,21 +434,25 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
     let Summed {
         units,
         handed,
+        waiting,
         ran,
         output_bytes,
         outputs,
     } = summed(
         std::mem::take(&mut built.units),
-        cached.clone(),
+        (cached.clone(), built.handed.clone()),
         dir.clone(),
     )
     .await;
     built.units = units;
     // the worktree's owner keeps the runs' sessions, writes a generation the build named for it,
-    // and lands what the build handed the cache, so a build that handed anything starts one.
+    // and lands what waits in the cache's front tier, so a build that handed anything, or found an
+    // earlier build's outputs still waiting, starts one.
     let keeps = match std::mem::replace(&mut built.rooted_by, RootedBy::Nothing) {
         RootedBy::Owner { keeps, .. } => Some(keeps),
-        RootedBy::Nothing | RootedBy::Generation(_) => (!handed.is_empty()).then(Vec::new),
+        RootedBy::Nothing | RootedBy::Generation(_) => {
+            (!handed.is_empty() || !waiting.is_empty()).then(Vec::new)
+        }
     };
     let seeding = if !plan.keeps_sessions() {
         Seeding::NotSupported(Unseeded::NoFixedPaths)
@@ -462,6 +471,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         // the trace fills it from what the engine recorded adding.
         added: Vec::new(),
         handed: shikumi_trace::Handed::of(handed),
+        waiting: shikumi_trace::Handed::of(waiting),
         copied: None,
         installed: None,
         held: Vec::new(),
@@ -556,6 +566,9 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
     trace.build(line);
     projected?;
     warnings.splice(0..0, built.warnings.iter().cloned());
+    if starts_over {
+        warnings.insert(0, STARTS_OVER.to_owned());
+    }
     let mut report = reported(
         &mut built,
         plan.units(),
@@ -617,7 +630,7 @@ fn reported<H>(
     beyond: Beyond,
 ) -> Report {
     Report {
-        handed: built.handed,
+        handed: built.handed.len(),
         printed: built
             .printed
             .iter()
@@ -653,25 +666,31 @@ struct Summed {
     units: Vec<shikumi_engine::Produced>,
     /// the outputs the build handed the cache, as the store's paths name them.
     handed: Vec<String>,
+    /// the outputs it found there whose copies still wait to be landed, named the same way.
+    waiting: Vec<String>,
     ran: usize,
     output_bytes: u64,
     outputs: Vec<StorePath>,
 }
 
-/// sums `units` and names what of `cached` the build handed the cache, on the pool. each is a pass
-/// over every unit or cached row, which on the runtime's thread would hold every task there as a
-/// large build ends.
+/// sums `units`, and names what the build handed the cache, `handed`, and what else of `cached`
+/// waits there to be landed, on the pool. each is a pass over every unit or cached row, which on
+/// the runtime's thread would hold every task there as a large build ends.
 async fn summed(
     units: Vec<shikumi_engine::Produced>,
-    cached: Arc<BTreeMap<StorePath, shikumi_cache::Cached>>,
+    (cached, handed): (
+        Arc<BTreeMap<StorePath, shikumi_cache::Cached>>,
+        Vec<StorePath>,
+    ),
     dir: StoreDir,
 ) -> Summed {
     let summing = shikumi_parallel::run(move || {
-        let handed = cached
+        let waiting = cached
             .values()
-            .filter(|row| row.front.is_some())
+            .filter(|row| row.front.is_some() && handed.binary_search(&row.path).is_err())
             .map(|row| dir.display(&row.path))
             .collect();
+        let handed = handed.iter().map(|path| dir.display(path)).collect();
         let ran = units
             .iter()
             .filter(|unit| matches!(unit.outcome, Outcome::Ran { .. }))
@@ -681,6 +700,7 @@ async fn summed(
         Summed {
             units,
             handed,
+            waiting,
             ran,
             output_bytes,
             outputs,
@@ -2302,13 +2322,53 @@ mod tests {
         let trace = Arc::new(Trace::start());
         runtime.block_on(trace.watched(summed(
             Vec::new(),
-            Arc::new(BTreeMap::new()),
+            (Arc::new(BTreeMap::new()), Vec::new()),
             StoreDir::default(),
         )));
         let waits = trace.finish().unwrap().waits;
         let line = shikumi_testing::job_line_of(include_str!("build.rs"), "let summing =");
         let jobs = jobs_at(&waits, "crates/rust/src/build.rs", line);
         assert!(jobs <= 1, "the sums made {jobs} jobs from build.rs:{line}");
+    }
+
+    // an output an earlier build handed over, whose copy no owner has landed yet, is named as
+    // waiting, never as this build's own. one that has landed is named by neither.
+    #[test]
+    fn a_build_line_tells_what_it_handed_over_from_what_was_waiting() {
+        let directory = tempfile::tempdir().unwrap();
+        let copy = directory.path().join("copy");
+        std::fs::write(&copy, "x").unwrap();
+        let stats = shikumi_cache::CopyStats::of(&copy).unwrap();
+        let row = |name: &str, front: Option<PathBuf>| {
+            let base = format!("00000000000000000000000000000000-{name}");
+            let path = StorePath::from_base_name(&base).unwrap();
+            let row = shikumi_cache::Cached {
+                path: path.clone(),
+                nar_hash: shikumi_derivation::Sha256::from_bytes([1; 32]),
+                bytes: 1,
+                references: Vec::new(),
+                stats: stats.clone(),
+                front,
+            };
+            (path, row)
+        };
+        let rows = [
+            row("landed", None),
+            row("made", Some(copy.clone())),
+            row("waiting", Some(copy.clone())),
+        ];
+        let made = vec![rows[1].0.clone()];
+        let dir = StoreDir::default();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let summed = runtime.block_on(summed(
+            Vec::new(),
+            (Arc::new(BTreeMap::from(rows.clone())), made),
+            dir.clone(),
+        ));
+        assert_eq!(summed.handed, [dir.display(&rows[1].0)]);
+        assert_eq!(summed.waiting, [dir.display(&rows[2].0)]);
     }
 
     // a build tells its user how many outputs it handed the cache by the engine's count. here
@@ -2334,7 +2394,12 @@ mod tests {
             source_bytes: 0,
             rooted_by: RootedBy::Nothing,
             cached: BTreeMap::from([(path, found)]),
-            handed: 2,
+            handed: ["made", "also-made"]
+                .map(|name| {
+                    let base = format!("00000000000000000000000000000000-{name}");
+                    StorePath::from_base_name(&base).unwrap()
+                })
+                .into(),
             seeds: shikumi_engine::Seeds::default(),
             filled: false,
             drained: None,

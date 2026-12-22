@@ -191,12 +191,12 @@ differ.
 ## Versions it reads
 
 The bench names every released trace version, so a record can say which one it read, and reads
-traces of the trace crate's own major, 15.0 to 15.8, since every trace it reads goes through that
+traces of the trace crate's own major, 15.0 to 15.10, since every trace it reads goes through that
 crate's reader. So an older campaign's traces are read by the bench of the commit that measured
 them, while its records, which name the versions they read, still read here.
 
 The bench's records are another matter, since the regression rule compares each row with the last
-campaign's. It reads every record version it can map, 14.0 to 18.6, which share one shape, and each
+campaign's. It reads every record version it can map, 14.0 to 18.7, which share one shape, and each
 record it reads keeps the version it was written at.
 
 - A record before 17.0 can name the steps and the resource 13.0 dropped, `output-wait`, `eviction`

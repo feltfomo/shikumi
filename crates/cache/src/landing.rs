@@ -8,13 +8,13 @@ use std::path::{Path, PathBuf};
 
 use shikumi_derivation::{Hashing, StorePath};
 use shikumi_parallel::rayon::prelude::*;
-use shikumi_state::{Database, lock};
+use shikumi_state::lock;
 
 use crate::index::{CacheRead, CacheWrite};
 use crate::lease::{leased, releasing};
 use crate::names::{put_named, sync_names};
 use crate::sweep::remove;
-use crate::{CacheDir, CacheError, Cached, CopyStats};
+use crate::{Cache, CacheDir, CacheError, Cached, CopyStats};
 
 /// one writer's own directory in the cache's landing directory, where it makes what it then
 /// renames to a stable name or into the leases. what's still in it when the writer is done goes
@@ -68,14 +68,6 @@ pub(crate) enum Landing {
     Full(PathBuf),
 }
 
-/// what a batch's landing came to: each path's, in the order asked, and the landing directory a
-/// whole-filesystem sync ran over, none when every copy was synced on its own.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Landed {
-    pub(crate) each: Vec<Landing>,
-    pub(crate) whole_filesystem: Option<PathBuf>,
-}
-
 #[cfg(test)]
 shikumi_closed::closed_set! {
     /// where a landing stopped, in a test of what a crash there leaves.
@@ -89,12 +81,8 @@ shikumi_closed::closed_set! {
 /// returning what each came to in `paths`' order. a path is recorded landed only once its checked
 /// copy and the names directory are synced, and what a crash leaves the sweep removes, as
 /// docs/architecture/cache.md says.
-pub(crate) fn land(
-    cache: &CacheDir,
-    database: &Database,
-    paths: &[StorePath],
-) -> Result<Landed, CacheError> {
-    land_until(cache, database, paths, None)
+pub(crate) fn land(cache: &Cache, paths: &[StorePath]) -> Result<Vec<Landing>, CacheError> {
+    land_until(cache, paths, None)
 }
 
 /// what checking and copying one path's front-tier copy came to.
@@ -107,17 +95,15 @@ enum Copied {
 }
 
 fn land_until(
-    cache: &CacheDir,
-    database: &Database,
+    Cache {
+        dir: cache,
+        database,
+    }: &Cache,
     paths: &[StorePath],
     #[cfg(test)] stop: Option<Stop>,
     #[cfg(not(test))] _stop: Option<()>,
-) -> Result<Landed, CacheError> {
+) -> Result<Vec<Landing>, CacheError> {
     let mut landings = vec![Landing::Nothing; paths.len()];
-    let done = |each: Vec<Landing>| Landed {
-        each,
-        whole_filesystem: None,
-    };
     cache.make().map_err(CacheError::io(cache.root()))?;
     // taken in one order, so two owners never wait on each other's.
     let mut locking: Vec<&StorePath> = paths.iter().collect();
@@ -193,11 +179,11 @@ fn land_until(
         database.write(move |write| write.forget_cached(&changed))?;
     }
     if checked.is_empty() {
-        return Ok(done(landings));
+        return Ok(landings);
     }
     #[cfg(test)]
     if stop == Some(Stop::Copied) {
-        return Ok(done(landings));
+        return Ok(landings);
     }
     let landed: Vec<(usize, PathBuf, usize)> = releasing(cache, |leased| {
         let mut put = Vec::with_capacity(checked.len());
@@ -244,7 +230,7 @@ fn land_until(
     for (at, front, synced) in landed {
         landings[at] = Landing::Landed { front, synced };
     }
-    Ok(done(landings))
+    Ok(landings)
 }
 
 /// syncs every file and directory of the copy at `copy`, deepest first, and returns how many it
@@ -356,10 +342,8 @@ mod tests {
             fixture.front.parent().unwrap(),
         );
         std::fs::write(changed_front.join("lib.rlib"), "changes").unwrap();
-        let reader = Leasing::new(fixture.cache.clone());
-        reader
-            .read(&fixture.database, std::slice::from_ref(&leased_row.path))
-            .unwrap();
+        let reader = Leasing::new(fixture.both());
+        reader.read(std::slice::from_ref(&leased_row.path)).unwrap();
         let asked = [
             changed.path.clone(),
             path("none"),
@@ -367,9 +351,7 @@ mod tests {
             landing.path.clone(),
         ];
         assert_eq!(
-            land(&fixture.cache, &fixture.database, &asked)
-                .unwrap()
-                .each,
+            land(&fixture.both(), &asked).unwrap(),
             [
                 Landing::Changed,
                 Landing::Nothing,
@@ -388,7 +370,7 @@ mod tests {
 
     // a landed tree is synced copy by copy, never by a sync of its whole filesystem: its root, its
     // nested directory and its two files are each synced before its name, its symlink by the
-    // directory holding it, and the batch says no whole-filesystem sync ran. the count says the
+    // directory holding it. the count says the
     // landing reached each sync, not that the kernel wrote it.
     #[test]
     fn a_landed_tree_syncs_each_of_its_entries_and_not_its_filesystem() {
@@ -399,15 +381,9 @@ mod tests {
         std::fs::write(front.join("nested").join("lib.rmeta"), "rust").unwrap();
         std::os::unix::fs::symlink("lib.rlib", front.join("link")).unwrap();
         let tree = record(&fixture.database, &front, "tree");
-        let landed = land(
-            &fixture.cache,
-            &fixture.database,
-            std::slice::from_ref(&tree.path),
-        )
-        .unwrap();
-        assert_eq!(landed.whole_filesystem, None);
+        let landed = land(&fixture.both(), std::slice::from_ref(&tree.path)).unwrap();
         assert_eq!(
-            landed.each,
+            landed,
             [Landing::Landed {
                 front: front.clone(),
                 synced: 4,
@@ -502,14 +478,13 @@ mod tests {
         for &stop in Stop::ALL {
             let (fixture, cached) = fixture();
             land_until(
-                &fixture.cache,
-                &fixture.database,
+                &fixture.both(),
                 std::slice::from_ref(&cached.path),
                 Some(stop),
             )
             .unwrap();
             consistent(&fixture);
-            sweep(&fixture.cache, &fixture.database).unwrap();
+            sweep(&fixture.both()).unwrap();
             consistent(&fixture);
             assert_eq!(
                 std::fs::read_dir(fixture.cache.landing()).unwrap().count(),

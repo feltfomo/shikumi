@@ -47,6 +47,9 @@ pub struct MemoryStore {
     disk: Option<Disk>,
     /// see [`MemoryStore::opens`].
     opens: std::sync::atomic::AtomicUsize,
+    /// set by [`MemoryStore::stop_after`]: the calls left to run, and who's told of the first past
+    /// them.
+    stop: Mutex<Option<(usize, Arc<Notify>)>>,
     /// set by [`MemoryStore::bound_operations`]. it runs any number at once until then.
     operations: Mutex<Option<NonZeroUsize>>,
 }
@@ -411,6 +414,24 @@ impl MemoryStore {
 
     /// counts a call of `operation`, then waits as its hook says.
     async fn called(&self, operation: Operation) {
+        let stopped = {
+            let mut stop = self
+                .stop
+                .lock()
+                .expect("the store's lock is never poisoned");
+            match &mut *stop {
+                Some((0, told)) => Some(told.clone()),
+                Some((left, _)) => {
+                    *left -= 1;
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(told) = stopped {
+            told.notify_one();
+            return std::future::pending().await;
+        }
         let (delay, pause) = {
             let mut hooks = self.hooks();
             let hook = hooks.entry(operation).or_default();
@@ -446,6 +467,28 @@ impl MemoryStore {
             .iter()
             .filter(|(_, (info, _))| info.references.contains(path))
             .map(|(referrer, _)| referrer.clone())
+            .collect()
+    }
+
+    /// runs the next `calls` operations and never answers one after them, telling what it returns
+    /// of the first. a caller that then drops what it was doing has died right after the last of
+    /// them.
+    pub fn stop_after(&self, calls: usize) -> Arc<Notify> {
+        let told = Arc::new(Notify::new());
+        *self
+            .stop
+            .lock()
+            .expect("the store's lock is never poisoned") = Some((calls, told.clone()));
+        told
+    }
+
+    /// every valid path.
+    pub fn paths(&self) -> BTreeSet<StorePath> {
+        self.paths
+            .lock()
+            .expect("the store's lock is never poisoned")
+            .keys()
+            .cloned()
             .collect()
     }
 

@@ -1773,7 +1773,8 @@
         "15.6",
         "15.7",
         "15.8",
-        "15.9"
+        "15.9",
+        "15.10"
       ]
     },
     "RecordVersion": {
@@ -1783,7 +1784,7 @@
           "const": 18
         },
         "minor": {
-          "const": 6
+          "const": 7
         }
       },
       "additionalProperties": false,

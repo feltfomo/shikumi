@@ -51,12 +51,13 @@ shikumi_contract::closed_set! {
         FifteenSeven = "15.7": "as 15.6, with each busy wait line saying how long its poll's own work ran on its CPU, as its thread's readings bound it, and the read of the daemon processes that served the build a daemon-read span of its own, made only for a trace that's kept, and a keep's commit one keep-commit span with no keep-checkpoint beside it",
         FifteenEight = "15.8": "as 15.7, with each held wait line saying how long its poll ran on its CPU, as its worker's readings bound it",
         FifteenNine = "15.9": "as 15.8, with each unit's line saying what its run again on disk did, after its run in memory failed for want of room: placed what its tool finished, or ran the tool again",
+        FifteenTen = "15.10": "as 15.9, with the build line telling the outputs the build handed the cache from those earlier builds had that it found still waiting to be landed",
     }
 }
 
 impl ReadVersion {
     /// the trace crate's own version.
-    pub const CURRENT: Self = Self::FifteenNine;
+    pub const CURRENT: Self = Self::FifteenTen;
 
     /// whether a trace of this version has a lock line for every lock its build held: one
     /// without any held none it recorded, where an older one says nothing either way.

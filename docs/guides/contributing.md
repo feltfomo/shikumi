@@ -9,7 +9,7 @@ harness in `bench/`, the gate's checks in `tools/repo-check/`, and the reader of
 log in `tools/nixlog/` that the gate and the harness share. The first crates of the core in
 `crates/`: derivation synthesis, the store transport over the worker protocol and the CLI,
 re-addressing and root generations for built outputs, the per-user state database with its
-provenance records, Shikumi's own cache of outputs with the warm manifest, the push path, the
+provenance records, Shikumi's own cache of outputs, the push path, the
 data-parallel pool their CPU-bound batches share, the stat cache the registry and the Rust backend
 hash files through, the engine with its executors, the Rust backend and the builder program its
 units run, and the conformance harness that checks them against every supported Nix. And the

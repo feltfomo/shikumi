@@ -546,6 +546,10 @@ mod tests {
             }
         }
 
+        fn both(&self) -> shikumi_cache::Cache {
+            shikumi_cache::Cache::new(self.cache.clone(), self.database.clone())
+        }
+
         fn locks(&self) -> Locks {
             Locks::at(&self.cache.root().with_file_name("locks"))
         }
@@ -561,8 +565,7 @@ mod tests {
                 None,
                 &self.locks(),
                 Whose::Owner(Some(Caching {
-                    dir: &self.cache,
-                    database: &self.database,
+                    cache: &self.both(),
                     handed: std::slice::from_ref(&self.handed),
                     evicting,
                 })),
@@ -578,12 +581,7 @@ mod tests {
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(shikumi_cache::plan_eviction(
-                    &store,
-                    &self.database,
-                    &self.cache,
-                    Some(0),
-                ))
+                .block_on(shikumi_cache::plan_eviction(&store, &self.both(), Some(0)))
                 .unwrap();
             evicting
         }

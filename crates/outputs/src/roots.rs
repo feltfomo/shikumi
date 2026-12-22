@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use shikumi_derivation::{NarNode, References, SourceAddress, StoreDir, StoreName, StorePath};
 use shikumi_parallel::rayon::prelude::*;
 use shikumi_transport::{
-    GcRoot, SourceNar, StoreTransport, TransportError, is_temporary, make_links,
+    GcRoot, LocalRoots, SourceNar, StoreTransport, TransportError, is_temporary, make_links,
 };
 
 /// the most paths one manifest names. a manifest's references are a row each in the daemon's
@@ -319,8 +319,9 @@ impl Rooted {
 /// whether a generation write may ask the store, and what it asks with.
 pub enum Asking<'a, T: StoreTransport> {
     /// by files alone, as a build writes its own: nothing where the store would have to be
-    /// asked, which is the build's owner's to write.
-    Files,
+    /// asked, which is the build's owner's to write. `local` is where the local daemon's
+    /// registrations are read, none where they can't be.
+    Files { local: Option<LocalRoots> },
     /// through the store where it has to, for a caller that already held some of
     /// [`Generations::rooting`]'s paths in `hold` and found `valid` of them valid, so what it
     /// found isn't asked again.
@@ -334,7 +335,7 @@ pub enum Asking<'a, T: StoreTransport> {
 impl<T: StoreTransport> std::fmt::Debug for Asking<'_, T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Files => "Files",
+            Self::Files { .. } => "Files",
             Self::Store { .. } => "Store",
         })
     }
@@ -347,7 +348,8 @@ pub enum WrittenBy {
     /// finding that held its manifests, or registered its root again, through the store.
     Unchanged { asked: bool },
     /// by files alone: its store tree's top and the root over the tops that stay were the ones
-    /// the directory already named, so it's a link to the same manifest and its lists.
+    /// the directory already named, or none of them has anything in the store. so it's a link and
+    /// its lists.
     Files,
     /// the store was asked: its store tree was held and added, and the root registered.
     Store,
@@ -431,6 +433,8 @@ pub(crate) struct Held {
 }
 
 /// a generation with the top manifest its link names, if it names a path in the store directory.
+/// one with nothing in the store names [`nothing`], which is there to compare and never in the
+/// store.
 pub(crate) struct Linked {
     pub(crate) generation: Generation,
     pub(crate) top: Option<StorePath>,
@@ -709,11 +713,13 @@ impl Generations {
         let Ok(scan) = self.scan() else {
             return Vec::new();
         };
+        let nothing = nothing(dir);
         scan.generations
             .iter()
             .map(|generation| generation.link.clone())
             .chain([self.dir.join(ROOT)])
             .filter_map(|link| target(dir, &link).ok().flatten())
+            .filter(|path| *path != nothing)
             .collect()
     }
 
@@ -735,14 +741,30 @@ impl Generations {
         let identity = Tree::of(dir, rooted.outputs().clone()).await.top().clone();
         let tree = Tree::of(dir, rooted.store_part()).await;
         let held = self.lock(dir, on_wait).await?;
+        let local = match &asking {
+            Asking::Files { local } => local.clone(),
+            Asking::Store { store, .. } => store.local_roots(),
+        };
+        let registered = match held.root {
+            Some(_) => self.registered(local).await?,
+            None => true,
+        };
         let unchanged = match &asking {
-            Asking::Files => self
+            Asking::Files { .. } => self
                 .newest(dir, &held, (&identity, tree.top()))
                 .await
+                .filter(|_| registered)
                 .map(|newest| (newest, false)),
             Asking::Store { store, hold, valid } => {
-                self.unchanged(*store, dir, &held, (&identity, tree.top()), hold, valid)
-                    .await?
+                self.unchanged(
+                    *store,
+                    dir,
+                    (&held, registered),
+                    (&identity, tree.top()),
+                    hold,
+                    valid,
+                )
+                .await?
             }
         };
         if let Some((newest, asked)) = unchanged {
@@ -752,9 +774,21 @@ impl Generations {
                 by: WrittenBy::Unchanged { asked },
             }));
         }
-        if self.root_stays(dir, &held, tree.top()).await.is_some() {
+        let nothing = nothing(dir);
+        let (_, kept) = self.split(&held.generations);
+        let over = root_over(dir, kept, tree.top()).await;
+        let newest = held
+            .generations
+            .last()
+            .and_then(|newest| newest.top.as_ref());
+        let there = *tree.top() == nothing || newest == Some(tree.top());
+        // a root that isn't registered keeps nothing, so what it named may be gone already.
+        if there && (over.is_none() || registered && over == held.root) {
             let top = tree.top().clone();
-            let linking = self.link(dir, held, &top, (&identity, rooted)).await?;
+            let unrooted = over.is_none();
+            let linking = self
+                .link(dir, held, &top, (&identity, rooted), unrooted)
+                .await?;
             return linking.finish(Vec::new(), WrittenBy::Files).await.map(Some);
         }
         let Asking::Store { store, hold, valid } = asking else {
@@ -762,9 +796,14 @@ impl Generations {
         };
         let mut added = Vec::new();
         // the hold keeps the tree until it's rooted here.
-        let top = add_tree(store, dir, tree, hold, &mut added).await?;
+        let top = if *tree.top() == nothing {
+            nothing
+        } else {
+            let top = add_tree(store, dir, tree, hold, &mut added).await?;
+            top.path().clone()
+        };
         let (_, kept) = self.split(&held.generations);
-        let mut tops = named(kept, top.path());
+        let mut tops = named(dir, kept, &top);
         // a kept generation's manifest is held by the root being replaced, unless it's from a
         // writer that died before rooting it. the hold covers that one. if it's valid it stays so
         // until the new root names it. if it isn't, it roots nothing and goes with the next older
@@ -772,43 +811,51 @@ impl Generations {
         let asked: Vec<StorePath> = tops.iter().cloned().collect();
         let valid = held_valid(store, hold, asked, valid).await?;
         tops.retain(|named| valid.contains(named));
-        let root = add_tree(store, dir, Tree::of(dir, tops).await, hold, &mut added).await?;
+        let root = if tops.is_empty() {
+            None
+        } else {
+            let tree = Tree::of(dir, tops).await;
+            Some(add_tree(store, dir, tree, hold, &mut added).await?)
+        };
         let linking = self
-            .link(dir, held, top.path(), (&identity, rooted))
+            .link(dir, held, &top, (&identity, rooted), root.is_none())
             .await?;
         // the new root replaces the old one before any older generation's link goes, so the
         // directory roots a whole set of generations at every moment.
-        store
-            .add_roots(&[GcRoot {
-                link: self.dir.join(ROOT),
-                path: root.path().clone(),
-            }])
-            .await?;
+        if let Some(root) = root {
+            store
+                .add_roots(&[GcRoot {
+                    link: self.dir.join(ROOT),
+                    path: root.path().clone(),
+                }])
+                .await?;
+        }
         linking.finish(added, WrittenBy::Store).await.map(Some)
     }
 
-    /// the root the directory registers, when a generation whose store tree's top is `top`
-    /// leaves it as it is. that's when the newest generation's top is `top`, and the root over
-    /// the tops that would stay is the one the link names. a root is made from a set of tops, so
-    /// generations whose store tops are one path give one root, whatever else differs between them.
-    async fn root_stays(&self, dir: &StoreDir, held: &Held, top: &StorePath) -> Option<StorePath> {
-        let (newest, root) = (held.generations.last()?, held.root.as_ref()?);
-        if newest.top.as_ref() != Some(top) {
-            return None;
-        }
-        let (_, kept) = self.split(&held.generations);
-        (Tree::of(dir, named(kept, top)).await.top() == root).then(|| root.clone())
+    /// whether the daemon's registration of the directory's root points back at its link. a
+    /// worktree moved or copied keeps its link, but the registration names where the link was made,
+    /// so the next collection would drop it and take what it roots. it's taken as registered where
+    /// the registrations can't be read, since nothing could be told by registering it again.
+    async fn registered(&self, local: Option<LocalRoots>) -> Result<bool, TransportError> {
+        let link = self.root_link()?;
+        Ok(match local {
+            Some(local) => shikumi_parallel::blocking(move || local.registered(&link)).await,
+            None => true,
+        })
     }
 
     /// writes the next generation as a link to `top`, with its lists, under `held`, and returns
     /// it with what's left to do: dropping the generations past the keep count, which
-    /// [`Linking::finish`] does once the directory's root names the tops that stay.
+    /// [`Linking::finish`] does once the directory's root names the tops that stay. an `unrooted`
+    /// directory, none of whose kept generations has anything in the store, drops its root too.
     async fn link(
         &self,
         dir: &StoreDir,
         held: Held,
         top: &StorePath,
         (identity, rooted): (&StorePath, &Rooted),
+        unrooted: bool,
     ) -> Result<Linking, TransportError> {
         let number = held
             .generations
@@ -825,6 +872,7 @@ impl Generations {
                     self.dir.join(format!("{LOCAL}{number}")),
                 ]
             })
+            .chain(unrooted.then(|| self.dir.join(ROOT)))
             .collect();
         let local = self.dir.join(format!("{LOCAL}{number}"));
         let local_text = local_list(identity, &rooted.local);
@@ -852,7 +900,7 @@ impl Generations {
         &self,
         store: &T,
         dir: &StoreDir,
-        held: &Held,
+        (held, registered): (&Held, bool),
         (identity, top): (&StorePath, &StorePath),
         hold: &T::Hold,
         valid: &BTreeSet<StorePath>,
@@ -860,31 +908,23 @@ impl Generations {
         let Some(newest) = self.newest(dir, held, (identity, top)).await else {
             return Ok(None);
         };
-        let root = held
-            .root
-            .as_ref()
-            .expect("an unchanged directory has a root");
-        let asked = vec![top.clone(), root.clone()];
+        let Some(root) = &held.root else {
+            return Ok(Some((newest, false)));
+        };
+        let mut asked = vec![root.clone()];
+        if *top != nothing(dir) {
+            asked.push(top.clone());
+        }
+        let wanted = asked.len();
         let holding = !asked.iter().all(|path| valid.contains(path));
         let valid = held_valid(store, hold, asked, valid).await?;
-        if !(valid.contains(top) && valid.contains(root)) {
+        if valid.len() < wanted {
             return Ok(None);
         }
-        // a worktree moved or copied keeps its link, but the daemon's registration names where
-        // the link was made, so the next collection would drop it and take what it roots. a
-        // store whose registrations can't be read here is never asked to register again.
-        let link = self.root_link()?;
-        let registered = match store.local_roots() {
-            Some(local) => {
-                let link = link.clone();
-                shikumi_parallel::blocking(move || local.registered(&link)).await
-            }
-            None => true,
-        };
         if !registered {
             store
                 .add_roots(&[GcRoot {
-                    link,
+                    link: self.root_link()?,
                     path: root.clone(),
                 }])
                 .await?;
@@ -901,10 +941,7 @@ impl Generations {
         held: &Held,
         (identity, top): (&StorePath, &StorePath),
     ) -> Option<Generation> {
-        let (Some((newest, before)), Some(root)) = (held.generations.split_last(), &held.root)
-        else {
-            return None;
-        };
+        let (newest, before) = held.generations.split_last()?;
         let (stale, kept) = self.split(before);
         // a write would drop the stale ones, which is a change.
         if newest.top.as_ref() != Some(top) || !stale.is_empty() {
@@ -918,7 +955,7 @@ impl Generations {
         {
             return None;
         }
-        (Tree::of(dir, named(kept, top)).await.top() == root).then(|| newest.generation.clone())
+        (root_over(dir, kept, top).await == held.root).then(|| newest.generation.clone())
     }
 
     /// the link the directory registers, as the transport makes it: absolute.
@@ -1021,13 +1058,36 @@ async fn held_valid<T: StoreTransport>(
     store.hold(hold, &asked).await
 }
 
-/// the manifests a root names when it keeps `kept` beside the generation whose top is `top`.
-pub(crate) fn named(kept: &[Linked], top: &StorePath) -> BTreeSet<StorePath> {
+/// the manifest that names no path, which a generation with nothing in the store links to. nothing
+/// adds or roots it, so writing such a generation asks the store nothing.
+pub(crate) fn nothing(dir: &StoreDir) -> StorePath {
+    path_of(dir, Vec::new())
+}
+
+/// the manifests a root names when it keeps `kept` beside the generation whose top is `top`: those
+/// with something in the store.
+fn named(dir: &StoreDir, kept: &[Linked], top: &StorePath) -> BTreeSet<StorePath> {
+    let nothing = nothing(dir);
     kept.iter()
         .filter_map(|linked| linked.top.as_ref())
         .chain([top])
+        .filter(|top| **top != nothing)
         .cloned()
         .collect()
+}
+
+/// the manifest the directory's root names when it keeps `kept` beside the generation whose top is
+/// `top`, or none where none of them has anything in the store.
+pub(crate) async fn root_over(
+    dir: &StoreDir,
+    kept: &[Linked],
+    top: &StorePath,
+) -> Option<StorePath> {
+    let tops = named(dir, kept, top);
+    if tops.is_empty() {
+        return None;
+    }
+    Some(Tree::of(dir, tops).await.top().clone())
 }
 
 /// the store path the link at `link` names, if there's a link and it names one in `dir`.
@@ -1321,7 +1381,7 @@ mod tests {
                 .block_on(generations.write_rooted(
                     &dir,
                     rooted,
-                    Asking::<MemoryStore>::Files,
+                    Asking::<MemoryStore>::Files { local: None },
                     |_| {},
                 ))
                 .unwrap()

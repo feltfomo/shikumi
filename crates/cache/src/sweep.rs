@@ -7,11 +7,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use shikumi_derivation::StorePath;
-use shikumi_state::{Database, lock};
+use shikumi_state::lock;
 
 use crate::index::CacheRead;
 use crate::lease::leased;
-use crate::{CacheDir, CacheError};
+use crate::{Cache, CacheError};
 
 /// removes the file or tree at `at`, if anything is there.
 pub(crate) fn remove(at: &Path) -> io::Result<()> {
@@ -28,7 +28,12 @@ pub(crate) fn remove(at: &Path) -> io::Result<()> {
 /// before its record or eviction let its row go. writers, another worktree's owner among them,
 /// may be at work while it runs. docs/architecture/cache.md#the-sweep says how it passes over
 /// them.
-pub(crate) fn sweep(cache: &CacheDir, database: &Database) -> Result<(), CacheError> {
+pub(crate) fn sweep(
+    Cache {
+        dir: cache,
+        database,
+    }: &Cache,
+) -> Result<(), CacheError> {
     let listed = |dir: &Path| -> Result<Vec<PathBuf>, CacheError> {
         match std::fs::read_dir(dir) {
             Ok(entries) => entries
@@ -111,16 +116,19 @@ fn needed(at: &Path, front: Option<&Option<PathBuf>>) -> bool {
 /// no build is handing over, which the owner removes. docs/architecture/cache.md#the-sweep says
 /// why it lists the directories, then reads the leases, then the rows.
 pub(crate) fn unnamed_builds(
-    (cache, handed): (&CacheDir, &[PathBuf]),
-    database: &Database,
+    cache: &Cache,
+    handed: &[PathBuf],
 ) -> Result<Vec<PathBuf>, CacheError> {
-    unnamed_builds_after((cache, handed), database, || {})
+    unnamed_builds_after(cache, handed, || {})
 }
 
 /// [`unnamed_builds`], with `between` run after the leases are read and before the rows are.
 fn unnamed_builds_after(
-    (cache, handed): (&CacheDir, &[PathBuf]),
-    database: &Database,
+    Cache {
+        dir: cache,
+        database,
+    }: &Cache,
+    handed: &[PathBuf],
     between: impl FnOnce(),
 ) -> Result<Vec<PathBuf>, CacheError> {
     let mut builds = Vec::new();
@@ -182,14 +190,10 @@ mod tests {
         std::fs::create_dir_all(build.join("0")).unwrap();
         std::fs::write(build.join("0").join("lib.rlib"), "!<arch>\n").unwrap();
         let handing = lease_dirs(&fixture.cache, std::slice::from_ref(&build)).unwrap();
-        let unnamed = unnamed_builds_after(
-            (&fixture.cache, std::slice::from_ref(&handed)),
-            &fixture.database,
-            || {
-                record(&fixture.database, &build.join("0"), "handing");
-                drop(handing);
-            },
-        )
+        let unnamed = unnamed_builds_after(&fixture.both(), std::slice::from_ref(&handed), || {
+            record(&fixture.database, &build.join("0"), "handing");
+            drop(handing);
+        })
         .unwrap();
         assert_eq!(unnamed, vec![left], "only the directory nothing names goes");
     }
@@ -208,7 +212,7 @@ mod tests {
         let named = fixture.cache.named(&unrecorded);
         std::fs::write(&named, "renamed, not yet recorded").unwrap();
         let holding = lock::take(&fixture.cache.lock(&unrecorded), |_| {}).unwrap();
-        sweep(&fixture.cache, &fixture.database).unwrap();
+        sweep(&fixture.both()).unwrap();
         assert!(
             temporary.exists(),
             "the sweep took a live writer's temporary"
@@ -219,7 +223,7 @@ mod tests {
         let dead = fixture.cache.landing().join("dead");
         std::fs::create_dir(&dead).unwrap();
         std::fs::write(dead.join("copy"), "never finished").unwrap();
-        sweep(&fixture.cache, &fixture.database).unwrap();
+        sweep(&fixture.both()).unwrap();
         assert!(
             !named.exists(),
             "the sweep left a name no row names once its writer let go"

@@ -1,0 +1,70 @@
+# what a build by a5ef237f left in each place, each kind of path once, and two things its sweep of
+# the memory root would take: a directory whose state directory is gone, and one on its way out.
+cache d 755 outputs-v1
+cache f 644 outputs-v1/.building	
+cache f 644 outputs-v1/.building.queue	
+cache f 644 outputs-v1/.upkeep	
+cache d 755 outputs-v1/landing
+cache f 644 outputs-v1/landing.lock	
+cache d 755 outputs-v1/leases
+cache d 755 outputs-v1/locks
+cache d 755 outputs-v1/named
+cache d 755 outputs-v1/named/0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-c0001
+cache f 644 outputs-v1/named/0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-c0001/libc0001.rlib
+cache d 755 outputs-v1/sessions/b3b2d7ea540232f20dd66db1ca8b1407
+cache d 755 outputs-v1/sessions/b3b2d7ea540232f20dd66db1ca8b1407/0062902121f9da9d9ae3122d5f9f46367ae9adf8abedb9913c7586dded76de6f
+cache f 644 outputs-v1/sessions/b3b2d7ea540232f20dd66db1ca8b1407/0062902121f9da9d9ae3122d5f9f46367ae9adf8abedb9913c7586dded76de6f.keeping	
+cache f 644 outputs-v1/sessions/b3b2d7ea540232f20dd66db1ca8b1407/0062902121f9da9d9ae3122d5f9f46367ae9adf8abedb9913c7586dded76de6f.lock	
+cache d 755 outputs-v1/sessions/b3b2d7ea540232f20dd66db1ca8b1407/0062902121f9da9d9ae3122d5f9f46367ae9adf8abedb9913c7586dded76de6f/session
+cache d 755 outputs-v1/sessions/b3b2d7ea540232f20dd66db1ca8b1407/0062902121f9da9d9ae3122d5f9f46367ae9adf8abedb9913c7586dded76de6f/session/c0015-2v7k3pcw64kg0
+cache f 644 outputs-v1/sessions/b3b2d7ea540232f20dd66db1ca8b1407/0062902121f9da9d9ae3122d5f9f46367ae9adf8abedb9913c7586dded76de6f/session/env-reads
+state d 755 engine
+state d 755 engine/engines
+state d 755 engine/root
+state f 644 engine/.set-aside.lock	
+state d 755 handed
+state d 755 handed/3021-0
+state d 755 handed/3021-0/0
+state d 755 handed/3021-0/0/0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-c0001
+state f 644 handed/3021-0/0/0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-c0001/libc0001.rmeta
+state f 644 handed/3021-0/0/0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-c0001/source-reads
+state f 644 state.sqlite
+state f 644 state.sqlite-shm
+state f 644 state.sqlite-wal
+memory f 644 .building	
+memory f 644 .building.queue	
+memory f 644 .lock	
+memory f 644 .upkeep	
+memory d 700 6325e5a34b1c8bcd49c5bba83f82828b-handed
+memory f 644 6325e5a34b1c8bcd49c5bba83f82828b-handed.for	shikumi-memory 3\nbeside\n{state}
+memory d 755 6325e5a34b1c8bcd49c5bba83f82828b-handed/3022-0
+memory d 755 6325e5a34b1c8bcd49c5bba83f82828b-handed/3022-0/0
+memory f 644 6325e5a34b1c8bcd49c5bba83f82828b-handed/3022-0/0/node
+memory d 700 93d05388766598643571b27056ff5ef8-engine
+memory f 644 93d05388766598643571b27056ff5ef8-engine.for	shikumi-memory 3\nbeside\n{state}
+memory d 700 0123456789abcdef0123456789abcdef-engine
+memory f 644 0123456789abcdef0123456789abcdef-engine.for	shikumi-memory 3\nbeside\n/gone/state/shikumi
+memory d 700 .going-3023-0
+memory f 644 .going-3023-0/left
+worktree d 755 plans
+worktree f 644 plans/default.json
+worktree d 755 roots
+worktree l 777 roots/generation-1	/nix/store/0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-roots
+worktree l 777 roots/root	/nix/store/0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-roots
+worktree f 644 roots/ingest.lock	
+worktree f 644 roots/ingest.log	
+worktree f 644 roots/local-1
+worktree f 644 roots/lock	
+worktree f 644 roots/running.lock	
+worktree d 755 sources
+worktree f 644 sources/boot
+worktree d 755 sources/files
+worktree f 444 sources/files/0062902121f9da9d9ae3122d5f9f46367ae9adf8abedb9913c7586dded76de6f
+worktree d 755 sources/making
+worktree f 644 sources/nars.json
+worktree f 644 sources/stat.json
+worktree f 644 sources/stat.used
+worktree d 755 sources/trees
+worktree d 755 sources/trees/0062902121f9da9d9ae3122d5f9f46367ae9adf8abedb9913c7586dded76de6f
+worktree f 444 sources/trees/0062902121f9da9d9ae3122d5f9f46367ae9adf8abedb9913c7586dded76de6f/Cargo.toml
+worktree f 644 sources/trees.lock	

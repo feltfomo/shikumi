@@ -14,10 +14,10 @@ contract a build's every reader shares, so its lines are described here.
 | Evaluation answer `shikumi.evaluation` | JSON with a schema, `evaluation.schema.json` version 1.0 | the declaration layer's `produce.nix`, for each evaluation | the producer, which assembles the serialized declarations from the answers | Current |
 | Lock `shikumi.lock` | JSON lines, one artifact per line, sorted and sharded, with `lock.schema.json` for `lock.json` and `lock-entry.schema.json` for a line, version 1.0 | `shikumi-lock` | the producer, reviewers, grep | Current |
 | Toolchain context `shikumi.toolchain-context` | JSON with a schema, `toolchain-context.schema.json` version 1.0, unpublished | `shikumi-registry`'s producer, from the catalog | backends and shells, once they exist | Current |
-| Build trace | JSON lines with a schema, `trace.schema.json` version 15.8, which reads 15.0 to 15.8, each minor additive | core | benchmarks, profiling tools | Current |
+| Build trace | JSON lines with a schema, `trace.schema.json` version 15.10, which reads 15.0 to 15.10, each minor additive | core | benchmarks, profiling tools | Current |
 | Additions journal | JSON lines with a schema, `journal.schema.json` version 1.0, beside a build's trace with `.added` after its name, appended as each store path is added and removed once the trace is written | core | `shikumi-bench journal`, which lists the store paths a build ended before it wrote its trace added | Current |
 | Cache manifest | JSON with a schema | core | core on other machines | Accepted target |
-| Benchmark record | JSON lines with a schema, `record.schema.json` version 18.6, which reads 14.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims | Current |
+| Benchmark record | JSON lines with a schema, `record.schema.json` version 18.7, which reads 14.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims | Current |
 | Operation counts | JSON lines with a schema, `counts.schema.json` version 1.2, which reads 1.0 | benchmark harness | the bar's verdict, every report of a build's filesystem, mount and connection work | Current |
 | Cargo critical path | JSON lines with a schema, `cargo-path.schema.json` version 6.0 | benchmark harness | every report setting Shikumi's critical path beside Cargo's | Current |
 | Overhead fixture graph | JSON with a schema, `overhead-units.schema.json` version 4.0, which writes its version as `{"major", "minor"}` like every other contract | benchmark harness | the execution measurement | Current |
@@ -172,7 +172,8 @@ seeded with, since a session is kept after its unit's line.
 
 The line names every store path it added: the engine records each where it adds it or has it built,
 and the paths its roots' links gained, so a measurement can delete what each of its jobs made. It
-names the outputs it handed Shikumi's cache and how it placed its executables, and an owner's names
+names the outputs it handed Shikumi's cache, the ones earlier builds handed over that it used while
+they still waited to be landed, and how it placed its executables, and an owner's names
 what it copied to the cache's disk tier. A build that fails still writes its trace, ending in a
 failed line that names what it added before it stopped. A trace whose steps break its rules is
 written as its header and that failed line alone, since what the build added is in the store

@@ -5,21 +5,18 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use shikumi_derivation::StorePath;
-use shikumi_state::Database;
 use shikumi_state::lane::{Halt, Quiet};
 
 use crate::evict::evict_one;
 use crate::index::CacheRead;
 use crate::landing::{Landing, land};
 use crate::sweep::{sweep, unnamed_builds};
-use crate::{CacheDir, Evicted, Evicting};
+use crate::{Cache, Evicted, Evicting};
 
 /// the cache an owner's upkeep lands, sweeps and evicts from.
 #[derive(Debug, Clone, Copy)]
 pub struct Caching<'a> {
-    pub dir: &'a CacheDir,
-    /// the database the cache's index is in.
-    pub database: &'a Database,
+    pub cache: &'a Cache,
     /// the front tier's directories, each holding each build's handed copies in one of its own.
     pub handed: &'a [PathBuf],
     /// what [`crate::plan_eviction`] chose to let go.
@@ -38,7 +35,8 @@ impl Caching<'_> {
         landed: &mut u64,
     ) -> Result<(), Halt> {
         let rows = quiet.step(|| {
-            self.database
+            self.cache
+                .database
                 .read(|read| read.cached_in_front())
                 .map_err(io::Error::other)
         })?;
@@ -46,9 +44,8 @@ impl Caching<'_> {
         // waits for no more than one batch's copies.
         for batch in rows.chunks(shikumi_parallel::threads()) {
             let paths: Vec<StorePath> = batch.iter().map(|row| row.path.clone()).collect();
-            let landings =
-                quiet.step(|| land(self.dir, self.database, &paths).map_err(io::Error::other))?;
-            for (row, landing) in batch.iter().zip(landings.each) {
+            let landings = quiet.step(|| land(self.cache, &paths).map_err(io::Error::other))?;
+            for (row, landing) in batch.iter().zip(landings) {
                 match landing {
                     Landing::Landed { front, .. } => {
                         *landed = landed.saturating_add(row.bytes);
@@ -71,8 +68,7 @@ impl Caching<'_> {
     /// leases stays for a later owner. what went is added to `evicted`.
     pub fn evict(&self, quiet: &Quiet, evicted: &mut Evicted) -> Result<(), Halt> {
         for evicting in self.evicting {
-            let gone = quiet
-                .step(|| evict_one(self.dir, self.database, evicting).map_err(io::Error::other))?;
+            let gone = quiet.step(|| evict_one(self.cache, evicting).map_err(io::Error::other))?;
             if gone {
                 let path = evicting.copy.path.clone();
                 if evicting.to_store {
@@ -92,10 +88,9 @@ impl Caching<'_> {
         quiet: &Quiet,
         remove: impl Fn(&Path) -> Result<(), Halt>,
     ) -> Result<(), Halt> {
-        quiet.step(|| sweep(self.dir, self.database).map_err(io::Error::other))?;
-        let unnamed = quiet.step(|| {
-            unnamed_builds((self.dir, self.handed), self.database).map_err(io::Error::other)
-        })?;
+        quiet.step(|| sweep(self.cache).map_err(io::Error::other))?;
+        let unnamed =
+            quiet.step(|| unnamed_builds(self.cache, self.handed).map_err(io::Error::other))?;
         for build in unnamed {
             remove(&build)?;
         }

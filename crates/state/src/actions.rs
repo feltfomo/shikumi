@@ -9,13 +9,32 @@ use std::collections::HashMap;
 use rusqlite::OptionalExtension;
 use shikumi_derivation::StorePath;
 
-use shikumi_contract::Provenance;
-
-use crate::StateError;
 use crate::database::{Read, Write};
-use crate::provenance::Column;
+use crate::{Binding, Origin, StateError};
 
 impl Read<'_> {
+    /// what vouches for the binding of each of `derivations`, for those the index has.
+    pub fn origins<'p>(
+        &self,
+        derivations: impl IntoIterator<Item = &'p StorePath>,
+    ) -> Result<HashMap<StorePath, Origin>, StateError> {
+        let mut statement = self
+            .connection
+            .prepare_cached("SELECT origin FROM actions WHERE derivation = ?1")
+            .map_err(self.fail("prepare an origin lookup"))?;
+        let mut found = HashMap::new();
+        for derivation in derivations {
+            let origin = statement
+                .query_row([derivation.base_name()], |row| row.get(0))
+                .optional()
+                .map_err(self.fail("look up a binding's origin"))?;
+            if let Some(origin) = origin {
+                found.insert(derivation.clone(), origin);
+            }
+        }
+        Ok(found)
+    }
+
     /// the output each of `derivations` gave, for those the index has.
     pub fn actions<'p>(
         &self,
@@ -134,26 +153,20 @@ impl Read<'_> {
 }
 
 impl Write<'_> {
-    /// records the output each derivation gave, replacing what an earlier build recorded. so a
-    /// unit whose output wasn't reproducible has the address its latest build gave. the one
-    /// exception keeps the index on bytes a sandbox built. an output recorded as asserted, such as
-    /// a seeded run's, never replaces one recorded as built. an output with no record yet replaces
-    /// as any other does, since a derivation records its own address in the same transaction
-    /// after this.
+    /// records each binding, replacing what an earlier build of its derivation recorded. so a unit
+    /// whose output wasn't reproducible has the address its latest build gave. the one exception is
+    /// a binding worth less than the one recorded, such as a seeded run's over a daemon's build,
+    /// which never replaces it. what a binding is worth is its own origin, never its output's
+    /// record: another action's build of the same bytes says nothing of this one.
     ///
-    /// a derivation whose built output meets another output that isn't asserted is marked
-    /// irreproducible, since two of its builds gave different bytes. an asserted output differing
-    /// from a built one says nothing of the derivation, since a seeded run differs from a cold
-    /// build by design.
-    pub fn record_actions(&self, entries: &[(StorePath, StorePath)]) -> Result<(), StateError> {
+    /// a derivation whose built output meets another built output is marked irreproducible, since
+    /// two of its builds gave different bytes. an asserted output differing from a built one says
+    /// nothing of the derivation, since a seeded run differs from a cold build by design.
+    pub fn record_actions(&self, bindings: &[Binding]) -> Result<(), StateError> {
         self.writing(crate::durability::Kind::Actions, |statements| {
             let mut rebuilt = statements.prepare(
                 "prepare a rebuilt action lookup",
-                "SELECT 1 FROM actions JOIN outputs ON outputs.path = actions.output
-                     WHERE actions.derivation = ?1 AND actions.output != ?2
-                         AND outputs.provenance = ?3
-                         AND NOT EXISTS (SELECT 1 FROM outputs
-                             WHERE outputs.path = ?2 AND outputs.provenance = ?4)",
+                "SELECT 1 FROM actions WHERE derivation = ?1 AND output != ?2 AND origin != ?3",
             )?;
             let mut gave = statements.prepare(
                 "prepare an output's derivation",
@@ -162,29 +175,29 @@ impl Write<'_> {
             )?;
             let mut statement = statements.prepare(
                 "prepare an action entry",
-                "INSERT INTO actions (derivation, output) VALUES (?1, ?2)
-                     ON CONFLICT (derivation) DO UPDATE SET output = excluded.output
-                     WHERE NOT (
-                         EXISTS (SELECT 1 FROM outputs
-                             WHERE outputs.path = actions.output AND outputs.provenance = ?3)
-                         AND EXISTS (SELECT 1 FROM outputs
-                             WHERE outputs.path = excluded.output AND outputs.provenance = ?4)
-                     )",
+                "INSERT INTO actions (derivation, output, origin) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (derivation) DO UPDATE
+                         SET output = excluded.output, origin = excluded.origin
+                     WHERE excluded.origin >= actions.origin",
             )?;
-            let (built, asserted) = (Column(Provenance::Built), Column(Provenance::Asserted));
-            for (derivation, output) in entries {
-                let params =
-                    rusqlite::params![derivation.base_name(), output.base_name(), built, asserted];
-                if rebuilt
-                    .exists(params)
-                    .map_err(self.fail("look up a rebuilt action"))?
+            for Binding {
+                derivation,
+                output,
+                origin,
+            } in bindings
+            {
+                let (derived, gives) = (derivation.base_name(), output.base_name());
+                if *origin != Origin::Asserted
+                    && rebuilt
+                        .exists(rusqlite::params![derived, gives, Origin::Asserted])
+                        .map_err(self.fail("look up a rebuilt action"))?
                 {
                     self.mark_irreproducible(derivation, crate::Evidence::Rebuilt)?;
                 }
                 statement
-                    .execute(params)
+                    .execute(rusqlite::params![derived, gives, origin])
                     .map_err(self.fail("record an action"))?;
-                gave.execute([derivation.base_name(), output.base_name()])
+                gave.execute([derived, gives])
                     .map_err(self.fail("record an output's derivation"))?;
             }
             Ok(())
@@ -247,137 +260,147 @@ impl Write<'_> {
 
 #[cfg(test)]
 mod tests {
-    use crate::Database;
+    use shikumi_derivation::Sha256;
 
     use super::*;
+    use crate::{
+        Database, Evidence, Facts, OutputRecord, Provenance, Redistribution, Reproducibility,
+    };
 
     fn path(name: &str) -> StorePath {
         StorePath::from_base_name(&format!("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-{name}")).unwrap()
     }
 
-    // an asserted output, such as a seeded run's, never takes a built output's place in the
-    // index. it replaces an asserted one, as the latest build's does.
-    #[test]
-    fn an_asserted_output_never_replaces_a_built_one_in_the_index() {
-        use crate::{Facts, OutputRecord, Provenance, Redistribution};
-        use shikumi_derivation::Sha256;
-        let directory = tempfile::tempdir().unwrap();
-        let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
-        let (drv, other) = (path("unit.drv"), path("other.drv"));
-        let record = |name: &str, provenance| OutputRecord {
-            path: path(name),
-            facts: Facts {
-                provenance,
-                nar_hash: Sha256::from_bytes([1; 32]),
-                redistribution: Redistribution::Allowed,
-                family: None,
-                home: crate::Home::Store,
-            },
-        };
-        let records = vec![
-            record("built", Provenance::Built),
-            record("first", Provenance::Asserted),
-            record("seeded", Provenance::Asserted),
-        ];
-        let entries = vec![(drv.clone(), path("built")), (other.clone(), path("first"))];
-        database
-            .write(move |write| {
-                write.record_outputs(&records)?;
-                write.record_actions(&entries)
-            })
-            .unwrap();
-        let seeded = vec![
-            (drv.clone(), path("seeded")),
-            (other.clone(), path("seeded")),
-        ];
-        database
-            .write(move |write| write.record_actions(&seeded))
-            .unwrap();
-        let found = database
-            .read(|read| read.actions(&[drv.clone(), other.clone()]))
-            .unwrap();
-        assert_eq!(
-            found,
-            HashMap::from([(drv, path("built")), (other, path("seeded"))]),
-            "a seeded output took a built one's place in the action index"
-        );
+    /// a database, and the build of `derivation` that gave `output`, vouched for by `origin`,
+    /// recorded in it.
+    struct World {
+        _directory: tempfile::TempDir,
+        database: Database,
     }
 
-    // a derivation whose built output meets another built output in the index gave two builds
-    // different bytes, and is marked, the new output recorded with no record yet as a derivation's
-    // build does. a later build that gives the first bytes again leaves the mark. an asserted
-    // output meeting a built one, as a seeded run's does and as a confirmation that found other
-    // bytes then replaces, marks nothing. a seeded run differs from a cold build by design.
-    #[test]
-    fn two_built_outputs_of_one_derivation_mark_it_and_an_asserted_one_never_does() {
-        use crate::{Evidence, Facts, OutputRecord, Provenance, Redistribution, Reproducibility};
-        use shikumi_derivation::Sha256;
-        let directory = tempfile::tempdir().unwrap();
-        let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
-        let (clock, seeded) = (path("clock.drv"), path("seeded.drv"));
-        let record = |name: &str, provenance| OutputRecord {
-            path: path(name),
-            facts: Facts {
-                provenance,
-                nar_hash: Sha256::from_bytes([1; 32]),
-                redistribution: Redistribution::Allowed,
-                family: None,
-                home: crate::Home::Store,
-            },
-        };
-        let records = vec![
-            record("clock-1", Provenance::Built),
-            record("seeded-asserted", Provenance::Asserted),
-        ];
-        let (c, s) = (clock.clone(), seeded.clone());
-        database
-            .write(move |write| {
-                write.record_outputs(&records)?;
-                write.record_actions(&[(c, path("clock-1")), (s, path("seeded-asserted"))])
-            })
-            .unwrap();
-        let (c, s) = (clock.clone(), seeded.clone());
-        database
-            .write(move |write| {
-                write.record_actions(&[(c, path("clock-2")), (s, path("seeded-built"))])?;
-                write.record_outputs(&[
-                    record("clock-2", Provenance::Built),
-                    record("seeded-built", Provenance::Built),
-                ])
-            })
-            .unwrap();
-        let c = clock.clone();
-        database
-            .write(move |write| {
-                write.record_outputs(&[record("clock-1", Provenance::Built)])?;
-                write.record_actions(&[(c, path("clock-1"))])
-            })
-            .unwrap();
-        let (c, s) = (clock.clone(), seeded.clone());
-        let found = database
-            .read(move |read| read.reproducibility([&c, &s]))
-            .unwrap();
-        assert_eq!(
-            found,
-            HashMap::from([(clock, Reproducibility::Irreproducible(Evidence::Rebuilt))]),
-            "the clock's two builds aren't marked, or the seeded unit is"
-        );
-    }
+    impl World {
+        fn new() -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+            Self {
+                _directory: directory,
+                database,
+            }
+        }
 
-    #[test]
-    fn an_action_finds_the_output_its_latest_build_gave() {
-        let directory = tempfile::tempdir().unwrap();
-        let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
-        let (drv, other) = (path("unit.drv"), path("other.drv"));
-        for output in ["first", "second"] {
-            let entry = (drv.clone(), path(output));
-            database
-                .write(move |write| write.record_actions(&[entry]))
+        fn gave(&self, derivation: &str, output: &str, origin: Origin) {
+            let binding = Binding {
+                derivation: path(derivation),
+                output: path(output),
+                origin,
+            };
+            self.database
+                .write(move |write| write.record_actions(&[binding]))
                 .unwrap();
         }
-        let found = database
-            .read(|read| read.actions(&[drv.clone(), other]))
+
+        /// the output `derivation` is bound to, by name, and what vouches for it.
+        fn bound(&self, derivation: &str) -> (String, Origin) {
+            let derivation = path(derivation);
+            let (outputs, origins) = self
+                .database
+                .read(|read| Ok((read.actions([&derivation])?, read.origins([&derivation])?)))
+                .unwrap();
+            (outputs[&derivation].name().to_owned(), origins[&derivation])
+        }
+
+        fn marked(&self, derivation: &str) -> bool {
+            let derivation = path(derivation);
+            self.database
+                .read(|read| read.reproducibility([&derivation]))
+                .unwrap()
+                .get(&derivation)
+                == Some(&Reproducibility::Irreproducible(Evidence::Rebuilt))
+        }
+    }
+
+    // a binding is replaced by one worth as much or more, as the latest build's, and never by one
+    // worth less, whichever output each names.
+    #[test]
+    fn a_binding_is_never_replaced_by_one_worth_less() {
+        for (at, &earlier) in Origin::ALL.iter().enumerate() {
+            for (later_at, &later) in Origin::ALL.iter().enumerate() {
+                let world = World::new();
+                world.gave("unit.drv", "first", earlier);
+                world.gave("unit.drv", "second", later);
+                let expected = if later_at >= at {
+                    ("second".to_owned(), later)
+                } else {
+                    ("first".to_owned(), earlier)
+                };
+                assert_eq!(
+                    world.bound("unit.drv"),
+                    expected,
+                    "{later:?} over {earlier:?}"
+                );
+            }
+        }
+    }
+
+    // another action's build of the same bytes makes their record built and says nothing of this
+    // action's binding. it stays asserted, so its own next run replaces it, and a daemon's build of
+    // this action that gives other bytes is its first build, not a second that disagrees.
+    #[test]
+    fn a_built_record_on_the_same_bytes_leaves_an_asserted_binding_asserted() {
+        let world = World::new();
+        world
+            .database
+            .write(|write| {
+                write.record_outputs(&[OutputRecord {
+                    path: path("same"),
+                    facts: Facts {
+                        provenance: Provenance::Built,
+                        nar_hash: Sha256::from_bytes([1; 32]),
+                        redistribution: Redistribution::Allowed,
+                        family: None,
+                        home: crate::Home::Store,
+                    },
+                }])
+            })
             .unwrap();
-        assert_eq!(found, HashMap::from([(drv, path("second"))]));
+        world.gave("another.drv", "same", Origin::Unshown);
+        world.gave("unit.drv", "same", Origin::Asserted);
+        assert_eq!(world.bound("unit.drv").1, Origin::Asserted);
+        world.gave("unit.drv", "later", Origin::Asserted);
+        assert_eq!(
+            world.bound("unit.drv"),
+            ("later".to_owned(), Origin::Asserted),
+            "an asserted binding took its output's record for its own"
+        );
+        world.gave("unit.drv", "same", Origin::Asserted);
+        world.gave("unit.drv", "built", Origin::Unshown);
+        assert!(
+            !world.marked("unit.drv"),
+            "one build of an action was counted as two that disagree"
+        );
+    }
+
+    // a derivation two of whose builds gave different bytes is marked, and a later build that gives
+    // the first bytes again leaves the mark. an asserted output meeting a built one marks nothing.
+    #[test]
+    fn two_built_outputs_of_one_derivation_mark_it_and_an_asserted_one_never_does() {
+        let world = World::new();
+        world.gave("clock.drv", "clock-1", Origin::Unshown);
+        world.gave("clock.drv", "clock-1", Origin::Unshown);
+        assert!(
+            !world.marked("clock.drv"),
+            "the same bytes twice were marked"
+        );
+        world.gave("clock.drv", "clock-2", Origin::Unshown);
+        assert!(world.marked("clock.drv"));
+        world.gave("clock.drv", "clock-1", Origin::Unshown);
+        assert!(
+            world.marked("clock.drv"),
+            "a matching build cleared the mark"
+        );
+        world.gave("seeded.drv", "seeded", Origin::Asserted);
+        world.gave("seeded.drv", "built", Origin::Unshown);
+        world.gave("seeded.drv", "seeded", Origin::Asserted);
+        assert!(!world.marked("seeded.drv"));
     }
 }

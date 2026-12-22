@@ -169,16 +169,17 @@ fn cost(length: usize) -> (u64, usize) {
     (database.writes(), store.calls(Operation::QueryPathInfo))
 }
 
-// a unit's build is recorded by its output's provenance, its address's entry and its action's
-// entry. every commit waits for the disk behind one lock, so a unit takes one write and one
+// a unit's `.drv` and output are recorded as store paths before the `.drv` is added. its output's
+// provenance, its address's entry, its action's entry and its copy's record are written before the
+// copy is. every commit waits for the disk behind one lock, so a unit makes those two and one
 // path-info query, whatever the build around it costs.
 #[test]
-fn a_derivation_unit_writes_its_state_once_and_asks_for_its_path_info_once() {
+fn a_derivation_unit_commits_once_before_each_add_and_asks_for_its_path_info_once() {
     let (short_writes, short_queries) = cost(1);
     let (long_writes, long_queries) = cost(4);
     let writes = (long_writes - short_writes) / 3;
     let queries = (long_queries - short_queries) / 3;
-    assert_eq!(writes, 1, "a derivation unit made {writes} state writes");
+    assert_eq!(writes, 2, "a derivation unit made {writes} state writes");
     assert_eq!(
         queries, 1,
         "a derivation unit asked for its output's path info {queries} times"

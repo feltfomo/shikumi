@@ -6,7 +6,7 @@
 //! the address is computed here, with the same code that computes every other path. re-addressing
 //! owns its addresses' provenance.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::io;
 use std::pin::Pin;
@@ -95,21 +95,24 @@ pub async fn readdress<T: StoreTransport>(
 ) -> Result<Vec<Readdressed>, ReaddressError> {
     let infos = store.query_path_info(outputs).await?;
     let (readdressed, ()) =
-        readdress_with(store, dir, database, infos, hold, |_, _| Ok(())).await?;
+        readdress_with(store, dir, database, infos, hold, |_, _, _| Ok(())).await?;
     Ok(readdressed)
 }
 
-/// [`readdress`] for outputs whose path info the caller already has, with `within` run in the
-/// same write transaction as the records the addresses carry, before them. it sees the addresses
-/// in input order. a caller that records its outputs makes one transaction and one path-info
-/// query per batch this way, where recording them first would make two of each.
+/// [`readdress`] for outputs whose path info the caller already has, with `within` run in the same
+/// write transaction as the records the addresses carry, before them. it sees the addresses in
+/// input order, and which of them the store has already, so the caller can record what's about to
+/// be added in the same transaction too. a caller that records its outputs makes one transaction
+/// and one path-info query per batch this way, where recording them first would make two of each.
 pub async fn readdress_with<T, R>(
     store: &T,
     dir: &StoreDir,
     database: &Database,
     infos: Vec<PathInfo>,
     hold: &T::Hold,
-    within: impl FnOnce(&Write<'_>, &[SourceAddress]) -> Result<R, StateError> + Send + 'static,
+    within: impl FnOnce(&Write<'_>, &[SourceAddress], &BTreeSet<StorePath>) -> Result<R, StateError>
+    + Send
+    + 'static,
 ) -> Result<(Vec<Readdressed>, R), ReaddressError>
 where
     T: StoreTransport,
@@ -127,27 +130,27 @@ where
     if !refusing.is_empty() {
         return Err(ReaddressError::SelfReference(refusing));
     }
-    // each address is recorded with its output's record before the daemon holds it, so an
-    // asserted output's bytes stay asserted under their new path. a valid content-addressed path
+    let paths: Vec<StorePath> = addresses
+        .iter()
+        .map(|address| address.path().clone())
+        .collect();
+    let valid = store.hold(hold, &paths).await?;
+    // each address is recorded with its output's record before it's added, so an asserted output's
+    // bytes stay asserted under their new path. a valid content-addressed path
     // without a record is one the push path lets through.
     let carried: Vec<(StorePath, StorePath)> = outputs
         .iter()
         .zip(&addresses)
         .map(|(output, address)| (output.clone(), address.path().clone()))
         .collect();
-    let seen = addresses.clone();
+    let (seen, had) = (addresses.clone(), valid.clone());
     let within = database
         .write_blocking(move |write| {
-            let within = within(write, &seen)?;
+            let within = within(write, &seen, &had)?;
             write.carry(&carried)?;
             Ok(within)
         })
         .await?;
-    let paths: Vec<StorePath> = addresses
-        .iter()
-        .map(|address| address.path().clone())
-        .collect();
-    let valid = store.hold(hold, &paths).await?;
     let counters: Vec<Arc<AtomicU64>> = infos.iter().map(|_| Arc::default()).collect();
     // two outputs with the same bytes and name share an address. its bytes go once.
     let mut sending = HashSet::new();

@@ -7,6 +7,7 @@
 //! and how its transactions and its committer work.
 
 mod actions;
+mod clock;
 mod commit;
 mod database;
 mod durability;
@@ -16,6 +17,7 @@ pub mod lane;
 pub mod lock;
 pub mod locks;
 pub mod memory;
+mod origin;
 mod provenance;
 mod reads;
 mod reproducibility;
@@ -26,10 +28,12 @@ mod warm;
 
 use std::path::{Path, PathBuf};
 
+pub use clock::WallClock;
 pub use commit::WriteTimes;
 pub use database::{Busy, Contention, Database, Read, Statements, Write};
 pub use durability::{Durability, Kind};
 pub use error::StateError;
+pub use origin::{Binding, Origin};
 pub use provenance::{Confirmation, Facts, Home, OutputRecord, Redistribution};
 pub use reads::{Recorded, SourceReads};
 pub use reproducibility::{Evidence, Reproducibility};
@@ -42,6 +46,10 @@ pub use shikumi_stat::Boot;
 /// macOS.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateDir(PathBuf);
+
+/// the state database's file, in a generation's own directory. the binaries from before generations
+/// have theirs under the same name, right in the directory every generation shares.
+const DATABASE: &str = "state.sqlite";
 
 impl StateDir {
     pub fn new(root: impl Into<PathBuf>) -> Self {
@@ -88,19 +96,21 @@ impl StateDir {
         self.0.with_file_name("locks")
     }
 
+    /// whether the user has a state database from before generations and none of this one's yet. so
+    /// the build that finds this is the first of the generation, and none of what the older one
+    /// built is read. it's no longer so once this generation's database is opened.
+    pub fn starts_over(&self) -> bool {
+        self.0.with_file_name(DATABASE).is_file() && !self.database().exists()
+    }
+
     pub fn database(&self) -> PathBuf {
-        self.0.join("state.sqlite")
+        self.0.join(DATABASE)
     }
 
     /// the engine's own directory, for the owned sandbox's root and its runs' outputs. each run
     /// names its directory by its process, so commands in different worktrees share it.
     pub fn engine(&self) -> PathBuf {
         self.0.join("engine")
-    }
-
-    /// where the warm manifest's root generations live.
-    pub fn warm_roots(&self) -> PathBuf {
-        self.0.join("roots").join("warm")
     }
 
     /// where a build moves what it hands the cache's owner to land. it's beside the engine's run
@@ -172,6 +182,30 @@ mod tests {
         assert_eq!(dir(Some("work/state")), from_home);
         assert_eq!(dir(Some("")), from_home);
         assert_eq!(dir(None), from_home);
+    }
+
+    // only the first build of the generation starts over, and only where an older version built.
+    #[test]
+    fn only_the_generation_s_first_build_after_an_older_one_starts_over() {
+        let home = tempfile::tempdir().unwrap();
+        let state = StateDir::in_state_home(home.path());
+        assert!(
+            !state.starts_over(),
+            "a user new to Shikumi has nothing to lose"
+        );
+        let shared = home.path().join("shikumi");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("state.sqlite"), "an older version's").unwrap();
+        assert!(state.starts_over());
+        drop(Database::open(&state.database()).unwrap());
+        assert!(
+            !state.starts_over(),
+            "a later build says it starts over too"
+        );
+        assert_eq!(
+            std::fs::read_to_string(shared.join("state.sqlite")).unwrap(),
+            "an older version's"
+        );
     }
 
     // a relative cache home is ignored as an unset or empty one is, and the home comes from `HOME`.

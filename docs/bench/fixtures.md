@@ -70,7 +70,7 @@ Cargo command `shikumi build` plans that selection from.
 
 ## The result record
 
-The result record is one JSON line per measured build, in a published schema at version 18.6.
+The result record is one JSON line per measured build, in a published schema at version 18.7.
 
 ### What a row names
 

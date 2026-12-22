@@ -30,6 +30,12 @@ leave one copy and one name.
 | an evicted output the store holds | becomes the store's |
 | landing and eviction | only while none of the user's builds runs |
 
+## When a version starts over
+
+A new version of Shikumi can start a generation: a cache, a state and roots of its own, which no
+other generation reads or removes. A user's first build of it starts cold, and says so once. Older
+versions keep working beside it, with what they built.
+
 ## When it can't
 
 A copy that fails its check against its record is forgotten and its unit runs again. A disk that

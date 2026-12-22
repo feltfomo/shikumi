@@ -323,6 +323,7 @@ fn find<P: Plan>(
     key: Option<&Sha256>,
     actions: &mut HashMap<StorePath, StorePath>,
     reads: &HashMap<Sha256, Vec<Recorded>>,
+    now_ms: i64,
 ) -> Option<Found> {
     if let Some(output) = actions.remove(drv.path()) {
         return Some(Found::Action(output));
@@ -335,7 +336,7 @@ fn find<P: Plan>(
     Some(Found::SourceReads {
         key: *key,
         output: record.reads.output.clone(),
-        due: record.due(now_ms()),
+        due: record.due(now_ms),
     })
 }
 
@@ -391,15 +392,6 @@ fn looked_up(
         read.source_reads(&keys)?
     };
     Ok((actions, reads))
-}
-
-/// the time now, as the source-reads index records it.
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| {
-            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
-        })
 }
 
 /// a unit's end of a pair the walk didn't reuse, through which the pair decides as one and, in the
@@ -718,7 +710,7 @@ impl Homes {
     fn copies(&self) -> BTreeMap<StorePath, PathBuf> {
         self.cached
             .iter()
-            .map(|(path, row)| (path.clone(), row.copy(self.leasing.cache())))
+            .map(|(path, row)| (path.clone(), row.copy(self.leasing.dir())))
             .collect()
     }
 }
@@ -726,8 +718,7 @@ impl Homes {
 /// the homes of `paths`, as [`shikumi_cache::Leasing::homes`] resolves them under `leasing`.
 /// the lease keeps every copy the build found from being released from under it. each row's copy
 /// is then checked against its stats on the pool, since a wide build reuses thousands.
-async fn homes<T>(
-    core: &Core<T>,
+async fn homes(
     leasing: Arc<shikumi_cache::Leasing>,
     paths: Vec<StorePath>,
 ) -> Result<Homes, EngineError> {
@@ -738,9 +729,8 @@ async fn homes<T>(
             leasing,
         });
     }
-    let database = core.database.clone();
     let (homed, leasing) = shikumi_parallel::blocking(move || {
-        let homed = leasing.homes(&database, &paths)?;
+        let homed = leasing.homes(&paths)?;
         Ok::<_, EngineError>((homed, leasing))
     })
     .await?;
@@ -752,7 +742,7 @@ async fn homes<T>(
             cache_homed.insert(path);
         }
     }
-    let cache = leasing.cache().clone();
+    let cache = leasing.dir().clone();
     let cached = shikumi_parallel::run(move || {
         rows.into_par_iter()
             .filter(|row| row.stats.hold(&row.copy(&cache)))
@@ -836,15 +826,23 @@ where
     // it there, so it's the pool's, as a step of its own.
     let mut released = released;
     let (graph, names, listing) = {
-        let plan = plan.clone();
+        let (plan, core) = (plan.clone(), core.clone());
         trace
             .time_step(
                 &mut released,
                 Step::Planning,
                 None,
-                shikumi_parallel::run(move || checked(&*plan)),
+                shikumi_parallel::run(move || {
+                    core.closures.insert_all(plan.tools().references);
+                    checked(&*plan)
+                }),
             )
             .await?
+    };
+    // held to the build's end, a no-op's included.
+    let _tools = {
+        let (plan, dir) = (plan.clone(), core.dir.clone());
+        shikumi_parallel::blocking(move || crate::tools::open(plan.tools().paths, &dir)).await?
     };
     // the inputs a program may list, which the batch before the first compile adds rather than
     // the hold's placing beside the units.
@@ -868,8 +866,7 @@ where
     // build whose guards can't hold, and otherwise at the walk's first unit the index doesn't
     // know, while the walk goes on.
     let (miss, missed) = oneshot::channel::<Chain>();
-    let guarded =
-        rooting.is_some_and(|rooting| rooting.cached) && core.store.local_roots().is_some();
+    let guarded = rooting.is_some_and(|rooting| rooting.cached);
     let miss = if guarded {
         Some(miss)
     } else {
@@ -928,8 +925,7 @@ where
                     Step::State,
                     None,
                     homes(
-                        core,
-                        Arc::new(shikumi_cache::Leasing::new(core.cache.dir.clone())),
+                        Arc::new(shikumi_cache::Leasing::new(core.cached.clone())),
                         wanted,
                     ),
                 )
@@ -1617,7 +1613,7 @@ where
             }
         }
         // the hand-over gave a row for each output it took and none for one the build found.
-        let handed = homed.len();
+        let handed: Vec<StorePath> = homed.keys().cloned().collect();
         // the rows of the outputs the build found in the cache, beside those it handed over,
         // are every unit output whose home is the cache.
         let mut homed = homed;
@@ -1683,7 +1679,9 @@ where
                     rooting.generations.write_rooted(
                         &core.dir,
                         &live,
-                        shikumi_outputs::Asking::<T>::Files,
+                        shikumi_outputs::Asking::<T>::Files {
+                            local: core.store.local_roots(),
+                        },
                         trace.waits().on_wait(),
                     ),
                 )
@@ -1827,14 +1825,14 @@ where
             .map_err(failed(locks.file(shikumi_state::locks::Name::Compile)))?;
         leasing
             .cover_everything()
-            .map_err(failed(leasing.cache().leases()))?;
+            .map_err(failed(leasing.dir().leases()))?;
         Ok(window)
     })
     .await
 }
 
-/// hands what the units made to the cache. the build's directory moves to the front tier under a
-/// lease on it, so the cache's sweep leaves it. then one transaction writes, for each output:
+/// hands what the units made to the cache, in the steps [`shikumi_cache::HandOver`] holds. its one
+/// transaction writes, for each output:
 ///
 /// - its row, with the stats of its copy as its run left it;
 /// - its provenance record, homed in the cache;
@@ -1917,39 +1915,28 @@ where
     })
     .await?;
     spent.keep(outputs);
-    let (cache, dirs) = (
-        core.cache.dir.clone(),
-        runs.iter().cloned().collect::<Vec<_>>(),
-    );
-    let handing = shikumi_parallel::blocking(move || shikumi_cache::lease_dirs(&cache, &dirs))
-        .await
-        .map_err(|source| EngineError::Io {
-            path: core.cache.dir.leases(),
-            source,
-        })?;
+    let handing = shikumi_cache::HandOver {
+        cache: core.cached.clone(),
+        dirs: runs.iter().cloned().collect(),
+        rows,
+    };
+    let paths: Vec<StorePath> = handing.rows.iter().map(|row| row.path.clone()).collect();
     let moving = shared.clone();
-    shikumi_parallel::blocking(move || moving.staging.hand_over(&runs))
-        .await
-        .map_err(|(path, source)| EngineError::Io { path, source })?;
-    // the earlier rows' copies are statted before the write, which holds the user's database.
-    let (cache, database) = (core.cache.dir.clone(), core.database.clone());
-    let (holding, rows) = shikumi_parallel::blocking(move || {
-        shikumi_cache::holding_earlier(&cache, &database, &rows).map(|holding| (holding, rows))
-    })
-    .await?;
-    let (rows, times) = core
-        .database
-        .write_blocking_timed(move |write| {
-            records.write(write)?;
-            let paths: Vec<StorePath> = rows.iter().map(|row| row.path.clone()).collect();
-            let rows = shikumi_cache::record_over(write, rows, &holding)?;
-            write.touch_warm(&paths, now_ms())?;
-            Ok(rows)
-        })
+    let now = core.database.now_ms();
+    let (rows, times) = handing
+        .run(
+            move || {
+                let moved = moving.staging.hand_over(&runs);
+                moved.map_err(|(path, source)| EngineError::Io { path, source })
+            },
+            move |write| {
+                records.write(write, now)?;
+                write.touch_warm(&paths, now)
+            },
+        )
         .await?;
     // what another build's lookup can see of these records begins with this commit's end.
     shared.trace.committed(times.queue.0, times.commit);
-    drop(handing);
     Ok(rows)
 }
 
@@ -2026,7 +2013,7 @@ where
         source_bytes: 0,
         rooted_by: RootedBy::Generation(generation),
         cached: homes.cached.into_iter().collect(),
-        handed: 0,
+        handed: Vec::new(),
         seeds: Seeds::default(),
         filled: false,
         drained: None,
@@ -2183,7 +2170,7 @@ async fn refresh<T: StoreTransport>(
     gone: Vec<(Sha256, StorePath)>,
     used: Vec<StorePath>,
 ) -> Result<(), EngineError> {
-    let now = now_ms();
+    let now = core.database.now_ms();
     let used = if used.is_empty() {
         used
     } else {
@@ -2486,13 +2473,20 @@ where
     // finding each unit in the lookup's answer, and reading its pairs' partner rows, is a state
     // step of the group's own, which the units it releases wait for, and no other group does.
     let checking = trace.now();
+    let now = core.database.now_ms();
     let mut hits: Vec<Hit> = made
         .into_iter()
         .map(|(unit, inputs, recipe, key, _)| {
             let found = match &recipe {
-                Recipe::Run(ran) => {
-                    find(&*plan, unit, &ran.drv, key.as_ref(), &mut actions, &reads)
-                }
+                Recipe::Run(ran) => find(
+                    &*plan,
+                    unit,
+                    &ran.drv,
+                    key.as_ref(),
+                    &mut actions,
+                    &reads,
+                    now,
+                ),
                 Recipe::Write(written) => Some(Found::Written(written.address.path().clone())),
             };
             Hit {
@@ -2818,7 +2812,15 @@ fn decision<P: Plan>(
         }
         None => (HashMap::new(), None),
     };
-    let found = find(plan, unit, &ran.drv, looked.as_ref(), &mut actions, &reads);
+    let found = find(
+        plan,
+        unit,
+        &ran.drv,
+        looked.as_ref(),
+        &mut actions,
+        &reads,
+        database.now_ms(),
+    );
     let recipe = Recipe::Run(ran);
     record_lookup(
         trace,
@@ -3317,7 +3319,7 @@ where
                     &mut chain,
                     Step::State,
                     Some(name),
-                    homes(core, self.staging.leasing(), vec![output.clone()]),
+                    homes(self.staging.leasing(), vec![output.clone()]),
                 )
                 .await?;
             let usable = if homes.cache_homed.contains(&output) {
@@ -3947,13 +3949,14 @@ where
                         reads,
                         output: output.clone(),
                     };
+                    let now = core.database.now_ms();
                     self.trace
                         .time_step(
                             &mut written,
                             Step::State,
                             Some(name),
                             core.database.write_blocking(move |write| {
-                                write.record_source_reads(&[(key, record)], now_ms())
+                                write.record_source_reads(&[(key, record)], now)
                             }),
                         )
                         .await?;
@@ -4577,13 +4580,14 @@ where
         ));
     }
     if !records.is_empty() {
+        let now = core.database.now_ms();
         trace
             .time_step(
                 &mut chain,
                 Step::State,
                 None,
                 core.database
-                    .write_blocking(move |write| records.write(write)),
+                    .write_blocking(move |write| records.write(write, now)),
             )
             .await
             .map_err(EngineError::from)?;
@@ -4792,8 +4796,8 @@ where
 struct Records {
     /// each output's provenance, homed where the recorder puts it.
     outputs: Vec<OutputRecord>,
-    /// the action index entry each output's derivation gives it.
-    actions: Vec<(StorePath, StorePath)>,
+    /// each output's binding to its derivation.
+    actions: Vec<shikumi_state::Binding>,
     /// what each output's run read.
     reads: Vec<(Sha256, SourceReads)>,
 }
@@ -4815,7 +4819,11 @@ impl Records {
                         home,
                     },
                 });
-                records.actions.push((derivation.clone(), path.clone()));
+                records.actions.push(shikumi_state::Binding {
+                    derivation: derivation.clone(),
+                    output: path.clone(),
+                    origin: shikumi_state::Origin::Asserted,
+                });
             }
             if let Some((key, reads)) = adding.reads.take() {
                 records.reads.push((
@@ -4840,10 +4848,14 @@ impl Records {
         self.outputs.is_empty() && self.actions.is_empty() && self.reads.is_empty()
     }
 
-    fn write(&self, write: &shikumi_state::Write<'_>) -> Result<(), shikumi_state::StateError> {
+    fn write(
+        &self,
+        write: &shikumi_state::Write<'_>,
+        now_ms: i64,
+    ) -> Result<(), shikumi_state::StateError> {
         write.record_outputs(&self.outputs)?;
         write.record_actions(&self.actions)?;
-        write.record_source_reads(&self.reads, now_ms())
+        write.record_source_reads(&self.reads, now_ms)
     }
 }
 

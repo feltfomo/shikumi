@@ -17,6 +17,7 @@ libc.workspace = true
 rusqlite.workspace = true
 rustix.workspace = true
 serde_json.workspace = true
+shikumi-closed.workspace = true
 shikumi-derivation.workspace = true
 shikumi-outputs.workspace = true
 shikumi-parallel.workspace = true
@@ -26,7 +27,6 @@ shikumi-transport.workspace = true
 shikumi-tree.workspace = true
 
 [dev-dependencies]
-shikumi-closed.workspace = true
 shikumi-testing.workspace = true
 shikumi-transport = { workspace = true, features = ["memory"] }
 tempfile.workspace = true

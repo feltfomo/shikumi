@@ -22,7 +22,7 @@ use crate::fixture::overhead::{self, Shape, UnitGraph};
 use crate::steps::{Bucket, Step};
 use shikumi_fixtures::rust_workspace::{Edit, RustWorkspace, RustWorkspaceParams};
 
-contract_version!(RecordVersion, 18, 6);
+contract_version!(RecordVersion, 18, 7);
 
 shikumi_contract::closed_set! {
     /// a record's version the bench reads, named `major.minor` as its `schema_version` has it.
@@ -45,12 +45,13 @@ shikumi_contract::closed_set! {
         EighteenFour = "18.4": "as 18.3, with a record able to name trace 15.3, whose unit lines say the heights their claims were ordered by",
         EighteenFive = "18.5": "as 18.4, with a record able to name trace 15.4, whose held wait lines say their worker's faults and switches over the poll",
         EighteenSix = "18.6": "as 18.5, with a record able to name traces 15.5 to 15.8, and a critical path's polled stretch: a busy poll's time past what its readings show its own work ran on its CPU",
+        EighteenSeven = "18.7": "as 18.6, with a record able to name traces 15.9 and 15.10",
     }
 }
 
 impl ReadRecord {
     /// the version the bench writes.
-    pub const CURRENT: Self = Self::EighteenSix;
+    pub const CURRENT: Self = Self::EighteenSeven;
 
     /// the version's major and minor numbers, read from its name in the set.
     pub fn numbers(self) -> (u32, u32) {

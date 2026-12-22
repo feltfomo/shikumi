@@ -72,7 +72,7 @@ pub(crate) mod planted {
 
     use super::{record, rows};
     use crate::landing::{Landing, land};
-    use crate::{CacheDir, CacheError, Cached};
+    use crate::{Cache, CacheDir, CacheError, Cached};
 
     #[derive(Debug)]
     pub(crate) struct Fixture {
@@ -100,6 +100,13 @@ pub(crate) mod planted {
             },
             row,
         )
+    }
+
+    impl Fixture {
+        /// the directory and the database as one, as the product passes them.
+        pub(crate) fn both(&self) -> Cache {
+            Cache::new(self.cache.clone(), self.database.clone())
+        }
     }
 
     pub(crate) fn row(fixture: &Fixture, path: &StorePath) -> Option<Cached> {
@@ -131,11 +138,6 @@ pub(crate) mod planted {
     }
 
     pub(crate) fn land_one(fixture: &Fixture, path: &StorePath) -> Result<Landing, CacheError> {
-        land(
-            &fixture.cache,
-            &fixture.database,
-            std::slice::from_ref(path),
-        )
-        .map(|mut landed| landed.each.remove(0))
+        land(&fixture.both(), std::slice::from_ref(path)).map(|mut landed| landed.remove(0))
     }
 }

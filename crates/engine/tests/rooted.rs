@@ -167,28 +167,36 @@ impl World {
         trace: &Arc<Trace>,
     ) -> Result<shikumi_engine::Built<shikumi_transport::MemoryHold>, shikumi_engine::EngineError>
     {
-        runtime().block_on(async {
-            let (engine, _) = Engine::new(
-                self.store.clone(),
-                self.database.clone(),
-                config::config(
-                    self.store.dir().clone(),
-                    self.directory.path(),
-                    NonZeroUsize::new(2).unwrap(),
-                    Choice::Derivations,
-                ),
+        runtime().block_on(self.running(plan, rooting, trace))
+    }
+
+    async fn running(
+        &self,
+        plan: Sourced,
+        rooting: &Rooting,
+        trace: &Arc<Trace>,
+    ) -> Result<shikumi_engine::Built<shikumi_transport::MemoryHold>, shikumi_engine::EngineError>
+    {
+        let (engine, _) = Engine::new(
+            self.store.clone(),
+            self.database.clone(),
+            config::config(
+                self.store.dir().clone(),
+                self.directory.path(),
+                NonZeroUsize::new(2).unwrap(),
+                Choice::Derivations,
+            ),
+        )
+        .await
+        .unwrap();
+        engine
+            .build_rooted(
+                Arc::new(plan),
+                trace,
+                shikumi_trace::Chain::start(),
+                rooting,
             )
             .await
-            .unwrap();
-            engine
-                .build_rooted(
-                    Arc::new(plan),
-                    trace,
-                    shikumi_trace::Chain::start(),
-                    rooting,
-                )
-                .await
-        })
     }
 }
 
@@ -288,6 +296,49 @@ fn a_no_op_through_the_store_asks_it_once() {
         .map(|(&(operation, before), &(_, after))| (operation, after - before))
         .collect();
     assert_eq!(changed, vec![(Operation::Hold, 1)]);
+}
+
+// every path a build adds to the store has its row first, so a build that dies after any of its
+// calls to the store leaves nothing there unrecorded: a source, a `.drv`, an output the daemon
+// registered, its re-addressed copy or a generation's manifest. what the store had is no one's row.
+#[test]
+fn a_build_that_dies_after_any_store_call_leaves_no_path_without_a_row() {
+    for calls in 0.. {
+        let world = World::new();
+        let there = world.store.paths();
+        let stopped = world.store.stop_after(calls);
+        let plan = Sourced::new(&world.store, 3, "one");
+        let trace = Arc::new(Trace::start());
+        let finished = runtime().block_on(async {
+            tokio::select! {
+                built = world.running(plan, &world.rooting, &trace) => {
+                    built.unwrap();
+                    true
+                }
+                () = stopped.notified() => false,
+            }
+        });
+        let recorded = world.database.read(shikumi_cache::store_paths).unwrap();
+        let added: BTreeSet<StorePath> = world.store.paths().difference(&there).cloned().collect();
+        let unrecorded: Vec<_> = added.difference(&recorded).collect();
+        assert!(
+            unrecorded.is_empty(),
+            "a build that died after {calls} store calls left {unrecorded:?} with no row"
+        );
+        assert!(
+            recorded.is_disjoint(&there),
+            "a path the store had got a row"
+        );
+        if finished {
+            // a source, three units' `.drv`s, outputs and copies, and a manifest at least.
+            assert!(added.len() > 10, "the build added only {added:?}");
+            assert_eq!(
+                recorded, added,
+                "a finished build recorded what it never added"
+            );
+            return;
+        }
+    }
 }
 
 // a build holds the compile lock over every unit's work, on the derivation executor too, and lets

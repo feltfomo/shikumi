@@ -1,7 +1,7 @@
 # Roots and state
 
-A worktree keeps its live outputs rooted through generations of manifests, a shared warm manifest
-keeps recently hit outputs past their worktree, and the daemon's collection takes the rest. The
+A worktree keeps its live outputs rooted through generations of manifests, and the daemon's
+collection takes the rest. The
 action index, provenance records and every other piece of shared state live in one per-user state
 database that every command writes through transactions.
 
@@ -16,8 +16,8 @@ one manifest per commit, so a fresh worktree fetches one manifest and then targe
 **Current:** the local index, a row per action's derivation naming the content-addressed output it
 gave, whichever executor ran it, in the state database. It's a hint: what decides is the output's
 home, a stat of the cache's copy or a hold of the store's, as [Shikumi's
-cache](cache.md#one-home-per-output) says. A store-homed row whose output the store has lost goes at
-the warm manifest's next refresh. The binary cache side is a target.
+cache](cache.md#one-home-per-output) says. A build that finds a row's output gone
+forgets the row. The binary cache side is a target.
 
 ## GC roots
 
@@ -117,32 +117,34 @@ at most one handshake however many it makes. Checks made at once go to the daemo
 request, so a thousand units finding index hits at once wait for a few round trips, not a thousand
 in turn.
 
-Building a manifest tree, writing a generation, refreshing the warm manifest, re-addressing and
-pushing each hold what they found until they've added, rooted or uploaded it. A path about to be
-produced is held before it exists. One derivation per unit holds a unit's `.drv` and its output
-before adding the one and building the other, so each stays held whichever connection or process
-adds, builds or reads it.
+Building a manifest tree, writing a generation, re-addressing and pushing each hold what they found
+until they've added, rooted or uploaded it. A path about to be produced is held before it exists.
+One derivation per unit holds a unit's `.drv` and its output before adding the one and building the
+other, so each stays held whichever connection or process adds, builds or reads it.
 
 The CLI transport keeps no connection between commands, so a hold keeps a process instead,
 `nix-store --serve --write`. Its serve protocol takes a temporary root on every path it's asked
 about, valid or not yet, and keeps it until the process exits. It exits with its holder, killed or
 not, once its input closes.
 
-## Eviction
+## Last uses
 
-Nix GC has no notion of least recently used, so Shikumi keeps a warm manifest of recently hit
-outputs with its own last-used times, shared by every worktree, and leaves the rest to the daemon's
-GC.
+The state database keeps when each output was last used, shared by every worktree, since the Nix
+collector has no notion of it. [The cache's eviction](cache.md#eviction) ranks outputs by it.
 
-**Current:** `WarmManifest` in `shikumi-cache`. A hit writes the last-used time to the state
-database. A refresh drops what expired and what the store doesn't hold, and roots the rest as one
-generation in the user's state directory, so what expired is collectable as soon as it's written.
+## The record of store paths
 
-The same refresh retires the action index. It asks the store about the warm outputs and every action
-row's output whose home is the store in one batched check under one hold. It drops the warm rows and
-action rows whose output is gone in one transaction; a cache-homed row goes only at [the cache's
-eviction](cache.md#eviction). Action outputs it finds valid stay in the index but aren't rooted,
-since only a hit makes an output warm. The scheduler that hits and refreshes it isn't built.
+Every path Shikumi puts in the Nix store has a row in the state database, with who added it: a build
+or its owner. The row is committed, and on the disk, before the add. So a crash leaves a row with no
+path and never a path with no row, and everything Shikumi added can be found and freed.
+
+`Recording` in `shikumi-cache` owns it. It wraps the store an engine or an owner is given, so every
+add either makes goes through it, a manifest `shikumi-outputs` adds among them. A derivation's
+outputs get their rows with its `.drv`, since the daemon registers them as it builds. Only a path
+the store was found to lack gets a row: one that was there already is someone else's to free.
+
+The record and the table of worktrees are what a later generation reads to retire this one, so
+neither's columns change their meaning.
 
 ## Non-redistributable marks
 
@@ -152,7 +154,7 @@ to a public cache. They're current, in the same record as provenance.
 ## One owner for shared state
 
 Commands run concurrently: two builds in two worktrees, or a build beside a format. The action
-index, provenance records and the warm manifest with its last-used times live in one per-user state
+index, provenance records and last-used times live in one per-user state
 database that every command writes through transactions, so the database is their single owner. Each
 worktree's root generations are written by atomic rename under a per-worktree lock. The database's
 schema is versioned, as [generations](#generations) explains.
@@ -161,9 +163,10 @@ schema is versioned, as [generations](#generations) explains.
 is the only code that opens it. It holds:
 
 - provenance records, with each output's home and its non-redistributable mark;
-- the local action index, with every output each derivation gave;
+- the local action index, with each binding's origin and every output each derivation gave;
 - the source-reads index;
-- the warm manifest's times;
+- when each output was last used;
+- the record of store paths;
 - the records of kept incremental sessions;
 - what's known of each derivation's reproducibility;
 - which metadata output each codegen output's compile released, so a pair is reused whole;

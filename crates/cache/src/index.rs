@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use shikumi_derivation::{Sha256, StorePath};
-use shikumi_state::{Home, Kind, Read, StateError, Write};
+use shikumi_state::{Database, Home, Kind, Read, StateError, Write};
 
 // what's in the cache's directory. each name's accessor on [`CacheDir`] says what it's for.
 const NAMED: &str = "named";
@@ -109,6 +109,20 @@ impl CacheDir {
         }
         self.made.store(true, Ordering::Release);
         Ok(())
+    }
+}
+
+/// Shikumi's cache: its directory, and the database its rows are in. everything that reads the two
+/// together takes this, so no caller can pair one user's directory with another's rows.
+#[derive(Debug, Clone)]
+pub struct Cache {
+    pub dir: CacheDir,
+    pub database: Database,
+}
+
+impl Cache {
+    pub fn new(dir: CacheDir, database: Database) -> Self {
+        Self { dir, database }
     }
 }
 

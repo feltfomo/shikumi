@@ -310,6 +310,12 @@ pub trait Plan: Send + Sync + 'static {
         &[]
     }
 
+    /// the store paths the plan's programs run from. a build keeps them open while it runs, and
+    /// fails if one is gone. a plan that names none has its units' closures asked of the store.
+    fn tools(&self) -> crate::Tools<'_> {
+        crate::Tools::default()
+    }
+
     /// the action of `unit`, given the output of each of its inputs in the order its `inputs`
     /// lists them.
     fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String>;

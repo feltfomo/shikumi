@@ -6,19 +6,17 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
-use shikumi_derivation::StorePath;
-use shikumi_state::Database;
-
 use crate::index::CacheRead;
 use crate::landing::Writing;
-use crate::{CacheDir, CacheError, Cached};
+use crate::{Cache, CacheDir, CacheError, Cached};
+use shikumi_derivation::StorePath;
 
 /// a lease on the cache's copies, held from before its holder reads where they are until it's
 /// done with them. it's one file, named for no path, that lists the paths, so a build leasing
 /// thousands holds one descriptor. the file is locked before it's renamed into the leases
 /// directory, so the owner finds only whole lists, each locked while its holder lives.
 #[derive(Debug)]
-pub struct Lease {
+pub(crate) struct Lease {
     held: File,
     at: PathBuf,
 }
@@ -63,7 +61,7 @@ impl Drop for Lease {
 /// leases the build directories `dirs` in the front tier while their build hands them over, so
 /// the sweep leaves each until the rows naming its copies are in. a directory's line is its whole
 /// path, which no path's base name can be.
-pub fn lease_dirs(cache: &CacheDir, dirs: &[PathBuf]) -> io::Result<Lease> {
+pub(crate) fn lease_dirs(cache: &CacheDir, dirs: &[PathBuf]) -> io::Result<Lease> {
     cache.make()?;
     Lease::new(
         cache,
@@ -121,7 +119,7 @@ pub(crate) fn leased(cache: &CacheDir) -> io::Result<Leased> {
 /// until [`Leasing::release`].
 #[derive(Debug)]
 pub struct Leasing {
-    cache: CacheDir,
+    cache: Cache,
     held: std::sync::Mutex<Holding>,
 }
 
@@ -137,30 +135,26 @@ enum Holding {
 }
 
 impl Leasing {
-    pub fn new(cache: CacheDir) -> Self {
+    pub fn new(cache: Cache) -> Self {
         Self {
             cache,
             held: std::sync::Mutex::new(Holding::Nothing),
         }
     }
 
-    pub fn cache(&self) -> &CacheDir {
-        &self.cache
+    pub fn dir(&self) -> &CacheDir {
+        &self.cache.dir
     }
 
     /// the rows of whichever of `paths` the cache is home to, each added to the lease, both under
     /// the leases directory's shared lock. docs/architecture/cache.md#leases says why.
-    pub fn read(
-        &self,
-        database: &Database,
-        paths: &[StorePath],
-    ) -> Result<HashMap<StorePath, Cached>, CacheError> {
+    pub fn read(&self, paths: &[StorePath]) -> Result<HashMap<StorePath, Cached>, CacheError> {
         let _shared = self
             .shared()
-            .map_err(CacheError::io(&self.cache.leases()))?;
-        let rows = database.read(|read| read.cached(paths))?;
+            .map_err(CacheError::io(&self.cache.dir.leases()))?;
+        let rows = self.cache.database.read(|read| read.cached(paths))?;
         self.add(rows.keys())
-            .map_err(CacheError::io(&self.cache.leases()))?;
+            .map_err(CacheError::io(&self.cache.dir.leases()))?;
         Ok(rows)
     }
 
@@ -168,17 +162,16 @@ impl Leasing {
     /// lease, where the cache is its home, and otherwise its place in the store `store`.
     pub fn located(
         &self,
-        database: &Database,
         store: &shikumi_derivation::StoreDir,
         paths: &[StorePath],
     ) -> Result<Vec<PathBuf>, CacheError> {
-        let rows = self.read(database, paths)?;
+        let rows = self.read(paths)?;
         Ok(paths
             .iter()
             .map(|path| {
                 rows.get(path).map_or_else(
                     || PathBuf::from(store.display(path)),
-                    |row| row.copy(&self.cache),
+                    |row| row.copy(&self.cache.dir),
                 )
             })
             .collect())
@@ -188,18 +181,17 @@ impl Leasing {
     /// to the lease under the same shared lock [`Leasing::read`] takes.
     pub fn homes(
         &self,
-        database: &Database,
         paths: &[StorePath],
     ) -> Result<HashMap<StorePath, crate::Homed>, CacheError> {
         let _shared = self
             .shared()
-            .map_err(CacheError::io(&self.cache.leases()))?;
-        let homes = database.read(|read| read.homes(paths))?;
+            .map_err(CacheError::io(&self.cache.dir.leases()))?;
+        let homes = self.cache.database.read(|read| read.homes(paths))?;
         self.add(homes.values().filter_map(|home| match home {
             crate::Homed::Cache(Some(row)) => Some(&row.path),
             _ => None,
         }))
-        .map_err(CacheError::io(&self.cache.leases()))?;
+        .map_err(CacheError::io(&self.cache.dir.leases()))?;
         Ok(homes)
     }
 
@@ -213,7 +205,7 @@ impl Leasing {
         let everything = std::iter::once(EVERYTHING.to_owned());
         *held = match std::mem::replace(&mut *held, Holding::Nothing) {
             Holding::Nothing => Holding::Everything {
-                _lease: Lease::new(&self.cache, everything)?,
+                _lease: Lease::new(&self.cache.dir, everything)?,
             },
             Holding::Listed(mut lease) => {
                 lease.add(everything)?;
@@ -230,8 +222,8 @@ impl Leasing {
 
     /// the leases directory's shared lock, held as long as what it returns lives.
     fn shared(&self) -> io::Result<File> {
-        self.cache.make()?;
-        let leases = File::open(self.cache.leases())?;
+        self.cache.dir.make()?;
+        let leases = File::open(self.cache.dir.leases())?;
         leases.lock_shared()?;
         Ok(leases)
     }
@@ -251,7 +243,7 @@ impl Leasing {
             Holding::Everything { .. } => Ok(()),
             Holding::Listed(lease) => lease.add(lines),
             Holding::Nothing => {
-                Lease::new(&self.cache, lines).map(|new| *held = Holding::Listed(new))
+                Lease::new(&self.cache.dir, lines).map(|new| *held = Holding::Listed(new))
             }
         }
     }
@@ -287,10 +279,8 @@ mod tests {
     #[test]
     fn a_leased_copy_isnt_landed_from_under_its_reader() {
         let (fixture, cached) = fixture();
-        let reading = Leasing::new(fixture.cache.clone());
-        let rows = reading
-            .read(&fixture.database, std::slice::from_ref(&cached.path))
-            .unwrap();
+        let reading = Leasing::new(fixture.both());
+        let rows = reading.read(std::slice::from_ref(&cached.path)).unwrap();
         assert_eq!(rows[&cached.path].front, Some(fixture.front.clone()));
         assert_eq!(land_one(&fixture, &cached.path).unwrap(), Landing::Nothing);
         assert_eq!(
@@ -316,16 +306,12 @@ mod tests {
     fn a_reader_s_one_lease_names_every_row_it_read_while_it_lives() {
         let (fixture, cached) = fixture();
         let other = record(&fixture.database, &fixture.front, "other");
-        let reader = Leasing::new(fixture.cache.clone());
+        let reader = Leasing::new(fixture.both());
         let files = || std::fs::read_dir(fixture.cache.leases()).unwrap().count();
-        reader.read(&fixture.database, &[path("none")]).unwrap();
+        reader.read(&[path("none")]).unwrap();
         assert_eq!(files(), 0, "a read that found no row leased");
-        reader
-            .read(&fixture.database, std::slice::from_ref(&cached.path))
-            .unwrap();
-        reader
-            .read(&fixture.database, &[other.path.clone(), path("none")])
-            .unwrap();
+        reader.read(std::slice::from_ref(&cached.path)).unwrap();
+        reader.read(&[other.path.clone(), path("none")]).unwrap();
         assert_eq!(files(), 1);
         let leased_now = leased(&fixture.cache).unwrap();
         assert_eq!(
@@ -344,7 +330,7 @@ mod tests {
     #[test]
     fn a_lease_on_everything_is_never_written_again_and_holds_every_copy() {
         let (fixture, cached) = fixture();
-        let reader = Leasing::new(fixture.cache.clone());
+        let reader = Leasing::new(fixture.both());
         reader.cover_everything().unwrap();
         let written = || {
             let mut leases: Vec<_> = std::fs::read_dir(fixture.cache.leases())
@@ -356,9 +342,7 @@ mod tests {
         };
         assert_eq!(written(), ["*\n"]);
         assert_eq!(land_one(&fixture, &cached.path).unwrap(), Landing::Nothing);
-        reader
-            .read(&fixture.database, std::slice::from_ref(&cached.path))
-            .unwrap();
+        reader.read(std::slice::from_ref(&cached.path)).unwrap();
         assert_eq!(written(), ["*\n"], "a lookup wrote to the lease");
         reader.release();
         assert!(matches!(
@@ -374,7 +358,7 @@ mod tests {
     fn a_release_ends_before_the_line_or_finds_it() {
         let (fixture, _) = fixture();
         fixture.cache.make().unwrap();
-        let reader = Leasing::new(fixture.cache.clone());
+        let reader = Leasing::new(fixture.both());
         let inode = std::os::unix::fs::MetadataExt::ino(
             &std::fs::metadata(fixture.cache.leases()).unwrap(),
         );

@@ -4,9 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use shikumi_derivation::StorePath;
-use shikumi_state::Database;
+use shikumi_parallel::batch::Graph;
 
-use crate::{CacheDir, CacheError, Cached, Leasing};
+use crate::{Cache, CacheDir, CacheError, Cached, Leasing};
 
 /// publishes in the store each of `wanted` the store lacks and Shikumi's cache holds, from its
 /// copy. what it refers to that the cache holds goes too, in one add, every path after those it
@@ -15,7 +15,7 @@ use crate::{CacheDir, CacheError, Cached, Leasing};
 /// nor the cache has.
 pub async fn publish<T: shikumi_transport::StoreTransport>(
     store: &T,
-    (database, cache, dir): (&Database, &CacheDir, &shikumi_derivation::StoreDir),
+    (cache, dir): (&Cache, &shikumi_derivation::StoreDir),
     hold: &T::Hold,
     wanted: Vec<StorePath>,
 ) -> Result<(Vec<StorePath>, Vec<StorePath>), CacheError> {
@@ -32,9 +32,9 @@ pub async fn publish<T: shikumi_transport::StoreTransport>(
     let leasing = std::sync::Arc::new(Leasing::new(cache.clone()));
     while !asked.is_empty() {
         let found = shikumi_parallel::blocking({
-            let (leasing, database) = (leasing.clone(), database.clone());
+            let leasing = leasing.clone();
             let round = std::mem::take(&mut asked);
-            move || leasing.read(&database, &round).map(|found| (found, round))
+            move || leasing.read(&round).map(|found| (found, round))
         })
         .await;
         let (found, round) = found?;
@@ -74,7 +74,7 @@ pub async fn publish<T: shikumi_transport::StoreTransport>(
     let mut sources = Vec::with_capacity(ordered.len());
     let mut added = Vec::with_capacity(ordered.len());
     for (path, _, row) in ordered {
-        sources.push(source_nar(&row, cache, dir)?);
+        sources.push(source_nar(&row, &cache.dir, dir)?);
         added.push(path);
     }
     if !sources.is_empty() {
@@ -84,10 +84,10 @@ pub async fn publish<T: shikumi_transport::StoreTransport>(
     Ok((added, missing))
 }
 
-/// `items` with each path after those among them it refers to, the rest in path order, so the
-/// order doesn't depend on the order they were asked for. it's Kahn's order, by a count of each
-/// path's references among them and a map from each to the paths referring to it. paths in a
-/// cycle, which can't be addressed, go last, for the store to refuse.
+/// `items` with each path after those among them it refers to, and otherwise in path order, so the
+/// order doesn't depend on the order they were asked for. it's a batch's one rule for that,
+/// [`Graph`]'s. paths in a cycle, which can't be addressed, are left in path order, for the store
+/// to refuse.
 pub fn refers_first<T>(
     mut items: Vec<(StorePath, BTreeSet<StorePath>, T)>,
 ) -> Vec<(StorePath, BTreeSet<StorePath>, T)> {
@@ -97,33 +97,18 @@ pub fn refers_first<T>(
         .enumerate()
         .map(|(at, (path, ..))| (path, at))
         .collect();
-    let mut waiting = vec![0usize; items.len()];
-    let mut above: Vec<Vec<usize>> = vec![Vec::new(); items.len()];
-    for (at, (_, references, _)) in items.iter().enumerate() {
-        for reference in references {
-            if let Some(&below) = index.get(reference)
-                && below != at
-            {
-                waiting[at] += 1;
-                above[below].push(at);
-            }
-        }
-    }
-    let mut ready: BTreeSet<usize> = (0..items.len()).filter(|&at| waiting[at] == 0).collect();
-    let mut order = Vec::with_capacity(items.len());
-    while let Some(at) = ready.pop_first() {
-        order.push(at);
-        for &up in &above[at] {
-            waiting[up] -= 1;
-            if waiting[up] == 0 {
-                ready.insert(up);
-            }
-        }
-    }
-    let placed: HashSet<usize> = order.iter().copied().collect();
-    order.extend((0..items.len()).filter(|at| !placed.contains(at)));
-    let mut slots: Vec<Option<(StorePath, BTreeSet<StorePath>, T)>> =
-        items.into_iter().map(Some).collect();
+    let refers_to: Vec<Vec<usize>> = items
+        .iter()
+        .enumerate()
+        .map(|(at, (_, references, _))| {
+            let among = references.iter().filter_map(|path| index.get(path));
+            among.copied().filter(|&below| below != at).collect()
+        })
+        .collect();
+    let Ok(order) = Graph::new(&refers_to).order() else {
+        return items;
+    };
+    let mut slots: Vec<Option<_>> = items.into_iter().map(Some).collect();
     order
         .into_iter()
         .map(|at| slots[at].take().expect("each path is ordered once"))

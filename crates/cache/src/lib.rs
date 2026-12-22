@@ -9,18 +9,18 @@ mod landing;
 mod lease;
 mod names;
 mod publish;
+mod recorded;
 mod sweep;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 mod upkeep;
-mod warm;
 
 pub use error::CacheError;
 pub use evict::{Evicted, Evicting, plan_eviction};
-pub use handover::{holding_earlier, record_over};
-pub use index::{CacheDir, Cached, CachedCopy, CopyStats, Homed, register_worktree};
-pub use lease::{Lease, Leasing, lease_dirs};
+pub use handover::HandOver;
+pub use index::{Cache, CacheDir, Cached, CachedCopy, CopyStats, Homed, register_worktree};
+pub use lease::Leasing;
 pub use names::name;
 pub use publish::{publish, refers_first, source_nar};
+pub use recorded::{Adder, Recording, store_paths};
 pub use upkeep::Caching;
-pub use warm::{EvictionError, Refreshed, WarmManifest};

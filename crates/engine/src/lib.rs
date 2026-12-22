@@ -17,6 +17,7 @@ mod queue;
 mod ready;
 mod reserve;
 mod schedule;
+mod tools;
 mod upkeep;
 mod warm;
 mod workdir;
@@ -45,7 +46,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use shikumi_action::ActionError;
-use shikumi_cache::CacheError;
+use shikumi_cache::{Adder, CacheError, Recording};
 use shikumi_derivation::{SelfReference, StoreDir, StorePath};
 pub use shikumi_outputs::Guard;
 use shikumi_outputs::{Generation, Generations, ReaddressError};
@@ -66,6 +67,7 @@ pub use plan::{Input, Listed, Node, Pair, Plan, ToolRun, Tree, Unit, Warm, WarmW
 pub use ready::ready_to_run;
 pub use reserve::{Drained, MARGIN, RUN_CHARGE, near_reserve};
 pub use shikumi_state::Confirmation;
+pub use tools::Tools;
 pub use upkeep::{Upkept, sweep_memory, upkeep, upkeep_memory};
 pub use warm::{HandedKeep, KeepArgs};
 pub use workdir::layout;
@@ -236,6 +238,8 @@ pub enum EngineError {
         unit: String,
         missing: Vec<StorePath>,
     },
+    /// a store path the plan's programs run from isn't in the store.
+    ToolGone(String),
     /// what a build handed the owner it started isn't what the owner was told it is.
     Handed(String),
     /// a build asked to stop, which stopped its compilers and saved what it had finished.
@@ -293,6 +297,11 @@ impl fmt::Display for EngineError {
                 }
                 f.write_str("; building again makes them")
             }
+            Self::ToolGone(path) => write!(
+                f,
+                "{path}, which the build's programs run from, isn't in the store; whatever provides \
+                 the toolchain has to keep it there"
+            ),
             Self::Handed(what) => write!(f, "what the build handed its owner: {what}"),
             Self::Registration(why) => write!(
                 f,
@@ -390,6 +399,7 @@ impl EngineError {
             | Self::Unit { .. }
             | Self::Unadded { .. }
             | Self::Unrunnable { .. }
+            | Self::ToolGone(_)
             | Self::Handed(_)
             | Self::Registration(_)
             | Self::Interrupted => None,
@@ -565,9 +575,9 @@ pub struct Built<H> {
     /// the cache's rows of every unit output whose home is the cache, found or made. a row says
     /// where its copy is, and its stable name is made from that.
     pub cached: std::collections::BTreeMap<StorePath, shikumi_cache::Cached>,
-    /// how many outputs this build made and handed the cache. one it found there isn't counted,
-    /// though its row may still name a front-tier copy no owner has landed.
-    pub handed: usize,
+    /// the outputs this build made and handed the cache, in path order. one it found there isn't
+    /// among them, whichever tier its copy is in.
+    pub handed: Vec<StorePath>,
     /// what the build's runs were seeded from.
     pub seeds: Seeds,
     /// whether the memory filesystem the build's work directory is on filled, which sent the
@@ -705,7 +715,7 @@ pub struct Engine<T> {
 /// `Arc`, so a unit's task can run on any of the runtime's threads.
 #[derive(Debug)]
 pub(crate) struct Core<T> {
-    pub(crate) store: Arc<T>,
+    pub(crate) store: Arc<Recording<T>>,
     pub(crate) dir: StoreDir,
     pub(crate) database: Database,
     pub(crate) owned: Option<Owned>,
@@ -735,6 +745,8 @@ pub(crate) struct Core<T> {
     pub(crate) options: tokio::sync::OnceCell<derive::OptionsRead>,
     pub(crate) closures: Closures,
     pub(crate) cache: Cache,
+    /// the cache's directory with the database its rows are in.
+    pub(crate) cached: shikumi_cache::Cache,
     #[cfg(test)]
     pub(crate) probe: Arc<Probe>,
 }
@@ -905,7 +917,8 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
             NonZeroU32::new(u32::try_from(available / config.slots.get()).unwrap_or(u32::MAX))
                 .unwrap_or(NonZeroU32::MIN);
         let core = Core {
-            store,
+            store: Arc::new(Recording::new(store, database.clone(), Adder::Build)),
+            cached: shikumi_cache::Cache::new(config.cache.dir.clone(), database.clone()),
             dir: config.dir,
             database,
             owned,

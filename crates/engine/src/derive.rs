@@ -7,7 +7,9 @@ use std::sync::Arc;
 use shikumi_action::{Action, OUTPUT, output};
 use shikumi_derivation::{StoreDerivation, StorePath};
 use shikumi_outputs::{Readdressed, readdress_with};
-use shikumi_state::{Facts, OutputRecord, Provenance, Redistribution, StateError, Write};
+use shikumi_state::{
+    Binding, Facts, Origin, OutputRecord, Provenance, Redistribution, StateError, Write,
+};
 use shikumi_trace::{Chain, Resource, SpanId, Step, Trace, UnitName};
 use shikumi_transport::{BuildTarget, ClientOptions, StoreTransport, Told};
 
@@ -225,14 +227,21 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                     .query_path_info(std::slice::from_ref(&output))
                     .await?;
                 let nar_hash = infos[0].nar_hash;
+                let store = self.store.clone();
                 let recorded = readdress_with(
                     self.store.as_ref(),
                     &self.dir,
                     &self.database,
                     infos,
                     hold,
-                    move |write, addresses| {
-                        let built = record_built(
+                    move |write, addresses, valid| {
+                        let adding: Vec<StorePath> = addresses
+                            .iter()
+                            .map(|address| address.path().clone())
+                            .filter(|path| !valid.contains(path))
+                            .collect();
+                        store.record_in(write, &adding)?;
+                        let (built, origin) = record_built(
                             write,
                             &derivation,
                             output,
@@ -242,7 +251,11 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                             rests,
                         )?;
                         let within = within(write, &built)?;
-                        write.record_actions(&[(derivation, addresses[0].path().clone())])?;
+                        write.record_actions(&[Binding {
+                            derivation,
+                            output: addresses[0].path().clone(),
+                            origin,
+                        }])?;
                         Ok((built, within))
                     },
                 )
@@ -262,10 +275,10 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
     }
 }
 
-/// records a derivation's output as its producer does. it's built in the action's family, unless
-/// an input is asserted or `rests` on a source-reads hit, since a build from unconfirmed bytes is
-/// only as good as they are. an input with no record, such as a toolchain, was never Shikumi's to
-/// vouch for and doesn't make it asserted.
+/// records a derivation's output as its producer does, and gives what vouches for its binding. it's
+/// built in the action's family, unless an input is asserted or `rests` on a source-reads hit,
+/// since a build from unconfirmed bytes is only as good as they are. an input with no record, such
+/// as a toolchain, was never Shikumi's to vouch for and doesn't make it asserted.
 fn record_built(
     write: &Write<'_>,
     derivation: &StorePath,
@@ -274,19 +287,20 @@ fn record_built(
     family: shikumi_state::Family,
     inputs: &[StorePath],
     rests: bool,
-) -> Result<OutputRecord, StateError> {
-    let asserted = rests
-        || write
-            .outputs(inputs)?
+) -> Result<(OutputRecord, Origin), StateError> {
+    let inputs = write.outputs(inputs)?;
+    let origin = Origin::Unshown.resting_on(
+        inputs
             .values()
-            .any(|input| input.facts.provenance == Provenance::Asserted);
+            .map(|input| Origin::of_output(input.facts.provenance))
+            .chain(rests.then_some(Origin::Asserted)),
+    );
     let record = OutputRecord {
         path: output,
         facts: Facts {
-            provenance: if asserted {
-                Provenance::Asserted
-            } else {
-                Provenance::Built
+            provenance: match origin {
+                Origin::Asserted => Provenance::Asserted,
+                Origin::Unshown | Origin::Here | Origin::Signed => Provenance::Built,
             },
             nar_hash,
             redistribution: Redistribution::Allowed,
@@ -305,5 +319,5 @@ fn record_built(
         }
         Some(_) | None => write.record_outputs(std::slice::from_ref(&record))?,
     }
-    Ok(record)
+    Ok((record, origin))
 }

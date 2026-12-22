@@ -9,7 +9,7 @@ use shikumi_state::{Database, lock};
 use crate::index::{CacheRead, CacheWrite};
 use crate::lease::releasing;
 use crate::sweep::remove;
-use crate::{CacheDir, CacheError};
+use crate::{Cache, CacheError};
 
 /// what eviction did: the paths it let go of, and those it handed to the store because the store
 /// holds them.
@@ -35,8 +35,10 @@ pub struct Evicting {
 /// never chosen and what's warned of.
 pub async fn plan_eviction<T: shikumi_transport::StoreTransport>(
     store: &T,
-    database: &Database,
-    cache: &CacheDir,
+    Cache {
+        dir: cache,
+        database,
+    }: &Cache,
     bound: Option<u64>,
 ) -> Result<(Vec<Evicting>, Vec<String>), CacheError> {
     let (rows, worktrees, warm) = database
@@ -124,8 +126,10 @@ pub async fn plan_eviction<T: shikumi_transport::StoreTransport>(
 /// is held throughout, taken before the leases' as a landing takes them, so no landing or name of
 /// it runs meanwhile. says whether it went.
 pub(crate) fn evict_one(
-    cache: &CacheDir,
-    database: &Database,
+    Cache {
+        dir: cache,
+        database,
+    }: &Cache,
     evicting: &Evicting,
 ) -> Result<bool, CacheError> {
     let row = &evicting.copy;

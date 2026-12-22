@@ -261,7 +261,10 @@ pub fn ingest(
     let database = crate::build::traced_database(&state.database(), &trace)
         .map_err(RustError::State)?
         .with_boot(host.boot.clone());
-    let cache = shikumi_cache::CacheDir::for_user().map_err(RustError::State)?;
+    let cache = shikumi_cache::Cache::new(
+        shikumi_cache::CacheDir::for_user().map_err(RustError::State)?,
+        database.clone(),
+    );
     let handed_keeps = !keeps.is_empty();
     let (ingested, kept, mut chain) = runtime.block_on(async {
         let mut owner = shikumi_engine::Owner::hold(
@@ -300,21 +303,19 @@ pub fn ingest(
     // what eviction lets go is chosen first, asking the store which it holds. the upkeep then
     // lets each go in its lane, last. a plan that fails costs this owner its eviction, never the
     // landing that follows, and a later owner plans again.
-    let (evicting, past_bound) = match runtime.block_on(shikumi_cache::plan_eviction(
-        &*store, &database, &cache, None,
-    )) {
-        Ok(planned) => planned,
-        Err(error) => (
-            Vec::new(),
-            vec![format!("planning the cache's eviction: {error}")],
-        ),
-    };
+    let (evicting, past_bound) =
+        match runtime.block_on(shikumi_cache::plan_eviction(&*store, &cache, None)) {
+            Ok(planned) => planned,
+            Err(error) => (
+                Vec::new(),
+                vec![format!("planning the cache's eviction: {error}")],
+            ),
+        };
     for warning in &past_bound {
         writeln!(err, "{warning}").map_err(RustError::Print)?;
     }
     let caching = shikumi_cache::Caching {
-        dir: &cache,
-        database: &database,
+        cache: &cache,
         handed: &handed,
         evicting: &evicting,
     };
@@ -357,6 +358,7 @@ pub fn ingest(
             // the trace fills it from what the owner recorded adding.
             added: Vec::new(),
             handed: None,
+            waiting: None,
             installed: None,
             held: Vec::new(),
             rooted: Vec::new(),

@@ -13,6 +13,32 @@ output carries a provenance, owned by the core, and only built outputs reach a s
 
 What it gives you: [provenance](../capabilities/provenance.md).
 
+## Bindings
+
+An output's bytes prove themselves by their content address. What needs vouching for is the binding:
+that this action gave this output. Each row of the action index is one, with where it came from, its
+`Origin` in `shikumi-state`, the least worth first:
+
+| Origin | Means |
+| --- | --- |
+| Asserted | this machine made or reused it some way it can't vouch for |
+| Unshown | built by a daemon, sandbox unshown |
+| Here | built here, in a sandbox the build itself reported |
+| Signed | signed by a key the reading worktree trusts |
+
+No daemon tells a client whether it sandboxes a build, so every daemon build is recorded `Unshown`,
+and nothing records `Here` or `Signed`: the build's own report of its sandbox and the signatures are
+targets. Confirmation and the push take an output a daemon built as built.
+
+- **A binding is worth no more than what it was built from.** A build from an asserted input is
+  asserted, and so is one that rests on a source-reads match, whatever the match's own record says.
+  What no action made takes nothing away: a toolchain, a source or a checked download.
+- **A binding never gives way to one worth less.** Between two worth the same, the latest build's
+  stands.
+- **A record on the same bytes vouches for no binding but its own.** Another action's daemon build
+  of the same bytes makes the output's record built. It says nothing of what this action gives, so
+  this action's binding stays asserted.
+
 ## The rule
 
 An asserted output is local only. It's never pushed to a shared cache, and never re-addressed into a

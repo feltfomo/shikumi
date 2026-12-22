@@ -394,9 +394,9 @@ async fn pair_read(
         return Ok(());
     };
     let cache = shikumi_cache::CacheDir::new(engine_dir.join("cache"));
-    let leasing = shikumi_cache::Leasing::new(cache);
+    let leasing = shikumi_cache::Leasing::new(shikumi_cache::Cache::new(cache, database.clone()));
     let at = leasing
-        .located(database, context.dir, &[meta.clone(), code.clone()])
+        .located(context.dir, &[meta.clone(), code.clone()])
         .map_err(engine_error)?;
     let read = |dir: &PathBuf| std::fs::read(dir.join("liba.rmeta")).map_err(io(dir));
     let (metadata_bytes, codegen_bytes) = (read(&at[0])?, read(&at[1])?);
@@ -668,9 +668,9 @@ async fn rustc_fills<T: StoreTransport + Send + Sync + 'static>(
     );
     let database =
         Database::open(&work.join("state.sqlite"))?.with_boot(shikumi_state::Boot::host());
-    let reading = shikumi_cache::Leasing::new(cache);
+    let reading = shikumi_cache::Leasing::new(shikumi_cache::Cache::new(cache, database));
     let at = reading
-        .located(&database, context.dir, std::slice::from_ref(output))
+        .located(context.dir, std::slice::from_ref(output))
         .map_err(engine_error)?;
     let size = tree_size(&at[0])?;
     drop(reading);

@@ -4,7 +4,7 @@
 //! unit. docs/architecture/scale.md, under Closures, says what that costs.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -363,6 +363,14 @@ impl Closures {
     /// records the references of a path this engine produced, which the store needn't be asked.
     pub(crate) fn insert(&self, path: StorePath, references: &BTreeSet<StorePath>) {
         self.write().record(&path, references.iter());
+    }
+
+    /// records what each path of a plan's tools refers to, under one take of the lock.
+    pub(crate) fn insert_all(&self, references: &BTreeMap<StorePath, BTreeSet<StorePath>>) {
+        let mut table = self.write();
+        for (path, references) in references {
+            table.record(path, references.iter());
+        }
     }
 
     fn read(&self) -> RwLockReadGuard<'_, Table> {

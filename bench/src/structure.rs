@@ -109,6 +109,7 @@ struct Read {
     added: Vec<String>,
     held: Vec<String>,
     rooted: Vec<String>,
+    /// what the build handed the cache, and what it used there that earlier builds had.
     handed: Vec<String>,
     installed: Option<shikumi_trace::Installed>,
     memory: Option<shikumi_trace::Memory>,
@@ -131,14 +132,20 @@ impl Read {
         }
         self.output_bytes_sent = Some(build.output_bytes_sent);
         self.held.clone_from(&build.held);
-        self.handed = build
-            .handed
-            .as_ref()
-            .map(|handed| handed.paths().to_vec())
-            .unwrap_or_default();
+        self.handed = cached_by(build);
         self.installed = build.installed;
         self.memory = build.memory;
     }
+}
+
+/// every output `build` says is in the cache's front tier: those it handed over, and those earlier
+/// builds did, whose own traces the job may not have.
+fn cached_by(build: &shikumi_trace::BuildLine) -> Vec<String> {
+    [&build.handed, &build.waiting]
+        .into_iter()
+        .flatten()
+        .flat_map(|outputs| outputs.paths().iter().cloned())
+        .collect()
 }
 
 /// held where none of `paths` is in `cached`, else broken naming how many are and the first.
@@ -281,10 +288,8 @@ fn read_build(path: &Path, lines: &[Line]) -> Result<Read, String> {
             break;
         }
         let lines = read_at(&lead)?;
-        if let Some(handed) =
-            shikumi_trace::build_line(&lines).and_then(|build| build.handed.as_ref())
-        {
-            read.leads_handed.extend(handed.paths().iter().cloned());
+        if let Some(build) = shikumi_trace::build_line(&lines) {
+            read.leads_handed.extend(cached_by(build));
         }
     }
     Ok(read)
@@ -668,6 +673,25 @@ mod tests {
                 "{check} held for a timed build that used its lead's handed output"
             );
         }
+    }
+
+    // an output an untraced build handed over is cached too where a timed build found it waiting.
+    #[test]
+    fn an_output_found_waiting_is_cached_for_the_build_that_found_it() {
+        let waiting = "/nix/store/0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-waiting".to_owned();
+        let mut read = Read::default();
+        let build = shikumi_trace::BuildLine {
+            added: vec![waiting.clone()],
+            waiting: shikumi_trace::Handed::of([waiting]),
+            ..shikumi_trace::BuildLine::default()
+        };
+        read.of(&[Line::Build(build)], false);
+        let cached = cached_of(std::iter::once(&read));
+        let checked = verdicts(&read, &cached, None, (false, None));
+        assert!(matches!(
+            checked[Check::NoCachedAdded.index()],
+            Verdict::Broken(_)
+        ));
     }
 
     // an edit-beside-owner-copy row's build holds only when its record says an owner was at work

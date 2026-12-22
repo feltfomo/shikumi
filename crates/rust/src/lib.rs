@@ -7,6 +7,7 @@
 mod ask;
 mod build;
 pub mod cli;
+mod closure;
 mod crate_id;
 mod lints;
 mod lock;
@@ -25,13 +26,16 @@ use shikumi_derivation::{StoreDir, StorePath};
 use shikumi_engine::Choice;
 use shikumi_trace::{Release, SpanId, Trace};
 use shikumi_transport::TransportError;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub use ask::{Caller, InputKind, Missed, Planned, Unkeyed};
 pub use build::{
     Built, OwnerTrace, Report, Request, Seeding, Unseeded, build, owner_log, sessions_of,
 };
+pub use closure::CLOSURE;
 pub use plan::{Executable, HostVariable, RustFamily, RustPlan};
 pub use project::{place_proc_macros, rust_project};
 pub use shikumi_stat::Machine;
@@ -71,6 +75,10 @@ pub struct Toolchain {
     pub cargo: PathBuf,
     /// the Nix system the units build for.
     pub system: String,
+    /// the store paths of every tool a unit runs or reads.
+    pub paths: Vec<StorePath>,
+    /// what each path the tools reach refers to, from the toolchain's [`CLOSURE`] file.
+    pub references: Arc<BTreeMap<StorePath, BTreeSet<StorePath>>>,
 }
 
 shikumi_contract::closed_set! {
@@ -195,6 +203,11 @@ impl Toolchain {
             ),
             None => (None, Vec::new()),
         };
+        let references = Arc::new(closure::read(root, dir)?);
+        let units_read = [
+            &rustc, &cc, &bintools, &builder, &curl, &cacert, &tar, &gzip,
+        ];
+        let paths = units_read.into_iter().chain(&lld).cloned().collect();
         Ok(Self {
             rustc,
             cc,
@@ -210,6 +223,8 @@ impl Toolchain {
             library_source,
             cargo: PathBuf::from(dir.display(&cargo)).join("bin/cargo"),
             system: shikumi_derivation::system(),
+            paths,
+            references,
         })
     }
 
@@ -581,8 +596,6 @@ pub(crate) async fn make(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use super::*;
 
     // the flake links the toolchain's tools by name and this crate reads them by name, so the two
@@ -594,13 +607,13 @@ mod tests {
         let linked: BTreeSet<String> = std::fs::read_dir(&root)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .filter(|name| name != "closure")
             .collect();
         let read: BTreeSet<String> = TOOLCHAIN_LINKS
             .iter()
             .chain(cfg!(target_os = "linux").then_some(&LLD_LINK))
             .chain(cfg!(target_os = "linux").then_some(&LINK_RPATH))
             .chain(cfg!(target_os = "linux").then_some(&LINK_ARGS))
+            .chain([&CLOSURE])
             .map(|&name| name.to_owned())
             .collect();
         assert_eq!(linked, read);
@@ -631,6 +644,7 @@ mod tests {
             let target = std::fs::read_link(real.join(name)).unwrap();
             std::os::unix::fs::symlink(target, root.path().join(name)).unwrap();
         }
+        std::fs::copy(real.join(CLOSURE), root.path().join(CLOSURE)).unwrap();
         let older = Toolchain::from_links(root.path(), &StoreDir::default()).unwrap();
         assert!(older.lld.is_some() && older.link_rpath.is_none());
         std::fs::write(

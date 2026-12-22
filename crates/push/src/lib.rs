@@ -692,7 +692,7 @@ mod tests {
             provenance: Provenance,
         ) -> StorePath {
             let output = self.output(name, drv.path().to_string().into_bytes(), provenance);
-            self.action(drv, &output);
+            self.action(drv, &output, provenance);
             output
         }
 
@@ -713,8 +713,17 @@ mod tests {
             path
         }
 
-        fn action(&self, drv: &shikumi_derivation::StoreDerivation, output: &StorePath) {
-            let entry = (drv.path().clone(), output.clone());
+        fn action(
+            &self,
+            drv: &shikumi_derivation::StoreDerivation,
+            output: &StorePath,
+            provenance: Provenance,
+        ) {
+            let entry = shikumi_state::Binding {
+                derivation: drv.path().clone(),
+                output: output.clone(),
+                origin: shikumi_state::Origin::of_output(provenance),
+            };
             self.database
                 .write(move |write| write.record_actions(&[entry]))
                 .unwrap();
@@ -742,7 +751,7 @@ mod tests {
         let clock = world.derivation("clock", &[]);
         let first = world.built(&clock, "clock-first", Provenance::Built);
         let second = world.output("clock-second", b"another run".to_vec(), Provenance::Built);
-        world.action(&clock, &second);
+        world.action(&clock, &second, Provenance::Built);
         let reader = world.derivation("reader", &[&first]);
         let read = world.built(&reader, "reader-out", Provenance::Built);
         let library = world.derivation("library", &[]);
@@ -824,7 +833,7 @@ mod tests {
         let world = World::new();
         let unit = world.derivation("unit", &[]);
         let seeded = world.output("unit-seeded", b"seeded".to_vec(), Provenance::Asserted);
-        world.action(&unit, &seeded);
+        world.action(&unit, &seeded, Provenance::Asserted);
         let cold = world.built(&unit, "unit-cold", Provenance::Built);
         world.push(Audience::Private, &[&cold]).unwrap();
         assert_eq!(

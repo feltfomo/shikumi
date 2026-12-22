@@ -1244,6 +1244,13 @@ impl Plan for RustPlan {
         &self.inputs
     }
 
+    fn tools(&self) -> shikumi_engine::Tools<'_> {
+        shikumi_engine::Tools {
+            paths: &self.toolchain.paths,
+            references: &self.toolchain.references,
+        }
+    }
+
     fn pairs(&self) -> &[Pair] {
         &self.pairs
     }
