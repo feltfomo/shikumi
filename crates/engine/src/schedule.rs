@@ -1820,7 +1820,7 @@ where
     P: Plan,
 {
     let core = &shared.core;
-    let name = crate::unique_name("");
+    let name = shikumi_state::unique_name("");
     let runs = core.cache.handed.join(&name);
     let making = core.cache.handed.clone();
     shikumi_parallel::blocking(move || making.iter().try_for_each(std::fs::create_dir_all))

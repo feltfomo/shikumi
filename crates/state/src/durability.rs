@@ -5,7 +5,7 @@
 shikumi_closed::closed_set! {
     /// a kind of write the state database takes. every write method runs as one, through
     /// [`crate::Write::writing`], so a transaction's durability follows from what it did.
-    pub(crate) enum Kind (durability: Durability) {
+    pub enum Kind (durability: Durability) {
         /// an output's provenance record.
         Outputs => { durability: Durability::Synchronous },
         /// a record carried to an output's content-addressed path.
@@ -55,7 +55,7 @@ shikumi_closed::closed_set! {
 
 /// whether a commit waits for the disk before its writers hear it committed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Durability {
+pub enum Durability {
     /// a power cut may lose the commit. the database stays whole, and the loss costs a miss.
     Lossy,
     /// the commit is on the disk before anyone hears it committed.
@@ -127,19 +127,32 @@ mod tests {
             Kind::ExpireWarm => write.expire_warm(2).map(drop),
             Kind::ForgetWarm => write.forget_warm(&[path("out")]),
             Kind::Evict => write.forget_outputs(&[path("out")]),
-            Kind::Cached => write.record_cached(&[crate::Cached {
-                path: path("cached"),
-                nar_hash: Sha256::from_bytes([1; 32]),
-                bytes: 1,
-                references: Vec::new(),
-                stats: crate::CopyStats::of(std::path::Path::new(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/Cargo.toml"
-                )))
-                .unwrap(),
-                front: None,
-            }]),
-            Kind::Worktrees => write.register_worktree(std::path::Path::new("/w")),
+            // the cache's rows are written by the cache's own crate, so these two write a row of
+            // their tables as another crate does.
+            Kind::Cached => write.writing(kind, |statements| {
+                statements
+                    .prepare(
+                        "prepare a cache row",
+                        "INSERT INTO cached (path, kind, nar_hash, bytes, refs, stats, front)
+                         VALUES (?1, 0, ?2, 1, '', '{}', NULL)",
+                    )?
+                    .execute(rusqlite::params![
+                        path("cached").base_name(),
+                        [1u8; 32].as_slice()
+                    ])
+                    .map(drop)
+                    .map_err(write.fail("record a cache row"))
+            }),
+            Kind::Worktrees => write.writing(kind, |statements| {
+                statements
+                    .prepare(
+                        "prepare a worktree",
+                        "INSERT INTO worktrees (roots) VALUES ('/w')",
+                    )?
+                    .execute([])
+                    .map(drop)
+                    .map_err(write.fail("register a worktree"))
+            }),
         }
     }
 

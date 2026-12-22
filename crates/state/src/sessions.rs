@@ -138,16 +138,16 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
 impl Write<'_> {
     /// records `kept` as its slot's session, replacing what was recorded there. a keep is a use.
     pub fn keep_session(&self, kept: &KeptSession) -> Result<(), StateError> {
-        self.writing(crate::durability::Kind::Session, || {
-            self.connection
-                .prepare_cached(
+        self.writing(crate::durability::Kind::Session, |statements| {
+            statements
+                .prepare(
+                    "prepare a kept session's record",
                     "INSERT INTO sessions (sessions, key, worktree, kept_ms, used_ms, record)
                      VALUES (?1, ?2, ?3, ?4, ?4, ?5)
                      ON CONFLICT (sessions, key) DO UPDATE SET worktree = excluded.worktree,
                          kept_ms = excluded.kept_ms, used_ms = excluded.used_ms,
                          record = excluded.record",
-                )
-                .map_err(self.fail("prepare a kept session's record"))?
+                )?
                 .execute(rusqlite::params![
                     kept.sessions.to_string_lossy(),
                     kept.key.as_bytes().as_slice(),
@@ -167,10 +167,12 @@ impl Write<'_> {
         key: &Sha256,
         now_ms: i64,
     ) -> Result<(), StateError> {
-        self.writing(crate::durability::Kind::Session, || {
-            self.connection
-                .prepare_cached("UPDATE sessions SET used_ms = ?3 WHERE sessions = ?1 AND key = ?2")
-                .map_err(self.fail("prepare a kept session's use"))?
+        self.writing(crate::durability::Kind::Session, |statements| {
+            statements
+                .prepare(
+                    "prepare a kept session's use",
+                    "UPDATE sessions SET used_ms = ?3 WHERE sessions = ?1 AND key = ?2",
+                )?
                 .execute(rusqlite::params![
                     sessions.to_string_lossy(),
                     key.as_bytes().as_slice(),
@@ -183,10 +185,12 @@ impl Write<'_> {
 
     /// forgets the session kept in `key`'s slot in `sessions`, which is gone or no longer holds.
     pub fn forget_session(&self, sessions: &Path, key: &Sha256) -> Result<(), StateError> {
-        self.writing(crate::durability::Kind::ForgetSession, || {
-            self.connection
-                .prepare_cached("DELETE FROM sessions WHERE sessions = ?1 AND key = ?2")
-                .map_err(self.fail("prepare a kept session's removal"))?
+        self.writing(crate::durability::Kind::ForgetSession, |statements| {
+            statements
+                .prepare(
+                    "prepare a kept session's removal",
+                    "DELETE FROM sessions WHERE sessions = ?1 AND key = ?2",
+                )?
                 .execute(rusqlite::params![
                     sessions.to_string_lossy(),
                     key.as_bytes().as_slice()

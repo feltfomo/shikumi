@@ -17,15 +17,13 @@ impl Write<'_> {
     /// marks each output as used at `now_ms`, in milliseconds since the Unix epoch. a time
     /// earlier than the one recorded keeps the later, since commands' clocks can disagree.
     pub fn touch_warm(&self, paths: &[StorePath], now_ms: i64) -> Result<(), StateError> {
-        self.writing(crate::durability::Kind::TouchWarm, || {
-            let mut statement = self
-                .connection
-                .prepare_cached(
-                    "INSERT INTO warm (path, last_used_ms) VALUES (?1, ?2)
+        self.writing(crate::durability::Kind::TouchWarm, |statements| {
+            let mut statement = statements.prepare(
+                "prepare a warm hit",
+                "INSERT INTO warm (path, last_used_ms) VALUES (?1, ?2)
                      ON CONFLICT (path) DO UPDATE SET
                          last_used_ms = max(last_used_ms, excluded.last_used_ms)",
-                )
-                .map_err(self.fail("prepare a warm hit"))?;
+            )?;
             for path in paths {
                 statement
                     .execute(rusqlite::params![path.base_name(), now_ms])
@@ -37,21 +35,22 @@ impl Write<'_> {
 
     /// drops every output last used before `cutoff_ms` and returns how many went.
     pub fn expire_warm(&self, cutoff_ms: i64) -> Result<usize, StateError> {
-        self.writing(crate::durability::Kind::ExpireWarm, || {
-            self.connection
-                .prepare_cached("DELETE FROM warm WHERE last_used_ms < ?1")
-                .and_then(|mut statement| statement.execute([cutoff_ms]))
+        self.writing(crate::durability::Kind::ExpireWarm, |statements| {
+            statements
+                .prepare(
+                    "expire warm outputs",
+                    "DELETE FROM warm WHERE last_used_ms < ?1",
+                )?
+                .execute([cutoff_ms])
                 .map_err(self.fail("expire warm outputs"))
         })
     }
 
     /// drops these outputs whatever their time, such as ones the store no longer holds.
     pub fn forget_warm(&self, paths: &[StorePath]) -> Result<(), StateError> {
-        self.writing(crate::durability::Kind::ForgetWarm, || {
-            let mut statement = self
-                .connection
-                .prepare_cached("DELETE FROM warm WHERE path = ?1")
-                .map_err(self.fail("prepare a warm removal"))?;
+        self.writing(crate::durability::Kind::ForgetWarm, |statements| {
+            let mut statement =
+                statements.prepare("prepare a warm removal", "DELETE FROM warm WHERE path = ?1")?;
             for path in paths {
                 statement
                     .execute([path.base_name()])

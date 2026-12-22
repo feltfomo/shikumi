@@ -29,28 +29,6 @@ const LANDING_LOCK: &str = "landing.lock";
 /// in the cache's directory, every worktree's warm sessions, a directory per worktree.
 const SESSIONS: &str = "sessions";
 
-/// the user's cache home, which every cache of Shikumi's lives under: `XDG_CACHE_HOME`, or
-/// `.cache` in `HOME`. none where neither gives one.
-pub fn cache_home() -> Option<PathBuf> {
-    cache_home_from(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME"))
-}
-
-/// a relative `XDG_CACHE_HOME` is ignored, as [`crate::StateDir`] ignores a relative state home.
-fn cache_home_from(
-    cache_home: Option<std::ffi::OsString>,
-    home: Option<std::ffi::OsString>,
-) -> Option<PathBuf> {
-    match cache_home
-        .map(PathBuf::from)
-        .filter(|base| base.is_absolute())
-    {
-        Some(base) => Some(base),
-        None => home
-            .filter(|v| !v.is_empty())
-            .map(|home| PathBuf::from(home).join(".cache")),
-    }
-}
-
 /// the user's cache directory for unit outputs: `$XDG_CACHE_HOME/shikumi/outputs-v1`, or
 /// `~/.cache/shikumi/outputs-v1` when that's unset, beside the context cache.
 #[derive(Debug, Clone)]
@@ -77,9 +55,9 @@ impl CacheDir {
         }
     }
 
-    /// the directory for this user, under [`cache_home`].
+    /// the directory for this user, under [`crate::cache_home`].
     pub fn for_user() -> Result<Self, StateError> {
-        let base = cache_home().ok_or(StateError::NoStateDirectory)?;
+        let base = crate::cache_home().ok_or(StateError::NoStateDirectory)?;
         Ok(Self::in_home(&base))
     }
 
@@ -256,35 +234,59 @@ pub enum Homed {
 /// one row as the table holds it.
 type Row = (String, Vec<u8>, i64, String, CopyStats, Option<String>);
 
-impl Read<'_> {
+/// the cache's rows, as a read of the state database gives them.
+pub trait CacheRead {
     /// the rows of whichever of `paths` the cache is home to.
-    pub fn cached<'p>(
+    fn cached<'p>(
+        &self,
+        paths: impl IntoIterator<Item = &'p StorePath>,
+    ) -> Result<HashMap<StorePath, Cached>, StateError>;
+
+    /// each of `paths`' home, by the one rule every reader of a location goes by. a record names
+    /// one home. a path with no record, such as a node, is the cache's where it has a row and the
+    /// store's otherwise.
+    fn homes(&self, paths: &[StorePath]) -> Result<HashMap<StorePath, Homed>, StateError>;
+
+    /// every path whose copy has landed in the disk tier, with its bytes, by path. it's what the
+    /// disk tier's eviction counts and chooses from. a copy still in the front tier is memory's,
+    /// not the disk tier's, and isn't the disk tier's to let go.
+    fn landed_copies(&self) -> Result<Vec<CachedCopy>, StateError>;
+
+    /// every output whose copy is still in the front tier, by path, found through the index on
+    /// fronts, so its cost grows with what's waiting to land rather than with the cache. it's what
+    /// the owner lands, and what it keeps of the front tier.
+    fn cached_in_front(&self) -> Result<Vec<CachedCopy>, StateError>;
+
+    /// every row of the cache, by path, references and stats included.
+    fn all_cached(&self) -> Result<Vec<Cached>, StateError>;
+
+    /// every worktree the registry names, by its root generations' directory.
+    fn worktrees(&self) -> Result<Vec<PathBuf>, StateError>;
+}
+
+impl CacheRead for Read<'_> {
+    fn cached<'p>(
         &self,
         paths: impl IntoIterator<Item = &'p StorePath>,
     ) -> Result<HashMap<StorePath, Cached>, StateError> {
-        let mut statement = self
-            .connection
-            .prepare_cached(
-                "SELECT path, nar_hash, bytes, refs, stats, front FROM cached WHERE path = ?1",
-            )
-            .map_err(self.fail("prepare a cache lookup"))?;
+        let mut statement = self.reading(
+            "prepare a cache lookup",
+            "SELECT path, nar_hash, bytes, refs, stats, front FROM cached WHERE path = ?1",
+        )?;
         let mut found = HashMap::new();
         for path in paths {
             let mut rows = statement
                 .query_map([path.base_name()], row)
                 .map_err(self.fail("look up the cache"))?;
             if let Some(row) = rows.next() {
-                let cached = self.parse(row.map_err(self.fail("read a cache row"))?)?;
+                let cached = parse(self, row.map_err(self.fail("read a cache row"))?)?;
                 found.insert(path.clone(), cached);
             }
         }
         Ok(found)
     }
 
-    /// each of `paths`' home, by the one rule every reader of a location goes by. a record names
-    /// one home. a path with no record, such as a node, is the cache's where it has a row and the
-    /// store's otherwise.
-    pub fn homes(&self, paths: &[StorePath]) -> Result<HashMap<StorePath, Homed>, StateError> {
+    fn homes(&self, paths: &[StorePath]) -> Result<HashMap<StorePath, Homed>, StateError> {
         let records = self.outputs(paths)?;
         let mut rows = self.cached(paths)?;
         Ok(paths
@@ -302,108 +304,102 @@ impl Read<'_> {
             .collect())
     }
 
-    /// every path whose copy has landed in the disk tier, with its bytes, by path. it's what the
-    /// disk tier's eviction counts and chooses from. a copy still in the front tier is memory's,
-    /// not the disk tier's, and isn't the disk tier's to let go.
-    pub fn landed_copies(&self) -> Result<Vec<CachedCopy>, StateError> {
-        self.copies("SELECT path, bytes, front FROM cached WHERE front IS NULL ORDER BY path")
+    fn landed_copies(&self) -> Result<Vec<CachedCopy>, StateError> {
+        copies(
+            self,
+            "SELECT path, bytes, front FROM cached WHERE front IS NULL ORDER BY path",
+        )
     }
 
-    /// every output whose copy is still in the front tier, by path, found through the index on
-    /// fronts, so its cost grows with what's waiting to land rather than with the cache. it's what
-    /// the owner lands, and what it keeps of the front tier.
-    pub fn cached_in_front(&self) -> Result<Vec<CachedCopy>, StateError> {
-        self.copies(
+    fn cached_in_front(&self) -> Result<Vec<CachedCopy>, StateError> {
+        copies(
+            self,
             "SELECT path, bytes, front FROM cached INDEXED BY cached_in_front
              WHERE front IS NOT NULL ORDER BY path",
         )
     }
 
-    fn copies(&self, query: &str) -> Result<Vec<CachedCopy>, StateError> {
-        let rows: Vec<(String, i64, Option<String>)> = self
-            .connection
-            .prepare_cached(query)
-            .map_err(self.fail("prepare the cache's copies"))?
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .map_err(self.fail("list the cache's copies"))?
-            .collect::<Result<_, _>>()
-            .map_err(self.fail("read a cache row"))?;
-        rows.into_iter()
-            .map(|(path, bytes, front)| {
-                Ok(CachedCopy {
-                    bytes: self.row_bytes(&path, bytes)?,
-                    path: self.row_path(&path)?,
-                    front: front.map(PathBuf::from),
-                })
-            })
-            .collect()
-    }
-
-    /// every row of the cache, by path, references and stats included.
-    pub fn all_cached(&self) -> Result<Vec<Cached>, StateError> {
+    fn all_cached(&self) -> Result<Vec<Cached>, StateError> {
         let rows: Vec<Row> = self
-            .connection
-            .prepare_cached(
+            .reading(
+                "prepare the cache's listing",
                 "SELECT path, nar_hash, bytes, refs, stats, front FROM cached ORDER BY path",
-            )
-            .map_err(self.fail("prepare the cache's listing"))?
+            )?
             .query_map([], row)
             .map_err(self.fail("list the cache"))?
             .collect::<Result<_, _>>()
             .map_err(self.fail("read a cache row"))?;
-        rows.into_iter().map(|row| self.parse(row)).collect()
+        rows.into_iter().map(|row| parse(self, row)).collect()
     }
 
-    /// every worktree the registry names, by its root generations' directory.
-    pub fn worktrees(&self) -> Result<Vec<PathBuf>, StateError> {
-        self.connection
-            .prepare_cached("SELECT roots FROM worktrees ORDER BY roots")
-            .map_err(self.fail("prepare the worktrees' listing"))?
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(self.fail("list the worktrees"))?
-            .map(|row| row.map(PathBuf::from))
-            .collect::<Result<_, _>>()
-            .map_err(self.fail("read a worktree"))
+    fn worktrees(&self) -> Result<Vec<PathBuf>, StateError> {
+        self.reading(
+            "prepare the worktrees' listing",
+            "SELECT roots FROM worktrees ORDER BY roots",
+        )?
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(self.fail("list the worktrees"))?
+        .map(|row| row.map(PathBuf::from))
+        .collect::<Result<_, _>>()
+        .map_err(self.fail("read a worktree"))
     }
+}
 
-    fn broken(&self, detail: String) -> StateError {
-        StateError::Row {
-            path: self.path.to_owned(),
-            detail,
-        }
-    }
-
-    /// a path a cache row names, by its base name.
-    fn row_path(&self, name: &str) -> Result<StorePath, StateError> {
-        StorePath::from_base_name(name)
-            .map_err(|error| self.broken(format!("a cache row names '{name}': {error}")))
-    }
-
-    fn row_bytes(&self, path: &str, bytes: i64) -> Result<u64, StateError> {
-        u64::try_from(bytes)
-            .map_err(|_| self.broken(format!("{path}'s cache row says {bytes} bytes")))
-    }
-
-    fn parse(
-        &self,
-        (path, nar_hash, bytes, refs, stats, front): Row,
-    ) -> Result<Cached, StateError> {
-        Ok(Cached {
-            nar_hash: nar_hash.try_into().map(Sha256::from_bytes).map_err(|_| {
-                self.broken(format!(
-                    "{path}'s cache row has a NAR hash that isn't 32 bytes"
-                ))
-            })?,
-            bytes: self.row_bytes(&path, bytes)?,
-            references: refs
-                .lines()
-                .map(|name| self.row_path(name))
-                .collect::<Result<_, _>>()?,
-            stats,
-            front: front.map(PathBuf::from),
-            path: self.row_path(&path)?,
+fn copies(read: &Read<'_>, query: &str) -> Result<Vec<CachedCopy>, StateError> {
+    let rows: Vec<(String, i64, Option<String>)> = read
+        .reading("prepare the cache's copies", query)?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .map_err(read.fail("list the cache's copies"))?
+        .collect::<Result<_, _>>()
+        .map_err(read.fail("read a cache row"))?;
+    rows.into_iter()
+        .map(|(path, bytes, front)| {
+            Ok(CachedCopy {
+                bytes: row_bytes(read, &path, bytes)?,
+                path: row_path(read, &path)?,
+                front: front.map(PathBuf::from),
+            })
         })
+        .collect()
+}
+
+fn broken(read: &Read<'_>, detail: String) -> StateError {
+    StateError::Row {
+        path: read.path().to_owned(),
+        detail,
     }
+}
+
+/// a path a cache row names, by its base name.
+fn row_path(read: &Read<'_>, name: &str) -> Result<StorePath, StateError> {
+    StorePath::from_base_name(name)
+        .map_err(|error| broken(read, format!("a cache row names '{name}': {error}")))
+}
+
+fn row_bytes(read: &Read<'_>, path: &str, bytes: i64) -> Result<u64, StateError> {
+    u64::try_from(bytes).map_err(|_| broken(read, format!("{path}'s cache row says {bytes} bytes")))
+}
+
+fn parse(
+    read: &Read<'_>,
+    (path, nar_hash, bytes, refs, stats, front): Row,
+) -> Result<Cached, StateError> {
+    Ok(Cached {
+        nar_hash: nar_hash.try_into().map(Sha256::from_bytes).map_err(|_| {
+            broken(
+                read,
+                format!("{path}'s cache row has a NAR hash that isn't 32 bytes"),
+            )
+        })?,
+        bytes: row_bytes(read, &path, bytes)?,
+        references: refs
+            .lines()
+            .map(|name| row_path(read, name))
+            .collect::<Result<_, _>>()?,
+        stats,
+        front: front.map(PathBuf::from),
+        path: row_path(read, &path)?,
+    })
 }
 
 fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
@@ -417,21 +413,43 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     ))
 }
 
-impl Write<'_> {
+/// the writes of the cache's rows, each declaring its kind to the state database.
+pub trait CacheWrite {
     /// records each of `cached` as the cache's, replacing what was recorded for its path. a later
     /// build's copy of one path is as good as an earlier one's, and only one is named.
-    pub fn record_cached(&self, cached: &[Cached]) -> Result<(), StateError> {
-        self.writing(crate::durability::Kind::Cached, || {
-            let mut statement = self
-                .connection
-                .prepare_cached(
-                    "INSERT INTO cached (path, kind, nar_hash, bytes, refs, stats, front)
+    fn record_cached(&self, cached: &[Cached]) -> Result<(), StateError>;
+
+    /// records `path` landed at its stable name with the stats `stats` of its copy there, if its
+    /// row still names the front-tier copy `front` the owner copied. a row a later build replaced
+    /// names that build's copy, which this landing says nothing of. returns whether it landed.
+    fn land_cached(
+        &self,
+        path: &StorePath,
+        front: &Path,
+        stats: &CopyStats,
+    ) -> Result<bool, StateError>;
+
+    /// forgets the cache's rows of `paths`, whose copies are gone or were let go.
+    fn forget_cached(&self, paths: &[StorePath]) -> Result<(), StateError>;
+
+    /// names the worktree whose generations are in `roots` in the registry eviction reads.
+    fn register_worktree(&self, roots: &Path) -> Result<(), StateError>;
+
+    /// takes `roots` out of the registry, once its directory is gone.
+    fn forget_worktree(&self, roots: &Path) -> Result<(), StateError>;
+}
+
+impl CacheWrite for Write<'_> {
+    fn record_cached(&self, cached: &[Cached]) -> Result<(), StateError> {
+        self.writing(crate::durability::Kind::Cached, |statements| {
+            let mut statement = statements.prepare(
+                "prepare a cache record",
+                "INSERT INTO cached (path, kind, nar_hash, bytes, refs, stats, front)
                      VALUES (?1, 0, ?2, ?3, ?4, ?5, ?6)
                      ON CONFLICT (path) DO UPDATE SET nar_hash = excluded.nar_hash,
                          bytes = excluded.bytes,
                          refs = excluded.refs, stats = excluded.stats, front = excluded.front",
-                )
-                .map_err(self.fail("prepare a cache record"))?;
+            )?;
             for one in cached {
                 let mut refs = String::new();
                 for reference in &one.references {
@@ -453,22 +471,18 @@ impl Write<'_> {
         })
     }
 
-    /// records `path` landed at its stable name with the stats `stats` of its copy there, if its
-    /// row still names the front-tier copy `front` the owner copied. a row a later build replaced
-    /// names that build's copy, which this landing says nothing of. returns whether it landed.
-    pub fn land_cached(
+    fn land_cached(
         &self,
         path: &StorePath,
         front: &Path,
         stats: &CopyStats,
     ) -> Result<bool, StateError> {
-        self.writing(crate::durability::Kind::Cached, || {
-            let changed = self
-                .connection
-                .prepare_cached(
+        self.writing(crate::durability::Kind::Cached, |statements| {
+            let changed = statements
+                .prepare(
+                    "prepare a landing",
                     "UPDATE cached SET front = NULL, stats = ?3 WHERE path = ?1 AND front = ?2",
-                )
-                .map_err(self.fail("prepare a landing"))?
+                )?
                 .execute(rusqlite::params![
                     path.base_name(),
                     front.to_string_lossy(),
@@ -479,13 +493,12 @@ impl Write<'_> {
         })
     }
 
-    /// forgets the cache's rows of `paths`, whose copies are gone or were let go.
-    pub fn forget_cached(&self, paths: &[StorePath]) -> Result<(), StateError> {
-        self.writing(crate::durability::Kind::Cached, || {
-            let mut statement = self
-                .connection
-                .prepare_cached("DELETE FROM cached WHERE path = ?1")
-                .map_err(self.fail("prepare a cache row's removal"))?;
+    fn forget_cached(&self, paths: &[StorePath]) -> Result<(), StateError> {
+        self.writing(crate::durability::Kind::Cached, |statements| {
+            let mut statement = statements.prepare(
+                "prepare a cache row's removal",
+                "DELETE FROM cached WHERE path = ?1",
+            )?;
             for path in paths {
                 statement
                     .execute([path.base_name()])
@@ -495,24 +508,26 @@ impl Write<'_> {
         })
     }
 
-    /// names the worktree whose generations are in `roots` in the registry eviction reads.
-    pub fn register_worktree(&self, roots: &Path) -> Result<(), StateError> {
-        self.writing(crate::durability::Kind::Worktrees, || {
-            self.connection
-                .prepare_cached("INSERT INTO worktrees (roots) VALUES (?1) ON CONFLICT DO NOTHING")
-                .map_err(self.fail("prepare a worktree's registration"))?
+    fn register_worktree(&self, roots: &Path) -> Result<(), StateError> {
+        self.writing(crate::durability::Kind::Worktrees, |statements| {
+            statements
+                .prepare(
+                    "prepare a worktree's registration",
+                    "INSERT INTO worktrees (roots) VALUES (?1) ON CONFLICT DO NOTHING",
+                )?
                 .execute([roots.to_string_lossy()])
                 .map_err(self.fail("register a worktree"))?;
             Ok(())
         })
     }
 
-    /// takes `roots` out of the registry, once its directory is gone.
-    pub fn forget_worktree(&self, roots: &Path) -> Result<(), StateError> {
-        self.writing(crate::durability::Kind::Worktrees, || {
-            self.connection
-                .prepare_cached("DELETE FROM worktrees WHERE roots = ?1")
-                .map_err(self.fail("prepare a worktree's removal"))?
+    fn forget_worktree(&self, roots: &Path) -> Result<(), StateError> {
+        self.writing(crate::durability::Kind::Worktrees, |statements| {
+            statements
+                .prepare(
+                    "prepare a worktree's removal",
+                    "DELETE FROM worktrees WHERE roots = ?1",
+                )?
                 .execute([roots.to_string_lossy()])
                 .map_err(self.fail("forget a worktree"))?;
             Ok(())
@@ -524,21 +539,6 @@ impl Write<'_> {
 mod tests {
     use super::*;
     use crate::Database;
-
-    // a relative cache home is ignored as an unset or empty one is, and the home comes from `HOME`.
-    #[test]
-    fn a_relative_cache_home_is_ignored() {
-        let base =
-            |cache: Option<&str>| cache_home_from(cache.map(Into::into), Some("/home/u".into()));
-        assert_eq!(base(Some("/c")), Some(PathBuf::from("/c")));
-        assert_eq!(
-            base(Some("work/cache")),
-            Some(PathBuf::from("/home/u/.cache"))
-        );
-        assert_eq!(base(Some("")), Some(PathBuf::from("/home/u/.cache")));
-        assert_eq!(base(None), Some(PathBuf::from("/home/u/.cache")));
-        assert_eq!(cache_home_from(None, None), None);
-    }
 
     fn path(name: &str) -> StorePath {
         StorePath::from_base_name(&format!("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-{name}")).unwrap()

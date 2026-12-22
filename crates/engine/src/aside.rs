@@ -22,7 +22,7 @@ pub const SET_ASIDE_LOCK: &str = ".set-aside.lock";
 /// and removed it. `path` has to be on `parent`'s filesystem.
 pub(crate) fn set_aside(parent: &Path, path: &Path) -> io::Result<bool> {
     let aside = parent.join(SET_ASIDE);
-    let to = aside.join(crate::unique_name(""));
+    let to = aside.join(shikumi_state::unique_name(""));
     loop {
         match fs::rename(path, &to) {
             Ok(()) => return Ok(true),

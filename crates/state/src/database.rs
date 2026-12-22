@@ -14,7 +14,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, ErrorCode, TransactionBehavior};
+use rusqlite::{CachedStatement, Connection, ErrorCode, TransactionBehavior};
 
 use crate::StateError;
 use crate::commit::Committer;
@@ -135,18 +135,22 @@ impl<'a> Write<'a> {
     }
 
     /// runs `write`, a write of `kind`, counting what it changed toward its transaction's
-    /// durability.
-    pub(crate) fn writing<T>(
+    /// durability. outside this crate, [`Statements`] is the only thing that prepares a statement
+    /// that can change a row, so no write there goes without a kind.
+    pub fn writing<T>(
         &self,
         kind: Kind,
-        write: impl FnOnce() -> Result<T, StateError>,
+        write: impl FnOnce(&Statements<'_>) -> Result<T, StateError>,
     ) -> Result<T, StateError> {
         if kind.durability() == Durability::Synchronous {
             self.synchronous.set(true);
         }
         let before = self.connection.total_changes();
         self.depth.set(self.depth.get() + 1);
-        let written = write();
+        let written = write(&Statements {
+            connection: self.connection,
+            path: self.path,
+        });
         self.depth.set(self.depth.get() - 1);
         if self.depth.get() == 0 && kind.durability() == Durability::Lossy {
             let changed = self.connection.total_changes() - before;
@@ -167,6 +171,54 @@ impl<'a> Write<'a> {
     }
 }
 
+/// what a declared write prepares its statements from.
+#[derive(Debug)]
+pub struct Statements<'a> {
+    connection: &'a Connection,
+    path: &'a Path,
+}
+
+impl<'a> Statements<'a> {
+    /// the statement `sql` over rows, which `operation` names in a failure, prepared once for
+    /// each connection.
+    pub fn prepare(
+        &self,
+        operation: &'static str,
+        sql: &str,
+    ) -> Result<CachedStatement<'a>, StateError> {
+        over_rows(self.connection, self.path, operation, sql)
+    }
+}
+
+/// the words a statement over rows starts with.
+const OVER_ROWS: [&str; 6] = ["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "REPLACE"];
+
+/// `sql` prepared on `connection`, refused unless it's a statement over rows. the transaction is
+/// the database's to begin and end, and SQLite calls a statement that ends one read-only
+/// (libsqlite3-sys 0.39.1, sqlite3/sqlite3.c, `sqlite3_stmt_readonly`), so the text decides. a
+/// statement over rows can still end one, which the committer sees after each write.
+fn over_rows<'a>(
+    connection: &'a Connection,
+    path: &Path,
+    operation: &'static str,
+    sql: &str,
+) -> Result<CachedStatement<'a>, StateError> {
+    let word = sql
+        .trim_start()
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or_default();
+    if !OVER_ROWS.iter().any(|one| one.eq_ignore_ascii_case(word)) {
+        return Err(failure(path, operation)(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_AUTH),
+            Some(format!("'{word}' doesn't start a statement over rows")),
+        )));
+    }
+    connection
+        .prepare_cached(sql)
+        .map_err(failure(path, operation))
+}
+
 impl<'a> Deref for Write<'a> {
     type Target = Read<'a>;
 
@@ -176,11 +228,29 @@ impl<'a> Deref for Write<'a> {
 }
 
 impl<'a> Read<'a> {
-    /// the error for a failed statement, naming the database and what it was doing.
-    pub(crate) fn fail(
+    /// the database's file, which a row's error names.
+    pub fn path(&self) -> &'a Path {
+        self.path
+    }
+
+    /// the statement `sql`, which `operation` names in a failure, prepared once for each
+    /// connection. one that could change a row is refused, since only [`Write::writing`] declares
+    /// what losing the change costs.
+    pub fn reading(
         &self,
         operation: &'static str,
-    ) -> impl FnOnce(rusqlite::Error) -> StateError + 'a {
+        sql: &str,
+    ) -> Result<CachedStatement<'a>, StateError> {
+        let statement = over_rows(self.connection, self.path, operation, sql)?;
+        if statement.readonly() {
+            Ok(statement)
+        } else {
+            Err(self.fail(operation)(rusqlite::Error::InvalidQuery))
+        }
+    }
+
+    /// the error for a failed statement, naming the database and what it was doing.
+    pub fn fail(&self, operation: &'static str) -> impl FnOnce(rusqlite::Error) -> StateError + 'a {
         failure(self.path, operation)
     }
 }
@@ -540,6 +610,52 @@ mod tests {
     const DATABASE: &str = "SHIKUMI_STATE_CONTENDER";
     const COUNTER: &str = "0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-counter";
     const SAYS: &str = "contender: ";
+
+    // a statement that would change a row is refused before it runs where it's asked for as a
+    // read, inside a write's transaction too, so no write escapes declaring its kind. one that
+    // begins or ends a transaction is refused there and in a declared write.
+    #[test]
+    fn a_statement_asked_for_as_a_read_never_changes_a_row() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+        let refused = |sql: &str, result: Result<(), StateError>| {
+            let error = result.expect_err(sql).to_string();
+            assert!(error.contains("plant a statement"), "{sql}: {error}");
+        };
+        let insert = "INSERT INTO worktrees (roots) VALUES ('/w')";
+        for sql in [
+            insert,
+            "COMMIT",
+            " rollback",
+            "SAVEPOINT planted",
+            "RELEASE planted",
+        ] {
+            let planted = |read: &Read<'_>| read.reading("plant a statement", sql).map(drop);
+            refused(sql, database.read(planted));
+            refused(
+                sql,
+                database.write(move |write| write.reading("plant a statement", sql).map(drop)),
+            );
+            if sql != insert {
+                refused(
+                    sql,
+                    database.write(move |write| {
+                        write.writing(Kind::Worktrees, |statements| {
+                            statements.prepare("plant a statement", sql).map(drop)
+                        })
+                    }),
+                );
+            }
+        }
+        let rows: i64 = database
+            .read(|read| {
+                read.reading("count the worktrees", "SELECT count(*) FROM worktrees")?
+                    .query_row([], |row| row.get(0))
+                    .map_err(read.fail("count the worktrees"))
+            })
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
 
     fn counter(read: &Read<'_>) -> i64 {
         read.connection
@@ -1077,6 +1193,109 @@ mod tests {
             .map(|path| path.store_name().as_str().to_owned())
             .collect();
         assert_eq!(warm, ["b", "d", "e", "first"]);
+    }
+
+    /// a write as a caller queues it.
+    type Planted = Box<dyn FnOnce(&Write<'_>) -> Result<(), StateError> + Send>;
+
+    // an `OR ROLLBACK` whose constraint fails ends the group's transaction from inside a declared
+    // write, with what the writes before it did. the committer notices, whether or not that write
+    // says it failed. every other write of the group hears why none of it committed, the ones not
+    // yet run included, and nothing the write goes on to do commits by itself.
+    #[test]
+    fn a_write_that_ends_its_group_s_transaction_commits_nothing_and_its_group_hears() {
+        const ENDS: &str = "INSERT OR ROLLBACK INTO worktrees (roots) VALUES ('/w')";
+        for says_so in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+            let insert = |write: &Write<'_>, sql: &str| {
+                write.writing(Kind::Worktrees, |statements| {
+                    statements
+                        .prepare("plant a row", sql)?
+                        .execute([])
+                        .map(drop)
+                        .map_err(write.fail("plant a row"))
+                })
+            };
+            let plain = move |write: &Write<'_>, roots: &str| {
+                insert(
+                    write,
+                    &format!("INSERT INTO worktrees (roots) VALUES ('{roots}')"),
+                )
+            };
+            database.write(move |write| plain(write, "/w")).unwrap();
+
+            let waiting = &database.inner.committer.probe.waiting;
+            let (entered, running) = std::sync::mpsc::channel();
+            let (release, go) = std::sync::mpsc::channel::<()>();
+            let (ending, went_on) = std::sync::mpsc::channel();
+            let queued: [Planted; 3] = [
+                Box::new(move |write| plain(write, "/before")),
+                Box::new(move |write| {
+                    let ended = insert(write, ENDS);
+                    ending.send(plain(write, "/went-on")).unwrap();
+                    if says_so { ended } else { Ok(()) }
+                }),
+                Box::new(move |write| plain(write, "/after")),
+            ];
+            // on one thread each write is sent in the poll that counts it, so the three are queued
+            // in this order, behind the first and in one group.
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let heard: Vec<Result<(), StateError>> = runtime.block_on(async {
+                let queue = |write: Planted| {
+                    let database = database.clone();
+                    tokio::spawn(async move { database.write_blocking(write).await })
+                };
+                let first = queue(Box::new(move |_| {
+                    entered.send(()).unwrap();
+                    go.recv().unwrap();
+                    Ok(())
+                }));
+                shikumi_parallel::blocking(move || running.recv().unwrap()).await;
+                let writers = queued.map(queue);
+                while waiting.load(Ordering::SeqCst) < 3 {
+                    tokio::task::yield_now().await;
+                }
+                release.send(()).unwrap();
+                first.await.unwrap().unwrap();
+                let mut heard = Vec::new();
+                for writer in writers {
+                    heard.push(writer.await.unwrap());
+                }
+                heard
+            });
+
+            let said: Vec<String> = heard
+                .into_iter()
+                .map(|one| one.map_or_else(|error| error.to_string(), |()| "committed".to_owned()))
+                .collect();
+            let rows: Vec<String> = database
+                .read(|read| {
+                    read.reading("list", "SELECT roots FROM worktrees ORDER BY roots")?
+                        .query_map([], |row| row.get(0))
+                        .and_then(Iterator::collect)
+                        .map_err(read.fail("list"))
+                })
+                .unwrap();
+            assert_eq!(rows, ["/w"], "the writers heard {said:#?}");
+            assert!(went_on.recv().unwrap().is_err(), "a row was let through");
+            let ended = "a write grouped with it, or this one, ended the transaction";
+            for (n, said) in said.iter().enumerate() {
+                let own = n == 1 && says_so;
+                assert!(
+                    said.contains(if own {
+                        "UNIQUE constraint failed"
+                    } else {
+                        ended
+                    }),
+                    "writer {n} heard: {said}"
+                );
+            }
+            // the committer goes on with the next group.
+            database.write(move |write| plain(write, "/next")).unwrap();
+        }
     }
 
     // the last handle can go on a runtime's worker, after Ctrl-C with writes still queued, and

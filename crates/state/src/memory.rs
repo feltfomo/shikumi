@@ -166,16 +166,17 @@ pub struct Placed {
 
 /// where the user's build lock and upkeep lock are. they're under the memory root where there is
 /// one, at the path the user's uid fixes, so every build and owner of the user's finds the same
-/// ones. otherwise they're in Shikumi's cache, whose landing is all an upkeep does then.
+/// ones. otherwise they're in the root directory of Shikumi's cache, whose landing is all an upkeep
+/// does then.
 #[derive(Debug, Clone, Copy)]
 pub enum Locks<'a> {
     Root(&'a Root),
-    Cache(&'a crate::CacheDir),
+    Cache(&'a Path),
 }
 
 impl Locks<'_> {
-    /// the memory root's where `root` is one, else `cache`'s.
-    pub fn of<'a>(root: Option<&'a Root>, cache: &'a crate::CacheDir) -> Locks<'a> {
+    /// the memory root's where `root` is one, else those in `cache`, the cache's root directory.
+    pub fn of<'a>(root: Option<&'a Root>, cache: &'a Path) -> Locks<'a> {
         match root {
             Some(root) => Locks::Root(root),
             None => Locks::Cache(cache),
@@ -187,8 +188,8 @@ impl Locks<'_> {
         match self {
             Self::Root(root) => Ok(root.dir.clone()),
             Self::Cache(cache) => {
-                std::fs::create_dir_all(cache.root())?;
-                Ok(cache.root().to_owned())
+                std::fs::create_dir_all(cache)?;
+                Ok(cache.to_path_buf())
             }
         }
     }
@@ -198,7 +199,7 @@ impl Locks<'_> {
     pub fn building_turns(&self) -> Turns {
         let dir = match self {
             Self::Root(root) => root.dir.clone(),
-            Self::Cache(cache) => cache.root().to_owned(),
+            Self::Cache(cache) => cache.to_path_buf(),
         };
         Turns::at(&dir.join(BUILDING))
     }

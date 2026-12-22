@@ -248,7 +248,7 @@ impl Write<'_> {
     /// asserted, and a forbidden mark stays. a second NAR hash for one path is refused, and with
     /// it the whole batch, since a store path's bytes never change once it's valid.
     pub fn record_outputs(&self, records: &[OutputRecord]) -> Result<(), StateError> {
-        self.writing(crate::durability::Kind::Outputs, || {
+        self.writing(crate::durability::Kind::Outputs, |_| {
             self.merge_in(
                 records
                     .iter()
@@ -262,7 +262,7 @@ impl Write<'_> {
     /// are. a `to` is made in the store, so that's its home, wherever its `from`'s is. the batch is
     /// refused when a `from` has no record, naming every one that hasn't.
     pub fn carry(&self, pairs: &[(StorePath, StorePath)]) -> Result<(), StateError> {
-        self.writing(crate::durability::Kind::Carry, || {
+        self.writing(crate::durability::Kind::Carry, |_| {
             let recorded = self.facts(pairs.iter().map(|(from, _)| from))?;
             let missing: Vec<String> = pairs
                 .iter()
@@ -299,7 +299,7 @@ impl Write<'_> {
         family: &Family,
         built: &[(StorePath, Sha256)],
     ) -> Result<Vec<Confirmation>, StateError> {
-        self.writing(crate::durability::Kind::Confirm, || {
+        self.writing(crate::durability::Kind::Confirm, |_| {
             let recorded = self.facts(built.iter().map(|(path, _)| path))?;
             let mut answers = Vec::with_capacity(built.len());
             for (path, nar_hash) in built {
@@ -419,11 +419,11 @@ impl Write<'_> {
     /// makes each of `paths` that's recorded store-homed, as eviction does once the store holds an
     /// output the cache let go of. a path with no record is left alone.
     pub fn home_in_store(&self, paths: &[StorePath]) -> Result<(), StateError> {
-        self.writing(crate::durability::Kind::Outputs, || {
-            let mut statement = self
-                .connection
-                .prepare_cached("UPDATE outputs SET home = ?2 WHERE path = ?1")
-                .map_err(self.fail("prepare a home's change"))?;
+        self.writing(crate::durability::Kind::Outputs, |statements| {
+            let mut statement = statements.prepare(
+                "prepare a home's change",
+                "UPDATE outputs SET home = ?2 WHERE path = ?1",
+            )?;
             for path in paths {
                 statement
                     .execute(rusqlite::params![path.base_name(), Home::Store])
@@ -438,15 +438,15 @@ impl Write<'_> {
     /// build may. nothing holds the old bytes any more, so its record vouches for nothing. a mark
     /// not to redistribute stays.
     pub fn record_rebuilt(&self, record: &OutputRecord) -> Result<(), StateError> {
-        self.writing(crate::durability::Kind::Outputs, || {
+        self.writing(crate::durability::Kind::Outputs, |statements| {
             let facts = &record.facts;
-            self.connection
-                .prepare_cached(
+            statements
+                .prepare(
+                    "prepare a rebuilt output's record",
                     "UPDATE outputs SET provenance = ?2, nar_hash = ?3, family = ?4, home = ?5,
                          redistributable = min(redistributable, ?6)
                      WHERE path = ?1",
-                )
-                .map_err(self.fail("prepare a rebuilt output's record"))?
+                )?
                 .execute(rusqlite::params![
                     record.path.base_name(),
                     Column(facts.provenance),
@@ -464,23 +464,23 @@ impl Write<'_> {
     /// the partner row naming it as a codegen output. eviction does this with an output the cache
     /// let go of that the store doesn't hold, since nothing has its bytes any more.
     pub fn forget_outputs(&self, paths: &[StorePath]) -> Result<(), StateError> {
-        self.writing(crate::durability::Kind::Evict, || {
-            let mut records = self
-                .connection
-                .prepare_cached("DELETE FROM outputs WHERE path = ?1")
-                .map_err(self.fail("prepare a record's removal"))?;
-            let mut actions = self
-                .connection
-                .prepare_cached("DELETE FROM actions WHERE output = ?1")
-                .map_err(self.fail("prepare an action's removal"))?;
-            let mut gave = self
-                .connection
-                .prepare_cached("DELETE FROM gave WHERE output = ?1")
-                .map_err(self.fail("prepare an output's derivation's removal"))?;
-            let mut partners = self
-                .connection
-                .prepare_cached("DELETE FROM partners WHERE codegen = ?1")
-                .map_err(self.fail("prepare a codegen output's partner's removal"))?;
+        self.writing(crate::durability::Kind::Evict, |statements| {
+            let mut records = statements.prepare(
+                "prepare a record's removal",
+                "DELETE FROM outputs WHERE path = ?1",
+            )?;
+            let mut actions = statements.prepare(
+                "prepare an action's removal",
+                "DELETE FROM actions WHERE output = ?1",
+            )?;
+            let mut gave = statements.prepare(
+                "prepare an output's derivation's removal",
+                "DELETE FROM gave WHERE output = ?1",
+            )?;
+            let mut partners = statements.prepare(
+                "prepare a codegen output's partner's removal",
+                "DELETE FROM partners WHERE codegen = ?1",
+            )?;
             for path in paths {
                 partners
                     .execute([path.base_name()])

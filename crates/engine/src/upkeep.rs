@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use shikumi_state::lane::{Halt, Lane, Quiet, Stop};
 use shikumi_state::memory::{Locks, Root, Upkeeping};
-use shikumi_state::{CacheDir, Database};
+use shikumi_state::{CacheDir, CacheRead, Database};
 use shikumi_trace::{Chain, Step, Trace};
 
 /// what a test sees of an upkeep's removals, one call before each.
@@ -153,7 +153,7 @@ fn keep_in(
     };
     let locks = match (&root, caching) {
         (Some(root), _) => Locks::Root(root),
-        (None, Some(caching)) => Locks::Cache(caching.dir),
+        (None, Some(caching)) => Locks::Cache(caching.dir.root()),
         (None, None) => return kept,
     };
     let held = match locks.upkeep() {
@@ -346,8 +346,8 @@ impl Upkeep<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shikumi_state::StateDir;
     use shikumi_state::memory::{GOING, Work, place};
+    use shikumi_state::{CacheWrite, StateDir};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
@@ -770,7 +770,7 @@ mod tests {
             1,
             "nothing to evict, so the test can't fail"
         );
-        let building = Locks::Cache(&handed.cache).building().unwrap();
+        let building = Locks::Cache(handed.cache.root()).building().unwrap();
         let kept = handed.keep_evicting(&evicting);
         assert!(kept.evicted.forgotten.is_empty(), "{:?}", kept.evicted);
         assert_eq!(
@@ -787,7 +787,7 @@ mod tests {
     fn an_owner_whose_upkeep_another_holds_copies_nothing() {
         let directory = tempfile::tempdir().unwrap();
         let handed = Handed::new(directory.path());
-        let other = Locks::Cache(&handed.cache)
+        let other = Locks::Cache(handed.cache.root())
             .upkeep()
             .unwrap()
             .expect("nothing else holds the test's upkeep lock");

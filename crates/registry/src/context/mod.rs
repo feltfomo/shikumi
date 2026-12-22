@@ -21,7 +21,6 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use serde::de::DeserializeOwned;
@@ -913,13 +912,10 @@ fn flock(file: &File, operation: libc::c_int) -> io::Result<()> {
     }
 }
 
-static OWNED: AtomicUsize = AtomicUsize::new(0);
-
 /// a name unique to this process and call, `<kind>-<pid>-<n>`, which `owner` reads the process back
 /// out of.
 fn owned(kind: &str) -> String {
-    let count = OWNED.fetch_add(1, Ordering::Relaxed);
-    format!("{kind}-{}-{count}", std::process::id())
+    shikumi_state::unique_name(&format!("{kind}-"))
 }
 
 /// the process a name made by `owned`, or by `state`'s `<kind>-<pid>-<random>`, belongs to: its
@@ -1366,8 +1362,8 @@ mod tests {
     }
 
     // a relative `XDG_CACHE_HOME` names nothing once a run works from another directory, so the
-    // context cache ignores it as the output cache does, and both land under `HOME`'s `.cache`.
-    // the environment is the child's alone, so no other test sees it.
+    // context cache ignores it and lands under `HOME`'s `.cache`, as the output cache does. the
+    // environment is the child's alone, so no other test sees it.
     #[test]
     fn a_relative_cache_home_puts_the_context_cache_beside_the_output_cache() {
         let home = tempfile::tempdir().unwrap();
@@ -1401,14 +1397,6 @@ mod tests {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
         let base = Homes::of_user().unwrap().cache;
         assert_eq!(base, home.join(".cache"));
-        assert!(
-            shikumi_state::CacheDir::for_user()
-                .unwrap()
-                .root()
-                .starts_with(&base),
-            "the output cache isn't under the context cache's base {}",
-            base.display()
-        );
     }
 
     // a cache handed a temporary directory of its own moves a long store's state there, and

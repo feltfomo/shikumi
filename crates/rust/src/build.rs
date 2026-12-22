@@ -345,7 +345,8 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         let cache = cache.clone();
         move || {
             let root = shikumi_state::memory::Root::find();
-            let building = shikumi_state::memory::Locks::of(root.as_ref(), &cache).building()?;
+            let building =
+                shikumi_state::memory::Locks::of(root.as_ref(), cache.root()).building()?;
             Ok::<_, std::io::Error>((root, building))
         }
     })
@@ -396,7 +397,10 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         let database = database.clone();
         async move {
             let registered = database
-                .write_blocking(move |write| write.register_worktree(&generations))
+                .write_blocking(move |write| {
+                    use shikumi_state::CacheWrite;
+                    write.register_worktree(&generations)
+                })
                 .await;
             registering.landed(registered.as_ref().map(drop).map_err(ToString::to_string));
             registered.map_err(RustError::State)

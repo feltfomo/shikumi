@@ -23,9 +23,10 @@ mod warm;
 
 use std::path::{Path, PathBuf};
 
-pub use cache::{CacheDir, Cached, CachedCopy, CopyStats, Homed, cache_home};
+pub use cache::{CacheDir, CacheRead, CacheWrite, Cached, CachedCopy, CopyStats, Homed};
 pub use commit::WriteTimes;
-pub use database::{Busy, Contention, Database, Read, Write};
+pub use database::{Busy, Contention, Database, Read, Statements, Write};
+pub use durability::{Durability, Kind};
 pub use error::StateError;
 pub use provenance::{Confirmation, Facts, Home, OutputRecord, Redistribution};
 pub use reads::{Recorded, SourceReads};
@@ -108,12 +109,46 @@ impl StateDir {
     }
 }
 
+/// the user's cache home, which every cache of Shikumi's lives under: `XDG_CACHE_HOME`, or
+/// `.cache` in `HOME`. none where neither gives one.
+pub fn cache_home() -> Option<PathBuf> {
+    cache_home_from(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME"))
+}
+
+/// a relative `XDG_CACHE_HOME` is ignored, as [`StateDir`] ignores a relative state home.
+fn cache_home_from(
+    cache_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    match cache_home
+        .map(PathBuf::from)
+        .filter(|base| base.is_absolute())
+    {
+        Some(base) => Some(base),
+        None => home
+            .filter(|v| !v.is_empty())
+            .map(|home| PathBuf::from(home).join(".cache")),
+    }
+}
+
 /// `path` with `suffix` after its last component, beside it. it's how the state's locks, records
 /// and moves name the file or directory that goes with another.
 pub fn beside(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)
+}
+
+/// `prefix` and a name no other call in this process or any other mints, for each temporary or
+/// per-build name Shikumi makes beside another process's. it's the process's id and a count
+/// every caller shares.
+pub fn unique_name(prefix: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!(
+        "{prefix}{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
 }
 
 #[cfg(test)]
@@ -137,5 +172,20 @@ mod tests {
         );
         assert_eq!(dir(Some("")), Path::new("/home/u/.local/state/shikumi"));
         assert_eq!(dir(None), Path::new("/home/u/.local/state/shikumi"));
+    }
+
+    // a relative cache home is ignored as an unset or empty one is, and the home comes from `HOME`.
+    #[test]
+    fn a_relative_cache_home_is_ignored() {
+        let base =
+            |cache: Option<&str>| cache_home_from(cache.map(Into::into), Some("/home/u".into()));
+        assert_eq!(base(Some("/c")), Some(PathBuf::from("/c")));
+        assert_eq!(
+            base(Some("work/cache")),
+            Some(PathBuf::from("/home/u/.cache"))
+        );
+        assert_eq!(base(Some("")), Some(PathBuf::from("/home/u/.cache")));
+        assert_eq!(base(None), Some(PathBuf::from("/home/u/.cache")));
+        assert_eq!(cache_home_from(None, None), None);
     }
 }

@@ -9,7 +9,7 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use shikumi_derivation::{StoreDir, StorePath};
-use shikumi_state::{Database, StateDir, StateError};
+use shikumi_state::{CacheRead, Database, StateDir, StateError};
 use shikumi_transport::{StoreTransport, TransportError};
 
 use crate::roots::{Generation, Generations};

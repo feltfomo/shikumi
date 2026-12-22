@@ -146,28 +146,23 @@ impl Write<'_> {
     /// from a built one says nothing of the derivation, since a seeded run differs from a cold
     /// build by design.
     pub fn record_actions(&self, entries: &[(StorePath, StorePath)]) -> Result<(), StateError> {
-        self.writing(crate::durability::Kind::Actions, || {
-            let mut rebuilt = self
-                .connection
-                .prepare_cached(
-                    "SELECT 1 FROM actions JOIN outputs ON outputs.path = actions.output
+        self.writing(crate::durability::Kind::Actions, |statements| {
+            let mut rebuilt = statements.prepare(
+                "prepare a rebuilt action lookup",
+                "SELECT 1 FROM actions JOIN outputs ON outputs.path = actions.output
                      WHERE actions.derivation = ?1 AND actions.output != ?2
                          AND outputs.provenance = ?3
                          AND NOT EXISTS (SELECT 1 FROM outputs
                              WHERE outputs.path = ?2 AND outputs.provenance = ?4)",
-                )
-                .map_err(self.fail("prepare a rebuilt action lookup"))?;
-            let mut gave = self
-                .connection
-                .prepare_cached(
-                    "INSERT INTO gave (output, derivation) VALUES (?2, ?1)
+            )?;
+            let mut gave = statements.prepare(
+                "prepare an output's derivation",
+                "INSERT INTO gave (output, derivation) VALUES (?2, ?1)
                      ON CONFLICT (output) DO NOTHING",
-                )
-                .map_err(self.fail("prepare an output's derivation"))?;
-            let mut statement = self
-                .connection
-                .prepare_cached(
-                    "INSERT INTO actions (derivation, output) VALUES (?1, ?2)
+            )?;
+            let mut statement = statements.prepare(
+                "prepare an action entry",
+                "INSERT INTO actions (derivation, output) VALUES (?1, ?2)
                      ON CONFLICT (derivation) DO UPDATE SET output = excluded.output
                      WHERE NOT (
                          EXISTS (SELECT 1 FROM outputs
@@ -175,8 +170,7 @@ impl Write<'_> {
                          AND EXISTS (SELECT 1 FROM outputs
                              WHERE outputs.path = excluded.output AND outputs.provenance = ?4)
                      )",
-                )
-                .map_err(self.fail("prepare an action entry"))?;
+            )?;
             let (built, asserted) = (Column(Provenance::Built), Column(Provenance::Asserted));
             for (derivation, output) in entries {
                 let params =
@@ -201,14 +195,12 @@ impl Write<'_> {
     /// fact about its codegen output, whose bytes hold that metadata, so one recorded again only
     /// says the same.
     pub fn record_partners(&self, pairs: &[(StorePath, StorePath)]) -> Result<(), StateError> {
-        self.writing(crate::durability::Kind::Partners, || {
-            let mut statement = self
-                .connection
-                .prepare_cached(
-                    "INSERT INTO partners (codegen, metadata) VALUES (?1, ?2)
+        self.writing(crate::durability::Kind::Partners, |statements| {
+            let mut statement = statements.prepare(
+                "prepare a partner's entry",
+                "INSERT INTO partners (codegen, metadata) VALUES (?1, ?2)
                      ON CONFLICT (codegen) DO UPDATE SET metadata = excluded.metadata",
-                )
-                .map_err(self.fail("prepare a partner's entry"))?;
+            )?;
             for (codegen, metadata) in pairs {
                 statement
                     .execute([codegen.base_name(), metadata.base_name()])
@@ -221,11 +213,11 @@ impl Write<'_> {
     /// forgets the partner each of `codegens` was recorded with, so its pair runs again as one
     /// before either is reused.
     pub fn forget_partners(&self, codegens: &[StorePath]) -> Result<(), StateError> {
-        self.writing(crate::durability::Kind::ForgetPartners, || {
-            let mut statement = self
-                .connection
-                .prepare_cached("DELETE FROM partners WHERE codegen = ?1")
-                .map_err(self.fail("prepare a partner's removal"))?;
+        self.writing(crate::durability::Kind::ForgetPartners, |statements| {
+            let mut statement = statements.prepare(
+                "prepare a partner's removal",
+                "DELETE FROM partners WHERE codegen = ?1",
+            )?;
             for codegen in codegens {
                 statement
                     .execute([codegen.base_name()])
@@ -238,11 +230,11 @@ impl Write<'_> {
     /// drops each entry, unless a build has since recorded a different output for its
     /// derivation. that one is newer than whatever found this entry stale.
     pub fn forget_actions(&self, entries: &[(StorePath, StorePath)]) -> Result<(), StateError> {
-        self.writing(crate::durability::Kind::ForgetActions, || {
-            let mut statement = self
-                .connection
-                .prepare_cached("DELETE FROM actions WHERE derivation = ?1 AND output = ?2")
-                .map_err(self.fail("prepare an action removal"))?;
+        self.writing(crate::durability::Kind::ForgetActions, |statements| {
+            let mut statement = statements.prepare(
+                "prepare an action removal",
+                "DELETE FROM actions WHERE derivation = ?1 AND output = ?2",
+            )?;
             for (derivation, output) in entries {
                 statement
                     .execute([derivation.base_name(), output.base_name()])

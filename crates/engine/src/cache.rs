@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use shikumi_derivation::{Hashing, StorePath};
 use shikumi_parallel::rayon::prelude::*;
-use shikumi_state::{CacheDir, Cached, CopyStats, Database, lock};
+use shikumi_state::{CacheDir, CacheRead, CacheWrite, Cached, CopyStats, Database, lock};
 
 use crate::{EngineError, Plan};
 
@@ -43,7 +43,7 @@ impl Writing {
     pub(crate) fn new(cache: &CacheDir) -> io::Result<Self> {
         cache.make()?;
         let _making = lock::share(&cache.landing_lock())?;
-        let dir = cache.landing().join(crate::unique_name(""));
+        let dir = cache.landing().join(shikumi_state::unique_name(""));
         std::fs::create_dir(&dir)?;
         let held = File::open(&dir)?;
         held.lock()?;
@@ -65,7 +65,7 @@ impl Drop for Writing {
 
 impl Lease {
     fn new(cache: &CacheDir, lines: impl IntoIterator<Item = String>) -> io::Result<Self> {
-        let name = crate::unique_name("");
+        let name = shikumi_state::unique_name("");
         let temporary = Writing::new(cache)?;
         let writing = temporary.join("lease");
         let mut held = File::create_new(&writing)?;
@@ -411,7 +411,10 @@ fn land_until(
             if !row.stats.hold(front) {
                 return Ok(Copied::Changed);
             }
-            let copy = temporary.join(&crate::unique_name(&format!("{}.", row.path.base_name())));
+            let copy = temporary.join(&shikumi_state::unique_name(&format!(
+                "{}.",
+                row.path.base_name()
+            )));
             // a copy that holds its hash is synced here, in its own thread, before anything
             // names it.
             let synced = copy_hashing(front, &copy)

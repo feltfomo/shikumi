@@ -102,11 +102,10 @@ impl Write<'_> {
         records: &[(Sha256, SourceReads)],
         now_ms: i64,
     ) -> Result<(), StateError> {
-        self.writing(crate::durability::Kind::SourceReads, || {
-            let mut insert = self
-                .connection
-                .prepare_cached(
-                    "INSERT INTO source_reads (key, digest, reads, output, recorded_ms)
+        self.writing(crate::durability::Kind::SourceReads, |statements| {
+            let mut insert = statements.prepare(
+                "prepare a source-reads record",
+                "INSERT INTO source_reads (key, digest, reads, output, recorded_ms)
                      VALUES (?1, ?2, ?3, ?4, ?5)
                      ON CONFLICT (key, digest) DO UPDATE
                          SET output = excluded.output, recorded_ms = excluded.recorded_ms
@@ -116,16 +115,13 @@ impl Write<'_> {
                          AND EXISTS (SELECT 1 FROM outputs
                              WHERE outputs.path = excluded.output AND outputs.provenance = ?7)
                      )",
-                )
-                .map_err(self.fail("prepare a source-reads record"))?;
-            let mut trim = self
-                .connection
-                .prepare_cached(
-                    "DELETE FROM source_reads WHERE key = ?1 AND digest NOT IN (
+            )?;
+            let mut trim = statements.prepare(
+                "prepare a source-reads trim",
+                "DELETE FROM source_reads WHERE key = ?1 AND digest NOT IN (
                          SELECT digest FROM source_reads WHERE key = ?1
                          ORDER BY recorded_ms DESC, digest LIMIT ?2)",
-                )
-                .map_err(self.fail("prepare a source-reads trim"))?;
+            )?;
             let (built, asserted) = (Column(Provenance::Built), Column(Provenance::Asserted));
             for (key, record) in records {
                 let digest = Sha256::digest(record.reads.as_bytes());
@@ -143,9 +139,11 @@ impl Write<'_> {
                 trim.execute(params![key.as_bytes().as_slice(), PER_KEY])
                     .map_err(self.fail("trim a key's source reads"))?;
             }
-            self.connection
-                .prepare_cached("DELETE FROM source_reads WHERE recorded_ms < ?1")
-                .map_err(self.fail("prepare a source-reads expiry"))?
+            statements
+                .prepare(
+                    "prepare a source-reads expiry",
+                    "DELETE FROM source_reads WHERE recorded_ms < ?1",
+                )?
                 .execute([now_ms.saturating_sub(KEPT_MS)])
                 .map_err(self.fail("expire source reads"))?;
             Ok(())
@@ -160,14 +158,12 @@ impl Write<'_> {
         entries: &[(Sha256, StorePath)],
         now_ms: i64,
     ) -> Result<(), StateError> {
-        self.writing(crate::durability::Kind::RefreshSourceReads, || {
-            let mut statement = self
-                .connection
-                .prepare_cached(
-                    "UPDATE source_reads SET recorded_ms = MAX(recorded_ms, ?3)
+        self.writing(crate::durability::Kind::RefreshSourceReads, |statements| {
+            let mut statement = statements.prepare(
+                "prepare a source-reads refresh",
+                "UPDATE source_reads SET recorded_ms = MAX(recorded_ms, ?3)
                      WHERE key = ?1 AND output = ?2",
-                )
-                .map_err(self.fail("prepare a source-reads refresh"))?;
+            )?;
             for (key, output) in entries {
                 statement
                     .execute(params![
@@ -183,11 +179,11 @@ impl Write<'_> {
 
     /// drops each key's rows that name `output`, which a build found the store no longer has.
     pub fn forget_source_reads(&self, entries: &[(Sha256, StorePath)]) -> Result<(), StateError> {
-        self.writing(crate::durability::Kind::ForgetSourceReads, || {
-            let mut statement = self
-                .connection
-                .prepare_cached("DELETE FROM source_reads WHERE key = ?1 AND output = ?2")
-                .map_err(self.fail("prepare a source-reads removal"))?;
+        self.writing(crate::durability::Kind::ForgetSourceReads, |statements| {
+            let mut statement = statements.prepare(
+                "prepare a source-reads removal",
+                "DELETE FROM source_reads WHERE key = ?1 AND output = ?2",
+            )?;
             for (key, output) in entries {
                 statement
                     .execute(params![key.as_bytes().as_slice(), output.base_name()])

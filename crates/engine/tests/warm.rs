@@ -2311,7 +2311,7 @@ fn every_kept_session_is_a_new_worktree_s_seed_whatever_runs_after_its_keep() {
             );
             drop(second);
             let cache = shikumi_state::CacheDir::new(world.directory.path().join("cache"));
-            let locks = shikumi_state::memory::Locks::Cache(&cache);
+            let locks = shikumi_state::memory::Locks::Cache(cache.root());
             let building = (holder == "a build").then(|| locks.building().unwrap());
             let upkeeping = (holder == "another owner").then(|| {
                 locks

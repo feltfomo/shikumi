@@ -1038,18 +1038,6 @@ pub fn linked(roots: &std::path::Path, dir: &StoreDir) -> std::io::Result<BTreeS
     Ok(linked)
 }
 
-/// `prefix` and a name no other call in this process or any other mints, for each temporary or
-/// per-build name the engine makes beside another process's. it's the process's id and a count
-/// every caller shares.
-pub(crate) fn unique_name(prefix: &str) -> String {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    format!(
-        "{prefix}{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    )
-}
-
 /// records `paths` in `trace` as store paths the build added, so its build line names them.
 pub(crate) fn added<'a>(
     trace: &Trace,

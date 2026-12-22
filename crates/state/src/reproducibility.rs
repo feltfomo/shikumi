@@ -100,14 +100,14 @@ impl Write<'_> {
         derivation: &StorePath,
         evidence: Evidence,
     ) -> Result<(), StateError> {
-        self.writing(crate::durability::Kind::Reproducibility, || {
-            self.connection
-                .prepare_cached(
+        self.writing(crate::durability::Kind::Reproducibility, |statements| {
+            statements
+                .prepare(
+                    "prepare a reproducibility mark",
                     "INSERT INTO reproducibility (derivation, state) VALUES (?1, ?2)
                      ON CONFLICT (derivation) DO UPDATE SET state = excluded.state
                      WHERE reproducibility.state = 0",
-                )
-                .map_err(self.fail("prepare a reproducibility mark"))?
+                )?
                 .execute(rusqlite::params![
                     derivation.base_name(),
                     Column(Reproducibility::Irreproducible(evidence))
@@ -119,13 +119,13 @@ impl Write<'_> {
 
     /// records that the check found `derivation` reproducible, unless it's marked.
     pub fn record_reproducible(&self, derivation: &StorePath) -> Result<(), StateError> {
-        self.writing(crate::durability::Kind::Reproducibility, || {
-            self.connection
-                .prepare_cached(
+        self.writing(crate::durability::Kind::Reproducibility, |statements| {
+            statements
+                .prepare(
+                    "prepare a reproducibility record",
                     "INSERT INTO reproducibility (derivation, state) VALUES (?1, ?2)
                      ON CONFLICT (derivation) DO NOTHING",
-                )
-                .map_err(self.fail("prepare a reproducibility record"))?
+                )?
                 .execute(rusqlite::params![
                     derivation.base_name(),
                     Column(Reproducibility::Reproducible)

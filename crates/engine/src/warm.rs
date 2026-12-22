@@ -721,7 +721,7 @@ impl WarmStore {
 
     /// a new directory of a run's own where `placement` puts runs, not yet made.
     fn own_dir(&self, placement: crate::owned::Placement) -> PathBuf {
-        self.own.at(placement).join(crate::unique_name(""))
+        self.own.at(placement).join(shikumi_state::unique_name(""))
     }
 
     /// tidies the sessions directories on the blocking pool after a build. the sessions an older

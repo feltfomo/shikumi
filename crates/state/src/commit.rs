@@ -89,6 +89,22 @@ fn watch_wal(
     Ok(seen)
 }
 
+/// whether the committer is committing its group now, which the commit hook of [`commits_alone`]
+/// reads.
+type Committing = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
+/// has SQLite roll back every commit of `connection` the committer didn't ask for. a statement can
+/// end the group's transaction itself, as an `OR ROLLBACK` whose constraint fails does, and each
+/// one its write runs after that would commit by itself.
+fn commits_alone(connection: &mut Connection) -> rusqlite::Result<Committing> {
+    let committing = Committing::default();
+    connection.commit_hook(Some({
+        let committing = committing.clone();
+        move || !committing.load(std::sync::atomic::Ordering::Relaxed)
+    }))?;
+    Ok(committing)
+}
+
 /// a queued write, with the caller waiting for it.
 trait Job: Send {
     /// runs the write in the committer's open transaction, and says whether what it did stays.
@@ -160,6 +176,10 @@ fn shared(failure: &StateError, path: &Path) -> StateError {
         StateError::Busy { path, waited } => StateError::Busy {
             path: path.clone(),
             waited: *waited,
+        },
+        StateError::Group { path, detail } => StateError::Group {
+            path: path.clone(),
+            detail: detail.clone(),
         },
         other => StateError::Group {
             path: path.to_owned(),
@@ -255,13 +275,16 @@ pub(crate) struct Committer {
 impl Committer {
     /// starts the committer on `connection`, which it keeps for its whole life, once SQLite's own
     /// checkpoint is off on it. the committer never checkpoints, so a commit costs its rows and
-    /// nothing that grows with the WAL. a connection that can't promise that isn't started.
-    pub(crate) fn start(connection: Connection, path: &Path) -> Result<Self, StateError> {
+    /// nothing that grows with the WAL. nothing but the committer commits on it either. a
+    /// connection that can't promise both isn't started.
+    pub(crate) fn start(mut connection: Connection, path: &Path) -> Result<Self, StateError> {
         checkpoints_off(&connection).map_err(|source| StateError::Database {
             path: path.to_owned(),
             operation: "turn off SQLite's automatic checkpoint for the committer",
             source,
         })?;
+        let committing = commits_alone(&mut connection)
+            .map_err(failure(path, "watch the committer's commits"))?;
         let (queue, waiting) = mpsc::channel(QUEUE);
         #[cfg(test)]
         let probe = std::sync::Arc::new(Probe {
@@ -277,7 +300,7 @@ impl Committer {
             move || {
                 commit(
                     connection,
-                    &path,
+                    (&path, &committing),
                     waiting,
                     #[cfg(test)]
                     &probe,
@@ -408,7 +431,7 @@ thread_local! {
 /// transaction.
 fn commit(
     mut connection: Connection,
-    path: &Path,
+    (path, committing): (&Path, &Committing),
     mut waiting: mpsc::Receiver<Box<dyn Job>>,
     #[cfg(test)] probe: &std::sync::Arc<Probe>,
 ) {
@@ -448,7 +471,7 @@ fn commit(
         seen(&mut None);
         let ran = run_group(
             &mut connection,
-            path,
+            (path, committing),
             (&mut group, &mut ended),
             #[cfg(test)]
             probe,
@@ -478,10 +501,11 @@ fn commit(
 }
 
 /// runs a group in one transaction and commits it, returning the strictest durability of the
-/// writes it kept, and marks in `ended` when it took the write lock and began to commit.
+/// writes it kept, and marks in `ended` when it took the write lock and began to commit. a write
+/// that ended the transaction fails the group there, with the writes after it not run.
 fn run_group(
     connection: &mut Connection,
-    path: &Path,
+    (path, committing): (&Path, &Committing),
     (group, ended): (&mut [Box<dyn Job>], &mut Ended),
     #[cfg(test)] probe: &Probe,
 ) -> Result<Durability, StateError> {
@@ -509,6 +533,12 @@ fn run_group(
             path,
         });
         let kept = job.run(&write);
+        if transaction.is_autocommit() {
+            return Err(StateError::Group {
+                path: path.to_owned(),
+                detail: "a write grouped with it, or this one, ended the transaction".to_owned(),
+            });
+        }
         if kept {
             durability = durability.max(write.durability());
         }
@@ -522,8 +552,10 @@ fn run_group(
             .map_err(failure(path, "end a queued write"))?;
     }
     ended.commit.0 = shikumi_parallel::monotonic_ns();
-    transaction
-        .commit()
+    committing.store(true, std::sync::atomic::Ordering::Relaxed);
+    let committed = transaction.commit();
+    committing.store(false, std::sync::atomic::Ordering::Relaxed);
+    committed
         .map_err(failure(path, "commit a write"))
         .map_err(|error| crate::database::waited(error, path))?;
     #[cfg(test)]
