@@ -80,6 +80,7 @@ which the action index keys on.
 | `shikumi-sandbox`, in `crates/sandbox/` | the sandbox |
 | `shikumi-tree`, in `crates/tree/` | the walk every tree removal and copy-out takes |
 | `shikumi-descriptors`, in `crates/descriptors/` | the process's descriptor limit and table |
+| `shikumi-cache`, in `crates/cache/` | [Shikumi's cache](cache.md) |
 | `shikumi-engine`, in `crates/engine/` | the scheduler, both executors, confirmation, the hand-over and the ingest owner |
 
 ## Where outputs go while units run

@@ -6,8 +6,9 @@ below the crate](rust-incremental.md#lifecycle) says. The store keeps what Nix b
 something asks the store for. Every cached output is still addressed as a store path, so a cached
 output and its store copy, when it has one, are the same bytes under the same name.
 
-`CacheDir` in `shikumi-state` owns the layout, and the engine's `cache` module owns what happens
-there.
+`shikumi-cache`, in `crates/cache/`, owns the layout, the rows and everything done with them:
+leases, stable names, landing, eviction, the sweep and publishing. `shikumi-state` keeps the
+database the rows are in and places the front tier, and the engine says when each part runs.
 
 What it gives you: [Shikumi's cache](../capabilities/cache.md).
 

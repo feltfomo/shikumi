@@ -1,8 +1,10 @@
-//! the per-user state database, the one file where every Shikumi command on a machine keeps the
-//! state they share, and the only code that opens it. it isn't a contract, since no other program
-//! reads it, but its schema is versioned with migrations so a newer Shikumi opens an older
-//! database. docs/architecture/roots-and-state.md says what it holds and how its transactions and
-//! its committer work.
+//! the state every Shikumi command of one user shares. most of it is the per-user state database,
+//! one file, which only this crate opens. beside it are the locks and lanes commands wait in turn
+//! for, the user's memory root, and where the user's state and cache homes are.
+//!
+//! the database isn't a contract, since no other program reads it, but its schema is versioned with
+//! migrations so a newer Shikumi opens an older database. docs/architecture/roots-and-state.md says
+//! what it holds and how its transactions and its committer work.
 
 mod actions;
 mod commit;

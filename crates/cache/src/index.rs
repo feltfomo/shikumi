@@ -1,7 +1,4 @@
-//! Shikumi's own cache of what the owned sandbox made: where it lives on disk and its index in the
-//! database. the index is the user's, so a second worktree finds what the first made. how the
-//! two tiers, the owner, leases and eviction fit together is in
-//! docs/architecture/cache.md.
+//! where the cache lives on disk, and its rows in the user's state database.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -12,19 +9,13 @@ use shikumi_state::{Home, Kind, Read, StateError, Write};
 
 /// in the cache home, the directory of this cache, versioned by its layout.
 const LAYOUT: &str = "outputs-v1";
-/// in the cache's directory, each path's stable name, the disk tier's copy once landed.
+
+// what's in the cache's directory. each name's accessor on [`CacheDir`] says what it's for.
 const NAMED: &str = "named";
-/// in the cache's directory, each live build's lease, which names the paths whose front-tier
-/// copies it may read.
 const LEASES: &str = "leases";
-/// in the cache's directory, each path's lock, which whoever lands it or makes its name holds.
 const LOCKS: &str = "locks";
-/// in the cache's directory, where a copy is made before it's renamed to its stable name.
 const LANDING: &str = "landing";
-/// in the cache's directory, the lock a writer shares while it makes its own directory in
-/// [`LANDING`], and the sweep takes whole.
 const LANDING_LOCK: &str = "landing.lock";
-/// in the cache's directory, every worktree's warm sessions, a directory per worktree.
 const SESSIONS: &str = "sessions";
 
 /// the user's cache directory for unit outputs: `$XDG_CACHE_HOME/shikumi/outputs-v1`, or
@@ -69,7 +60,8 @@ impl CacheDir {
         &self.root
     }
 
-    /// `path`'s stable name, which everything outside a build that names the output names.
+    /// `path`'s stable name, which everything outside a build that names the output names. it's the
+    /// disk tier's copy once the owner has landed it, and until then a link to the front tier's.
     pub fn named(&self, path: &StorePath) -> PathBuf {
         self.root.join(NAMED).join(path.base_name())
     }
@@ -79,12 +71,14 @@ impl CacheDir {
         self.root.join(NAMED)
     }
 
-    /// the directory of builds' leases, each a list of the paths whose copies its build may bind.
+    /// the directory of leases, one locked file for each holder, listing what it holds. for a
+    /// reader, such as a build or a publish, that's the paths whose copies it may read, in either
+    /// tier. for a hand-over, it's the directories it's moving into the front tier.
     pub fn leases(&self) -> PathBuf {
         self.root.join(LEASES)
     }
 
-    /// `path`'s lock, held by whoever lands it or makes its stable name.
+    /// `path`'s lock, held by whoever puts, replaces or removes its copy or its stable name.
     pub fn lock(&self, path: &StorePath) -> PathBuf {
         self.root.join(LOCKS).join(path.base_name())
     }
@@ -232,7 +226,8 @@ pub enum Homed {
 /// one row as the table holds it.
 type Row = (String, Vec<u8>, i64, String, CopyStats, Option<String>);
 
-/// the cache's rows, as a read of the state database gives them.
+/// the cache's rows, as a read of the state database gives them. they're the user's, so a second
+/// worktree finds what the first made.
 pub(crate) trait CacheRead {
     /// the rows of whichever of `paths` the cache is home to.
     fn cached<'p>(

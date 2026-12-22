@@ -1,4 +1,4 @@
-//! what the engine does in Shikumi's own cache. it owns:
+//! what's done with the copies in the cache's two tiers. it owns:
 //!
 //! - the leases readers hold, and the lock that keeps a release from passing one
 //! - stable names
@@ -6,8 +6,8 @@
 //! - the owner's landing, eviction and sweep
 //! - publishing to the store what something asks it for
 //!
-//! `shikumi-state`'s `cache` module owns the layout and the index. docs/architecture/cache.md says
-//! what each tier holds, who writes what and when, and what each lock keeps.
+//! docs/architecture/cache.md says what each tier holds, who writes what and when, and what each
+//! lock keeps.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;

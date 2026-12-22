@@ -10,7 +10,7 @@ rests in its worktree's slot in Shikumi's cache on disk, as
 directory is.
 
 `shikumi-state`'s `memory` module owns where things go and the root's records. The engine's `upkeep`
-module keeps the root and lands the front tier in the disk tier.
+module keeps the root, and runs `shikumi-cache`'s landing of the front tier in the disk tier.
 
 What it gives you: [the memory root](../capabilities/memory-root.md).
 

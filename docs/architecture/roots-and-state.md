@@ -134,7 +134,7 @@ Nix GC has no notion of least recently used, so Shikumi keeps a warm manifest of
 outputs with its own last-used times, shared by every worktree, and leaves the rest to the daemon's
 GC.
 
-**Current:** `WarmManifest` in `shikumi-outputs`. A hit writes the last-used time to the state
+**Current:** `WarmManifest` in `shikumi-cache`. A hit writes the last-used time to the state
 database. A refresh drops what expired and what the store doesn't hold, and roots the rest as one
 generation in the user's state directory, so what expired is collectable as soon as it's written.
 
@@ -167,7 +167,7 @@ the only code that opens it. It holds:
 - the records of kept incremental sessions;
 - what's known of each derivation's reproducibility;
 - which metadata output each codegen output's compile released, so a pair is reused whole;
-- Shikumi's cache's rows;
+- Shikumi's cache's rows, which `shikumi-cache` reads and writes;
 - the registry of the user's worktrees.
 
 `MIGRATIONS` in `shikumi-state`'s `schema` module creates each table and says what it holds.
@@ -181,7 +181,8 @@ one's update. A transaction that finds another command holding the lock waits fo
 ### Durability
 
 A commit's durability is a property of what it wrote, each kind of write declaring what losing it
-costs. `Kind` in `shikumi-state`'s `durability` module is the one list.
+costs. `Kind` in `shikumi-state`'s `durability` module is the one list, and another crate prepares
+a statement that can write only by naming a kind.
 
 - A commit carrying a provenance record, a record carried to a content-addressed path, or a
   confirmed or refused one waits for the disk before anyone hears it committed. A path the push only
@@ -211,6 +212,12 @@ ends with the database, after answering what's queued. A caller that traces its 
 each part of it ran: its wait in the queue, the transaction's wait for the write lock, the group's
 other writes before and after its own, its own run, the commit, and any WAL sync, with the WAL's
 size in pages as the commit wrote it.
+
+Only the committer ends its transaction. A statement can end it from inside a write, as an
+`OR ROLLBACK` whose constraint fails does, so the committer looks after each write whether its
+transaction is still open. Where it isn't, the whole group fails, each write is told why, and the
+ones after it don't run. A hook on the connection rolls back any commit the committer didn't ask
+for, so what that write goes on to do doesn't commit by itself either.
 
 The committer's connection never checkpoints: SQLite's automatic checkpoint is off on it, and its
 start fails if SQLite refuses that, so no commit pays for the WAL's size. The WAL is copied into the

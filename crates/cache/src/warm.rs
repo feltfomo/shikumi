@@ -1,7 +1,7 @@
-//! eviction: the warm manifest, one rooted manifest per user naming every output some command hit
-//! recently, so an output one worktree built stays alive for the others while it's in use. the
-//! last-used times are in the state database. the daemon's collector, which knows nothing of
-//! recent use, takes whatever expired and nothing else roots.
+//! the warm manifest, one rooted manifest per user naming every output some command hit recently,
+//! so an output one worktree built stays alive for the others while it's in use.
+//! docs/architecture/roots-and-state.md#eviction says where its times are kept and what a refresh
+//! drops.
 
 use std::collections::BTreeSet;
 use std::fmt;
