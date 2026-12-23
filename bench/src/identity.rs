@@ -46,8 +46,11 @@ pub struct Built {
 
 impl Built {
     /// what the checkout at `checkout` builds, with whichever of its `toolchain` packages is
-    /// `given`, building it where the store lacks it. a `given` that's none of them is refused,
-    /// naming each. the checkout is fetched as Git tracks it, never as a plain path.
+    /// `given`, building `shikumi` where the store lacks it. a `given` that's none of them is
+    /// refused, naming each. the checkout is fetched as Git tracks it, never as a plain path.
+    ///
+    /// Nix evaluates a flake on one core, and again for each command, so the build goes on beside
+    /// the toolchains' lookup, which needs nothing of it.
     pub fn of(checkout: &Path, toolchain: Toolchain, given: &Path) -> Result<Self, String> {
         let checkout = checkout
             .canonicalize()
@@ -55,53 +58,18 @@ impl Built {
         let system = format!("{}-linux", std::env::consts::ARCH);
         let flake = format!("git+file://{}", checkout.display());
         let packages = format!("{flake}#packages.{system}");
-        let names: Vec<String> =
-            serde_json::from_slice(&nix_eval(&packages, "builtins.attrNames")?)
-                .map_err(|e| format!("reading {packages}'s names: {e}"))?;
-        let names: Vec<String> = names
-            .into_iter()
-            .filter(|name| toolchain.names(name))
-            .collect();
-        // a package name is a Nix attribute name, so its JSON string is a Nix string too.
-        let listed: Vec<String> = names
-            .iter()
-            .map(|name| serde_json::to_string(name).expect("a name always serializes"))
-            .collect();
-        let paths: Vec<String> = serde_json::from_slice(&nix_eval(
-            &packages,
-            &format!(
-                "packages: map (name: packages.${{name}}.outPath) [ {} ]",
-                listed.join(" ")
-            ),
-        )?)
-        .map_err(|e| format!("reading {packages}'s toolchains: {e}"))?;
-        let offered: Vec<(String, PathBuf)> = names
-            .into_iter()
-            .zip(paths.into_iter().map(PathBuf::from))
-            .collect();
-        let package = pick(&offered, store_path(given).as_deref(), given)?;
-        let output = std::process::Command::new("nix")
-            .args(["build", "--no-link", "--print-out-paths"])
-            .arg(format!("{packages}.shikumi"))
-            .arg(format!("{packages}.{package}"))
-            .output()
-            .map_err(|e| format!("running nix build: {e}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "building what {} builds: {}",
-                checkout.display(),
-                String::from_utf8_lossy(&output.stderr)
-            ));
-        }
-        let paths: Vec<String> = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .map(str::to_owned)
-            .collect();
-        let [shikumi, toolchain] = paths.as_slice() else {
-            return Err(format!("nix build gave {paths:?}, not two paths"));
-        };
-        let builder = std::fs::read_link(Path::new(toolchain).join("builder"))
-            .map_err(|e| format!("{toolchain}/builder: {e}"))?;
+        let (shikumi, given) = shikumi_parallel::thread::beside(|scope| {
+            let building = scope
+                .start("build-checkout", || {
+                    nix_build(&format!("{packages}.shikumi"))
+                })
+                .map_err(|e| format!("starting a thread: {e}"))?;
+            let given = offered_as(&packages, toolchain, given);
+            let shikumi = building.join().expect("running nix doesn't panic");
+            Ok::<_, String>((shikumi?, given?))
+        })?;
+        let builder = std::fs::read_link(given.join("builder"))
+            .map_err(|e| format!("{}/builder: {e}", given.display()))?;
         let diff = std::process::Command::new("git")
             .arg("-C")
             .arg(&checkout)
@@ -110,10 +78,28 @@ impl Built {
             .map_err(|e| format!("running git diff: {e}"))?;
         let text = |value: String| Text::new(value).map_err(|e| e.to_string());
         Ok(Self {
-            shikumi: text(shikumi.clone())?,
-            toolchain: text(toolchain.clone())?,
+            shikumi: text(shikumi)?,
+            toolchain: text(given.display().to_string())?,
             builder: text(builder.display().to_string())?,
             tree: Sha256::of(&diff.stdout),
+        })
+    }
+
+    /// [`Built::of`] each of `checkouts`, a checkout with the toolchain given for it, side by side
+    /// and in their order.
+    pub fn each(checkouts: &[(&Path, &Path)], toolchain: Toolchain) -> Result<Vec<Self>, String> {
+        shikumi_parallel::thread::beside(|scope| {
+            let started = checkouts
+                .iter()
+                .map(|&(checkout, given)| {
+                    scope.start("checkout", move || Self::of(checkout, toolchain, given))
+                })
+                .collect::<std::io::Result<Vec<_>>>()
+                .map_err(|e| format!("starting a thread: {e}"))?;
+            started
+                .into_iter()
+                .map(|one| one.join().expect("reading a checkout doesn't panic"))
+                .collect()
         })
     }
 
@@ -157,10 +143,69 @@ impl Built {
     }
 }
 
-/// `nix eval --json` of `installable` with `apply` applied to it, its output as printed.
+/// the store path `given` is, once it's shown to be one of the `toolchain` packages in `packages`.
+fn offered_as(packages: &str, toolchain: Toolchain, given: &Path) -> Result<PathBuf, String> {
+    let names: Vec<String> = serde_json::from_slice(&nix_eval(packages, "builtins.attrNames")?)
+        .map_err(|e| format!("reading {packages}'s names: {e}"))?;
+    let names: Vec<String> = names
+        .into_iter()
+        .filter(|name| toolchain.names(name))
+        .collect();
+    // a package name is a Nix attribute name, so its JSON string is a Nix string too.
+    let listed: Vec<String> = names
+        .iter()
+        .map(|name| serde_json::to_string(name).expect("a name always serializes"))
+        .collect();
+    let paths: Vec<String> = serde_json::from_slice(&nix_eval(
+        packages,
+        &format!(
+            "packages: map (name: packages.${{name}}.outPath) [ {} ]",
+            listed.join(" ")
+        ),
+    )?)
+    .map_err(|e| format!("reading {packages}'s toolchains: {e}"))?;
+    let offered: Vec<(String, PathBuf)> = names
+        .into_iter()
+        .zip(paths.into_iter().map(PathBuf::from))
+        .collect();
+    let at = store_path(given);
+    pick(&offered, at.as_deref(), given)?;
+    Ok(at.expect("a path that was picked is in the store"))
+}
+
+/// builds `installable` and gives its one store path.
+fn nix_build(installable: &str) -> Result<String, String> {
+    let output = std::process::Command::new("nix")
+        .args(["build", "--no-link", "--print-out-paths", installable])
+        .output()
+        .map_err(|e| format!("running nix build: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "building {installable}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let printed = String::from_utf8_lossy(&output.stdout);
+    let paths: Vec<&str> = printed.lines().collect();
+    match paths.as_slice() {
+        [path] => Ok((*path).to_owned()),
+        _ => Err(format!("nix build gave {paths:?}, not one path")),
+    }
+}
+
+/// `nix eval --json` of `installable` with `apply` applied to it, its output as printed. it's
+/// read-only, since otherwise Nix writes every derivation behind a path it's asked for to the
+/// store, one after another through one daemon connection.
 fn nix_eval(installable: &str, apply: &str) -> Result<Vec<u8>, String> {
     let output = std::process::Command::new("nix")
-        .args(["eval", "--json", installable, "--apply", apply])
+        .args([
+            "eval",
+            "--read-only",
+            "--json",
+            installable,
+            "--apply",
+            apply,
+        ])
         .output()
         .map_err(|e| format!("running nix eval: {e}"))?;
     if !output.status.success() {

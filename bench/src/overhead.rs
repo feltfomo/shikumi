@@ -304,7 +304,7 @@ fn output_hash(
             .map_err(|e| format!("hashing {}: {e}", path.display()))?;
         Ok(hashing.finish().0)
     });
-    let removed = std::fs::remove_file(&path);
+    let removed = shikumi_tree::remove_tree(&path);
     let hash = hashed?;
     removed.map_err(|e| format!("removing {}: {e}", path.display()))?;
     Ok(hash)
@@ -805,6 +805,17 @@ mod tests {
             assert_eq!(unit.inputs, (0..i).collect::<Vec<_>>(), "unit {i}");
         }
         assert_eq!(reach(&[vec![], vec![0], vec![], vec![1, 2]])[3], [0, 1, 2]);
+    }
+
+    // every record's identity is held to a reference output, which a unit's own command makes as a
+    // directory. it's hashed and gone, so no measurement stops at it or leaves one behind.
+    #[test]
+    fn a_reference_output_is_hashed_and_leaves_nothing() {
+        let work = tempfile::tempdir().unwrap();
+        let empty = output_hash(overhead::Action::EmptyOutput, &busybox(), work.path()).unwrap();
+        let again = output_hash(overhead::Action::EmptyOutput, &busybox(), work.path()).unwrap();
+        assert_eq!(empty, again);
+        assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0);
     }
 
     // a timed second build stops the measurement unless it ran exactly what the edit made new, so

@@ -634,9 +634,14 @@ struct ShikumiParts {
 }
 
 impl ShikumiArgs {
-    fn parts(self, toolchain: Toolchain) -> Result<ShikumiParts, String> {
-        // what the measured checkout builds is the one shikumi and toolchain a run may measure.
-        let built = shikumi_bench::identity::Built::of(&self.checkout, toolchain, &self.toolchain)?;
+    /// what the measured checkout builds.
+    fn built(&self, toolchain: Toolchain) -> Result<shikumi_bench::identity::Built, String> {
+        shikumi_bench::identity::Built::of(&self.checkout, toolchain, &self.toolchain)
+    }
+
+    /// `built` is what the measured checkout builds, the one shikumi and toolchain a run may
+    /// measure.
+    fn parts(self, built: shikumi_bench::identity::Built) -> Result<ShikumiParts, String> {
         built.check(&self.shikumi, &self.toolchain)?;
         let name = self
             .machine
@@ -1049,11 +1054,12 @@ fn editing(name: &str) -> Result<Edit, String> {
 }
 
 fn compare_rustc(args: CompareArgs) -> Result<(), String> {
+    let built = args.shikumi.built(Toolchain::Rust)?;
     let ShikumiParts {
         shikumi,
         work_dir,
         out,
-    } = args.shikumi.parts(Toolchain::Rust)?;
+    } = args.shikumi.parts(built)?;
     let comparing = shikumi_bench::compare::Comparing {
         workspace: args.workspace.generate()?,
         edit: args.scenario,
@@ -1154,6 +1160,16 @@ struct BarArgs {
         value_parser = stopping
     )]
     disk_stop: Option<shikumi_bench::bar::DiskStop>,
+    #[arg(
+        help = concat!(
+            "Leave what the rounds added in the store, each round's paths listed in ",
+            "round-<n>-added.txt beside its traces, for a caller that deletes them with its others ",
+            "in one call; a disk stop makes room by deleting, so it can't be given with this"
+        ),
+        long = "leave-added",
+        conflicts_with = "disk_stop"
+    )]
+    leave_added: bool,
     #[command(flatten)]
     second: SecondArgs,
 }
@@ -1197,23 +1213,25 @@ struct SecondArgs {
 }
 
 impl SecondArgs {
-    /// the second build, as `first` is but for what its own checkout builds and where it's
-    /// placed. none without either.
+    /// the second checkout with the toolchain given for it, where there's one.
+    fn checkout(&self) -> Option<(&Path, &Path)> {
+        self.second_checkout
+            .as_deref()
+            .zip(self.second_toolchain.as_deref())
+    }
+
+    /// the second build, as `first` is but for `built`, what its own checkout builds, and where
+    /// it's placed. none without either.
     fn shikumi(
         self,
         first: &shikumi_bench::backend::Shikumi,
-        package: Toolchain,
+        built: Option<shikumi_bench::identity::Built>,
     ) -> Result<Option<shikumi_bench::backend::Shikumi>, String> {
         let placement = shikumi_bench::placement::Placement::new(self.second_place)?
             .named()
             .cloned();
-        let second = match (
-            self.second_checkout,
-            self.second_shikumi,
-            self.second_toolchain,
-        ) {
-            (Some(checkout), Some(shikumi), Some(toolchain)) => {
-                let built = shikumi_bench::identity::Built::of(&checkout, package, &toolchain)?;
+        let second = match (built, self.second_shikumi, self.second_toolchain) {
+            (Some(built), Some(shikumi), Some(toolchain)) => {
                 built.check(&shikumi, &toolchain)?;
                 if Some(&built) == first.run.built.as_ref() {
                     return Err("--second-checkout builds what --checkout does".to_owned());
@@ -2200,11 +2218,12 @@ fn measure_cell(
 }
 
 fn backend(args: BackendArgs) -> Result<(), String> {
+    let built = args.shikumi.built(Toolchain::Rust)?;
     let ShikumiParts {
         shikumi,
         work_dir,
         out,
-    } = args.shikumi.parts(Toolchain::Rust)?;
+    } = args.shikumi.parts(built)?;
     let workspace = args.workspace.generate()?;
     let backend = shikumi_bench::backend::Backend {
         seed: workspace.seed(),
@@ -2497,16 +2516,24 @@ fn bar(command: BarCommand) -> Result<(), String> {
     } else {
         Toolchain::Rust
     };
+    let rows = shikumi_bench::bar::rows_chosen(&args.rows)?;
+    // each checkout takes Nix several evaluations, so both are read at once.
+    let checkouts: Vec<(&Path, &Path)> =
+        std::iter::once((&*args.shikumi.checkout, &*args.shikumi.toolchain))
+            .chain(args.second.checkout())
+            .collect();
+    let mut built = shikumi_bench::identity::Built::each(&checkouts, toolchain)?.into_iter();
+    let first = built.next().expect("the first checkout is always read");
     let ShikumiParts {
         mut shikumi,
         work_dir,
         out,
-    } = args.shikumi.parts(toolchain)?;
+    } = args.shikumi.parts(first)?;
     shikumi.run.placement = shikumi_bench::placement::Placement::new(args.place)?
         .named()
         .cloned();
     let cargo = CargoTools::of(&shikumi.toolchain)?;
-    let second = args.second.shikumi(&shikumi, toolchain)?;
+    let second = args.second.shikumi(&shikumi, built.next())?;
     let shikumi = std::iter::once(shikumi).chain(second).collect();
     let bar = shikumi_bench::bar::Bar {
         fixture,
@@ -2518,8 +2545,13 @@ fn bar(command: BarCommand) -> Result<(), String> {
         traces: args.traces,
         session_manifests: args.session_manifests,
         cargo_paths: args.cargo_paths.is_some(),
-        rows: shikumi_bench::bar::rows_chosen(&args.rows)?,
-        disk_stop: args.disk_stop,
+        rows,
+        additions: match args.leave_added {
+            true => shikumi_bench::bar::Additions::Left,
+            false => shikumi_bench::bar::Additions::Deleted {
+                stop: args.disk_stop,
+            },
+        },
         memory: memory(),
         isolation,
     };
@@ -2739,6 +2771,28 @@ mod tests {
         assert!(large_crate(&all).unwrap());
         assert!(large_crate(&all[..2]).is_err());
         assert!(large_crate(&all[2..]).is_err());
+    }
+
+    // a disk stop makes room by deleting what the rounds added, which a bar that leaves it to its
+    // caller never does, so the pair is refused by name.
+    #[test]
+    fn a_bar_that_leaves_its_paths_takes_no_disk_stop() {
+        let common = "shikumi-bench bar rust-workspace --seed 1 --commit c --repetition 0 \
+                      --nix-environment host --checkout c --toolchain t --work-dir w --out o \
+                      --counts n";
+        let parse = |extra: &[&str]| {
+            Cli::try_parse_from(common.split_whitespace().chain(extra.iter().copied()))
+        };
+        assert!(parse(&["--leave-added"]).is_ok());
+        assert!(parse(&["--stop-at-used", "/=1"]).is_ok());
+        let refused = parse(&["--leave-added", "--stop-at-used", "/=1"])
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("--leave-added") && refused.contains("--stop-at-used"),
+            "{refused}"
+        );
     }
 
     // a work directory below a Cargo config that sets rustflags is refused from the command line

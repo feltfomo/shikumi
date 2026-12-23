@@ -92,13 +92,35 @@ pub struct Bar {
     pub cargo_paths: bool,
     /// the rows each round times, in [`ROWS`]' order, as [`rows_chosen`] gives them.
     pub rows: Vec<Scenario>,
-    /// the disk no round may fill to, if there is one.
-    pub disk_stop: Option<DiskStop>,
+    pub additions: Additions,
     /// the memory filesystem the builds' memory root is on, which each round's end sweeps.
     pub memory: PathBuf,
     /// the isolation every Cargo build of the bar runs under, made by the caller from the command
     /// line.
     pub isolation: Isolation,
+}
+
+/// what becomes of the store paths a bar's rounds added.
+#[derive(Debug, Clone)]
+pub enum Additions {
+    /// the bar deletes them as it ends, in one call.
+    Deleted {
+        /// the disk no round may fill to, if there is one. room is made by deleting what the rounds
+        /// so far added.
+        stop: Option<DiskStop>,
+    },
+    /// they stay in the store, unrooted, each in its round's list, for a caller whose one delete
+    /// takes them with its other paths.
+    Left,
+}
+
+impl Additions {
+    fn stop(&self) -> Option<&DiskStop> {
+        match self {
+            Self::Deleted { stop } => stop.as_ref(),
+            Self::Left => None,
+        }
+    }
 }
 
 /// the disk the bar stops on. no round starts that would take the filesystem `at` is on to
@@ -693,15 +715,16 @@ pub async fn measure(
         ));
     }
     drop(opening);
-    // every round's store paths are deleted together once the rounds end, whether they finished
-    // or returned an error, unless the disk stop needs them gone sooner. a panic unwinds past the
-    // delete and leaves them.
+    // every round's store paths go together once the rounds end, whether they finished or returned
+    // an error, unless the disk stop needs them gone sooner. a panic unwinds past that and leaves
+    // them, in the lists of the rounds before it.
+    let lists = bar.traces.as_deref().unwrap_or(&bar.work_dir);
     let mut gathered = crate::store::Gathered::default();
     // what the next round is expected to add to the store: the most any round before it did.
     let mut expected = 0;
     let rounds = async {
         for round in 0..bar.rounds + bar.counted_rounds {
-            if let Some(stop) = &bar.disk_stop {
+            if let Some(stop) = bar.additions.stop() {
                 let gathered = &mut gathered;
                 let flushing = move || async move {
                     let paths = gathered.added().to_vec();
@@ -778,11 +801,11 @@ pub async fn measure(
             }
             .await;
             // everything the round's builds added goes before the next round adds its own, however
-            // the round went. a bar ends with the store as it began, or fails having left it so.
+            // the round went.
             let clean = part(RoundPart::Clean);
             let before = gathered.added().len();
             let ended =
-                crate::store::end_round(&dir, measured, ran, &mut gathered, bar.disk_stop.as_ref())
+                crate::store::end_round(&dir, measured, ran, &mut gathered, bar.additions.stop())
                     .await;
             let placements: Vec<crate::placement::Placement> = shikumi
                 .iter()
@@ -797,20 +820,7 @@ pub async fn measure(
             .map_err(|e| format!("removing round {round}'s placed directories: {e}"));
             drop(clean);
             let added = gathered.added()[before..].to_vec();
-            // the round's additions are kept beside its traces, so whatever the bar's delete
-            // leaves can be named and freed from a list after it.
-            let list = bar
-                .traces
-                .as_deref()
-                .unwrap_or(&bar.work_dir)
-                .join(format!("round-{round}-added.txt"));
-            let lines: String = added.iter().map(|path| format!("{path}\n")).collect();
-            let kept = std::fs::write(&list, lines).map_err(|e| {
-                format!(
-                    "keeping round {round}'s store paths in {}: {e}",
-                    list.display()
-                )
-            });
+            let (list, kept) = list_added(lists, round, &added);
             let paths = added.len();
             let bytes = shikumi_parallel::blocking(move || store_bytes(&added)).await;
             expected = expected.max(bytes);
@@ -836,24 +846,47 @@ pub async fn measure(
         }
     }
     drop(closing);
-    let deleted = gathered.end().await;
-    if let Ok(paths) = &deleted {
+    let ending = (gathered, &bar.additions, lists);
+    end_bar(rounds, ending, shikumi_cleanup::delete_command()).await?;
+    closed
+}
+
+/// keeps the store paths round `round` added in a list of its own in `lists`, beside its traces, so
+/// whatever is left of them can be named and freed after the bar. returns where the list is and
+/// whether it was written.
+fn list_added(lists: &Path, round: u32, added: &[String]) -> (PathBuf, Result<(), String>) {
+    let list = lists.join(format!("round-{round}-added.txt"));
+    let lines: String = added.iter().map(|path| format!("{path}\n")).collect();
+    let kept = std::fs::write(&list, lines).map_err(|e| {
+        format!(
+            "keeping round {round}'s store paths in {}: {e}",
+            list.display()
+        )
+    });
+    (list, kept)
+}
+
+/// ends a bar whose rounds went as `rounds` says: what they `gathered` goes where `additions`
+/// says, a delete running `command`, and the bar says so, with where `lists` keeps each round's.
+async fn end_bar(
+    rounds: Result<(), String>,
+    (gathered, additions, lists): (crate::store::Gathered, &Additions, &Path),
+    command: std::process::Command,
+) -> Result<(), String> {
+    let ended = gathered.end(additions, command).await;
+    if let Ok(ended) = &ended {
         say(format_args!(
-            "bar: deleted the {paths} store paths its rounds added, each confirmed gone"
+            "bar: {ended}, each round's listed in {}/round-<n>-added.txt",
+            lists.display()
         ));
     }
-    match (rounds, deleted) {
-        (Ok(()), deleted) => {
-            deleted?;
-        }
-        (Err(error), Ok(_)) => return Err(error),
-        (Err(error), Err(deleting)) => {
-            return Err(format!(
-                "{error}; and deleting what its rounds added: {deleting}"
-            ));
-        }
+    match (rounds, ended) {
+        (rounds, Ok(_)) => rounds,
+        (Ok(()), Err(deleting)) => Err(deleting),
+        (Err(error), Err(deleting)) => Err(format!(
+            "{error}; and deleting what its rounds added: {deleting}"
+        )),
     }
-    closed
 }
 
 /// writes round `number`'s copies, each a committed Git repository, and says what they hold.
@@ -2982,6 +3015,73 @@ mod tests {
             .iter()
             .map(|variant| serde_json::from_value(variant["const"].clone()).unwrap())
             .collect()
+    }
+
+    // a bar whose caller deletes runs no delete of its own, whether its rounds finished or one
+    // failed. every path they added is still there and in a list, the failed round's too. a bar
+    // that deletes runs the same command, so the stand-in would show it.
+    #[test]
+    fn a_bar_that_leaves_its_paths_deletes_none_and_lists_each() {
+        shikumi_testing::passes_with_memory(
+            "bar::tests::a_bar_that_leaves_its_paths_deletes_none_and_lists_each_inside",
+            64 << 20,
+        );
+    }
+
+    #[test]
+    #[ignore = "run in a namespace of its own by a_bar_that_leaves_its_paths_deletes_none_and_lists_each"]
+    fn a_bar_that_leaves_its_paths_deletes_none_and_lists_each_inside() {
+        shikumi_testing::in_memory_of_its_own();
+        let left = Additions::Left;
+        let deleted = Additions::Deleted { stop: None };
+        for (additions, fails) in [(&left, false), (&left, true), (&deleted, false)] {
+            let directory = tempfile::tempdir().unwrap();
+            let lists = directory.path();
+            let (ran, mut gathered) = (lists.join("ran"), crate::store::Gathered::default());
+            let (mut planted, mut rounds) = (Vec::new(), Ok(()));
+            for round in 0..2 {
+                let tree = lists.join(format!("round-{round}"));
+                std::fs::create_dir(&tree).unwrap();
+                let path = lists.join(format!("added-{round}"));
+                std::fs::write(&path, "").unwrap();
+                planted.push(path.to_string_lossy().into_owned());
+                let failed = fails && round == 1;
+                let outcome = if failed {
+                    Err("the round failed".to_owned())
+                } else {
+                    Ok(())
+                };
+                let round_ran = crate::store::Ran {
+                    added: vec![planted[round].clone()],
+                    ..crate::store::Ran::sweeping(Path::new(shikumi_testing::MEMORY))
+                };
+                let before = gathered.added().len();
+                rounds = block_on(crate::store::end_round(
+                    &tree,
+                    outcome,
+                    round_ran,
+                    &mut gathered,
+                    additions.stop(),
+                ));
+                let added = gathered.added()[before..].to_vec();
+                list_added(lists, u32::try_from(round).unwrap(), &added)
+                    .1
+                    .unwrap();
+                assert!(!tree.exists(), "the round's tree stayed");
+            }
+            // it says it ran, and deletes what it's told to.
+            let mut command = std::process::Command::new("sh");
+            command.args(["-c", "touch \"$0\"; xargs rm --", &ran.to_string_lossy()]);
+            let ended = block_on(end_bar(rounds, (gathered, additions, lists), command));
+            assert_eq!(ended.is_err(), fails, "{ended:?}");
+            let leaves = matches!(additions, Additions::Left);
+            assert_eq!(ran.exists(), !leaves, "{additions:?}");
+            for (round, path) in planted.iter().enumerate() {
+                assert_eq!(Path::new(path).exists(), leaves, "{additions:?}: {path}");
+                let list = lists.join(format!("round-{round}-added.txt"));
+                assert_eq!(std::fs::read_to_string(list).unwrap(), format!("{path}\n"));
+            }
+        }
     }
 
     // /home's reading as statvfs gave it when the stand-in stopped: df's used is 664.6 GB, under

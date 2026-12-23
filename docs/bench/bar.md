@@ -133,6 +133,16 @@ delete skips a live path without a word. So a bar ends with the store and the me
 began, or says which paths it couldn't free. Each round says on stderr how many store paths it
 added, the bytes they take and where they're listed.
 
+`bar --leave-added` leaves those paths in the store, for a caller that deletes them with others of
+its own. Every deleting call makes the daemon walk the whole store's links, so several jobs whose
+paths go in one call pay that once. The bar does the rest of its clean, so nothing roots or holds
+the paths, and it says how many it left and where the lists are. A bar that fails lists them too.
+One that's killed lists only the rounds it finished.
+
+A round's paths follow from its seed or salt. So until they're deleted, a later bar whose rounds
+reach the same one finds them, and its cold build isn't cold. Give it a seed or salt that's clear of
+the first bar's rounds.
+
 ### A disk stop
 
 `bar --stop-at-used <path>=<bytes>` holds a round back from that many bytes in use on the filesystem
@@ -143,6 +153,8 @@ with as many bytes added as the most any round before it added, reach it.
   that freed, and goes on.
 - A round that would still reach the stop isn't started: the bar deletes what its rounds added and
   fails naming the stop.
+
+The stop makes room by deleting, so `--stop-at-used` and `--leave-added` are refused together.
 
 ## Timing only some rows
 
