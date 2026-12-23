@@ -24,20 +24,6 @@ const WORKERS: usize = 8;
 /// how long the workers run beside the churn: past every forced operation's end.
 const RUN: Duration = Duration::from_secs(2);
 
-/// the bytes one poll faults: a buffer past mimalloc's small pages, whose pages the poll touches
-/// one by one. mimalloc keeps it in its own segments between polls, so a poll doesn't map it.
-const TOUCHED: usize = 1 << 20;
-
-/// what each worker's poll does, over and over until the run ends, yielding after each.
-#[derive(Debug, Clone, Copy)]
-enum Polls {
-    /// allocates and touches a fresh buffer, as a build's polls fault fresh memory.
-    Touch,
-    /// maps a region and unmaps it, each of which takes the process's memory map for writing
-    /// (Linux v7.3.1, mm/util.c, `vm_mmap_pgoff`; mm/vma.c, `__vm_munmap`).
-    Map,
-}
-
 /// a poll whose map and unmap took past the late bound: the worker's thread, by its kernel id,
 /// and when the map began and the unmap ended, in nanoseconds after the trace started.
 #[derive(Debug, Clone, Copy)]
@@ -50,21 +36,11 @@ struct Mapped {
 /// how much a mapping poll maps: untouched, so the poll's time is the lock's.
 const MAPPED: usize = 1 << 20;
 
-/// the held wait lines of a traced runtime's workers while `churn` runs on a thread of its own.
-/// each worker's task allocates and touches a fresh buffer every poll and yields, so a fault that
-/// waits for the memory map holds its poll. `first`, where given, is what one worker's first poll
-/// does before that. it plants the polls every reading here rests on.
-fn held_beside(churn: impl FnOnce() + Send + 'static, first: Option<fn()>) -> Vec<WaitLine> {
-    polled_beside(churn, first, Polls::Touch).0
-}
-
-/// [`held_beside`] with polls as `polls` says, and each mapping poll that took past the late
-/// bound.
-fn polled_beside(
-    churn: impl FnOnce() + Send + 'static,
-    first: Option<fn()>,
-    polls: Polls,
-) -> (Vec<WaitLine>, Vec<Mapped>) {
+/// the held wait lines of a traced runtime's workers while `churn` runs on a thread of its own, and
+/// each of their polls that took past the late bound. each worker's task maps a region and unmaps
+/// it every poll, each of which takes the process's memory map for writing (Linux v7.3.1,
+/// mm/util.c, `vm_mmap_pgoff`; mm/vma.c, `__vm_munmap`), and yields.
+fn polled_beside(churn: impl FnOnce() + Send + 'static) -> (Vec<WaitLine>, Vec<Mapped>) {
     let runtime = shikumi_parallel::runtime(
         NonZeroUsize::new(WORKERS).unwrap(),
         shikumi_trace::watch_wakes,
@@ -80,20 +56,12 @@ fn polled_beside(
         async move {
             let stop = Arc::new(AtomicBool::new(false));
             let mut tasks = tokio::task::JoinSet::new();
-            for worker in 0..WORKERS {
+            for _ in 0..WORKERS {
                 let (stop, mapped) = (Arc::clone(&stop), Arc::clone(&mapped));
                 tasks.spawn(trace.watched(async move {
-                    if let Some(first) = first.filter(|_| worker == 0) {
-                        first();
-                    }
                     while !stop.load(Ordering::Relaxed) {
-                        match polls {
-                            Polls::Touch => touch_fresh(),
-                            Polls::Map => {
-                                if let Some(slow) = map_and_unmap() {
-                                    mapped.lock().unwrap().push(slow);
-                                }
-                            }
+                        if let Some(slow) = map_and_unmap() {
+                            mapped.lock().unwrap().push(slow);
                         }
                         tokio::task::yield_now().await;
                     }
@@ -124,15 +92,6 @@ fn polled_beside(
         .filter(|wait| wait.kind() == WaitKind::Held)
         .collect();
     (held, mapped)
-}
-
-/// allocates a fresh buffer, touches each of its pages and frees it.
-fn touch_fresh() {
-    let mut fresh = vec![0u8; TOUCHED];
-    for page in fresh.chunks_mut(4096) {
-        page[0] = 1;
-    }
-    std::hint::black_box(&fresh);
 }
 
 /// maps `MAPPED` bytes and unmaps them, and says when, on the monotonic clock, where that took
@@ -292,11 +251,7 @@ fn a_poll_the_memory_map_held_on_its_cpu_is_a_held_line_spanning_its_map() {
 // and workers whose every poll maps and unmaps.
 #[test]
 fn a_poll_the_memory_map_holds_beside_threads_started_and_ended_is_a_held_line_spanning_it() {
-    let (held, mapped) = polled_beside(
-        || with_the_memory_map_held(threads_started_and_ended),
-        None,
-        Polls::Map,
-    );
+    let (held, mapped) = polled_beside(|| with_the_memory_map_held(threads_started_and_ended));
     each_poll_the_lock_held_is_a_held_line_spanning_it(&held, &mapped);
 }
 
@@ -331,22 +286,18 @@ fn threads_started_and_ended() {
 #[test]
 fn a_poll_the_memory_map_holds_beside_memory_the_allocator_maps_and_returns_is_a_held_line_spanning_it()
  {
-    let (held, mapped) = polled_beside(
-        || {
-            with_the_memory_map_held(|| {
-                let until = Instant::now() + RUN;
-                while Instant::now() < until {
-                    let mut large = vec![0u8; 64 << 20];
-                    for page in large.chunks_mut(4096) {
-                        page[0] = 1;
-                    }
-                    std::hint::black_box(&large);
+    let (held, mapped) = polled_beside(|| {
+        with_the_memory_map_held(|| {
+            let until = Instant::now() + RUN;
+            while Instant::now() < until {
+                let mut large = vec![0u8; 64 << 20];
+                for page in large.chunks_mut(4096) {
+                    page[0] = 1;
                 }
-            });
-        },
-        None,
-        Polls::Map,
-    );
+                std::hint::black_box(&large);
+            }
+        });
+    });
     each_poll_the_lock_held_is_a_held_line_spanning_it(&held, &mapped);
 }
 
@@ -356,25 +307,21 @@ fn a_poll_the_memory_map_holds_beside_memory_the_allocator_maps_and_returns_is_a
 fn a_poll_the_memory_map_holds_beside_a_preempted_thread_mapping_is_a_held_line_spanning_it() {
     let cpu = rustix::thread::sched_getcpu();
     let spinners = Spinners::on(cpu, 2);
-    let (held, mapped) = polled_beside(
-        move || {
-            with_the_memory_map_held(|| {
-                pin_to(cpu);
-                let until = Instant::now() + RUN;
-                while Instant::now() < until {
-                    let mut large = vec![0u8; 64 << 20];
-                    for page in large.chunks_mut(4096) {
-                        page[0] = 1;
-                    }
-                    std::hint::black_box(&large);
-                    // a thread started and ended maps and unmaps its stack under the same lock.
-                    std::thread::spawn(move || pin_to(cpu)).join().unwrap();
+    let (held, mapped) = polled_beside(move || {
+        with_the_memory_map_held(|| {
+            pin_to(cpu);
+            let until = Instant::now() + RUN;
+            while Instant::now() < until {
+                let mut large = vec![0u8; 64 << 20];
+                for page in large.chunks_mut(4096) {
+                    page[0] = 1;
                 }
-            });
-        },
-        None,
-        Polls::Map,
-    );
+                std::hint::black_box(&large);
+                // a thread started and ended maps and unmaps its stack under the same lock.
+                std::thread::spawn(move || pin_to(cpu)).join().unwrap();
+            }
+        });
+    });
     drop(spinners);
     each_poll_the_lock_held_is_a_held_line_spanning_it(&held, &mapped);
 }
@@ -382,29 +329,76 @@ fn a_poll_the_memory_map_holds_beside_a_preempted_thread_mapping_is_a_held_line_
 /// how long each planted poll holds its worker: four times the late bound.
 const PLANTED: Duration = Duration::from_millis(20);
 
-/// the longest held line of `held`, the planted poll's, with what its thread counted.
-fn planted(held: &[WaitLine]) -> (u64, shikumi_trace::Usage) {
-    let longest = held
-        .iter()
-        .max_by_key(|wait| wait.ended_ns() - wait.began_ns())
-        .unwrap_or_else(|| panic!("the planted poll wasn't a held line: {held:?}"));
-    let counts = longest
-        .counts()
-        .unwrap_or_else(|| panic!("the planted poll's line carries no counts: {longest:?}"));
-    assert_eq!(
-        counts.since,
-        shikumi_trace::CountedSince::Poll,
-        "{longest:?}"
-    );
-    (longest.ended_ns() - longest.began_ns(), counts.usage)
+/// what a run of a planted poll left: every held line, and when the plant itself ran, in
+/// nanoseconds after the trace started.
+struct Planted {
+    held: Vec<WaitLine>,
+    began_ns: u64,
+    ended_ns: u64,
+}
+
+/// runs `plant` as the whole of one poll. a poll of `before` comes ahead of it, and `after` behind
+/// it, told how long the plant ran.
+///
+/// one worker runs them all, so what the thread meets for the first time, such as the counters'
+/// file it reads and the runtime's list of yielded tasks, it met in an earlier poll. a `before`
+/// that is the plant itself has its code and its stack met too. the task isn't a watched one, whose
+/// every long poll the trace also writes a busy line for inside the poll.
+fn planted(before: fn(), plant: fn(), after: fn(Duration)) -> Planted {
+    let runtime = shikumi_parallel::runtime(NonZeroUsize::MIN, shikumi_trace::watch_wakes).unwrap();
+    let trace = Arc::new(Trace::start());
+    trace.count_each_poll();
+    let waking = attached(&runtime, &trace);
+    let polls = runtime.spawn(async move {
+        let mut ran = (0, 0);
+        for work in [before, plant] {
+            tokio::task::yield_now().await;
+            let began_ns = shikumi_trace::monotonic_ns();
+            work();
+            ran = (began_ns, shikumi_trace::monotonic_ns());
+        }
+        tokio::task::yield_now().await;
+        after(Duration::from_nanos(ran.1 - ran.0));
+        ran
+    });
+    let (began_ns, ended_ns) = runtime.block_on(polls).unwrap();
+    drop(waking);
+    let finished = trace.finish().unwrap();
+    let start_ns = finished.header.started_at_monotonic_ns;
+    Planted {
+        held: finished
+            .waits
+            .into_iter()
+            .filter(|wait| wait.kind() == WaitKind::Held)
+            .collect(),
+        began_ns: began_ns - start_ns,
+        ended_ns: ended_ns - start_ns,
+    }
+}
+
+impl Planted {
+    /// how long the planted poll's held line is, and what its thread counted. the line is the one
+    /// that spans the plant, since another poll's can be longer.
+    fn counted(&self) -> (u64, shikumi_trace::Usage) {
+        let held = &self.held;
+        let line = held
+            .iter()
+            .find(|wait| wait.began_ns() <= self.began_ns && wait.ended_ns() >= self.ended_ns)
+            .unwrap_or_else(|| panic!("the planted poll wasn't a held line: {held:?}"));
+        let counts = line
+            .counts()
+            .unwrap_or_else(|| panic!("the planted poll's line carries no counts: {line:?}"));
+        assert_eq!(counts.since, shikumi_trace::CountedSince::Poll, "{line:?}");
+        (line.ended_ns() - line.began_ns(), counts.usage)
+    }
 }
 
 // the control the readings above rest on, and what a held line's counts say of a poll that
-// waited. one worker's poll blocking its thread 20 ms, with nothing churning, is a held line, and
-// its thread counted the wait as a voluntary switch.
+// waited. a poll that blocks its thread 20 ms, with nothing else running, is a held line, and its
+// thread counted the wait as a voluntary switch.
 #[test]
 fn a_poll_that_blocks_its_worker_is_a_held_line_that_counts_its_wait() {
-    let (held_ns, usage) = planted(&held_beside(|| {}, Some(|| std::thread::sleep(PLANTED))));
+    let (held_ns, usage) = planted(|| {}, || std::thread::sleep(PLANTED), |_| {}).counted();
     assert!(
         u128::from(held_ns) >= PLANTED.as_nanos(),
         "held {held_ns} ns"
@@ -412,44 +406,40 @@ fn a_poll_that_blocks_its_worker_is_a_held_line_that_counts_its_wait() {
     assert!(usage.voluntary_switches >= 1, "{usage:?}");
 }
 
-/// the worker thread the own-work poll ran on, by its id, so its held line is told from the
-/// others'.
-static PLANTED_ON: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// works on this thread's CPU for `PLANTED` of its own time there.
+fn work_on_its_cpu() {
+    let from = thread_cpu();
+    while thread_cpu() - from < PLANTED {
+        std::hint::spin_loop();
+    }
+}
+
+/// maps and unmaps until this thread has been switched out waiting, and for longer than `past`.
+fn wait_for_the_memory_map(past: Duration) {
+    let (from, switched) = (Instant::now(), voluntary_switches());
+    while voluntary_switches() == switched || from.elapsed() <= past {
+        map_and_unmap();
+    }
+}
 
 // a poll that holds its worker in its own work, spinning on its CPU, waited for nothing. its held
 // line counts no voluntary switch. its CPU is shared with seven threads spinning there, as a busy
 // machine shares it, so it works `PLANTED` of its own time on the CPU, since the held line's rule
 // takes its wait for the CPU off. the memory map is held throughout, so anything the poll did that
-// maps memory, a thread's start among them, would switch it out. this thread is pinned, and the
-// spinners started, before the runtime, whose workers take the pin from it, so the poll only
-// names its thread and spins.
+// maps memory would switch it out. the next poll does that until it has waited, and for longer than
+// this one ran, so a count or a line taken from past the plant's own poll fails here every time.
+// this thread is pinned, and the spinners started, before the runtime, whose worker takes the pin
+// from it.
 #[test]
 fn a_poll_held_by_its_own_work_counts_no_wait() {
     let cpu = rustix::thread::sched_getcpu();
     pin_to(cpu);
     let spinners = Spinners::on(cpu, 7);
-    let held = with_the_memory_map_held(|| {
-        held_beside(
-            || {},
-            Some(|| {
-                PLANTED_ON.store(
-                    shikumi_parallel::sched::thread_id().unwrap_or(0),
-                    Ordering::Relaxed,
-                );
-                let from = thread_cpu();
-                while thread_cpu() - from < PLANTED {
-                    std::hint::spin_loop();
-                }
-            }),
-        )
+    let planted = with_the_memory_map_held(|| {
+        planted(work_on_its_cpu, work_on_its_cpu, wait_for_the_memory_map)
     });
     drop(spinners);
-    let on = PLANTED_ON.load(Ordering::Relaxed);
-    let held: Vec<WaitLine> = held
-        .into_iter()
-        .filter(|line| line.thread() == Some(on))
-        .collect();
-    let (held_ns, usage) = planted(&held);
+    let (held_ns, usage) = planted.counted();
     assert!(
         u128::from(held_ns) >= PLANTED.as_nanos(),
         "held {held_ns} ns"
@@ -463,16 +453,14 @@ fn a_poll_held_by_its_own_work_counts_no_wait() {
 #[test]
 fn a_poll_that_faults_fresh_memory_counts_its_faults() {
     const FAULTED: usize = 256 << 20;
-    let (_, usage) = planted(&held_beside(
-        || {},
-        Some(|| {
-            let mut fresh = vec![0u8; FAULTED];
-            for page in fresh.chunks_mut(4096) {
-                page[0] = 1;
-            }
-            std::hint::black_box(&fresh);
-        }),
-    ));
+    let touch = || {
+        let mut fresh = vec![0u8; FAULTED];
+        for page in fresh.chunks_mut(4096) {
+            page[0] = 1;
+        }
+        std::hint::black_box(&fresh);
+    };
+    let (_, usage) = planted(|| {}, touch, |_| {}).counted();
     assert!(
         usage.minor_faults >= (FAULTED / (2 << 20)) as u64,
         "{usage:?}"
@@ -538,6 +526,17 @@ fn thread_cpu() -> Duration {
         u64::try_from(now.tv_sec).unwrap(),
         u32::try_from(now.tv_nsec).unwrap(),
     )
+}
+
+/// how often this thread has given its CPU up to wait, as the kernel counts it.
+fn voluntary_switches() -> u64 {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: getrusage writes one rusage into the pointer, a live local of that type.
+    let read = unsafe { libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) };
+    assert_eq!(read, 0);
+    // SAFETY: getrusage returned zero, so it wrote the whole struct.
+    let usage = unsafe { usage.assume_init() };
+    u64::try_from(usage.ru_nvcsw).unwrap()
 }
 
 // a poll that stamps a step, as every poll of a build's unit task does, and then works its own 3
