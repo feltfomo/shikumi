@@ -383,11 +383,11 @@ mod tests {
         assert_eq!(path.iter().map(|(_, ns)| ns).sum::<u64>(), 500 * MS);
     }
 
-    // the page the toolchain's own Cargo writes for a real build reads, with both readers: two
-    // libraries, `b` started by `a`'s metadata, as Cargo pipelines them. under each toolchain the
-    // flake builds with, so a Cargo whose page has another shape fails here.
-    #[test]
-    fn a_real_build_s_timing_page_reads() {
+    /// the page the toolchain's own Cargo writes for a build of two crates, as both readers read
+    /// it. they're a library `a`, and a `b` that reads it, whose `code` is in `src/<file>`. Cargo
+    /// runs rustc through a wrapper, which runs the shell's `after` once rustc has ended. `$crate`
+    /// is the crate's name there, and `$shared/b-started` a file that's there once `b` has started.
+    fn timed(file: &str, code: &str, after: &str) -> (Report, Vec<String>) {
         let root = std::env::var_os(shikumi_rust::TOOLCHAIN_VARIABLE)
             .expect("SHIKUMI_RUST_TOOLCHAIN isn't set; run the tests in `nix develop`");
         let dir = shikumi_derivation::StoreDir::default();
@@ -395,13 +395,9 @@ mod tests {
             .expect("the toolchain directory reads");
         let work = tempfile::tempdir().unwrap();
         let ws = work.path().join("ws");
-        for (name, code, deps) in [
-            ("a", "pub fn a() -> u64 { 1 }\n", ""),
-            (
-                "b",
-                "pub fn b() -> u64 { a::a() + 1 }\n",
-                "a = { path = \"../a\" }\n",
-            ),
+        for (name, file, code, deps) in [
+            ("a", "lib.rs", "pub fn a() -> u64 { 1 }\n", ""),
+            ("b", file, code, "a = { path = \"../a\" }\n"),
         ] {
             std::fs::create_dir_all(ws.join(name).join("src")).unwrap();
             std::fs::write(
@@ -412,21 +408,48 @@ mod tests {
                 ),
             )
             .unwrap();
-            std::fs::write(ws.join(name).join("src/lib.rs"), code).unwrap();
+            std::fs::write(ws.join(name).join("src").join(file), code).unwrap();
         }
         std::fs::write(
             ws.join("Cargo.toml"),
             "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"3\"\n",
         )
         .unwrap();
-        // a home of its own, so no configuration of the machine's reaches the build.
+        let wrapper = work.path().join("wrapper");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\n\
+                 shared='{}'\n\
+                 for argument; do\n\
+                 if [ \"$before\" = --crate-name ]; then crate=$argument; fi\n\
+                 before=$argument\n\
+                 done\n\
+                 if [ \"$crate\" = b ]; then : > \"$shared/b-started\"; fi\n\
+                 \"$@\" || exit\n\
+                 {after}\n",
+                work.path().display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &wrapper,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        // a home of its own, so no configuration of the machine's reaches the build, and a
+        // jobserver of its own, whose one token past Cargo's is the second unit's.
         let built = std::process::Command::new(&toolchain.cargo)
             .args(["build", "--offline", "--timings", "-j2"])
             .current_dir(&ws)
             .env("CARGO_HOME", work.path().join("home"))
+            .env("RUSTC_WRAPPER", &wrapper)
             .env_remove("CARGO_TARGET_DIR")
             .env_remove("RUSTFLAGS")
             .env_remove("CARGO_BUILD_RUSTFLAGS")
+            .env_remove("CARGO_MAKEFLAGS")
+            .env_remove("MAKEFLAGS")
+            .env_remove("MFLAGS")
             .output()
             .unwrap();
         assert!(
@@ -438,6 +461,37 @@ mod tests {
             std::fs::read_to_string(ws.join("target/cargo-timings/cargo-timing.html")).unwrap();
         let read = Report::read(&html).unwrap();
         assert_eq!((read.units.len(), read.jobs), (2, 2));
+        // a binary's label has its target after its package's name.
+        let chain = crate::cores::chain(&html, 0).unwrap();
+        let names = chain
+            .iter()
+            .filter_map(|(label, ..)| label.split_whitespace().next())
+            .map(str::to_owned)
+            .collect();
+        (read, names)
+    }
+
+    // the page the toolchain's own Cargo writes for a real build reads, with both readers, under
+    // each toolchain the flake builds with, so a Cargo whose page has another shape fails here. a
+    // library's metadata lets the crate that reads it start while its own code is still being made,
+    // so either can end last, and the chain is of what the build's end waited on. each order is
+    // forced. the tenth of a second each wrapper adds outlasts the page's rounding to a hundredth.
+    #[test]
+    fn a_real_build_s_timing_page_reads() {
+        // `a` ends last, and nothing let it start. its wrapper takes the token Cargo holds for `b`,
+        // which Cargo gives back only once it has recorded `b`'s end (Cargo 1.99.0 and 1.100.0,
+        // src/compiler/job_queue/mod.rs, `handle_event` then `wait_for_events`).
+        let (read, chain) = timed(
+            "lib.rs",
+            "pub fn b() -> u64 { a::a() + 1 }\n",
+            "if [ \"$crate\" = a ]; then\n\
+             until [ -e \"$shared/b-started\" ]; do sleep 0.01; done\n\
+             pipe=${CARGO_MAKEFLAGS##*--jobserver-auth=}; pipe=${pipe%% *}\n\
+             take=/proc/self/fd/${pipe%,*} give=/proc/self/fd/${pipe#*,}\n\
+             dd bs=1 count=1 if=\"$take\" of=\"$give\" || exit\n\
+             sleep 0.1\n\
+             fi",
+        );
         let (first, second) = if read.released[0].is_some() {
             (1, 0)
         } else {
@@ -450,14 +504,16 @@ mod tests {
             read.units[first].metadata,
             "the second library didn't start from the first's metadata"
         );
-        let chain = crate::cores::chain(&html, 0).unwrap();
-        let names: Vec<&str> = chain.iter().map(|(name, ..)| name.as_str()).collect();
-        assert_eq!(names.len(), 2, "{names:?}");
-        assert!(
-            names
-                .iter()
-                .all(|name| name.starts_with('a') || name.starts_with('b'))
+        assert_eq!(chain, ["a"]);
+
+        // `b` ends last, since a binary links `a`'s code and so waits for its end.
+        let (read, chain) = timed(
+            "main.rs",
+            "fn main() { println!(\"{}\", a::a()); }\n",
+            "if [ \"$crate\" = b ]; then sleep 0.1; fi",
         );
+        assert_eq!(read.released.iter().flatten().count(), 1);
+        assert_eq!(chain, ["a", "b"]);
     }
 
     // a report that's missing what the path needs is refused, naming what it lacks.
