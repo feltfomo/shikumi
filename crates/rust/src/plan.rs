@@ -33,8 +33,9 @@ shikumi_contract::closed_set! {
 
 /// where in a unit's working directory rustc keeps an incremental session. the owned sandbox binds
 /// the unit's session there, and under a derivation it's an empty directory that goes with the
-/// build. the working directory is fixed, since rustc 1.99.0 and 1.100.0 hash it into a session
-/// and drop one made under another (`working_dir` is a tracked option,
+/// build, in the builder's own directory where the daemon doesn't sandbox. the working directory is
+/// fixed in either sandbox, since rustc 1.99.0 and 1.100.0 hash it into a session and drop one made
+/// under another (`working_dir` is a tracked option,
 /// `rustc_session/src/options.rs`).
 fn incremental_dir() -> String {
     format!("{BUILD_DIR}/incremental")
@@ -59,7 +60,7 @@ pub struct RustPlan {
     /// what the units read that none of them makes: each package's source.
     inputs: Vec<Input>,
     /// whether units read their sources through a link at a fixed path and may keep incremental
-    /// state: on Linux, where both executors run a unit in `/build`.
+    /// state: on Linux, where a unit runs in `/build` in either sandbox.
     fixed_paths: bool,
     /// the names of the store paths a compile's value can carry that a rebuild moves: each source
     /// added by content, and each binary a test reads at its store path.
@@ -1911,12 +1912,13 @@ impl RustPlan {
             .filter(|(role, _)| matches!(role, Role::Node))
             .map(|(_, input)| self.display(input))
             .collect();
-        let command = Command::Compile(Compile {
+        let command = Command::Compile(Box::new(Compile {
             stage: *stage,
             kind,
             target: target.name.clone(),
             build_script,
             link_search,
+            work: BUILD_DIR.to_owned(),
             source: link,
             incremental: pkg.incremental.then(incremental_dir),
             libraries: named
@@ -1943,7 +1945,7 @@ impl RustPlan {
                     }
                     rpath
                 }),
-        });
+        }));
         let on = |set: bool| if set { "on" } else { "off" };
         let mut args = command.args();
         args.extend([
@@ -2423,6 +2425,58 @@ mod tests {
         assert!(
             link(1) == link(cores),
             "lld gave other bytes on {cores} threads than on one"
+        );
+    }
+
+    // a daemon that doesn't sandbox gives each derivation a directory of its own, so a crate's
+    // metadata unit and its full compile run in two. rustc hashes its working directory into a
+    // crate, and a program that reads both refuses a pair that disagree.
+    #[test]
+    fn a_crate_built_in_two_directories_is_one_crate() {
+        let variable = std::env::var_os(crate::TOOLCHAIN_VARIABLE)
+            .expect("SHIKUMI_RUST_TOOLCHAIN isn't set; run the tests in `nix develop`");
+        let dir = StoreDir::default();
+        let toolchain = Toolchain::from_links(Path::new(&variable), &dir).unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let built = |name: &str| {
+            let cwd = work.path().join(name);
+            std::fs::create_dir_all(cwd.join("source")).unwrap();
+            std::fs::write(cwd.join("source/lib.rs"), "pub fn a() -> u64 { 41 }\n").unwrap();
+            let compile = Compile {
+                stage: Stage::Full,
+                kind: Kind::Lib,
+                target: "a".to_owned(),
+                work: BUILD_DIR.to_owned(),
+                build_script: None,
+                link_search: Vec::new(),
+                source: None,
+                incremental: Some(incremental_dir()),
+                libraries: Vec::new(),
+                nodes: Vec::new(),
+                rpath: None,
+            };
+            let args = [
+                format!("{BUILD_DIR}/source/lib.rs"),
+                "--crate-name=a".to_owned(),
+                "--crate-type=lib".to_owned(),
+                "--emit=metadata,link".to_owned(),
+                format!("--remap-path-prefix={BUILD_DIR}/source=."),
+                "--remap-path-scope=all".to_owned(),
+            ];
+            let (compile, args) = compile.moved(args.into(), cwd.to_str().unwrap());
+            let session = compile.incremental.unwrap();
+            let status = std::process::Command::new(toolchain.rustc_program(&dir))
+                .args(args)
+                .arg(format!("-Cincremental={session}"))
+                .current_dir(&cwd)
+                .status()
+                .unwrap();
+            assert!(status.success(), "the build in {name} failed");
+            std::fs::read(cwd.join("liba.rmeta")).unwrap()
+        };
+        assert!(
+            built("one") == built("other"),
+            "the crate's metadata names the directory it was built in"
         );
     }
 

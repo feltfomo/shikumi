@@ -1,5 +1,6 @@
 //! `shikumi-rust-builder`, the program every Rust unit's action runs, under the owned sandbox or a
-//! daemon's alike, with the unit's output at `$out` and `/build` as its working directory.
+//! daemon's alike, with the unit's output at `$out`. its working directory is `/build` in either
+//! sandbox, and the one it's given where a daemon doesn't sandbox.
 //! each subcommand is a [`shikumi_rust_builder::Command`].
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -16,16 +17,16 @@ use shikumi_rust_builder::{
     AS_RUSTC, BuilderStep, Compile, DIRECTIVES, Directive, FINISHED, Kind, LinkTarget, Node,
     OUT_DIR, OUT_TOKEN, PLACE, RELEASE, RELEASED, RUSTC_WORK, RunBuildScript, SEPARATOR, SOURCE,
     SOURCE_READS, Stage, TOOL_RAN, canonicalize_file, compile_env, envify, last_string,
-    monotonic_ns, parse, place_output, record_env_reads, recorded, relative_within, render,
-    source_reads,
+    monotonic_ns, named_in, parse, place_output, record_env_reads, recorded, relative_within,
+    render, source_reads,
 };
 
 /// where rustc writes, named the same for every build of a unit. rustc hashes its `--out-dir` as
 /// given into the dependency graph, so a changed one leaves none of a session's codegen reusable
 /// (`OutputFilenames`, rustc_session/src/config.rs, read by every codegen unit's target machine in
-/// rustc_codegen_llvm/src/back/write.rs, the same at 1.99.0 and 1.100.0). the name is a link in the
-/// store directory, which is the slot's memory under the owned sandbox, so nothing rustc writes
-/// lands there. no store path or named input has this name.
+/// rustc_codegen_llvm/src/back/write.rs, the same at 1.99.0 and 1.100.0). the name is a link in
+/// [`Compile::names_dir`]. in a sandbox that's the store directory, the slot's memory under the
+/// owned one, so nothing rustc writes lands there. no store path or named input has this name.
 const RUSTC_OUT: &str = ".rustc-out";
 
 fn main() -> ExitCode {
@@ -67,6 +68,19 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, String> {
     match Builder::parse(&own)? {
         Builder::Compile(compile) => {
             let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+            let here = cwd
+                .to_str()
+                .ok_or_else(|| format!("{} isn't UTF-8", cwd.display()))?;
+            let program_args = program_args
+                .into_iter()
+                .map(|arg| {
+                    arg.into_string()
+                        .map_err(|arg| format!("{arg:?} isn't UTF-8"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let (compile, program_args) = compile.moved(program_args, here);
+            let program_args: Vec<OsString> =
+                program_args.into_iter().map(OsString::from).collect();
             // whether to place is the engine's to say, never anything found in the session.
             let placing = std::env::var_os(PLACE).is_some();
             self::compile(
@@ -206,7 +220,9 @@ fn compile(
                 .to_owned(),
         );
     }
-    let (named, work) = work_dirs(out, cwd, compile.stage, incremental)?;
+    let store = out.parent().ok_or("an output that isn't in a store")?;
+    let names = compile.names_dir(cwd, store);
+    let (named, work) = work_dirs(out, (cwd, names), compile.stage, incremental)?;
     steps.end(BuilderStep::WorkDirs);
     if let Some(source) = &compile.source {
         let link = cwd.join(SOURCE);
@@ -219,10 +235,10 @@ fn compile(
         place_work(compile, (out, cwd), (&named, &work), released, &mut steps)?;
         return Ok(ExitCode::SUCCESS);
     }
-    let reached = reach(compile)?;
+    let reached = reach(compile, names)?;
     steps.end(BuilderStep::Reach);
-    // a daemon's builder gets each library only at its store path, in a store directory of its
-    // own build that its group may write, so the builder links each where rustc reads it. the
+    // a daemon's builder gets each library only at its store path, so the builder links each where
+    // rustc reads it, in a directory of its build's own ([`Compile::names_dir`]). the
     // owned sandbox has bound it there already. rustc 1.99.0 and 1.100.0 hash nothing of where
     // they read one (`--extern` and `-L` are untracked options) under a derivation, whose runs
     // start empty.
@@ -460,9 +476,9 @@ fn place_work(
     Ok(())
 }
 
-/// rustc's work directory for the output `out`, as the name rustc is given, in the store
-/// directory, and the directory it names, made if it isn't there yet. a link left at the name by
-/// an earlier run is replaced.
+/// rustc's work directory for the output `out`, as the name rustc is given, in `names`
+/// ([`Compile::names_dir`]), and the directory it names, made if it isn't there yet. a link left at
+/// the name by an earlier run is replaced.
 ///
 /// - a compile at `stage` `Full` with an incremental session works in [`RUSTC_WORK`] inside the
 ///   session, on the session's mount. rustc 1.99.0 and 1.100.0 hard-link each work product
@@ -474,12 +490,11 @@ fn place_work(
 ///   [`RUSTC_WORK`] in `cwd`, the run's working directory.
 fn work_dirs(
     out: &Path,
-    cwd: &Path,
+    (cwd, names): (&Path, &Path),
     stage: Stage,
     incremental: Option<&str>,
 ) -> Result<(PathBuf, PathBuf), String> {
-    let store = out.parent().ok_or("an output that isn't in a store")?;
-    let named = store.join(RUSTC_OUT);
+    let named = names.join(RUSTC_OUT);
     let work = match (stage, incremental) {
         (Stage::Full, Some(session)) => Path::new(session).join(RUSTC_WORK),
         (Stage::Full, None) => out.join(RUSTC_OUT),
@@ -509,8 +524,11 @@ struct Reached {
 /// reads the nodes `compile` names and the nodes they name in turn, each once, since a library
 /// below several of the compile's is named by each of their nodes. a named path given two
 /// libraries, by the compile itself or by its nodes, is refused, since rustc would read whichever
-/// came last.
-fn reach(compile: &Compile) -> Result<Reached, String> {
+/// came last. each name is in `names`, whatever directory a node gives it in.
+fn reach(compile: &Compile, names: &Path) -> Result<Reached, String> {
+    let names = names
+        .to_str()
+        .ok_or_else(|| format!("{} isn't UTF-8", names.display()))?;
     let mut libraries: BTreeMap<String, String> = BTreeMap::new();
     let mut searched: BTreeSet<&str> = BTreeSet::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -531,6 +549,7 @@ fn reach(compile: &Compile) -> Result<Reached, String> {
         .iter()
         .chain(nodes.iter().flat_map(|node| &node.libraries));
     for (named, path) in named {
+        let named = &named_in(names, named);
         match libraries.get(named) {
             None => {
                 libraries.insert(named.clone(), path.clone());
@@ -911,7 +930,7 @@ mod tests {
         assert_eq!(mounted, 0, "{}", io::Error::last_os_error());
         let (named, work) = work_dirs(
             &out,
-            &Path::new(&directory).join("build"),
+            (&Path::new(&directory).join("build"), &store),
             Stage::Full,
             None,
         )
@@ -1178,6 +1197,7 @@ echo "x: lib.rs" > "$dir/x.d"
             stage: Stage::Full,
             kind: Kind::Bin,
             target: "x".to_owned(),
+            work: "/build".to_owned(),
             build_script: None,
             link_search: link_search.iter().map(|&path| path.to_owned()).collect(),
             source: None,
@@ -1236,7 +1256,7 @@ echo "x: lib.rs" > "$dir/x.d"
             &[&left, &right],
             &["/s/z-alpha-run"],
         );
-        let reached = reach(&compile).unwrap();
+        let reached = reach(&compile, Path::new("/s")).unwrap();
         assert_eq!(
             reached.libraries,
             BTreeMap::from([
@@ -1263,7 +1283,8 @@ echo "x: lib.rs" > "$dir/x.d"
             },
         );
         let compile = reading(&[("/s/.shikumi-lib", "/s/a-lib")], &[&other], &[]);
-        let refused = reach(&compile).expect_err("two libraries at one path were taken");
+        let refused =
+            reach(&compile, Path::new("/s")).expect_err("two libraries at one path were taken");
         assert!(
             refused.contains("/s/a-lib") && refused.contains("/s/b-lib"),
             "{refused}"
@@ -1281,7 +1302,8 @@ echo "x: lib.rs" > "$dir/x.d"
             &[],
             &[],
         );
-        let refused = reach(&compile).expect_err("two libraries at one path were taken");
+        let refused =
+            reach(&compile, Path::new("/s")).expect_err("two libraries at one path were taken");
         assert!(
             refused.contains("/s/a-lib") && refused.contains("/s/b-lib"),
             "{refused}"
@@ -1293,7 +1315,8 @@ echo "x: lib.rs" > "$dir/x.d"
     fn a_missing_node_is_named() {
         let directory = tempfile::tempdir().unwrap();
         let missing = directory.path().join("gone-node");
-        let refused = reach(&reading(&[], &[&missing], &[])).expect_err("read a missing node");
+        let refused = reach(&reading(&[], &[&missing], &[]), Path::new("/s"))
+            .expect_err("read a missing node");
         assert!(refused.contains("gone-node"), "{refused}");
     }
 

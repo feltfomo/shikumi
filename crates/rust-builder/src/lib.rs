@@ -10,7 +10,9 @@ mod reads;
 mod rlib;
 mod session;
 
-pub use command::{Command, Compile, Kind, Rpath, RunBuildScript, SEPARATOR, SOURCE, Stage};
+pub use command::{
+    Command, Compile, Kind, Rpath, RunBuildScript, SEPARATOR, SOURCE, Stage, named_in,
+};
 pub use directive::{Directive, DirectiveError, LinkTarget, Parsed, parse, read, render};
 pub use node::Node;
 pub use reads::{

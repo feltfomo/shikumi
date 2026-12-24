@@ -226,6 +226,10 @@ under a derivation the builder links each library its action and its nodes name 
 in the store directory the daemon makes for each build and lets the builder's group write; those
 runs start empty, so where rustc read a library from decides nothing.
 
+A daemon that doesn't sandbox starts the builder in a directory of its own choosing, over the one
+store directory every build shares. There the builder keeps its links to the libraries, the source
+and rustc's output in the directory it was given, so no two builds meet at one name.
+
 rustc writes its output into one fixed name there, `.rustc-out`, a link the builder makes to a
 directory inside the output, and the builder renames the files into the output, on its own mount.
 rustc hashes `--out-dir` as given into its dependency graph, so a session made under one gives none
