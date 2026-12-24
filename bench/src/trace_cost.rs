@@ -1,6 +1,6 @@
-//! what the build trace's recording costs a build, measured on the recording path itself rather
-//! than by a switch in the product to turn it off. docs/bench/readings.md, under "What the
-//! timeline costs", says how a build's share is read from these costs.
+//! what the build trace's recording costs a build, measured on the recording path itself.
+//! docs/bench/readings.md, under "What the timeline costs", says how a build's share is read from
+//! these costs.
 
 use std::panic::Location;
 use std::time::Instant;

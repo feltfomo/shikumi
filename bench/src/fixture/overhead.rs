@@ -1,4 +1,5 @@
-//! the overhead fixture: units whose builders do nothing but write their output, so a measurement
+//! the overhead fixture: units whose builders write their output, print lines where they're
+//! asked to, and do nothing else, so a measurement
 //! of them is the floor cost an executor adds per unit. the graph is plain JSON rather than a Nix
 //! expression or a Cargo workspace, so no executor gets a format it alone reads natively. each one
 //! translates it into its own unit of work.
@@ -68,6 +69,9 @@ pub enum Action {
     /// disk. the program names its own store path, so each output refers to one path its unit
     /// declares, as a linked binary refers to its libraries.
     RepeatedProgram { bytes: NonZeroU64 },
+    /// print the whole numbers from 1 to `lines`, one a line, and create an empty output. it's for
+    /// what a store and an executor pay to carry what a builder prints.
+    PrintedLines { lines: NonZeroU32 },
 }
 
 impl Action {
@@ -79,7 +83,7 @@ impl Action {
     /// how long the output it writes is.
     pub fn output_bytes(self) -> u64 {
         match self {
-            Self::EmptyOutput => 0,
+            Self::EmptyOutput | Self::PrintedLines { .. } => 0,
             Self::RepeatedProgram { bytes } => bytes.get(),
         }
     }
@@ -104,7 +108,7 @@ pub struct UnitGraph {
     units: Vec<Unit>,
 }
 
-contract_version!(GraphVersion, 4, 0);
+contract_version!(GraphVersion, 4, 1, reads_minors_from = 0);
 
 /// the wire form before validation. the published schema describes this shape.
 #[derive(Deserialize, JsonSchema)]
@@ -316,7 +320,7 @@ mod tests {
                         { "name": "b", "inputs": ["a"], "action": "empty-output" },
                     ],
                 }),
-                "2.0 is not the supported version",
+                "2.0 is not one this contract reads",
             ),
             (
                 graph(2, 1, zeros.clone()),
@@ -325,7 +329,7 @@ mod tests {
             (graph(3, 0, zeros), "unknown variant `filled-output`"),
             (
                 graph(3, 0, json!("empty-output")),
-                "3.0 is not the supported version",
+                "3.0 is not one this contract reads",
             ),
         ];
         for (document, expected) in documents {
@@ -343,11 +347,11 @@ mod tests {
         let pinned = [
             (
                 Shape::Wide,
-                "ee66efc55e713517788da941aabd3e793122a5592f5d101aec5136237692eea8",
+                "b0a6beefe53f821e91b90581744eedac48ed8aa103b01e5895ddd01d04363051",
             ),
             (
                 Shape::Chain,
-                "f72670ff6c64e7acfea222978a4d6ab6708fde814aa7927b8aa3e6400bb883e8",
+                "7c2e4de518e4569d1d4323172d52061636fc0fc09744282c6e60dc38313c029f",
             ),
         ];
         for (shape, digest) in pinned {
@@ -393,8 +397,9 @@ mod tests {
             ),
             json!({ "schema_version": 1, "shape": "wide", "units": [unit("a", &[])] }).to_string(),
             json!({
-                "schema_version": { "major": 4, "minor": 1 },
+                "schema_version": { "major": 4, "minor": 2 },
                 "shape": "wide",
+                "action": "empty-output",
                 "units": [unit("a", &[])],
             })
             .to_string(),

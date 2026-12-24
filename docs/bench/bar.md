@@ -91,8 +91,8 @@ bar's rows: the one-function edit, the no-op, the cold build and the public-sign
 | public-signature near the reserve | public-signature once the copy's cold build and its owner are done, with the machine's memory held near the reserve; run only when `--row public-signature-near-reserve` names it |
 
 The short-memory row's filesystem is a user and mount namespace's, mounted over `/dev/shm`. It's
-sized from what the round's cold build's sessions took, so the reserve holds as its cold build
-starts and doesn't as the edit's does; the row refuses to time otherwise.
+sized from what the sessions of the round's public-signature edit took, so the reserve holds as its
+cold build starts and doesn't as the edit's does; the row refuses to time otherwise.
 
 The row near the reserve holds a load of the bench's own across its Shikumi build's timer: one
 memfd, so its pages are shared memory, as the memory root's are. Its bytes are written, not
@@ -254,7 +254,7 @@ rest is named polled: the poll ran or was off its CPU, and the trace can't say w
 Cargo's records carry no critical path, since Cargo writes no per-unit timing unless it's asked to,
 which changes the command the bar times. With `--cargo-paths`, each timed round builds Cargo's side
 again, untimed and with `--timings`, in a copy of its own that follows the timed one's. It appends
-Cargo's critical path for each build in a published schema at version 6.0:
+Cargo's critical path for each build in a published schema at version 6.1:
 
 - rustc's runs;
 - waits for a job slot while every job ran a rustc;
@@ -278,7 +278,7 @@ owner's included, by the program that made each. The calls counted are syncs, cr
 renames, mkdirs, rmdirs, mounts, unmounts and connects.
 
 A counted build is slowed by its counting, so a counted round writes one line per build to
-`--counts`, in a published schema at version 1.2, and no record. `verdict --counts` sets each
+`--counts`, in a published schema at version 1.3, and no record. `verdict --counts` sets each
 Shikumi build's counts beside Cargo's, as the counted rounds' median and per crate the scenario
 builds. Counting needs Linux 5.8 or later.
 

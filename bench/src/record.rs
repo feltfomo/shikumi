@@ -1,11 +1,8 @@
 //! the result record: one measured build, written as one JSON line. every executor's measurements
 //! use this type, so comparing a candidate with the Cargo baseline is a join on these fields.
 //!
-//! a record carries its own proof that it measured what it's named for. its buckets have to cover
-//! every step its mechanism pays in its scenario, inside the timer. its outcome has to show the
-//! work the fixture's model predicts, and, where there's a reference, outputs identical to it. a
-//! record that fails any of these can't be made, by a writer or by a reader, so a records file
-//! that validates holds only rows that are what they say.
+//! a record that breaks a rule of its scenario's, for its buckets or its outcome, can't be made, by
+//! a writer or by a reader.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -26,8 +23,9 @@ contract_version!(RecordVersion, 18, 8);
 
 shikumi_contract::closed_set! {
     /// a record's version the bench reads, named `major.minor` as its `schema_version` has it.
-    /// they share one shape. what differs is what a critical path's waits mean, and a record
-    /// before 17.0 may name steps and a resource the trace no longer has, [`crate::retired`]'s.
+    /// later minors add fields and rows, a major changes what a critical path's waits mean, and a
+    /// record before 17.0 may name steps and a resource the trace no longer has,
+    /// [`crate::retired`]'s.
     ReadRecord {
         Fourteen = "14.0": "each wait for queued resources on the critical path is charged whole, from what released its step, to the resource granted last",
         Fifteen = "15.0": "each wait for a queued resource is charged from its own ask, or the grant before it, to its grant, and a step's time asking for nothing is unasked",
@@ -46,7 +44,7 @@ shikumi_contract::closed_set! {
         EighteenFive = "18.5": "as 18.4, with a record able to name trace 15.4, whose held wait lines say their worker's faults and switches over the poll",
         EighteenSix = "18.6": "as 18.5, with a record able to name traces 15.5 to 15.8, and a critical path's polled stretch: a busy poll's time past what its readings show its own work ran on its CPU",
         EighteenSeven = "18.7": "as 18.6, with a record able to name traces 15.9 and 15.10, and an owned build's that asked no daemon, whose steps of the store's have no bucket",
-        EighteenEight = "18.8": "as 18.7, with a record able to name trace 15.11, and each held poll still under way as its trace ended saying the most its worker may have been waiting for a CPU then",
+        EighteenEight = "18.8": "as 18.7, with a record able to name trace 15.11, and each held poll still under way as its trace ended saying the most its worker may have been waiting for a CPU then, an overhead build naming the program its engine ran in with that program's own CPU time, and units that print lines",
     }
 }
 
@@ -113,6 +111,20 @@ pub struct RecordParts {
     pub short_memory: Option<ShortMemory>,
     pub beside_owner: Option<bool>,
     pub load: Option<crate::load::HeldLoad>,
+    pub in_process: Option<InProcess>,
+}
+
+/// what the measuring program was and spent, for a build whose engine runs inside it rather than in
+/// a `shikumi` it starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InProcess {
+    /// the digest of the program that ran, which tells two checkouts' builds apart whatever commit
+    /// the run was given.
+    pub program: Sha256,
+    /// the CPU time its own threads spent over the build. the daemon's work and the builders' are
+    /// no part of it, so what else the daemon was busy with doesn't move it.
+    pub cpu: CpuTime,
 }
 
 /// the record as written. it owns the published schema and its field descriptions; [`Record`]
@@ -178,26 +190,27 @@ struct RawRecord {
     /// how many valid paths the store held when the build started. null when it wasn't read.
     #[serde(deserialize_with = "Option::deserialize")]
     store_valid_paths: Option<u64>,
-    /// the most memory the measuring process's cgroup held at once over the build, the build's
-    /// own processes and the page cache and memory filesystem pages they made, in bytes. null
-    /// where the cgroup's `memory.peak` can't be read and reset.
+    /// the most memory the job's cgroup under a recorder, and else the measuring process's own,
+    /// held at once over the build, the build's own processes and the page cache and memory
+    /// filesystem pages they made, in bytes. null where the cgroup's `memory.peak` can't be read
+    /// and reset.
     #[serde(deserialize_with = "Option::deserialize")]
     peak_memory_bytes: Option<u64>,
     /// the shikumi package, toolchain and builder the measured checkout builds, and its tree's
     /// diff, which the bench refused any other binary or toolchain against. the package builds
     /// with the flake's release profile. null for a run that measured no checkout's shikumi, and
-    /// absent from every record written before it was recorded, which is why it's additive.
+    /// absent from every record written before it was recorded.
     #[serde(default)]
     built: Option<crate::identity::Built>,
     /// where a diagnostic run placed Shikumi's own directories, by the directory each was given.
     /// null for the layout Shikumi makes, which every campaign measures, and absent from every
-    /// record written before it was recorded, which is why it's additive. the verdict shows a row
+    /// record written before it was recorded. the verdict shows a row
     /// of a placed run only as a diagnostic.
     #[serde(default)]
     placement: Option<crate::placement::Placement>,
     /// the machine around the build: its memory and swap as the build started, and its stalls
     /// and swapping over it. null where the bench didn't read them, as for the store's own
-    /// operations, and absent from a record before 17.1, which is why it's additive.
+    /// operations, and absent from a record before 17.1.
     #[serde(default)]
     conditions: Option<Conditions>,
     /// the memory filesystem a short-memory row's Shikumi build ran on. null for every other
@@ -214,6 +227,10 @@ struct RawRecord {
     /// the machine's memory. null for every other record, and absent from a record before 17.4.
     #[serde(default)]
     load: Option<crate::load::HeldLoad>,
+    /// the measuring program, for a build whose engine ran inside it, as an overhead fixture's
+    /// does. null for every other record, and absent from a record before 18.8.
+    #[serde(default)]
+    in_process: Option<InProcess>,
 }
 
 /// the machine around one build, read by [`crate::measure::ConditionsReading`]. the load the
@@ -290,15 +307,15 @@ pub enum StallUnit {
     Seconds,
 }
 
-/// the private memory filesystem a short-memory row's Shikumi build ran on, sized from the
-/// round's cold sessions so its reserve held as the lead build started and didn't as the timed
-/// one did.
+/// the private memory filesystem a short-memory row's Shikumi build ran on, sized from the sessions
+/// of the round's control so its reserve held as the lead build started and didn't as the timed one
+/// did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ShortMemory {
-    /// the filesystem's size, in bytes, which a quarter of holds the edited sessions.
+    /// the filesystem's size, in bytes: the edited sessions and the reserve, and a tenth more.
     pub size_bytes: u64,
-    /// the edited sessions it was sized from: the round's control's, as its owner measured them.
+    /// the edited sessions it was sized from: the round's control's, as the bench measured them.
     pub edited_sessions_bytes: u64,
     /// the file the bench filled the filesystem with before the timed build, in bytes, so the
     /// reserve fails as something else holding memory makes it fail.
@@ -890,9 +907,7 @@ pub struct GraphFacts {
 }
 
 /// a fixture's model, for every rule a record checks against it: its graph, and for a Rust
-/// workspace the workspace itself, which knows what each edit rebuilds. it's generated once per
-/// process and shared by every record that names the fixture, so validating a file of thousands
-/// of records generates each fixture once, not once per line.
+/// workspace the workspace itself, which knows what each edit rebuilds.
 #[derive(Debug)]
 pub struct FixtureModel {
     pub graph: GraphFacts,
@@ -1151,8 +1166,8 @@ pub enum Scenario {
     /// outputs go to disk, and the copy's sessions rest in its cache as every build's do.
     PublicSignatureShortMemory,
     /// in a copy of its own, a cold build with the machine held near the reserve by a load the
-    /// bench holds across it, so the build's own growth drains its sessions to disk. it runs only
-    /// when it's asked for by name.
+    /// bench holds across it, so the build's own growth sends its later runs to disk. it runs
+    /// only when it's asked for by name.
     ColdNearReserve,
     /// in a copy of its own, once the copy's cold build and its owner are done, a build after a
     /// public signature changed, with the machine held near the reserve by a load the bench holds
@@ -1302,8 +1317,8 @@ impl Scenario {
         }
     }
 
-    /// whether untimed builds of the worktree come before the row's timed one, whose owners it
-    /// may start beside.
+    /// whether the row is built back to back or in a copy of its own, so its timed build may start
+    /// beside an owner an untimed one left. a cold row near the reserve has no build before it.
     pub fn led(self) -> bool {
         self.back_to_back().is_some() || self.own_copy().is_some()
     }
@@ -1407,8 +1422,9 @@ impl Scenario {
         self.change().is_some()
     }
 
-    /// whether every output an executor builds in this scenario is new, so the build has to send
-    /// output bytes. `Some(false)` when nothing new can be produced, so it has to send none.
+    /// whether every output an executor builds in this scenario is new, so a build of derivations
+    /// has to send output bytes. `Some(false)` when nothing new can be produced, so it has to send
+    /// none.
     fn new_outputs(self) -> Option<bool> {
         match (self.change(), self.kind()) {
             (
@@ -1625,10 +1641,10 @@ pub enum Outcome {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(extend("default" = null))]
         held: Option<Vec<HeldPoll>>,
-        /// the build's critical path, summed by what it was spent on, in the order of what it
-        /// was spent on: the compiler's and the linker's own time on it is the floor its wall
-        /// time is held to. null for a build that keeps no trace, as Cargo's, and absent as
-        /// `late` can be.
+        /// the build's critical path, summed by what it was spent on, in the order of what it was
+        /// spent on: the compiler's, the linker's and the build scripts' own time on it is the
+        /// floor its wall time is held to. null for a build that keeps no trace, as Cargo's, and
+        /// absent as `late` can be.
         #[serde(default)]
         critical_path: Option<Vec<Stretch>>,
         /// how long the harness waited, once the build's command had returned and outside its
@@ -1692,8 +1708,9 @@ pub struct Warm {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Identity {
-    /// a digest over each unit's name and output NAR hash, in unit order, beside the digest a
-    /// build of the same fixture state from an empty start gave, which it has to equal.
+    /// a digest of what the build gave, over each action's path with its output's for a Rust build
+    /// and each unit's name with its output's NAR hash for an overhead fixture's, beside the digest
+    /// a build of the same fixture state from an empty start gave, which it has to equal.
     Compared {
         outputs: Sha256,
         reference: Sha256,
@@ -1718,7 +1735,7 @@ pub enum Identity {
 pub struct Coverage {
     /// the actions the digests hold.
     pub compared: u32,
-    /// every action the build ran.
+    /// every action in the build's index, those an earlier build of its copy ran included.
     pub actions: u32,
     /// the derivations both state databases mark.
     pub marked: u32,
@@ -1931,7 +1948,7 @@ impl Outcome {
 }
 
 /// each unit an executor built ran its own step. a derivation per unit is one build request per
-/// unit, a batch is one request for one or more, and the owned sandbox compiles each unit once.
+/// unit, and the owned sandbox compiles each unit once.
 fn check_runs(raw: &RawRecord, built: u32) -> Result<(), ContractError> {
     let count = |step: Step| {
         raw.buckets
@@ -2031,8 +2048,8 @@ fn check_context(raw: &RawRecord) -> Result<(), ContractError> {
         }
         _ => {}
     }
-    // a Shikumi build that untimed builds came before says whether their owner was at work as it
-    // started, and only it does.
+    // a Shikumi build of a row that has untimed builds, or is in a copy of its own, says whether
+    // their owner was at work as it started, and only it does.
     let led = raw.scenario.led() && mechanism != Mechanism::Cargo;
     match (raw.beside_owner, led) {
         (None, true) => return fail("says nothing of an owner at work as its timed build started"),
@@ -2075,6 +2092,7 @@ impl Record {
             short_memory,
             beside_owner,
             load,
+            in_process,
         } = parts;
         let model = fixture.model()?;
         let raw = RawRecord {
@@ -2107,6 +2125,7 @@ impl Record {
             short_memory,
             beside_owner,
             load,
+            in_process,
         };
         check(&raw, &model)?;
         Ok(Self {
@@ -2180,8 +2199,8 @@ impl Record {
         self.raw.short_memory.as_ref()
     }
 
-    /// whether an owner of the worktree was at work as the timed build started, for a build
-    /// untimed builds came before.
+    /// whether an owner of the worktree was at work as the timed build started, for a row
+    /// that has untimed builds or a copy of its own.
     pub fn beside_owner(&self) -> Option<bool> {
         self.raw.beside_owner
     }
@@ -2470,7 +2489,8 @@ pub(crate) mod tests {
             "conditions": null,
             "short_memory": null,
             "beside_owner": null,
-            "load": null
+            "load": null,
+            "in_process": null
         })
     }
 
@@ -2557,9 +2577,9 @@ pub(crate) mod tests {
         Record::from_json_line(&value.to_string())
     }
 
-    // every record version a commit released back to 14.0 still reads, since the regression rule
-    // compares each row with the last campaign's records: the list is pinned here, so a version
-    // leaving the set fails this, and each comes back in its own shape, naming its version written
+    // every record version from 14.0 to 17.1 still reads, since the regression rule compares each
+    // row with an older campaign's records: the list is pinned here, so one of them leaving the set
+    // fails this, and each comes back in its own shape, naming its version written
     // out, not the current one.
     #[test]
     fn an_older_record_reads_at_its_own_version_and_writes_back_at_it() {
@@ -2843,8 +2863,7 @@ pub(crate) mod tests {
             "predates the identity fields",
         );
         rejects(|v| v["schema_version"] = json!(4), "is a bare number");
-        // a record is read only at the version its reader was written for: every earlier major
-        // since the first in this shape, and a later minor, is refused.
+        // a version outside the set is refused: every earlier major not in it, and a later minor.
         let supported = format!(
             "not the supported version {}.{}",
             RecordVersion::MAJOR,
@@ -3686,9 +3705,8 @@ pub(crate) mod tests {
         );
     }
 
-    // the last campaign measured checkouts before the public-item edit existed, so its records
-    // name three edits. they stay readable for the verdict's comparison, and a scenario for the
-    // edit they lack can't be one of their rows.
+    // an older checkout record can name three edits, without the public-item one. it stays readable
+    // for the verdict's comparison, and a scenario for the edit it lacks can't be one of its rows.
     #[test]
     fn a_checkout_record_without_the_public_item_edit_reads_and_runs_only_its_edits() {
         let three = || {
@@ -3747,6 +3765,7 @@ pub(crate) mod tests {
                 "beside_owner",
                 "built",
                 "conditions",
+                "in_process",
                 "load",
                 "placement",
                 "short_memory"

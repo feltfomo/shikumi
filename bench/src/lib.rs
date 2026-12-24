@@ -1,5 +1,6 @@
-//! Shikumi's benchmark harness: fixture generators, the Cargo baseline runner and the result
-//! record every executor measures itself with.
+//! Shikumi's benchmark harness: the bar and its verdict, the readings around a build, and the
+//! contracts they're written in. docs/architecture/bench.md says how they fit together, and which
+//! generators are the harness's own.
 
 #[cfg(test)]
 mod trace_text;
@@ -92,8 +93,8 @@ pub fn schemas() -> [(&'static str, schemars::Schema); 6] {
     ]
 }
 
-/// every schema this harness writes: the benchmark contracts', the build trace's and a build's own
-/// word's, the last two of which their own crates render and check.
+/// every schema this harness writes: the benchmark contracts', and those of the build trace, its
+/// journal and a build's own word, which their own crates render and check.
 pub fn published() -> impl Iterator<Item = (&'static str, schemars::Schema)> {
     schemas().into_iter().chain([
         (shikumi_trace::SCHEMA_PATH, shikumi_trace::line_schema()),

@@ -168,7 +168,7 @@
           "const": "public-signature-short-memory"
         },
         {
-          "description": "in a copy of its own, a cold build with the machine held near the reserve by a load the\nbench holds across it, so the build's own growth drains its sessions to disk. it runs only\nwhen it's asked for by name.",
+          "description": "in a copy of its own, a cold build with the machine held near the reserve by a load the\nbench holds across it, so the build's own growth sends its later runs to disk. it runs\nonly when it's asked for by name.",
           "type": "string",
           "const": "cold-near-reserve"
         },

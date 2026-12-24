@@ -224,7 +224,27 @@ enum Command {
 const OUTPUT_BYTES: &str =
     "How long each unit's output is, cut from copies of its program; empty without it";
 
+const LINES: &str = "How many short lines each unit prints, its output empty; none without it";
+
 const CARGO: &str = "The cargo program the Cargo builds run";
+
+/// what an overhead fixture's units do.
+#[derive(Debug, Clone, Copy, Args)]
+struct DoesArgs {
+    #[arg(help = OUTPUT_BYTES, long)]
+    output_bytes: Option<NonZeroU64>,
+    #[arg(help = LINES, long, conflicts_with = "output_bytes")]
+    lines: Option<NonZeroU32>,
+}
+
+impl DoesArgs {
+    fn action(self) -> Action {
+        match self.lines {
+            Some(lines) => Action::PrintedLines { lines },
+            None => Action::sized(self.output_bytes),
+        }
+    }
+}
 
 #[derive(Debug, Subcommand)]
 enum Generate {
@@ -241,8 +261,8 @@ enum Generate {
         shape: Shape,
         #[arg(long)]
         units: NonZeroU32,
-        #[arg(help = OUTPUT_BYTES, long)]
-        output_bytes: Option<NonZeroU64>,
+        #[command(flatten)]
+        does: DoesArgs,
         #[arg(help = "File to write the unit graph to", long)]
         out: PathBuf,
     },
@@ -1364,8 +1384,8 @@ struct OverheadArgs {
     shape: Shape,
     #[arg(long)]
     units: NonZeroU32,
-    #[arg(help = OUTPUT_BYTES, long)]
-    output_bytes: Option<NonZeroU64>,
+    #[command(flatten)]
+    does: DoesArgs,
     #[arg(
         help = "The executor, as a trace names it",
         long,
@@ -1544,10 +1564,10 @@ fn run(command: Command) -> Result<ExitCode, String> {
         Command::Generate(Generate::Overhead {
             shape,
             units,
-            output_bytes,
+            does,
             out,
         }) => {
-            let graph = UnitGraph::generate(shape, units, Action::sized(output_bytes));
+            let graph = UnitGraph::generate(shape, units, does.action());
             fs::write(&out, graph.to_canonical_json())
                 .map_err(|e| format!("writing {}: {e}", out.display()))?;
             println!("{}", graph.digest());
@@ -2125,7 +2145,6 @@ fn waits(trace: &Path) -> Result<(), String> {
 }
 
 fn store_command(command: StoreCommand) -> Result<(), String> {
-    // one current-thread runtime, as the store transport is driven everywhere else.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -2600,7 +2619,6 @@ fn bar(command: BarCommand) -> Result<(), String> {
     })
 }
 
-/// one current-thread runtime, as the store transport is driven everywhere else.
 fn current_thread() -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -2637,7 +2655,7 @@ fn overhead(args: OverheadArgs) -> Result<(), String> {
     let overhead = shikumi_bench::overhead::Overhead {
         shape: args.shape,
         units: args.units,
-        output_bytes: args.output_bytes,
+        action: args.does.action(),
         executor: args.executor,
         iterations: args.iterations,
         machine: measure::machine(name).map_err(|e| format!("describing this machine: {e}"))?,
@@ -2653,7 +2671,6 @@ fn overhead(args: OverheadArgs) -> Result<(), String> {
         slots: args.slots,
         memory: memory(),
     };
-    // one current-thread runtime, as the store transport is driven everywhere else.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

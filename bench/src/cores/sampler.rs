@@ -883,7 +883,7 @@ pub(super) fn cgroup_path(body: &[u8]) -> Option<&str> {
 
 /// the `usage_usec` a cgroup's cpu.stat body gives. it's the CPU every task in the cgroup and its
 /// descendants has used, in microseconds, which cgroup v2 keeps whether or not the cpu
-/// controller is enabled there.
+/// controller is enabled there (Documentation/admin-guide/cgroup-v2.rst, `cpu.stat`, Linux 7.3).
 pub(super) fn usage_usec(body: &[u8]) -> Option<u64> {
     body.split(|&b| b == b'\n')
         .find_map(|line| line.strip_prefix(b"usage_usec "))
@@ -1080,9 +1080,10 @@ fn read_process(
     path.truncate(at);
     path.push_str("/io");
     buffer.clear();
-    // a process refuses its I/O to anyone who can't trace it, as another user's does, which
-    // leaves it listed without. it's asked again each sample, since the check is against the
-    // process's credentials and dumpable flag as they are at the read, which it can change.
+    // a process refuses its I/O to anyone who can't trace it, as another user's does
+    // (fs/proc/base.c, `do_io_accounting`, Linux 7.3), which leaves it listed without. it's asked
+    // again each sample, since the check is against the process's credentials and dumpable flag as
+    // they are at the read, which it can change.
     if File::open(path.as_str())
         .and_then(|mut file| file.read_to_end(buffer))
         .is_ok()
@@ -1141,8 +1142,8 @@ fn parse_stat(pid: u32, uid: u32, stat: &[u8]) -> Option<Process> {
     })
 }
 
-/// each CPU's busy ticks from /proc/stat's per-CPU lines, charged as [`crate::measure::busy_ticks`]
-/// charges them.
+/// each CPU's busy ticks from /proc/stat's per-CPU lines, charged as
+/// [`shikumi_parallel::sched::busy_ticks`] charges them.
 fn per_cpu(stat: &[u8], into: &mut Vec<CpuBusy>) {
     for line in stat.split(|&b| b == b'\n') {
         // the machine-wide `cpu ` line has no number after its name.
@@ -1899,26 +1900,10 @@ mod tests {
         }
     }
 
-    // a real writer inside a step. the command marks a step, writes 64 MiB in its test's
-    // directory from a subshell's `dd`, and ends the step. it then writes 32 MiB more outside it,
-    // which the step's window leaves out.
-    //
-    // the command orders itself by the sampler's own samples, never by a sleep against the
-    // interval. after each thing it does it waits for the second count past the one it read. the
-    // sample that writes the first may have read /proc before that thing was done, and a
-    // subshell that exits on such a sample leaves its reaped `dd` on the command.
-    //
-    // the reading puts the 64 MiB on the pids below the command, whole, however the samples fell.
-    // it's on `dd` where a sample saw it after its last write, and on the subshell that reaped it
-    // where none saw it. it's split between the two where one saw it mid-write, which the next
-    // test forces. it's held to write calls, which the kernel counts on any filesystem, so the
-    // test holds the same whatever filesystem the directory is on.
-    //
-    // the window lists every writer on the machine, and other programs write in it as they
-    // please. so the step's own writing is held to the command's processes, the pids whose
-    // sampled parents reach the command. a writer outside the command, this test's own thread,
-    // writes 64 MiB inside the step, ordered there by files the two wait on, so a count of every
-    // writer can't pass.
+    // a step's window holds the 64 MiB its command's descendants write in it, whole, and neither
+    // the 32 MiB they write after it nor the 64 MiB this test's own thread writes inside it. the
+    // command orders itself by the sampler's own samples, waiting for the second past the one it
+    // read.
     #[test]
     fn a_step_s_writes_are_held_whole_by_the_command_s_descendants() {
         let dir = tempfile::tempdir().unwrap();

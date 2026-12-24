@@ -20,7 +20,7 @@
       }
     },
     "built": {
-      "description": "the shikumi package, toolchain and builder the measured checkout builds, and its tree's\ndiff, which the bench refused any other binary or toolchain against. the package builds\nwith the flake's release profile. null for a run that measured no checkout's shikumi, and\nabsent from every record written before it was recorded, which is why it's additive.",
+      "description": "the shikumi package, toolchain and builder the measured checkout builds, and its tree's\ndiff, which the bench refused any other binary or toolchain against. the package builds\nwith the flake's release profile. null for a run that measured no checkout's shikumi, and\nabsent from every record written before it was recorded.",
       "anyOf": [
         {
           "$ref": "#/$defs/Built"
@@ -39,7 +39,7 @@
       "$ref": "#/$defs/Commit"
     },
     "conditions": {
-      "description": "the machine around the build: its memory and swap as the build started, and its stalls\nand swapping over it. null where the bench didn't read them, as for the store's own\noperations, and absent from a record before 17.1, which is why it's additive.",
+      "description": "the machine around the build: its memory and swap as the build started, and its stalls\nand swapping over it. null where the bench didn't read them, as for the store's own\noperations, and absent from a record before 17.1.",
       "anyOf": [
         {
           "$ref": "#/$defs/Conditions"
@@ -67,6 +67,18 @@
       "type": "integer",
       "format": "uint32",
       "minimum": 0
+    },
+    "in_process": {
+      "description": "the measuring program, for a build whose engine ran inside it, as an overhead fixture's\ndoes. null for every other record, and absent from a record before 18.8.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/InProcess"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     },
     "incremental": {
       "description": "whether rustc's incremental compilation was on. null for fixtures that run no compiler.",
@@ -111,7 +123,7 @@
       "$ref": "#/$defs/Outcome"
     },
     "peak_memory_bytes": {
-      "description": "the most memory the measuring process's cgroup held at once over the build, the build's\nown processes and the page cache and memory filesystem pages they made, in bytes. null\nwhere the cgroup's `memory.peak` can't be read and reset.",
+      "description": "the most memory the job's cgroup under a recorder, and else the measuring process's own,\nheld at once over the build, the build's own processes and the page cache and memory\nfilesystem pages they made, in bytes. null where the cgroup's `memory.peak` can't be read\nand reset.",
       "type": [
         "integer",
         "null"
@@ -120,7 +132,7 @@
       "minimum": 0
     },
     "placement": {
-      "description": "where a diagnostic run placed Shikumi's own directories, by the directory each was given.\nnull for the layout Shikumi makes, which every campaign measures, and absent from every\nrecord written before it was recorded, which is why it's additive. the verdict shows a row\nof a placed run only as a diagnostic.",
+      "description": "where a diagnostic run placed Shikumi's own directories, by the directory each was given.\nnull for the layout Shikumi makes, which every campaign measures, and absent from every\nrecord written before it was recorded. the verdict shows a row\nof a placed run only as a diagnostic.",
       "anyOf": [
         {
           "$ref": "#/$defs/Placement"
@@ -271,6 +283,30 @@
           "additionalProperties": false,
           "required": [
             "repeated-program"
+          ]
+        },
+        {
+          "description": "print the whole numbers from 1 to `lines`, one a line, and create an empty output. it's for\nwhat a store and an executor pay to carry what a builder prints.",
+          "type": "object",
+          "properties": {
+            "printed-lines": {
+              "type": "object",
+              "properties": {
+                "lines": {
+                  "type": "integer",
+                  "format": "uint32",
+                  "minimum": 1
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "lines"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "printed-lines"
           ]
         }
       ]
@@ -525,7 +561,7 @@
       "type": "object",
       "properties": {
         "actions": {
-          "description": "every action the build ran.",
+          "description": "every action in the build's index, those an earlier build of its copy ran included.",
           "type": "integer",
           "format": "uint32",
           "minimum": 0
@@ -1159,7 +1195,7 @@
       "description": "what a build's outputs are held to.",
       "oneOf": [
         {
-          "description": "a digest over each unit's name and output NAR hash, in unit order, beside the digest a\nbuild of the same fixture state from an empty start gave, which it has to equal.",
+          "description": "a digest of what the build gave, over each action's path with its output's for a Rust build\nand each unit's name with its output's NAR hash for an overhead fixture's, beside the digest\na build of the same fixture state from an empty start gave, which it has to equal.",
           "type": "object",
           "properties": {
             "coverage": {
@@ -1220,6 +1256,25 @@
             "kind"
           ]
         }
+      ]
+    },
+    "InProcess": {
+      "description": "what the measuring program was and spent, for a build whose engine runs inside it rather than in\na `shikumi` it starts.",
+      "type": "object",
+      "properties": {
+        "cpu": {
+          "description": "the CPU time its own threads spent over the build. the daemon's work and the builders' are\nno part of it, so what else the daemon was busy with doesn't move it.",
+          "$ref": "#/$defs/CpuTime"
+        },
+        "program": {
+          "description": "the digest of the program that ran, which tells two checkouts' builds apart whatever commit\nthe run was given.",
+          "$ref": "#/$defs/Sha256"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "program",
+        "cpu"
       ]
     },
     "LargeCrateParams": {
@@ -1486,7 +1541,7 @@
               "minimum": 0
             },
             "critical_path": {
-              "description": "the build's critical path, summed by what it was spent on, in the order of what it\nwas spent on: the compiler's and the linker's own time on it is the floor its wall\ntime is held to. null for a build that keeps no trace, as Cargo's, and absent as\n`late` can be.",
+              "description": "the build's critical path, summed by what it was spent on, in the order of what it was\nspent on: the compiler's, the linker's and the build scripts' own time on it is the\nfloor its wall time is held to. null for a build that keeps no trace, as Cargo's, and\nabsent as `late` can be.",
               "type": [
                 "array",
                 "null"
@@ -2100,7 +2155,7 @@
           "const": "public-signature-short-memory"
         },
         {
-          "description": "in a copy of its own, a cold build with the machine held near the reserve by a load the\nbench holds across it, so the build's own growth drains its sessions to disk. it runs only\nwhen it's asked for by name.",
+          "description": "in a copy of its own, a cold build with the machine held near the reserve by a load the\nbench holds across it, so the build's own growth sends its later runs to disk. it runs\nonly when it's asked for by name.",
           "type": "string",
           "const": "cold-near-reserve"
         },
@@ -2310,7 +2365,7 @@
       ]
     },
     "ShortMemory": {
-      "description": "the private memory filesystem a short-memory row's Shikumi build ran on, sized from the\nround's cold sessions so its reserve held as the lead build started and didn't as the timed\none did.",
+      "description": "the private memory filesystem a short-memory row's Shikumi build ran on, sized from the sessions\nof the round's control so its reserve held as the lead build started and didn't as the timed one\ndid.",
       "type": "object",
       "properties": {
         "after": {
@@ -2321,7 +2376,7 @@
           "$ref": "#/$defs/SessionsAfter"
         },
         "edited_sessions_bytes": {
-          "description": "the edited sessions it was sized from: the round's control's, as its owner measured them.",
+          "description": "the edited sessions it was sized from: the round's control's, as the bench measured them.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0
@@ -2339,7 +2394,7 @@
           "minimum": 0
         },
         "size_bytes": {
-          "description": "the filesystem's size, in bytes, which a quarter of holds the edited sessions.",
+          "description": "the filesystem's size, in bytes: the edited sessions and the reserve, and a tenth more.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0

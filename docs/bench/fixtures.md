@@ -51,6 +51,13 @@ Its outputs are empty or a given size, such as a library's or a linked test's. A
 unit's own static program copied end to end and cut there. So what an executor hashes, scans and
 adds is a binary's bytes, with the one reference to an input that the program's own path gives.
 
+With `--lines` each unit prints that many short lines and writes an empty output, for what carrying
+a builder's log costs.
+
+The engine runs inside the bench for these builds. So each record names the program that ran by its
+digest, and gives that program's own CPU time over the build, which the daemon's other work doesn't
+move.
+
 ## The Cargo baseline
 
 Plain Cargo builds a generated workspace in place, each build reusing the session the previous one
@@ -132,8 +139,8 @@ reused.
 
 A short-memory row's Shikumi record names its memory filesystem:
 
-- its size, a quarter of which holds the edited sessions it was sized from, the round's
-  public-signature edit's as that build's owner measured them;
+- its size, the edited sessions it was sized from and the reserve, and a tenth more. The sessions
+  are those of the round's public-signature edit, as the bench measured them;
 - the filler the bench planted before the timed build, so the reserve fails as something else
   holding memory makes it fail;
 - what it had free as the build started, which has to be under the reserve.

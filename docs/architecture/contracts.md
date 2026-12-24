@@ -19,9 +19,9 @@ contract a build's every reader shares, so its lines are described here.
 | A build's own word `shikumi.witness` | one line of JSON with a schema, `witness.schema.json` version 1.0, the first line of every derivation's log | `shikumi-witness`, which every derivation starts with | the engine, which reads what vouches for a build's output from it | Current |
 | Cache manifest | JSON with a schema | core | core on other machines | Accepted target |
 | Benchmark record | JSON lines with a schema, `record.schema.json` version 18.8, which reads 14.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims | Current |
-| Operation counts | JSON lines with a schema, `counts.schema.json` version 1.2, which reads 1.0 | benchmark harness | the bar's verdict, every report of a build's filesystem, mount and connection work | Current |
-| Cargo critical path | JSON lines with a schema, `cargo-path.schema.json` version 6.0 | benchmark harness | every report setting Shikumi's critical path beside Cargo's | Current |
-| Overhead fixture graph | JSON with a schema, `overhead-units.schema.json` version 4.0, which writes its version as `{"major", "minor"}` like every other contract | benchmark harness | the execution measurement | Current |
+| Operation counts | JSON lines with a schema, `counts.schema.json` version 1.3, which reads 1.0 | benchmark harness | the bar's verdict, every report of a build's filesystem, mount and connection work | Current |
+| Cargo critical path | JSON lines with a schema, `cargo-path.schema.json` version 6.1, which reads 6.0 | benchmark harness | every report setting Shikumi's critical path beside Cargo's | Current |
+| Overhead fixture graph | JSON with a schema, `overhead-units.schema.json` version 4.1, which reads 4.0 and writes its version as `{"major", "minor"}` like every other contract | benchmark harness | the execution measurement | Current |
 | Cores record | JSON lines with a schema, `cores.schema.json` version 2.10, which reads 2.0 | benchmark harness | every breakdown of a gate's, a job's or a reading's CPU by step, and of its storage I/O by process | Current |
 | Session manifest | JSON lines with a schema, `session-manifest.schema.json` version 1.0 | benchmark harness | `bar session-changes` | Current |
 | Conformance report `shikumi.conformance.report` | JSON with a schema, `report.schema.json` version 1.0 | conformance harness | the gate's conformance VMs, the platform matrix's guest | Current |

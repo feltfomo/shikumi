@@ -42,7 +42,7 @@ pub const ON_REQUEST: [Scenario; 2] = [
     Scenario::PublicSignatureNearReserve,
 ];
 
-/// every row a round times, in the order it times them: the cold build and the edit loop after
+/// every row a round can time, in the order it times them: the cold build and the edit loop after
 /// it, the edits built back to back, then the rows in copies of their own.
 pub const ROWS: [Scenario; SEQUENCE.len() + BACK_TO_BACK.len() + OWN_COPY.len()] = rows();
 
@@ -282,9 +282,8 @@ pub fn rows_under(executor: Executor, chosen: &[Scenario]) -> Result<Vec<Scenari
 
 /// the rows a round times, from those `chosen`, in [`ROWS`]' order, or every row where none is
 /// chosen. a row in the round's own copy starts from what the rows before it left there, so one
-/// may be chosen only with every row before it in that copy. the cold row always runs, since the
-/// rows in a copy of their own measure against it, a short-memory row sizing its filesystem from
-/// its sessions.
+/// may be chosen only with every row before it in that copy. the cold row always runs, since rows
+/// in a copy of their own measure against it.
 fn rows_chosen(chosen: &[Scenario]) -> Result<Vec<Scenario>, String> {
     if chosen.is_empty() {
         return Ok(ROWS
@@ -1332,7 +1331,8 @@ async fn measure_round(
     let mut referenced: Vec<Option<Scenario>> = vec![None; shikumi.len()];
     // each row in a copy of its own's copies, once written.
     let mut own_rows: Vec<(Scenario, OwnRow)> = Vec::new();
-    // what each Shikumi build's sessions took on disk after the round's cold build.
+    // what each Shikumi build's sessions took on disk after the public-signature edit, the
+    // short-memory row's control.
     let mut edited_sessions: Vec<Option<u64>> = vec![None; shikumi.len()];
     for step in round_steps(number, shikumi.len(), &bar.rows) {
         let candidate = |side: Side| match side {
@@ -2129,7 +2129,7 @@ impl OwnRow {
             .join(format!("trace-{at}-lead-{index}.jsonl"))
     }
 
-    /// `side`'s cold build of its copy at `root`, the first build of every shape, its owner waited
+    /// `side`'s cold build of its copy at `root`, its owner waited
     /// for when `waited` says, in `namespace` where it's given. a Shikumi build's trace is its
     /// first lead's.
     async fn cold(
@@ -2288,12 +2288,7 @@ fn sharing(
 }
 
 /// a round's rows in the order they were timed, each Shikumi row's record waiting on the reference
-/// build of the state its build was of. the round builds them with [`Rows::build`] once its timed
-/// builds are done, so none runs beside one, in a third copy of its own. a build roots its
-/// outputs in the worktree it built, so one in Shikumi's copy would change what Shikumi's next
-/// build roots. a Shikumi build's reference copy moves on with the round's edits, so the state a
-/// reference is planned of is copied before an edit changes it. the reference builds the copy,
-/// which is what its timed build saw, whenever it runs.
+/// build of the state its build was of, as docs/bench/bar.md, "Reference builds", says.
 struct Rows {
     /// the workspace's root, from each reference copy's.
     workspace: PathBuf,
@@ -2740,11 +2735,9 @@ impl Trees {
     }
 
     /// appends each Shikumi build's salt to every one of `roots` in its copy and its reference
-    /// copy, on the blocking pool. Cargo's copy stays as the fixture renders it. builds that share
-    /// a toolchain give the same output for the same source, so without its own salt the second
-    /// Shikumi build in a round would find the first's outputs in the store. a round whose Shikumi
-    /// builds recorded a shared output is refused. a salt changes no dependency edge, so the
-    /// graph read once from the first round's copy holds for every round.
+    /// copy, on the blocking pool. Cargo's copy stays as the fixture renders it. a salt
+    /// changes no dependency edge, so the graph read once from the first round's copy holds for
+    /// every round.
     async fn salt(&self, roots: &[String]) -> Result<(), String> {
         let (trees, roots) = (self.clone(), roots.to_vec());
         shikumi_parallel::blocking(move || {
@@ -2911,8 +2904,7 @@ async fn unchanged(path: &Path, timed: shikumi_contract::Sha256) -> Result<(), S
     }
 }
 
-/// a back-to-back row's first Cargo build of `tree`, incremental on, unmeasured and unchecked.
-/// the row is the build after it.
+/// a Cargo build of `tree` before a timed one, incremental on, unmeasured and unchecked.
 async fn lead_cargo(
     bar: &Bar,
     isolation: &Isolation,
@@ -2947,7 +2939,8 @@ async fn cargo_timings(
 
 /// one Cargo build of `tree`, incremental on, measured as the baseline measures one: its
 /// measurement, the crates it compiled and its counts. it runs on the blocking pool, alone. its
-/// CPU comes from `RUSAGE_CHILDREN`, which no other child is reaped into while no other job runs.
+/// process tree's CPU comes from `RUSAGE_CHILDREN`, which no other child is reaped into while no
+/// other job runs.
 async fn cargo_row(
     bar: &Bar,
     isolation: &Isolation,
@@ -3045,8 +3038,7 @@ mod tests {
         assert_eq!(sharing(n(16), 1), (n(1), n(16)));
     }
 
-    // the bar's rows are the only place a Rust-build scenario is run from, so one missing from
-    // them would compile and never be measured.
+    // a Rust-build scenario missing from the rows would compile and the bar never measure it.
     #[test]
     fn the_rows_hold_every_rust_build_scenario_once() {
         let builds: Vec<Scenario> = every_scenario()
@@ -3138,8 +3130,8 @@ mod tests {
         }
     }
 
-    // /home's reading as statvfs gave it when the stand-in stopped: df's used is 664.6 GB, under
-    // the stop, while the size less what's available is 706 GB, past it.
+    // under the stop by `df`'s count of what's used, 664.6 GB, and past it by the size less what's
+    // available, 706 GB.
     fn home(_: &Path) -> Result<Blocks, String> {
         Ok(Blocks {
             total: 243_923_968,
@@ -3167,7 +3159,7 @@ mod tests {
         }
     }
 
-    // a round's store paths, as a stand-in round added them.
+    // what a round adds to the store.
     const ROUND_PATHS: usize = 9413;
     const ROUND_BYTES: u64 = 2_503_106_560;
 
@@ -3990,6 +3982,7 @@ mod tests {
             short_memory: None,
             beside_owner: None,
             load: None,
+            in_process: None,
         }
     }
 

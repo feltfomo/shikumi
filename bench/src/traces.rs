@@ -160,7 +160,7 @@ pub(crate) fn read_file(path: &Path) -> Result<Read, String> {
     read(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// where the job kept `record`'s trace in `traces`, kept or not, with the candidate it names.
+/// the path a kept trace of `record` would have in `traces`, with the candidate it names.
 /// none for Cargo's record or one that built nothing.
 fn kept_as(record: &Record, traces: &Path) -> Option<(PathBuf, String)> {
     if record.candidate().mechanism == Mechanism::Cargo {

@@ -76,8 +76,9 @@ pub(crate) struct Timed {
     /// the monotonic-clock reading at which the command's output last gave bytes, on either
     /// stream: the end of its report. none for a counted build, whose output isn't timed.
     said_ns: Option<u64>,
-    /// the most memory the bench's cgroup held at once from the command's start to its exit, its
-    /// owner's work in that time among it. none where it can't be read.
+    /// the most memory the measured cgroup ([`crate::measure::PeakMemory`]) held at once from the
+    /// command's start to its exit, its owner's work in that time among it. none where it can't be
+    /// read.
     peak_memory_bytes: Option<u64>,
     /// the machine around the command, none where it can't be read.
     conditions: Option<crate::record::Conditions>,
@@ -425,7 +426,6 @@ pub(crate) async fn row(
     )
     .await?;
     parts.next(Part::Trace);
-    // read at once, while the clocks the conversion pairs have drifted least.
     let tail = shikumi_trace::Tail {
         written_ns: written(job.trace, timed.start_ns),
         said_ns: timed
@@ -552,6 +552,7 @@ pub(crate) async fn row(
         short_memory,
         beside_owner,
         load: timed.load,
+        in_process: None,
     };
     Ok(Row {
         record: Pending::new(parts, digest, job.executor)?,
@@ -787,10 +788,11 @@ fn holds_open(pid: u32, file: &Path) -> bool {
 }
 
 /// whether `locks`, /proc/locks' text, lists a lock that a process `holds` the file `meta` is of
-/// open for. a line names its file by a device and an inode, `MM:mm:inode`, as Linux 7.3.3's lists
-/// `3: FLOCK  ADVISORY  READ 733490 00:25:269 0 EOF`, after the holder's pid. the device there is
-/// the filesystem's, which on btrfs isn't the subvolume's device `stat` gives, so a line is
-/// matched by its inode and held only by a process that has the file open.
+/// open for. a line names its file by a device and an inode, `MM:mm:inode` (Linux 7.3.3,
+/// fs/locks.c, `lock_get_status`), as in `3: FLOCK ADVISORY READ 733490 00:25:269 0 EOF`, after the
+/// holder's pid. the device there is the filesystem's, which on btrfs isn't the subvolume's device
+/// `stat` gives, so a line is matched by its inode and held only by a process that has the file
+/// open.
 fn lock_held(locks: &str, meta: &std::fs::Metadata, holds: impl Fn(u32) -> bool) -> bool {
     use std::os::unix::fs::MetadataExt;
     let inode = meta.ino().to_string();
@@ -881,8 +883,9 @@ async fn lock(cargo: PathBuf, root: PathBuf) -> Result<(), String> {
 }
 
 /// runs `shikumi build` on the workspace at `root` by `executor` with its state under `state`,
-/// timing it, with the machine's CPU time across it, when it writes its trace to `trace`. then,
-/// outside the timer, it waits for its worktree's owner. both run in `namespace` when it's given.
+/// timing it with the machine's CPU time across it. it writes its trace to `trace` when that's
+/// given. then, outside the timer, a build in the owned sandbox is waited for until its worktree's
+/// owner is done. both run in `namespace` when it's given.
 pub(crate) async fn build(
     backend: &Shikumi,
     root: &Path,

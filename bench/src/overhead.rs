@@ -33,8 +33,8 @@ use crate::steps;
 pub struct Overhead {
     pub shape: Shape,
     pub units: NonZeroU32,
-    /// how long every unit's output is, or none for an empty one.
-    pub output_bytes: Option<NonZeroU64>,
+    /// what every unit's builder does.
+    pub action: overhead::Action,
     pub executor: Executor,
     pub iterations: u32,
     pub machine: Machine,
@@ -261,6 +261,14 @@ fn doing(action: Action, does: overhead::Action, busybox: &Busybox) -> Action {
             ))
             .arg(Template::output())
             .arg(Template::text(busybox.binary.to_string_lossy())),
+        overhead::Action::PrintedLines { lines } => action
+            .arg("sh")
+            .arg("-c")
+            .arg(Template::text(format!(
+                "\"$1\" mkdir -p \"$0\" && \"$1\" touch \"$0/out\" && \"$1\" seq 1 {lines}"
+            )))
+            .arg(Template::output())
+            .arg(Template::text(busybox.binary.to_string_lossy())),
         overhead::Action::RepeatedProgram { bytes } => {
             let mut action = action
                 .arg("sh")
@@ -286,6 +294,8 @@ fn write_as_a_unit(does: overhead::Action, busybox: &Busybox, path: &Path) -> Re
     let status = std::process::Command::new(&busybox.binary)
         .env_clear()
         .args(action.args(&path.to_string_lossy()))
+        // a unit that prints prints for its build's log, never for the bench's own report.
+        .stdout(std::process::Stdio::null())
         .status()
         .map_err(|e| format!("running {}: {e}", busybox.binary.display()))?;
     if !status.success() {
@@ -319,6 +329,14 @@ fn output_hash(
     Ok(hash)
 }
 
+/// the digest of the program this process runs.
+fn this_program() -> Result<Sha256, String> {
+    let path = std::env::current_exe().map_err(|e| format!("finding this program: {e}"))?;
+    std::fs::read(&path)
+        .map(|bytes| Sha256::of(&bytes))
+        .map_err(|e| format!("reading {}: {e}", path.display()))
+}
+
 /// a digest over each unit's name and output NAR hash, in unit order.
 fn identity(names: &[String], hashes: &[shikumi_derivation::Sha256]) -> Sha256 {
     let mut text = String::new();
@@ -335,7 +353,7 @@ fn identity(names: &[String], hashes: &[shikumi_derivation::Sha256]) -> Sha256 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Again {
-    /// nothing: every unit's action is in the index and its output in the store, so the command
+    /// nothing: every unit's action is in the index and its output in its home, so the command
     /// is what a no-op build costs.
     Unchanged,
     /// the first leaf's output name, so it and the units that take its output run again.
@@ -359,11 +377,7 @@ impl Setup {
             Executor::Derivation => Choice::Derivations,
         };
         Ok(Self {
-            graph: UnitGraph::generate(
-                overhead.shape,
-                overhead.units,
-                overhead::Action::sized(overhead.output_bytes),
-            ),
+            graph: UnitGraph::generate(overhead.shape, overhead.units, overhead.action),
             dir,
             busybox,
             choice,
@@ -378,6 +392,8 @@ struct Command {
     wall_time_ns: u64,
     /// the job's and the whole machine's CPU over the same time.
     cpu: CpuReading,
+    /// this process's own, where the engine ran.
+    own_cpu: crate::record::CpuTime,
     trace: Trace,
     units: Vec<Produced>,
     /// each unit's output's NAR hash, in unit order.
@@ -411,6 +427,7 @@ async fn command(
     let generations = Generations::new(work.join("roots"), NonZeroUsize::MIN);
     let started_at_unix_ms = unix_ms();
     let cpu = CpuReading::now().map_err(|e| e.to_string())?;
+    let own_cpu = crate::measure::own_cpu()?;
     let start_ns = monotonic_ns();
     let trace = Arc::new(Trace::starting_at(start_ns));
     let parts = async {
@@ -480,6 +497,7 @@ async fn command(
         trace.step(&mut chain, step, None, start, trace.now());
         drop(built.hold);
         let wall_time_ns = monotonic_ns() - start_ns;
+        let own_cpu = crate::measure::own_cpu()?.since(own_cpu);
         let cpu = CpuReading::now()
             .and_then(|now| now.since(cpu))
             .map_err(|e| e.to_string())?;
@@ -522,10 +540,10 @@ async fn command(
             .close()
             .await
             .map_err(|e| e.to_string())?;
-        Ok((wall_time_ns, cpu, built.units, hashes, trust))
+        Ok((wall_time_ns, (cpu, own_cpu), built.units, hashes, trust))
     }
     .await;
-    let (wall_time_ns, cpu, units, hashes, trust) = match parts {
+    let (wall_time_ns, (cpu, own_cpu), units, hashes, trust) = match parts {
         Ok(parts) => parts,
         Err(error) => return Err(left(&trace, error, ran)),
     };
@@ -537,6 +555,7 @@ async fn command(
         started_at_unix_ms,
         wall_time_ns,
         cpu,
+        own_cpu,
         trace,
         units,
         hashes,
@@ -601,6 +620,7 @@ pub async fn measure(
     let candidate = Identifier::new(candidate).map_err(|e| e.to_string())?;
     let written = output_hash(setup.graph.action(), &setup.busybox, &overhead.work_dir)?;
     let scenario = Scenario::do_nothing(overhead.shape);
+    let program = shikumi_parallel::blocking(this_program).await?;
     for iteration in 0..overhead.iterations {
         let salt = salt(iteration);
         let plan = Arc::new(Units::new(&setup.graph, &salt, setup.busybox.clone()));
@@ -680,7 +700,7 @@ pub async fn measure(
                         // the engine runs in the harness's process, whose trace is never written.
                         shikumi_trace::Tail::default(),
                     )),
-                    // the overhead fixture's engine roots nothing, so it hands nothing over.
+                    // the engine finishes its own work, so no owner follows it.
                     owner_wait_ns: None,
                     // the trace is the harness's own, made in this process.
                     trace_version: Some(crate::traces::ReadVersion::CURRENT),
@@ -691,6 +711,10 @@ pub async fn measure(
                 short_memory: None,
                 beside_owner: None,
                 load: None,
+                in_process: Some(crate::record::InProcess {
+                    program,
+                    cpu: ran.own_cpu,
+                }),
             })
             .map_err(|e| e.to_string())?;
             job.added.extend(added(&finished));
@@ -829,6 +853,32 @@ mod tests {
         let again = output_hash(overhead::Action::EmptyOutput, &busybox(), work.path()).unwrap();
         assert_eq!(empty, again);
         assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0);
+    }
+
+    // a unit that prints writes the empty output one that does nothing does, so what a store pays
+    // for its lines is all that sets the two apart. its command prints each line it says it does.
+    #[test]
+    fn a_printing_unit_prints_its_lines_and_writes_an_empty_output() {
+        let work = tempfile::tempdir().unwrap();
+        let prints = overhead::Action::PrintedLines {
+            lines: NonZeroU32::new(1000).unwrap(),
+        };
+        assert_eq!(
+            output_hash(prints, &busybox(), work.path()).unwrap(),
+            output_hash(overhead::Action::EmptyOutput, &busybox(), work.path()).unwrap()
+        );
+        let action = busybox()
+            .action("printing", "x86_64-linux", prints)
+            .unwrap();
+        let printed = std::process::Command::new(shikumi_testing::busybox())
+            .env_clear()
+            .args(action.args(&work.path().join("out").to_string_lossy()))
+            .output()
+            .unwrap();
+        assert!(printed.status.success(), "{printed:?}");
+        let printed = String::from_utf8(printed.stdout).unwrap();
+        assert_eq!(printed.lines().count(), 1000);
+        assert!(printed.starts_with("1\n2\n") && printed.ends_with("1000\n"));
     }
 
     // a timed second build stops the measurement unless it ran exactly what the edit made new, so

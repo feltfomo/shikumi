@@ -154,7 +154,8 @@ impl Row {
             .sum()
     }
 
-    /// the compiler's and the linker's own time along the median round's critical path.
+    /// the compiler's, the linker's and the build scripts' own time along the median round's
+    /// critical path.
     pub fn floor_ns(&self) -> u64 {
         self.path
             .iter()
@@ -180,8 +181,8 @@ impl Row {
             .sum()
     }
 
-    /// what along the median round's critical path is neither the compiler, the linker, nor a
-    /// full resource: each one a finding.
+    /// what along the median round's critical path is neither the compiler, the linker, a build
+    /// script nor a full resource: each one a finding.
     pub fn findings(&self) -> impl Iterator<Item = &Stretch> {
         self.path.iter().filter(|stretch| stretch.on.finding())
     }
@@ -479,7 +480,8 @@ pub fn rows(measured: &[Measured], last: &[Measured]) -> Vec<Row> {
 }
 
 /// the machine through each round of `measured`, over every build of both candidates in it: the
-/// most load and the least memory available and swap free as any build started, and what
+/// load of everything outside the builds across their walls, the least memory available while any
+/// ran, the least swap free as any started, and what
 /// swapped and how long the machine's tasks all stalled on memory and on I/O across its builds.
 /// a round none of whose records say is left out.
 pub fn render_conditions(measured: &[Measured]) -> String {
@@ -790,7 +792,6 @@ fn named(stretch: &Stretch) -> String {
     }
 }
 
-/// a verdict as its row's cell shows it.
 impl Failure {
     /// the reason in a few words, as a table cell names it.
     fn name(self) -> &'static str {
@@ -820,6 +821,7 @@ impl Failure {
     }
 }
 
+/// a verdict as its row's cell shows it.
 fn shown(verdict: &Verdict) -> String {
     match verdict {
         Verdict::Failed(first, rest) => {
@@ -922,10 +924,7 @@ fn opening(rows: &[Row]) -> String {
     crate::table::wrap(&out)
 }
 
-/// the rows as a markdown table, then each row's steps past the late bound: how many are late by
-/// the trace's rule beside how many the bound alone counts, the workers' wait for a CPU
-/// across them on its own line, and each step, marked where its wait for a CPU kept it from
-/// being late. then each row's gap above its floor by what it was spent on, its findings named.
+/// the rows as a person reads them, as docs/bench/bar.md, "The verdict", says.
 pub fn render(rows: &[Row]) -> String {
     use crate::table::{Align, Table};
     let seconds = crate::table::seconds;
@@ -1726,9 +1725,9 @@ mod tests {
         );
     }
 
-    // the floor is the compiler's and the linker's own time along the median round's critical
-    // path. a planted step that isn't either, and isn't a full resource, is named a finding with
-    // its time. a path of only the tools' runs and a queue for a slot names none.
+    // the floor is the compiler's, the linker's and the build scripts' own time along the median
+    // round's critical path. a planted step that isn't either, and isn't a full resource, is named
+    // a finding with its time. a path of only the tools' runs and a queue for a slot names none.
     #[test]
     fn a_step_on_the_critical_path_that_isn_t_the_compiler_is_named() {
         let mut all = paired(&[100], &[200]);

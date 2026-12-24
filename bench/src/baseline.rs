@@ -496,6 +496,7 @@ impl Measured {
             short_memory: None,
             beside_owner: None,
             load: None,
+            in_process: None,
         })
         .map_err(|e| invalid(e.to_string()))
     }

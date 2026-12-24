@@ -1,6 +1,5 @@
-//! the clocks a measurement reads: the monotonic clock steps are timed on, CPU time of a child
-//! process tree or of the whole machine, the most memory a build held at once, the machine's
-//! memory, swap and stalls around a build, and a description of the machine itself.
+//! what a measurement reads around a build: the clocks, CPU time and memory it's charged, and the
+//! machine's state and description.
 
 use std::io;
 use std::process::{Command, Output};
@@ -23,14 +22,15 @@ pub struct Measurement {
     pub job: Option<CpuTime>,
     /// the whole machine's over the same window, from [`machine_cpu`].
     pub machine: CpuTime,
-    /// the most memory the measuring process's cgroup held at once over the build, from
-    /// [`PeakMemory`]. none where it can't be read.
+    /// the most memory the measured cgroup held at once over the build, from [`PeakMemory`]. none
+    /// where it can't be read.
     pub peak_memory_bytes: Option<u64>,
     /// the machine around the build, from [`ConditionsReading`]. none where it can't be read.
     pub conditions: Option<Conditions>,
 }
 
-/// the most memory the cgroup this process is in held at once, from its `memory.peak`. the
+/// the most memory the job's cgroup held at once where a recorder names one, and else this
+/// process's own, from its `memory.peak`. the
 /// kernel keeps it as a high-water mark, so no peak falls between two readings. a write resets
 /// the mark for the file it was opened as, which Linux allows from 6.12 (`memory_peak_write` in
 /// `mm/memcontrol.c`, documented under `memory.peak` in
@@ -39,8 +39,7 @@ pub struct Measurement {
 ///
 /// it counts every process in the cgroup, the build's own descendants among them, and the page
 /// cache and memory filesystem pages they made. a daemon's work for the build is in the daemon's
-/// cgroup, not here. run alone in a cgroup of its own, as a queued measurement is, it's the
-/// build's.
+/// cgroup, not here. run alone in a cgroup of its own, it's the build's.
 #[derive(Debug)]
 pub struct PeakMemory(std::fs::File);
 
@@ -159,7 +158,7 @@ impl CpuReading {
     }
 }
 
-/// the CPU the cgroup `cgroups` names as this process's, and `daemon`, spent in all, from each
+/// the CPU the job's cgroup `cgroups` names, and `daemon`, spent in all, from each
 /// `cpu.stat` under `root`. none if either can't be read, or if the daemon's is the job's own or
 /// inside it, where its work would count twice.
 fn job_cpu(
@@ -311,8 +310,8 @@ pub(crate) fn count(entry: Option<(u64, &[u8])>) -> Option<u64> {
     entry.filter(|(_, unit)| unit.is_empty()).map(|(n, _)| n)
 }
 
-/// a keyed /proc/meminfo value, whose kB are KiB, in bytes: the kernel shifts pages by
-/// `PAGE_SHIFT - 10` to print them.
+/// a keyed /proc/meminfo value, whose kB are KiB, in bytes (Linux 7.3, fs/proc/meminfo.c,
+/// `show_val_kb`).
 pub(crate) fn kib(entry: Option<(u64, &[u8])>) -> Option<u64> {
     entry
         .filter(|(_, unit)| *unit == b"kB")
@@ -324,8 +323,7 @@ pub(crate) fn kib(entry: Option<(u64, &[u8])>) -> Option<u64> {
 const AVAILABLE_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// the least `MemAvailable` /proc/meminfo gave while a build ran, read every [`AVAILABLE_EVERY`]
-/// on a thread of its own from [`LeastAvailable::start`] to [`LeastAvailable::stop`]. the kernel
-/// keeps no low mark of it across the machine, as it keeps `memory.peak` for a cgroup, so a dip
+/// on a thread of its own from [`LeastAvailable::start`] to [`LeastAvailable::stop`]. a dip
 /// between a build's start and its end shows only in readings taken while it runs. the thread
 /// ends with the value, joined by `stop` or the drop.
 #[derive(Debug)]
@@ -434,9 +432,9 @@ pub(crate) fn pressure(text: &str) -> Option<Stall> {
     })
 }
 
-/// runs `command` to completion and measures it. `counted` also counts its calls, which slows
-/// each call it counts, so a counted run's times are never a measurement. CPU time comes
-/// from the difference in `RUSAGE_CHILDREN` across the run, which counts the child and every
+/// runs `command` to completion and measures it. `counted` also counts its calls, which slows each
+/// call it counts, so a counted run's times are never a measurement. the process tree's CPU time
+/// comes from the difference in `RUSAGE_CHILDREN` across the run, which counts the child and every
 /// descendant it waited for, so rustc processes under Cargo are included. the difference is only
 /// this child's while no other thread in the process reaps a child during the run, so callers
 /// measure from one thread.
@@ -475,6 +473,12 @@ pub fn run_measured(
         conditions,
     };
     Ok((measurement, output, counts))
+}
+
+/// the CPU time every thread of this process has spent, and none of its children's. for a build
+/// whose engine runs in this process it's the engine's own, whatever the daemon was busy with.
+pub fn own_cpu() -> Result<CpuTime, String> {
+    rusage(libc::RUSAGE_SELF).map_err(|e| format!("reading this process's CPU time: {e}"))
 }
 
 /// the CPU time of every child this process has waited for, and their descendants it waited for.
@@ -562,8 +566,8 @@ fn sync() {
 }
 
 /// how many bytes of /proc/meminfo a writeback reading takes. under Linux 7.3 `Dirty` and
-/// `Writeback` are the file's 19th and 20th lines, so they stay inside this bound even as the
-/// file outgrows it.
+/// `Writeback` are the file's 19th and 20th lines (fs/proc/meminfo.c, `meminfo_proc_show`), so they
+/// stay inside this bound even as the file outgrows it.
 const MEMINFO_BYTES: usize = 4096;
 
 /// what the kernel has yet to write, from one read of /proc/meminfo into a buffer on the stack.

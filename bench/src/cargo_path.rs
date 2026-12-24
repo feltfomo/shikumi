@@ -10,7 +10,7 @@ use shikumi_trace::{Activity, Critical, Resource, Step};
 
 use crate::record::{Candidate, Commit, Fixture, RunIdentity, Scenario, Selection, Stretch};
 
-contract_version!(CargoPathVersion, 6, 0);
+contract_version!(CargoPathVersion, 6, 1, reads_minors_from = 0);
 
 /// the report's resolution: it writes seconds to two decimals, so every stretch of the path is to
 /// 10 ms.

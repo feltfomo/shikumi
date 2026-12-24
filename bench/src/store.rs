@@ -1,7 +1,5 @@
-//! the store's own operations, measured apart from any executor: filling a store to a size, and
-//! collecting garbage in it while a worktree's root generations keep part of a unit set alive.
-//! both delete or grow a store for good, so they run only where the store is declared disposable,
-//! by [`DISPOSABLE`], which the measurement VM's configuration creates and no other machine has.
+//! the store's own operations, measured apart from any executor, filling a store and collecting
+//! garbage in it, and the freeing of what a job's builds and rounds added to the store they ran on.
 
 use std::collections::BTreeSet;
 use std::io::Cursor;
@@ -23,7 +21,8 @@ use crate::record::{
 };
 use crate::steps::{self, Step};
 
-/// the file that declares this machine's store disposable. only the measurement VM has it.
+/// the file that declares this machine's store disposable. only the measurement VM's configuration
+/// creates it. filling and collecting grow or empty a store for good, so they run only where it is.
 pub const DISPOSABLE: &str = "/etc/shikumi/disposable-store";
 
 /// what every store command needs: the daemon to reach, where to keep root links, and how many
@@ -829,6 +828,7 @@ pub async fn collect(
             short_memory: None,
             beside_owner: None,
             load: None,
+            in_process: None,
         })
         .map_err(|e| e.to_string())?;
         write(&record)?;

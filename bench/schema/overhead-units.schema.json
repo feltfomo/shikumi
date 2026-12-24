@@ -61,6 +61,30 @@
           "required": [
             "repeated-program"
           ]
+        },
+        {
+          "description": "print the whole numbers from 1 to `lines`, one a line, and create an empty output. it's for\nwhat a store and an executor pay to carry what a builder prints.",
+          "type": "object",
+          "properties": {
+            "printed-lines": {
+              "type": "object",
+              "properties": {
+                "lines": {
+                  "type": "integer",
+                  "format": "uint32",
+                  "minimum": 1
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "lines"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "printed-lines"
+          ]
         }
       ]
     },
@@ -71,7 +95,9 @@
           "const": 4
         },
         "minor": {
-          "const": 0
+          "type": "integer",
+          "maximum": 1,
+          "minimum": 0
         }
       },
       "additionalProperties": false,
