@@ -1,11 +1,5 @@
-//! provenance records. for every output Shikumi produces or reuses, a record says whether a
-//! sandboxed derivation built it from its declared inputs or Shikumi asserted it some other way,
-//! the NAR hash it had when it was recorded, and whether it may be redistributed. the push path
-//! reads these before anything reaches a shared cache, so an output is recorded before it's
-//! registered in the store. one that's valid but unrecorded is one the push path can't vouch for.
-//!
-//! a record also names the output's one home, the store or Shikumi's own cache, which holds what
-//! the owned sandbox made without the daemon.
+//! provenance records, one for every output Shikumi produces or reuses. what they're for is in
+//! docs/architecture/provenance.md, "The rule".
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -25,8 +19,7 @@ pub enum Redistribution {
     Forbidden,
 }
 
-// the columns' encodings, which the schema's checks hold. `provenance` is 0 for built, and
-// `redistributable` is 1 for allowed.
+// the columns' encodings, which the schema's checks hold.
 
 /// [`Provenance`] as its column holds it. the enum is the contract crate's, so its encoding lives
 /// here, beside the schema that fixed it.
@@ -70,21 +63,20 @@ impl FromSql for Redistribution {
     }
 }
 
-/// where an output's bytes are kept, which decides what a build that finds it checks, a hold for
-/// the store and a stat for the cache. a record's home is its last writer's, since an owned run
-/// makes an output only when its old home couldn't give it, and a derivation's build or an
-/// eviction puts it in the store.
+/// an output's one home, where its bytes are kept, which decides what a build that finds it checks,
+/// a hold for the store and a stat for the cache. docs/architecture/cache.md, "One home per
+/// output", says when it changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Home {
-    /// the Nix store, which a derivation built it in, a substitution fetched it to, or an eviction
-    /// put it in.
+    /// the Nix store. a derivation built it there, a substitution fetched it, or the cache evicted
+    /// an output the store already held.
     Store,
-    /// Shikumi's own cache, where the owned sandbox's outputs stay until something asks the store
-    /// for them.
+    /// Shikumi's own cache, the home of what the owned sandbox made. publishing one to the store
+    /// leaves its home here.
     Cache,
 }
 
-// the column's encoding, which the schema's check holds. `home` is 0 for the store.
+// the column's encoding, which the schema's check holds.
 
 impl ToSql for Home {
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
@@ -105,14 +97,15 @@ impl FromSql for Home {
     }
 }
 
-/// an output's record, its path and what's recorded about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputRecord {
     pub path: StorePath,
     pub facts: Facts,
 }
 
-/// what's recorded about an output.
+/// whether a sandboxed derivation built an output from its declared inputs or Shikumi asserted it
+/// some other way, the NAR hash it had when it was recorded, whether it may be redistributed, the
+/// family it was made in and its home.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Facts {
     pub provenance: Provenance,
@@ -139,16 +132,23 @@ impl Facts {
 pub enum Confirmation {
     /// it was asserted, and the sandboxed build's bytes are the ones recorded, so it's built now.
     Confirmed,
-    /// it was built already.
     AlreadyBuilt,
     /// the sandboxed build gave other bytes than the ones recorded, so the asserted output was
     /// wrong. the record stays asserted.
-    Mismatch { recorded: Sha256 },
+    Mismatch {
+        recorded: Sha256,
+    },
     /// the output was asserted in another output family, or in none, so a build in this one
     /// can't vouch for it whatever bytes it gave. the record stays asserted.
-    OtherFamily { recorded: Option<Family> },
-    /// nothing is recorded for the path.
+    OtherFamily {
+        recorded: Option<Family>,
+    },
     Unrecorded,
+    /// the build can't vouch for the output: it didn't show it was sandboxed, or something it was
+    /// built from isn't confirmed. the record stays asserted. `why` is a sentence's end.
+    Unvouched {
+        why: String,
+    },
 }
 
 impl Read<'_> {

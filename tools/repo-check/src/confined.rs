@@ -96,8 +96,8 @@ pub(crate) const BLOCKING: Confinement = Confinement {
     tests: Tests::Read,
 };
 
-/// every tree Shikumi removes goes through shikumi-tree's descriptor walk, whose header says what
-/// the walk holds that std's remover doesn't. std's and Tokio's removers are both the identifier.
+/// every tree Shikumi removes goes through shikumi-tree's `remove_tree`, whose doc says what its
+/// walk holds that std's remover doesn't. std's and Tokio's removers are both the identifier.
 pub(crate) const REMOVAL: Confinement = Confinement {
     names: &[Confined {
         name: Name::Ident(b"remove_dir_all"),
@@ -131,6 +131,11 @@ pub(crate) const SPAWNS: Confinement = Confinement {
             "crates/rust-builder/",
             "a program the build runs, which starts rustc at the limit it was given and \
                      never raises its own, and whose manifest names libc alone",
+        ),
+        (
+            "crates/witness/",
+            "the program every derivation starts with, which becomes the unit's own program and \
+                     starts none, and which takes no crate but shikumi-closed",
         ),
         (
             "crates/conformance/",
@@ -834,8 +839,8 @@ mod tests {
         }
     }
 
-    // the helpers' crate, the harnesses and integration tests aren't read. the engine, the state
-    // crate and the Rust backend are, and the stat crate's other files.
+    // the helpers' crate, the harnesses and integration tests aren't read. the engine
+    // and the Rust backend are, and the state and stat crates' other files.
     #[test]
     fn only_the_sleep_owners_are_not_read() {
         assert!(!SLEEPS.applies(parallel!()));

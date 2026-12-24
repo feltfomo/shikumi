@@ -4,6 +4,7 @@
 //! and [`builder`] holds what a daemon's Linux sandbox gives the program.
 
 pub mod builder;
+pub mod word;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -150,6 +151,38 @@ impl Program {
     }
 }
 
+/// a derivation for `system` that starts with the program of `witness`, Shikumi's own, which says
+/// what the build could see and then becomes `program`. what the caller gives the derivation as
+/// arguments after this are `program`'s.
+/// docs/architecture/provenance.md, "What a build says of itself", says why every derivation starts
+/// so.
+pub fn witnessed(
+    dir: &StoreDir,
+    witness: &StorePath,
+    name: StoreName,
+    outputs: Outputs,
+    system: &str,
+    program: &str,
+) -> Derivation {
+    let builder = format!("{}/{}", dir.display(witness), shikumi_witness::PROGRAM);
+    let mut drv = Derivation::new(name, outputs, system, builder);
+    drv.arg(program);
+    drv.input_source(witness.clone());
+    drv
+}
+
+/// the program a derivation runs for its unit, and that program's arguments. it's what
+/// [`witnessed`] was given, or the derivation's own builder where it starts with nothing else.
+pub fn unit_program(drv: &StoreDerivation) -> (&str, &[String]) {
+    let witnessed = drv
+        .builder()
+        .ends_with(&format!("/{}", shikumi_witness::PROGRAM));
+    match drv.args() {
+        [program, args @ ..] if witnessed => (program, args),
+        args => (drv.builder(), args),
+    }
+}
+
 /// one unit's action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Action {
@@ -164,11 +197,14 @@ pub struct Action {
     /// inputs the program sees at [`named_path`], by name.
     named: BTreeMap<String, StorePath>,
     writes: Writes,
+    /// what the action's derivation starts with. the owned sandbox runs none, so it's no input.
+    witness: StorePath,
 }
 
 impl Action {
     /// an action running `program`, whose package is a declared input from the start, doing
-    /// `work`, and which `writes` its output, named `name`, the unit's.
+    /// `work`, and which `writes` its output, named `name`, the unit's. its derivation starts with
+    /// the program of `witness`, as [`witnessed`] says.
     pub fn new(
         name: StoreName,
         family: Family,
@@ -176,6 +212,7 @@ impl Action {
         writes: Writes,
         system: impl Into<String>,
         program: Program,
+        witness: StorePath,
     ) -> Self {
         Self {
             inputs: BTreeSet::from([program.package.clone()]),
@@ -188,6 +225,7 @@ impl Action {
             args: Vec::new(),
             env: BTreeMap::new(),
             named: BTreeMap::new(),
+            witness,
         }
     }
 
@@ -272,18 +310,21 @@ impl Action {
         self.args.iter().map(|arg| arg.render(output)).collect()
     }
 
-    /// the action's derivation, with its program as the builder, its inputs as input sources and
-    /// `out` as its one output. the output's path appears in arguments and the environment as its
-    /// placeholder, which the daemon replaces as the build starts. the family is in the
-    /// environment too, so two actions in different families never share a derivation. the output
-    /// is never substituted, since a unit's output is found through Shikumi's action index.
+    /// the action's derivation, which starts with the witness and runs the action's program, with
+    /// the inputs as input sources and `out` as its one output. the output's path appears in
+    /// arguments and the environment as its placeholder, which the daemon replaces as the build
+    /// starts. the family is in the environment too, so two actions in different families never
+    /// share a derivation. the output is never substituted, since a unit's output is found through
+    /// Shikumi's action index.
     pub fn derivation(&self, dir: &StoreDir) -> Result<StoreDerivation, ActionError> {
         let placeholder = output().placeholder();
-        let mut drv = Derivation::new(
+        let mut drv = witnessed(
+            dir,
+            &self.witness,
             self.name.clone(),
             Outputs::InputAddressed(BTreeSet::from([output().clone()])),
-            self.system.clone(),
-            self.program.absolute(dir),
+            &self.system,
+            &self.program.absolute(dir),
         );
         for arg in &self.args {
             drv.arg(arg.render(&placeholder));
@@ -326,6 +367,7 @@ impl Action {
             inputs,
             named,
             writes,
+            witness,
         } = self;
         let path = dir.display(exposed);
         let stand_in = |text: &str| text.replace(&path, "<exposed>");
@@ -341,6 +383,7 @@ impl Action {
             },
         );
         key.field("system", system);
+        key.field("witness", &dir.display(witness));
         key.field("program", &stand_in(&program.absolute(dir)));
         for arg in args {
             key.field("arg", &stand_in(&arg.render("/out")));
@@ -436,6 +479,7 @@ mod tests {
                 Writes::File,
                 "x86_64-linux",
                 program.clone(),
+                program.package.clone(),
             )
             .arg(Template::text(format!(
                 "{}/src/lib.rs",
@@ -473,6 +517,7 @@ mod tests {
                 package: path("busybox"),
                 path: "bin/busybox".to_owned(),
             },
+            path("busybox"),
         )
         .arg("touch")
         .arg(Template::output())
@@ -486,14 +531,21 @@ mod tests {
         let dir = StoreDir::default();
         let drv = action("opt0").derivation(&dir).unwrap();
         let placeholder = output().placeholder();
-        assert_eq!(drv.args(), ["touch".to_owned(), placeholder]);
+        let program = format!("{}/bin/busybox", dir.display(&path("busybox")));
+        let args = ["touch".to_owned(), placeholder];
+        assert_eq!(unit_program(&drv), (program.as_str(), &args[..]));
         let out = dir.display(drv.output(OUTPUT).unwrap());
         let env = action("opt0").environment(&dir, &out, 1);
         assert_eq!(env[OUTPUT], out);
         assert_eq!(drv.env()[OUTPUT], out);
+        // it starts with the witness, whose package this action's is.
         assert_eq!(
             drv.builder(),
-            format!("{}/bin/busybox", dir.display(&path("busybox")))
+            format!(
+                "{}/{}",
+                dir.display(&path("busybox")),
+                shikumi_witness::PROGRAM
+            )
         );
         assert!(drv.input_sources().contains(&path("busybox")));
     }

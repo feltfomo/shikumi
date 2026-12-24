@@ -138,6 +138,12 @@ pub fn store_paths(read: &Read<'_>) -> Result<BTreeSet<StorePath>, StateError> {
         .collect()
 }
 
+/// a failed build's error as a person should read it, without the line its build says of itself,
+/// which every derivation's log starts with and a store quotes among a failed one's last lines.
+fn for_a_person(error: TransportError) -> TransportError {
+    error.without_openings(shikumi_witness::is_in)
+}
+
 impl<T: StoreTransport + Send + Sync> StoreTransport for Recording<T> {
     type Hold = T::Hold;
 
@@ -194,11 +200,11 @@ impl<T: StoreTransport + Send + Sync> StoreTransport for Recording<T> {
         targets: &[BuildTarget],
         told: Option<Told>,
     ) -> Result<Vec<Answer>, TransportError> {
-        self.store.build(targets, told).await
+        self.store.build(targets, told).await.map_err(for_a_person)
     }
 
     async fn check(&self, targets: &[BuildTarget]) -> Result<Vec<Checked>, TransportError> {
-        self.store.check(targets).await
+        self.store.check(targets).await.map_err(for_a_person)
     }
 
     async fn hold(

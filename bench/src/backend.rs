@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use shikumi_contract::{Identifier, Sha256, Text};
 use shikumi_derivation::StoreDir;
-use shikumi_rust::{Selection, Toolchain};
+use shikumi_rust::Selection;
 use shikumi_sandbox::count::Counts;
 use shikumi_state::{Database, StateDir};
 use shikumi_trace::{
@@ -89,14 +89,14 @@ pub(crate) struct Timed {
 pub(crate) struct Session {
     store: WorkerStore,
     nix: NixImplementation,
-    toolchain: Toolchain,
+    /// the Cargo of the measured build's own toolchain, which locks its workspaces.
+    cargo: PathBuf,
 }
 
 impl Session {
     pub(crate) async fn open(shikumi: &Shikumi, work_dir: &Path) -> Result<Self, String> {
         let dir = StoreDir::default();
-        let toolchain =
-            Toolchain::from_links(&shikumi.toolchain, &dir).map_err(|e| e.to_string())?;
+        let cargo = cargo_of(&shikumi.toolchain)?;
         let cli = CliStore::connect(dir.clone(), work_dir)
             .await
             .map_err(|e| format!("finding the Nix on the PATH: {e}"))?;
@@ -114,11 +114,7 @@ impl Session {
             crate::nix::settings()?,
             trust,
         )?;
-        Ok(Self {
-            store,
-            nix,
-            toolchain,
-        })
+        Ok(Self { store, nix, cargo })
     }
 
     pub(crate) async fn close(self) -> Result<(), String> {
@@ -131,8 +127,17 @@ impl Session {
         &self,
         root: &Path,
     ) -> impl Future<Output = Result<(), String>> + Send + 'static {
-        lock(self.toolchain.cargo.clone(), root.to_owned())
+        lock(self.cargo.clone(), root.to_owned())
     }
+}
+
+/// the Cargo the toolchain directory `toolchain` links. nothing else of the directory is read,
+/// since an earlier checkout's lacks whatever a toolchain has come to carry since.
+fn cargo_of(toolchain: &Path) -> Result<PathBuf, String> {
+    let link = toolchain.join("cargo");
+    std::fs::read_link(&link)
+        .map(|package| package.join("bin/cargo"))
+        .map_err(|e| format!("reading {}: {e}", link.display()))
 }
 
 /// one timed `shikumi build` and what its record names.
@@ -1725,6 +1730,19 @@ fn shifted(release: &shikumi_trace::Release, shift: u64) -> shikumi_trace::Relea
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // an earlier checkout's toolchain lacks a link this one's has, and its build is still timed
+    // beside this one's, so only the link that's used is read.
+    #[test]
+    fn a_toolchain_with_only_its_cargo_gives_that() {
+        let toolchain = tempfile::tempdir().unwrap();
+        assert!(cargo_of(toolchain.path()).unwrap_err().contains("cargo"));
+        std::os::unix::fs::symlink("/nix/store/x-cargo", toolchain.path().join("cargo")).unwrap();
+        assert_eq!(
+            cargo_of(toolchain.path()).unwrap(),
+            Path::new("/nix/store/x-cargo/bin/cargo")
+        );
+    }
 
     fn path(name: &str) -> shikumi_derivation::StorePath {
         shikumi_derivation::StorePath::from_base_name(&format!(

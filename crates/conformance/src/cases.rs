@@ -1,14 +1,9 @@
 //! the conformance set. each case computes paths with `shikumi-derivation`, drives the daemon
 //! through the store transport, and records Shikumi's value beside the daemon's.
 //!
-//! the daemon's values come from what it registers and reports:
-//!
-//! - the path `nix derivation add` returns after checking the output paths against its own
-//!   computation;
-//! - the output paths a build reports;
-//! - the NAR hash and references it records;
-//! - whether it accepts a content address from an untrusted client, which it does only when it
-//!   derives the same path.
+//! the daemon's values come from what it registers and reports, but for a derivation's own path.
+//! only the CLI gives that back, from `nix derivation add`. over the worker protocol the row holds
+//! that the daemon took the add, which it does only where the path is the one it computes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
@@ -692,6 +687,7 @@ mod tests {
             command: "nix copy".to_owned(),
             status: ExitStatus::from_raw(libc::SIGABRT),
             stderr: String::new(),
+            openings: Box::default(),
         })
     }
 

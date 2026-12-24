@@ -1,9 +1,5 @@
-//! the Rust backend's units under both executors. a small generated workspace is planned as
-//! `shikumi build --tests` plans one, and built as one derivation per unit and in the owned
-//! sandbox. it has to give the same bytes for every unit from an empty start, canonical rlibs,
-//! lld's links and incremental sessions included. each test harness, linked against those rlibs,
-//! has to run. each case says what else it holds where it's made. like the engine's other cases,
-//! the owned sandbox needs this machine's store, so this runs on the socket and the CLI.
+//! the Rust backend's units under both executors. like the engine's other cases, the owned sandbox
+//! needs this machine's store, so this runs on the socket and the CLI.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroU32;
@@ -116,8 +112,7 @@ pub(crate) async fn workspace(
     // the same crate loads a proc macro, and both its build script and the macro list the
     // package's directory into their outputs, in the order the directory gives. `listed.txt`
     // beside `listed/` is a pair a NAR orders the other way from the files' paths as bytes, so
-    // every unit has to give the same bytes under both executors only if both show the program a
-    // directory that lists as the store path does.
+    // both executors have to show the source in one order for every unit to give the same bytes.
     //
     // its package also links to a directory at the workspace's root, as jj v0.47.1's cli/docs
     // does. its build script picks the path to include by whether the link reaches the file. the
@@ -587,6 +582,10 @@ async fn run_harness(
     Ok(())
 }
 
+/// plans a small generated workspace as `shikumi build --tests` plans one, and builds it as one
+/// derivation per unit and in the owned sandbox. both have to give the same bytes for every unit
+/// from an empty start, canonical rlibs, lld's links and incremental sessions included, and each
+/// test harness, linked against those rlibs, has to run.
 pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
     store: Arc<T>,
     context: &Context<'_>,
@@ -661,8 +660,8 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
         },
     );
     // an edit to every crate, so each one's compile is seeded from the session the last build
-    // kept. the generated crates' functions are plain arithmetic, and a constant changed in each
-    // changes their code.
+    // kept. the generated crates' functions are plain arithmetic, and a function added to
+    // each changes its code.
     for path in plan_sources(&root)? {
         let text = std::fs::read_to_string(&path).map_err(io(&path))?;
         std::fs::write(
@@ -694,7 +693,7 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
         .map_err(engine_error)?;
     // every unit the edit made run its own process and that keeps a session, a codegen unit, a
     // build script's compile or a test harness, starts from the session the first build kept in
-    // the worktree, the build script's crate included. a pair's metadata unit is released by its
+    // the cache, the build script's crate included. a pair's metadata unit is released by its
     // codegen unit's process and runs nothing itself, and a build script's run keeps no session.
     let metadata: std::collections::BTreeSet<usize> =
         edited.pairs().iter().map(|pair| pair.metadata).collect();
@@ -900,9 +899,6 @@ async fn lints<T: StoreTransport + Send + Sync + 'static>(
             Err(error) => format!("refused without naming the lint: {error}"),
         },
     );
-    let path = root.join("Cargo.toml");
-    let warn = manifest("warn");
-    shikumi_parallel::blocking(move || std::fs::write(&path, warn).map_err(io(&path))).await?;
     let derivations = rust_engine(
         store,
         &work.join("lints-derivations"),
@@ -910,6 +906,23 @@ async fn lints<T: StoreTransport + Send + Sync + 'static>(
         None,
     )
     .await?;
+    let refused = match build(&derivations, plan(context, toolchain, &root).await?).await {
+        Ok(_) => "built".to_owned(),
+        Err(error) => error.to_string(),
+    };
+    report.push(
+        "rust-lints",
+        "a build of derivations that breaks the lint names it, and quotes no line of Shikumi's own",
+        "yes",
+        if names_the_lint(&refused) && !shikumi_witness::is_in(&refused) {
+            "yes".to_owned()
+        } else {
+            refused
+        },
+    );
+    let path = root.join("Cargo.toml");
+    let warn = manifest("warn");
+    shikumi_parallel::blocking(move || std::fs::write(&path, warn).map_err(io(&path))).await?;
     for (engine, built_as, check) in [
         (
             &owned,

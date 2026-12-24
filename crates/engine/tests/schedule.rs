@@ -106,6 +106,7 @@ impl Plan for Chained {
                 package: self.store.busybox.clone(),
                 path: "bin/busybox".to_owned(),
             },
+            self.store.busybox.clone(),
         )
         .arg("sh")
         .arg("-c")
@@ -748,6 +749,7 @@ impl Plan for Lists {
                 package: self.store.busybox.clone(),
                 path: "bin/busybox".to_owned(),
             },
+            self.store.busybox.clone(),
         )
         .arg("sh")
         .arg("-c")

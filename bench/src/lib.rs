@@ -92,14 +92,18 @@ pub fn schemas() -> [(&'static str, schemars::Schema); 6] {
     ]
 }
 
-/// every schema Shikumi publishes, the benchmark contracts' and the build trace's, which its own
-/// crate renders and checks.
+/// every schema this harness writes: the benchmark contracts', the build trace's and a build's own
+/// word's, the last two of which their own crates render and check.
 pub fn published() -> impl Iterator<Item = (&'static str, schemars::Schema)> {
     schemas().into_iter().chain([
         (shikumi_trace::SCHEMA_PATH, shikumi_trace::line_schema()),
         (
             shikumi_trace::JOURNAL_SCHEMA_PATH,
             shikumi_trace::journal_schema(),
+        ),
+        (
+            shikumi_action::word::SCHEMA_PATH,
+            shikumi_action::word::word_schema(),
         ),
     ])
 }
@@ -511,6 +515,20 @@ mod tests {
                     },
                 ]),
                 read: reads::<shikumi_trace::JournalLine<'static>>,
+            },
+            Written {
+                path: shikumi_action::word::SCHEMA_PATH,
+                documents: vec![
+                    json!({
+                        "schema": "shikumi.witness",
+                        "version": { "major": 1, "minor": 0 },
+                        "sandboxed": false,
+                        "unlike": [{ "what": "mount", "at": "/etc/a" }],
+                        "more": 0
+                    })
+                    .to_string(),
+                ],
+                read: reads::<shikumi_action::word::Word>,
             },
         ]
     }

@@ -21,9 +21,10 @@ use std::task::{Context, Poll, ready};
 use shikumi_derivation::{NarNode, OutputName, StoreDerivation, StoreDir, StorePath};
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 
-use self::connection::{Connection, Hello, Logs, Pool, Pooled, Writer};
+use self::connection::{Connection, Hello, Pool, Pooled, Writer};
 use self::wire::{BuildResult, Encoder, op};
 use crate::jobs::join_all;
+use crate::logs::Logs;
 use crate::nar::{Lazy, Verified};
 use crate::{
     Answer, BuildTarget, Checked, GcRoot, NarReader, PathInfo, SourceNar, StoreTransport, Told,
@@ -37,9 +38,10 @@ pub use self::served::{Connections, OpenedConnection, Procfs, Served, UnreadProc
 /// the fewest paths worth a connection the pool already has open to itself. below this a split
 /// costs a daemon worker's turn more than the parallel replies save.
 const CHUNK: usize = 256;
-/// the fewest paths worth opening a connection for. a new connection costs a handshake, and on
-/// Lix a fresh daemon process, which is far more than the daemon spends answering an edit's few
-/// hundred paths, so a batch spreads over new connections only when it's this large.
+/// the fewest paths worth opening a connection for. a new connection costs a handshake and a daemon
+/// process of its own (docs/architecture/execution.md, "Across the exec"), far more than the daemon
+/// spends answering an edit's few hundred paths, so a batch spreads over new connections only when
+/// it's this large.
 const FRESH: usize = 4096;
 /// how much of a NAR goes into one frame. an add is bound by the daemon hashing the NAR, and
 /// docs/records/frame-size.md measured which frame sizes add at the same speed.
@@ -394,12 +396,19 @@ impl WorkerStore {
         join_all(paths.chunks(size).map(operation).collect()).await
     }
 
-    fn failed(&self, operation: &'static str, lines: Vec<String>) -> TransportError {
+    /// a failure in the daemon's words, one line each, with the `openings` of the logs they quote.
+    fn failed(
+        &self,
+        operation: &'static str,
+        lines: Vec<String>,
+        openings: Box<[String]>,
+    ) -> TransportError {
         TransportError::Daemon {
             endpoint: self.endpoint().to_string(),
             operation,
             message: lines.join("\n"),
             log: Vec::new(),
+            openings,
         }
     }
 
@@ -496,13 +505,15 @@ impl WorkerStore {
             built.push(Answer {
                 outputs,
                 did,
-                log: logs.take(&self.dir().display(&target.derivation).to_string()),
+                log: logs
+                    .take(&self.dir().display(&target.derivation).to_string())
+                    .unwrap_or_default(),
             });
         }
         if failures.is_empty() {
             Ok(built)
         } else {
-            Err(self.failed("build", failures))
+            Err(self.failed("build", failures, logs.openings()))
         }
     }
 }
@@ -624,7 +635,7 @@ impl StoreTransport for WorkerStore {
         let checks = targets
             .iter()
             .map(|target| self.build_results(std::slice::from_ref(target), None, Mode::Check));
-        let mut failures = Vec::new();
+        let (mut failures, mut openings) = (Vec::new(), Vec::new());
         let mut checked = Vec::with_capacity(targets.len());
         for (target, answered) in targets.iter().zip(join_all(checks.collect()).await?) {
             let Answered {
@@ -638,6 +649,7 @@ impl StoreTransport for WorkerStore {
                 Some(result) if result.status.succeeded() => true,
                 Some(result) => {
                     failures.push(result_line(key, result));
+                    openings.extend(logs.openings());
                     continue;
                 }
                 None => {
@@ -647,21 +659,24 @@ impl StoreTransport for WorkerStore {
             };
             checked.push(Checked {
                 same,
-                log: logs.take(&self.dir().display(&target.derivation).to_string()),
+                log: logs
+                    .take(&self.dir().display(&target.derivation).to_string())
+                    .unwrap_or_default(),
             });
         }
         if failures.is_empty() {
             Ok(checked)
         } else {
-            Err(self.failed("check", failures))
+            Err(self.failed("check", failures, openings.into()))
         }
     }
 
-    /// a temporary root per path on a connection of the hold's own, then a validity query on the
-    /// same connection. the daemon drops a connection's temporary roots when it closes, which is
-    /// when the hold is dropped.
+    /// a temporary root per path on connections of the hold's own, then a validity query of each
+    /// path on the connection that has its root. the daemon drops a connection's temporary roots
+    /// when it closes, which is when the hold is dropped.
     ///
-    /// the connection is opened by the hold's first call and kept for every later one. calls made
+    /// the hold's first call takes each connection, idle from the pool or opened, and every later
+    /// call keeps them. a large hold spreads over several. calls made
     /// at once go to the daemon together, as one request. a call that stops part way, by an error
     /// or by being dropped, leaves half a reply on it, so the hold refuses further calls. what it
     /// already holds stays held.
@@ -732,6 +747,7 @@ impl StoreTransport for WorkerStore {
                             return Err(self.failed(
                                 "query path info",
                                 vec![format!("'{}' isn't valid", dir.display(path))],
+                                Box::default(),
                             ));
                         }
                         infos.push(reader.decoder.path_info(dir, path.clone()).await?);
@@ -1678,10 +1694,9 @@ mod tests {
         tokio::time::timeout(HANG, to_end).await.is_ok()
     }
 
-    // a build opens its store from its start, beside its planning, and waits for it only where it
-    // first needs the store. the three connections its first steps take, the hold's, one for
-    // operations and the NAR one, are all it waits for. the rest of a 16-slot pool answers while
-    // the build plans and walks, off its path.
+    // a build opens its store when something first asks it. the three connections its first steps
+    // take, the hold's, one for operations and the NAR one, are all it waits for. the rest of a
+    // 16-slot pool answers off its path.
     #[test]
     fn opening_returns_once_its_first_three_connections_answer() {
         let slots = NonZeroUsize::new(16).unwrap();
@@ -1735,7 +1750,7 @@ mod tests {
 
     // every connection the store's pools open is read back once, with when it began, connected
     // and was greeted in that order, and none given a process here. the fake daemon serves from
-    // this process, and no `nix-daemon --for` this test's pid runs.
+    // this process, and the store is given a procfs with no process in it.
     #[test]
     fn a_store_says_when_each_connection_it_opened_was_opened() {
         let directory = tempfile::tempdir().unwrap();
@@ -1992,9 +2007,9 @@ mod tests {
             .collect()
     }
 
-    // a new connection costs a handshake, and on a socket-activated daemon a process of its own,
-    // which a hold opened on the path of whatever first asked it. a connection the pool has open
-    // and idle serves instead, and the pool opens another when an operation needs one.
+    // a new connection costs a handshake, which a hold opened on the path of whatever first asked
+    // it. a connection the pool has open and idle serves instead, and the pool opens another when
+    // an operation needs one.
     #[test]
     fn a_hold_takes_a_connection_the_pool_has_idle() {
         let directory = tempfile::tempdir().unwrap();
@@ -2018,7 +2033,7 @@ mod tests {
 
     // a build holds what it checks and then adds what it made, the hold on the connection it
     // took and the add on another. when the hold has taken the only one open, the add pays a
-    // handshake, and on a socket-activated daemon a process's start, on the build's path. the
+    // handshake on the build's path. the
     // store has to have one open for each.
     #[test]
     fn an_operation_after_a_hold_finds_its_connection_open() {

@@ -42,10 +42,8 @@ pub(crate) const STDERR_START_ACTIVITY: u64 = 0x5354_5254;
 pub(crate) const STDERR_STOP_ACTIVITY: u64 = 0x5354_4f50;
 pub(crate) const STDERR_RESULT: u64 = 0x5253_4c54;
 
-/// `actBuild`, the activity of one derivation's build, whose first field is the `.drv`'s path.
-pub(crate) const ACTIVITY_BUILD: u64 = 105;
-/// `resBuildLogLine`, the activity result that carries one line of a builder's output.
-pub(crate) const RESULT_BUILD_LOG_LINE: u64 = 101;
+// the daemon numbers its activities and their results as Nix's structured log does.
+pub(crate) use shikumi_nixlog::{ACTIVITY_BUILD, RESULT_BUILD_LOG_LINE};
 
 /// the operations this client sends, numbered as in `WorkerProto::Op`.
 pub(crate) mod op {

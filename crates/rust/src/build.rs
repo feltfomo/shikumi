@@ -392,8 +392,15 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         interrupt: request.interrupt.clone(),
         registered,
     };
-    // the worktree's kept generations are what eviction leaves alone, so the registration lands
-    // before the engine roots anything, which it waits for, and runs beside everything before.
+    // read before the build roots anything of its own there.
+    let form = crate::form::Form::of(plan.root());
+    let (ours, remade) = shikumi_parallel::blocking({
+        let (form, generations) = (form.clone(), rooting.generations.clone());
+        move || (form.is_ours(), form.remakes(&generations))
+    })
+    .await;
+    // the worktree's kept generations are what eviction leaves alone, so the engine waits for the
+    // registration before it runs a unit or roots anything.
     let register = {
         let generations = rooting.generations.dir().to_owned();
         let database = database.clone();
@@ -564,6 +571,17 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
     trace.build(line);
     projected?;
     warnings.splice(0..0, built.warnings.iter().cloned());
+    // another worktree's build of this form may have left the user's cache everything this one
+    // needed, and then it wasn't cold.
+    if remade && crate::form::started_cold(&built.units, |unit| plan.is_node(unit)) {
+        warnings.insert(0, crate::form::REMADE.to_owned());
+    }
+    if !ours && let Err(error) = shikumi_parallel::blocking(move || form.record()).await {
+        warnings.push(format!(
+            "this worktree's form couldn't be recorded, so its next build says again that it \
+             started cold: {error}"
+        ));
+    }
     if starts_over {
         warnings.insert(0, STARTS_OVER.to_owned());
     }
@@ -588,8 +606,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
     report.spent.keep(plan);
     // what the build made and what made it, megabytes of maps, the engine's sandbox and the
     // connections, are let go on a blocking thread. dropped here they'd hold the runtime's thread
-    // as the build returns. they go in the order they'd drop in here, the build's hold after the
-    // owner holds what it kept.
+    // as the build returns. the build's hold goes after the owner has its own.
     let leftovers = (
         std::mem::take(&mut built.units),
         cached,
@@ -620,8 +637,7 @@ struct Beyond {
 }
 
 /// the report of `built`, the engine's result for a plan of `units`, which gives up what it spent.
-/// what it handed the cache is the engine's count, never one of its rows: those name outputs it
-/// only found too, and are taken out of it before this.
+/// what it handed the cache is the engine's count.
 fn reported<H>(
     built: &mut shikumi_engine::Built<H>,
     units: &[shikumi_engine::Unit],
@@ -1706,7 +1722,8 @@ pub fn owner_log(generations: &Path) -> PathBuf {
     generations.join(OWNER_LOG)
 }
 
-/// past this, the log starts again, its last lines kept beside it as `ingest.log.1`.
+/// past this, the log starts again, the whole of it kept beside it as `ingest.log.1` in place of
+/// the one kept before.
 const OWNER_LOG_BYTES: u64 = 1 << 20;
 
 shikumi_closed::closed_set! {
@@ -1745,7 +1762,7 @@ fn open_log(log: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// runs `building`, the build's setup and its engine's build, beside `register`, the worktree's
-/// registration, which the engine's roots wait for on their own. planning never waits for the
+/// registration, which the engine waits for on its own. the build's setup never waits for the
 /// registration's commit.
 async fn beside_registration<T>(
     register: impl Future<Output = Result<(), RustError>>,
@@ -3052,10 +3069,10 @@ mod tests {
         }
     }
 
-    // a build's planning starts while its worktree's registration is held open, as by a committer
-    // that hasn't run it yet, and the build still ends with the registration's outcome.
+    // a build's setup starts while its worktree's registration is held open, as by a committer that
+    // hasn't run it yet, and the build still ends with the registration's outcome.
     #[test]
-    fn planning_starts_while_the_worktree_s_registration_is_held_open() {
+    fn setup_starts_while_the_worktree_s_registration_is_held_open() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
@@ -3073,7 +3090,7 @@ mod tests {
                 Ok(())
             }
         };
-        // the registration is let go after a second, or as soon as planning has started.
+        // the registration is let go after a second, or as soon as the setup has started.
         let watching = {
             let planned = std::sync::Arc::clone(&planned);
             async move {

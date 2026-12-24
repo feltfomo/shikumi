@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Word",
+  "description": "what a build said it could see.",
+  "type": "object",
+  "properties": {
+    "more": {
+      "description": "how many more there were.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "sandboxed": {
+      "description": "whether the build saw what a daemon's sandbox shows and nothing else, which it did exactly\nwhen `unlike` is empty.",
+      "type": "boolean"
+    },
+    "schema": {
+      "$ref": "#/$defs/Schema"
+    },
+    "unlike": {
+      "description": "each way its view differed, the first few of them.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Difference"
+      }
+    },
+    "version": {
+      "$ref": "#/$defs/WordVersion"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "version",
+    "sandboxed",
+    "unlike",
+    "more"
+  ],
+  "$defs": {
+    "Difference": {
+      "description": "one way a build's view differed from a daemon's sandbox.",
+      "type": "object",
+      "properties": {
+        "at": {
+          "description": "where it is: a directory, a mount point, a path, an interface's name or a file it couldn't\nread.",
+          "$ref": "#/$defs/Text"
+        },
+        "what": {
+          "$ref": "#/$defs/What"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "what",
+        "at"
+      ]
+    },
+    "Schema": {
+      "type": "string",
+      "enum": [
+        "shikumi.witness"
+      ]
+    },
+    "Text": {
+      "description": "non-blank text",
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "What": {
+      "description": "which way, by the name [`shikumi_witness::Unlike`] gives it.",
+      "type": "string",
+      "enum": [
+        "working-directory",
+        "processes",
+        "users",
+        "interface",
+        "mount",
+        "added",
+        "unread"
+      ]
+    },
+    "WordVersion": {
+      "type": "object",
+      "properties": {
+        "major": {
+          "const": 1
+        },
+        "minor": {
+          "const": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "major",
+        "minor"
+      ]
+    }
+  }
+}

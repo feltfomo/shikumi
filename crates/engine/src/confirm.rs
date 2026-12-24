@@ -118,7 +118,8 @@ pub(crate) async fn confirm<T: StoreTransport + Send + Sync + 'static>(
         Some(owned) if engine.store.local() => Some(owned.pool()?),
         _ => None,
     };
-    let (_, answer) = engine
+    let listed = listed_by_nodes(engine, action).await?;
+    let (derived, answer) = engine
         .run_derivation(
             crate::derive::Deriving {
                 unit: &unit,
@@ -133,16 +134,63 @@ pub(crate) async fn confirm<T: StoreTransport + Send + Sync + 'static>(
                 tokens: pool
                     .as_deref()
                     .map(|pool| (pool, engine.cores.get() as usize)),
+                listed,
+                again: true,
             },
             &hold,
             trace,
             &mut chain,
             move |write, built| {
-                Ok(write
-                    .confirm(&family, &[(asserted, built.facts.nar_hash)])?
-                    .remove(0))
+                // a build that can't vouch for its own output vouches for no other.
+                if built.facts.provenance != Provenance::Built {
+                    return Ok(None);
+                }
+                Ok(Some(
+                    write
+                        .confirm(&family, &[(asserted, built.facts.nar_hash)])?
+                        .remove(0),
+                ))
             },
         )
         .await?;
+    let answer = answer.unwrap_or_else(|| Confirmation::Unvouched {
+        why: derived.unvouched.map_or_else(
+            || "something it was built from isn't confirmed itself".to_owned(),
+            |why| why.to_string(),
+        ),
+    });
     Ok((answer, hold))
+}
+
+/// every recorded output reached from `action`'s inputs through paths nothing recorded, such as the
+/// nodes it reads and the nodes those name. a node says nothing of itself in the store, so a
+/// toolchain is walked too, one batched query a level of what it refers to. a confirmation is no
+/// part of a build a person waits for.
+async fn listed_by_nodes<T: StoreTransport + Send + Sync + 'static>(
+    engine: &Core<T>,
+    action: &shikumi_action::Action,
+) -> Result<Vec<StorePath>, EngineError> {
+    let mut seen = action.inputs().clone();
+    let mut level: Vec<StorePath> = seen.iter().cloned().collect();
+    let mut listed = Vec::new();
+    while !level.is_empty() {
+        let (recorded, unrecorded): (Vec<StorePath>, Vec<StorePath>) = engine
+            .cache
+            .database
+            .read_blocking(move |read| {
+                let known = read.outputs(&level)?;
+                Ok(level.into_iter().partition(|path| known.contains_key(path)))
+            })
+            .await?;
+        listed.extend(recorded);
+        level = engine
+            .store
+            .query_path_info(&unrecorded)
+            .await?
+            .into_iter()
+            .flat_map(|info| info.references)
+            .filter(|path| seen.insert(path.clone()))
+            .collect();
+    }
+    Ok(listed)
 }

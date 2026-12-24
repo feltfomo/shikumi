@@ -71,6 +71,7 @@ mod tests {
             command: "nix copy".to_owned(),
             status,
             stderr: String::new(),
+            openings: Box::default(),
         }
     }
 

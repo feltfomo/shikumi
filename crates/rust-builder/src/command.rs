@@ -67,11 +67,12 @@ pub struct Compile {
     pub rpath: Option<Rpath>,
 }
 
-/// the rpath the toolchain's wrapped linker gives a link that names no library of its own, and
-/// the variable that turns the wrapper's own search off. the wrapper (nixpkgs' bintools
-/// ld-wrapper) otherwise starts a `realpath -s` for every `-L` directory of every link, and keeps
-/// only the store directories holding a library the link names. with no build script's library
-/// or directory in a link, those are the toolchain's own, the same for every link.
+/// the rpath the toolchain's wrapped linker gives a link that names no library of its own, and the
+/// variable that turns the wrapper's own search off. the wrapper (nixpkgs 26.11,
+/// pkgs/build-support/bintools-wrapper/ld-wrapper.sh) otherwise starts a `realpath -s` for every
+/// `-L` directory of every link, and keeps only the store directories holding a library the link
+/// names. with no build script's library or directory in a link, those are the toolchain's own, the
+/// same for every link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rpath {
     pub switch: String,

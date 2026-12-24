@@ -1,10 +1,9 @@
 //! a unit built as a derivation while something collects garbage between its steps. the engine adds
 //! the unit's `.drv`, builds it and reads its output back to re-address it, and each step can run
 //! on a different daemon connection or, on the CLI, in a different process. a path is safe between
-//! two steps only if something the build keeps alive roots it there, so this probe retires every
-//! idle pooled connection and deletes the `.drv` right after it's added, and does the same to the
-//! output right after it's built. a build that only had the adding or building connection's
-//! temporary root on either path loses it, and fails.
+//! two steps only if something the build keeps alive roots it there, so this probe deletes the
+//! `.drv` right after it's added and the output right after it's built. a build that only had the
+//! adding or building connection's temporary root on either path loses it, and fails.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -180,6 +179,7 @@ struct Written {
     name: StoreName,
     system: String,
     busybox: StorePath,
+    witness: StorePath,
 }
 
 impl Plan for Written {
@@ -204,6 +204,7 @@ impl Plan for Written {
             Writes::File,
             &self.system,
             program,
+            self.witness.clone(),
         )
         .arg("sh")
         .arg("-c")
@@ -249,6 +250,7 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
         name,
         system: system.to_owned(),
         busybox: tools.busybox.clone(),
+        witness: tools.witness.clone(),
     });
     let built = engine
         .build(

@@ -57,6 +57,7 @@ impl WorkerStore {
             Err(self.failed(
                 "build a derivation it was sent",
                 vec![result_line(drv.path().base_name(), &result)],
+                Box::default(),
             ))
         }
     }

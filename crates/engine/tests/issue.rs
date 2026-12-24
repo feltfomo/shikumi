@@ -130,6 +130,7 @@ impl Plan for Together {
                 package: self.store.busybox.clone(),
                 path: "bin/busybox".to_owned(),
             },
+            self.store.busybox.clone(),
         )
         .arg("sh")
         .arg("-c")

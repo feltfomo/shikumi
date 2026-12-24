@@ -1,10 +1,8 @@
 //! early cutoff through re-addressing, checked against the daemon end to end: a unit A, a unit B
 //! that names A's re-addressed output, and rebuilds of A that keep or change its bytes.
 //!
-//! every value the cases compare comes from the daemon or from a measurement. that's whether a
-//! path is valid before anything builds it, the paths a build reports, and the NAR bytes a re-add
-//! read and sent. nothing is inferred from what re-addressing is meant to do, so a broken step
-//! fails a check rather than passing one it never reached.
+//! every value the cases compare comes from the daemon or from a measurement, and none is inferred
+//! from what re-addressing is meant to do.
 
 use std::collections::BTreeSet;
 
@@ -117,7 +115,7 @@ impl<T: StoreTransport> Feed<'_, T> {
             report.push(case, check, expected, "not re-addressed");
             return Ok(output.clone());
         }
-        // the daemon built it in its sandbox, so it's recorded built, as its producer would.
+        // the daemon built it in its sandbox, as the case's machine is set, so it's recorded built.
         record_built(self.database, std::slice::from_ref(&info)).await?;
         let readdressed = readdress(
             self.store,
@@ -480,8 +478,6 @@ pub(crate) async fn shared<T: StoreTransport>(
         None,
     )?;
     store.add_derivations(&[&drv]).await?;
-    // nothing roots it, so this run's daemon has to build it. a store no run used never held it,
-    // and an earlier run's closing collection took it.
     report.push(
         CASE,
         "output before its build",

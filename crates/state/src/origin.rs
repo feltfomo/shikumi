@@ -11,7 +11,7 @@ shikumi_closed::closed_set! {
         /// this machine produced or reused the output some way it can't vouch for.
         Asserted => { meaning: "this machine made or reused it some way it can't vouch for" },
         /// a daemon built the derivation, and nothing says it sandboxed the build, or one the build
-        /// rests on.
+        /// rests on. only an older Shikumi writes it.
         Unshown => { meaning: "built by a daemon, sandbox unshown" },
         /// a daemon built the derivation, the build said it ran sandboxed, and so did everything it
         /// was built from.
@@ -29,8 +29,9 @@ impl Origin {
         inputs.into_iter().fold(self, Self::min)
     }
 
-    /// what an output recorded with `provenance` is worth to what's built from it. a daemon's build
-    /// is recorded built whether or not it said it was sandboxed, so that's all built shows.
+    /// what an output recorded with `provenance` is worth to what's built from it, by its record
+    /// alone. an older Shikumi recorded every daemon's build as built, with nothing to say it was
+    /// sandboxed, so that's all built shows.
     pub fn of_output(provenance: Provenance) -> Self {
         match provenance {
             Provenance::Asserted => Self::Asserted,

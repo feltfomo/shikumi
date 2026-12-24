@@ -10,7 +10,7 @@ How it works: [execution](../architecture/execution.md).
 | Executor | Runs | Its outputs |
 | --- | --- | --- |
 | The owned sandbox | the edit loop on a developer's machine | asserted, local only |
-| One derivation per unit | confirmation, CI, the push path and remote builders | built, shareable |
+| One derivation per unit | confirmation, CI, the push path and remote builders | built and shareable where the build says it ran in a sandbox |
 
 | Capability | Status |
 | --- | --- |
@@ -44,12 +44,11 @@ derivations aren't provided.
 
 ## Never waiting on the store for what it made
 
-A build in the owned sandbox asks the daemon nothing before it returns, but for two things: adding a
-source one of its units may list, and adding the source a placed program names, so the program is
-ready to run. What it makes and downloads goes to Shikumi's cache, read and written without the
-daemon. It reaches the store only when something asks the store for it: what a placed program names,
-which the worktree's ingest owner adds and roots, a unit built as a derivation, for its inputs, or a
-confirmation.
+A build in the owned sandbox asks the daemon nothing before it returns, but to add the source a
+placed program names, so the program is ready to run. What it makes and downloads goes to Shikumi's
+cache, read and written without the daemon. It reaches the store only when something asks the store
+for it: what a placed program names, which the worktree's ingest owner adds and roots, a unit built
+as a derivation, for its inputs, or a confirmation.
 
 A build of derivations asks the daemon for everything its units read and give.
 

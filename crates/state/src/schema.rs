@@ -25,8 +25,9 @@ const CHANGES: &[&str] = &[
     // - `store_refs` has what each output whose home is the store refers to.
     // - `warm` has each output's last use.
     // - `actions` has each binding: the output a unit's derivation gave, and its `Origin`.
-    // - `gave` names the derivation behind each output, an older one's too, which `actions` forgets
-    //   once a rebuild replaces it. the push reads it.
+    // - `gave` names a derivation behind each output, one whose binding is worth the most, and an
+    //   older one's too, which `actions` forgets once a rebuild replaces it. the push reads it, and
+    //   so does what an input is worth to what's built from it.
     // - `source_reads` has, per key, what each run of it read, with what it gave and when it was
     //   recorded or last reused, which bounds how long a set is kept.
     // - `cached` is where the cache holds each path it's home to, with the stats its copy was

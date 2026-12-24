@@ -43,13 +43,14 @@ entry in `Cargo.lock`, so an edit to any other line of the lock leaves it too. T
 ## The command
 
 `shikumi build` is `shikumi_rust::cli`. It limits the data-parallel pool before anything uses it,
-and runs the process's one current-thread runtime. It plans, scans the sources and makes the plan
-from them while it opens the state database, since none of these needs the store or the others.
+and runs the process's one runtime, with a worker for each core the build may use. It plans, scans
+the sources and makes the plan from them while it opens the state database, since none of these
+needs the store or the others.
 
 A build opens a connection to the local daemon only when something asks the store. In the owned
-sandbox that's a source one of its units may list, or a placed program's own, and most builds ask
-for neither. A build of derivations asks as its walk finds a unit the action index doesn't know, or
-as a [no-op guard](roots-and-state.md#the-no-op-guards) fails.
+sandbox that's a placed program's own source, and most builds ask for none. A build of derivations
+asks as its walk finds a unit the action index doesn't know, or as a [no-op
+guard](roots-and-state.md#the-no-op-guards) fails.
 
 The engine then adds the sources the store lacks that it has to hold, and builds. It roots what it
 built in the workspace's next generation before the build's hold goes, unless the newest generation

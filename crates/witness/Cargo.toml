@@ -1,0 +1,20 @@
+[package]
+name = "shikumi-witness"
+version = "0.1.0"
+description = "The program every derivation starts with: it says what the build could see, then becomes the unit's own"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+shikumi-closed.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+shikumi-testing.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

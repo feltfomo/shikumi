@@ -16,6 +16,7 @@ contract a build's every reader shares, so its lines are described here.
 | Toolchain context `shikumi.toolchain-context` | JSON with a schema, `toolchain-context.schema.json` version 1.0, unpublished | `shikumi-registry`'s producer, from the catalog | backends and shells, once they exist | Current |
 | Build trace | JSON lines with a schema, `trace.schema.json` version 15.11, which reads 15.0 to 15.11, each minor additive | core | benchmarks, profiling tools | Current |
 | Additions journal | JSON lines with a schema, `journal.schema.json` version 1.0, beside a build's trace with `.added` after its name, appended as each store path is added and removed once the trace is written | core | `shikumi-bench journal`, which lists the store paths a build ended before it wrote its trace added | Current |
+| A build's own word `shikumi.witness` | one line of JSON with a schema, `witness.schema.json` version 1.0, the first line of every derivation's log | `shikumi-witness`, which every derivation starts with | the engine, which reads what vouches for a build's output from it | Current |
 | Cache manifest | JSON with a schema | core | core on other machines | Accepted target |
 | Benchmark record | JSON lines with a schema, `record.schema.json` version 18.8, which reads 14.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims | Current |
 | Operation counts | JSON lines with a schema, `counts.schema.json` version 1.2, which reads 1.0 | benchmark harness | the bar's verdict, every report of a build's filesystem, mount and connection work | Current |
@@ -26,11 +27,12 @@ contract a build's every reader shares, so its lines are described here.
 | Conformance report `shikumi.conformance.report` | JSON with a schema, `report.schema.json` version 1.0 | conformance harness | the gate's conformance VMs, the platform matrix's guest | Current |
 | Machine result `shikumi.platforms.result` | JSON with a schema, `result.schema.json` version 1.0 | platform matrix | `shikumi-platform run`, which judges each machine from it | Current |
 
-Fifteen contracts are current:
+Sixteen contracts are current:
 
 - the six benchmark contracts, with their schemas in `bench/schema/`;
 - the build trace and the additions journal, owned by `shikumi-trace` with their schemas in
   `crates/trace/schema/`;
+- a build's own word, read in `shikumi-action` with its schema in `crates/action/schema/`;
 - the registry document, the serialized declarations, each evaluation's answer and the toolchain
   context, with their schemas in `crates/registry/schema/`;
 - the lock, with its schemas in `crates/lock/schema/`;

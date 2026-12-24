@@ -80,6 +80,7 @@ value beside the daemon's for every check.
 | confirmation | an asserted output rebuilt in its own family with its bytes is confirmed |
 | fallback | where the kernel refuses a user namespace, the engine falls back to derivations |
 | Ctrl-C | an interrupted build leaves no process running and no root |
+| daemon settings | an output is built here only where the restarted daemon sandboxes its build |
 | trust | the daemon reports the user as untrusted |
 
 The details each check holds:
@@ -121,6 +122,11 @@ The details each check holds:
   and gives the same outputs.
 - **Ctrl-C.** A build interrupted while a unit runs, through either executor, leaves none of the
   unit's processes running, and the output its build held isn't a root.
+- **Daemon settings.** On the CLI's machine, after everything else, the daemon is restarted
+  sandboxed, unsandboxed, `relaxed`, with a file added to its sandbox and with a symlink added.
+  Each time, what the restarted daemon reads the setting as is checked first. A build's outputs are
+  built here only where it was sandboxed with nothing added. Otherwise the build and a confirmation
+  both say why. A Rust workspace builds without a sandbox.
 - **Trust.** The daemon reports the user as untrusted on the socket and on the far side of `ssh-ng`.
 
 The owned sandbox binds its inputs from the machine's own store, so the sandboxed fetch and the

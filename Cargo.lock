@@ -722,9 +722,11 @@ version = "0.1.0"
 dependencies = [
  "schemars",
  "serde",
+ "serde_json",
  "shikumi-contract",
  "shikumi-derivation",
  "shikumi-trace",
+ "shikumi-witness",
 ]
 
 [[package]]
@@ -786,6 +788,7 @@ dependencies = [
  "shikumi-testing",
  "shikumi-transport",
  "shikumi-tree",
+ "shikumi-witness",
  "tempfile",
  "tokio",
 ]
@@ -831,6 +834,7 @@ dependencies = [
  "shikumi-trace",
  "shikumi-transport",
  "shikumi-tree",
+ "shikumi-witness",
  "tempfile",
  "tokio",
 ]
@@ -885,6 +889,7 @@ dependencies = [
  "shikumi-trace",
  "shikumi-transport",
  "shikumi-tree",
+ "shikumi-witness",
  "tempfile",
  "tokio",
 ]
@@ -1163,6 +1168,7 @@ dependencies = [
  "shikumi-parallel",
  "shikumi-testing",
  "shikumi-tree",
+ "shikumi-witness",
  "tempfile",
  "tokio",
 ]
@@ -1173,6 +1179,16 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "rustix",
+ "shikumi-testing",
+ "tempfile",
+]
+
+[[package]]
+name = "shikumi-witness"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "shikumi-closed",
  "shikumi-testing",
  "tempfile",
 ]

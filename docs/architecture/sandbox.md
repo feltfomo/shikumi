@@ -155,6 +155,26 @@ in its run directory. An action records which it writes, a directory or a file, 
 a file is built as its own derivation, which the build says. The Rust backend's actions all write
 directories.
 
+## What a build says of its sandbox
+
+A derivation's build judges its own view, since its daemon says nothing of it. It saw a daemon's
+sandbox when it works in `/build`, is process 1 of those it can see, can name no user but its own,
+has no network interface but its own loopback, sees no mount a daemon's sandbox doesn't make, and
+finds no name in the sandbox's own directories that the sandbox doesn't put there. The line names
+each way the view differs, the first 16 of them, with where.
+
+An output built with a path an administrator added to the daemon's sandbox is asserted, whether or
+not its unit read there. A daemon mounts an added file or directory, and copies an added symlink,
+which shows only as a name. The names are read once nothing else differs, since a build with no
+sandbox would list its machine's whole store.
+
+The line can't tell what a build did, only what it could see. It also can't tell:
+
+- whether a store path was added, mounted or as a symlink, since each input is there the same way;
+- what an administrator put at a path every sandbox has, such as `/bin/sh`, or in `/build`;
+- whether a file it was shown had been changed first;
+- whether system calls were limited.
+
 ## Availability
 
 Unprivileged user namespaces aren't everywhere.

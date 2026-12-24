@@ -1,7 +1,7 @@
 //! one daemon connection, from its handshake to its close, and the pool that bounds how many are
 //! open. docs/architecture/store-transport.md says when a connection is reused or closed.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -23,55 +23,13 @@ use super::wire::{
     STDERR_READ, STDERR_RESULT, STDERR_START_ACTIVITY, STDERR_STOP_ACTIVITY, STDERR_WRITE, op,
     version_word,
 };
+use crate::logs::Logs;
 use crate::options::{SetOptions, Told};
-use crate::{BuildLog, TransportError, Trust};
+use crate::{TransportError, Trust};
 
 /// how many of the daemon's last log lines an error carries.
 const LOG_LINES: usize = 25;
 
-/// what the builders of one request's targets printed, each by its target's `.drv`, as the daemon
-/// writes the path. a build of anything else the request needed isn't kept.
-#[derive(Debug, Default)]
-pub(crate) struct Logs {
-    of: HashMap<String, BuildLog>,
-    /// the target each of the daemon's running build activities is of.
-    running: HashMap<u64, String>,
-}
-
-impl Logs {
-    pub(crate) fn of(targets: impl IntoIterator<Item = String>) -> Self {
-        Self {
-            of: targets
-                .into_iter()
-                .map(|target| (target, BuildLog::default()))
-                .collect(),
-            running: HashMap::new(),
-        }
-    }
-
-    /// a build activity `id` started for `derivation`. a target built twice in one request, as one
-    /// whose output is checked, keeps its last build's log, which is the one its answer is of.
-    fn started(&mut self, id: u64, derivation: String) {
-        if let Some(log) = self.of.get_mut(&derivation) {
-            *log = BuildLog::default();
-            self.running.insert(id, derivation);
-        }
-    }
-
-    fn line(&mut self, id: u64, line: &str) {
-        if let Some(log) = self
-            .running
-            .get(&id)
-            .and_then(|derivation| self.of.get_mut(derivation))
-        {
-            log.push(line);
-        }
-    }
-
-    pub(crate) fn take(&mut self, derivation: &str) -> BuildLog {
-        self.of.remove(derivation).unwrap_or_default()
-    }
-}
 /// big enough that a NAR goes out in few writes, small enough to cost nothing per connection.
 const BUFFER: usize = 64 * 1024;
 
@@ -169,6 +127,7 @@ impl Reader {
                         operation,
                         message,
                         log: self.log.drain(..).collect(),
+                        openings: logs.openings(),
                     });
                 }
                 STDERR_NEXT => {
@@ -536,7 +495,9 @@ impl Connection {
     }
 }
 
-/// at most `limit` connections, opened when first needed and kept for the next operation.
+/// connections kept for the next operation. at most `limit` operations run at once, each on one of
+/// its own. opening the pool fills it ahead, with one more than that, and a hold's connection takes
+/// no slot.
 #[derive(Debug)]
 pub(crate) struct Pool {
     endpoint: Endpoint,
@@ -683,8 +644,7 @@ impl Pool {
     /// a connection that leaves the pool for good and takes no slot, for a hold. the hold keeps it
     /// for as long as the caller keeps the hold, and a slot held that long could starve every
     /// operation. an idle one is taken if there is one. a new connection costs a handshake on the
-    /// path of whatever asked, and on a socket-activated daemon a process of its own. the pool
-    /// opens another when an operation next needs one.
+    /// path of whatever asked. the pool opens another when an operation next needs one.
     pub(crate) async fn take_unpooled(&self) -> Result<Connection, TransportError> {
         self.idle_or_new().await
     }

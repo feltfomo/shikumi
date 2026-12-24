@@ -51,8 +51,8 @@ pub const RELEASED: &str = "shikumi-rust-builder: metadata released";
 ///
 /// - the tool's start and exit, as two decimal readings of the monotonic clock in nanoseconds,
 ///   the clock every process on the machine shares, which the engine's trace reads too;
-/// - the builder's own steps around the tool, each `name=<end>` on the same clock, which a
-///   measurement reads and the trace doesn't;
+/// - the builder's own steps around the tool, each `name=<end>` on the same clock, which
+///   the trace reads as parts of the unit's setup;
 /// - for a run that released a fused pair's metadata, [`RELEASE`]`=<read>:<released>`;
 /// - for a tool that exited with success, [`FINISHED`] alone.
 pub const TOOL_RAN: &str = "shikumi-rust-builder: tool ran";
@@ -78,8 +78,8 @@ pub fn monotonic_ns() -> u64 {
 }
 
 shikumi_closed::closed_set! {
-    /// a step of the builder's own work around rustc, by the name its [`TOOL_RAN`] line gives it,
-    /// in the order a compile takes them.
+    /// a step of the builder's own work around its tool, by the name its [`TOOL_RAN`] line gives
+    /// it, in the order a compile takes them.
     pub enum BuilderStep (name: &'static str) {
         /// from the builder's exec to its compile.
         Start => { name: "start" },

@@ -6,7 +6,7 @@ use serde_json::Value;
 
 /// the build activity's type, `actBuild` in Lix 2.95.4's `lix/libutil/logging.hh`. its first
 /// field is the derivation's path.
-const ACT_BUILD: u64 = 105;
+pub const ACTIVITY_BUILD: u64 = 105;
 
 /// a substitution's activity type, `actSubstitute` in the same file. its first field is the store
 /// path fetched.
@@ -17,7 +17,7 @@ const LEVEL_INFO: u64 = 3;
 
 /// the build log line's result type, `resBuildLogLine` in the same file. its one field is the
 /// line.
-const RESULT_LOG_LINE: u64 = 101;
+pub const RESULT_BUILD_LOG_LINE: u64 = 101;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
@@ -36,7 +36,7 @@ pub enum Event {
         id: u64,
         text: String,
     },
-    /// an internal-json line nothing here times or shows, as Nix wouldn't have printed it.
+    /// an internal-json line nothing here times or shows.
     Other,
 }
 
@@ -56,7 +56,7 @@ pub fn event(line: &[u8]) -> Option<Event> {
     let first_text = || first_field(&object).map(str::to_owned);
     let action = object.get("action").and_then(Value::as_str)?;
     let event = match (action, number("id"), number("type")) {
-        ("start", Some(id), Some(ACT_BUILD)) => match first_text() {
+        ("start", Some(id), Some(ACTIVITY_BUILD)) => match first_text() {
             Some(derivation) => Event::BuildStart { id, derivation },
             None => Event::Other,
         },
@@ -65,7 +65,7 @@ pub fn event(line: &[u8]) -> Option<Event> {
             None => Event::Other,
         },
         ("stop", Some(id), _) => Event::Stop { id },
-        ("result", Some(id), Some(RESULT_LOG_LINE)) => match first_text() {
+        ("result", Some(id), Some(RESULT_BUILD_LOG_LINE)) => match first_text() {
             Some(text) => Event::LogLine { id, text },
             None => Event::Other,
         },
@@ -103,7 +103,7 @@ pub fn plain(line: &[u8]) -> Option<String> {
     let number = |name: &str| object.get(name).and_then(Value::as_u64);
     match text("action")? {
         "msg" => text("msg").map(|msg| format!("{msg}\n")),
-        "result" if number("type") == Some(RESULT_LOG_LINE) => {
+        "result" if number("type") == Some(RESULT_BUILD_LOG_LINE) => {
             first_field(&object).map(|line| format!("{line}\n"))
         }
         "start" if number("level").is_some_and(|level| level <= LEVEL_INFO) => text("text")
@@ -113,9 +113,9 @@ pub fn plain(line: &[u8]) -> Option<String> {
     }
 }
 
-/// what Nix prints for `event` without internal-json, ending in a newline. a message is shown as
-/// it is. a build's log line is shown under the name `running` gives its build. a log line whose
-/// build `running` doesn't know, and any other event, shows nothing.
+/// what the gate and the bench show for `event`, ending in a newline. a message is shown as it is.
+/// a build's log line is shown under the name `running` gives its build. a log line whose build
+/// `running` doesn't know, and any other event, shows nothing.
 pub fn shown<'a>(event: &Event, running: impl FnOnce(u64) -> Option<&'a str>) -> Option<String> {
     match event {
         Event::Message(msg) => Some(format!("{msg}\n")),

@@ -1,7 +1,6 @@
 //! one store type over both transports, so the engine's whole build is compiled once for the
 //! harness's raw stores and once under each wrapper, not once per transport. each operation still
-//! runs on the transport the run chose. a build instantiated per transport was the conformance
-//! binary's longest codegen unit.
+//! runs on the transport the run chose.
 
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;

@@ -95,6 +95,7 @@ impl Plan for Graph {
                 package: StorePath::from_base_name(PROGRAM).map_err(|e| e.to_string())?,
                 path: "bin/program".to_owned(),
             },
+            StorePath::from_base_name(PROGRAM).map_err(|e| e.to_string())?,
         );
         for input in inputs {
             action = action.input(input.clone());
@@ -817,6 +818,119 @@ fn built_with(slots: usize, store: MemoryStore) -> (BTreeSet<StorePath>, BTreeSe
             .unwrap();
     });
     (store.derivation_paths(), store.told())
+}
+
+/// what one build of a two-unit chain came to in a database of its own: each unit's origin, whether
+/// its output's record says built, and what the build warned of.
+struct Vouched {
+    origins: Vec<shikumi_state::Origin>,
+    built: Vec<bool>,
+    warnings: Vec<String>,
+}
+
+fn vouched(store: &Arc<MemoryStore>) -> Vouched {
+    let directory = tempfile::tempdir().unwrap();
+    let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+    let plan = Arc::new(Graph::chain(2));
+    runtime().block_on(async {
+        let (engine, _) = Engine::new(
+            store.clone(),
+            database.clone(),
+            config(
+                StoreDir::default(),
+                directory.path(),
+                NonZeroUsize::MIN,
+                Choice::Derivations,
+            ),
+        )
+        .await
+        .unwrap();
+        let trace = Arc::new(Trace::start());
+        let built = engine
+            .build(plan.clone(), &trace, shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        let outputs: Vec<StorePath> = built.units.iter().map(|unit| unit.output.clone()).collect();
+        let first = plan.action(0, &[]).unwrap();
+        let second = plan.action(1, &outputs[..1]).unwrap();
+        let drvs = [first, second].map(|action| {
+            let drv = action.derivation(&StoreDir::default()).unwrap();
+            drv.path().clone()
+        });
+        let (origins, records) = database
+            .read(|read| Ok((read.origins(&drvs)?, read.outputs(&outputs)?)))
+            .unwrap();
+        Vouched {
+            origins: drvs.iter().map(|drv| origins[drv]).collect(),
+            built: outputs
+                .iter()
+                .map(|output| records[output].facts.provenance == shikumi_state::Provenance::Built)
+                .collect(),
+            warnings: built.warnings,
+        }
+    })
+}
+
+/// a word naming one difference, at `at`.
+fn unlike(at: &str) -> String {
+    shikumi_witness::line(&[(shikumi_witness::Unlike::Mount, at.to_owned())])
+}
+
+// a unit the store built, whose build said it was sandboxed, is built here, and so is what's built
+// from it.
+#[test]
+fn a_sandboxed_build_s_output_is_built_here() {
+    use shikumi_state::Origin::Here;
+    let vouched = vouched(&holding_program());
+    assert_eq!(vouched.origins, [Here, Here]);
+    assert_eq!(vouched.built, [true, true]);
+    assert_eq!(vouched.warnings, Vec::<String>::new());
+}
+
+// a build that could see past its sandbox, one that said nothing, and one the store never ran for
+// this request each leave their outputs asserted. the build says so once, with the reason.
+#[test]
+fn a_build_that_does_not_vouch_for_itself_leaves_its_output_asserted() {
+    use shikumi_state::Origin::Asserted;
+    let seeing = holding_program();
+    seeing.says(Some(&unlike("/etc/planted")));
+    let silent = holding_program();
+    silent.says(None);
+    let had = holding_program();
+    vouched(&had);
+    for (store, why) in [
+        (&seeing, "/etc/planted was mounted in it"),
+        (&silent, "its build said nothing of what it could see"),
+        (&had, "the store had it already"),
+    ] {
+        let vouched = vouched(store);
+        assert_eq!(vouched.origins, [Asserted, Asserted], "{why}");
+        assert_eq!(vouched.built, [false, false], "{why}");
+        assert!(
+            matches!(&vouched.warnings[..], [one] if one.contains(why)
+                && one.starts_with("the outputs of u0 and 1 other unit can't be shared yet")),
+            "{:?}",
+            vouched.warnings
+        );
+    }
+}
+
+// only the first line is a build's word. a unit's program that prints the same words after a build
+// that saw more than its sandbox changes nothing, and nor does one that prints them after nothing.
+#[test]
+fn a_program_that_prints_the_word_itself_vouches_for_nothing() {
+    let sandboxed = shikumi_witness::line(&[]);
+    for word in [
+        Some(unlike("/etc/planted")),
+        Some("a program's own line".to_owned()),
+    ] {
+        let store = holding_program();
+        store.says(word.as_deref());
+        let action = Graph::chain(2).action(0, &[]).unwrap();
+        let drv = action.derivation(&StoreDir::default()).unwrap();
+        store.prints(drv.path(), &[sandboxed.trim_end()]);
+        assert_eq!(vouched(&store).built, [false, false], "{word:?}");
+    }
 }
 
 // what a derivation's builder printed, such as its compiler's warnings, comes back with the build

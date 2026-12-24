@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use shikumi_derivation::{
-    Derivation, FixedHash, Hashing, Ingestion, Leaf, Outputs, References, Sha256, SourceAddress,
-    StoreDir, StoreName, StorePath, dump_tree,
+    FixedHash, Hashing, Ingestion, Leaf, Outputs, References, Sha256, SourceAddress, StoreDir,
+    StoreName, StorePath, dump_tree,
 };
 use shikumi_engine::{Input, Tree};
 use shikumi_parallel::rayon::prelude::*;
@@ -188,8 +188,7 @@ struct Nar {
     size: u64,
 }
 
-/// every package a plan builds, scanned and addressed, which needs no store, so a build scans
-/// while it connects.
+/// every package a plan builds, scanned and addressed, which needs no store.
 #[derive(Debug)]
 pub(crate) struct Sources {
     /// each registry crate's download, by package id.
@@ -1135,14 +1134,16 @@ pub fn download(
         .map_err(|e| RustError::Lock(format!("{name} {version}'s checksum: {e}")))?;
     let store_name = StoreName::new(format!("{name}-{version}.crate"))
         .map_err(|e| RustError::Store(e.to_string()))?;
-    let mut drv = Derivation::new(
+    let mut drv = shikumi_action::witnessed(
+        dir,
+        &toolchain.witness,
         store_name,
         Outputs::Fixed(FixedHash {
             ingestion: Ingestion::Flat,
             sha256,
         }),
-        toolchain.system.clone(),
-        format!("{}/bin/curl", dir.display(&toolchain.curl)),
+        &toolchain.system,
+        &format!("{}/bin/curl", dir.display(&toolchain.curl)),
     );
     let placeholder = shikumi_action::output().placeholder();
     for arg in [

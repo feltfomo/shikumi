@@ -259,3 +259,8 @@ The database's header holds two numbers. A binary opens any database whose compa
 its own, one a later binary added to among them. That number changes only when an older binary could
 misread the database or write it wrong, which starts another generation. The schema's version counts
 the additive changes, each made under the write lock by the first binary that knows it.
+
+A change can also remake every derivation without starting a generation, as when each came to start
+with `shikumi-witness`. Nothing built before is reused then, so a worktree's own directory holds a
+file, `form`, naming the form its derivations last took. The first build of a new form in a worktree
+an older one built in says why it started cold. An older binary neither reads nor writes the file.

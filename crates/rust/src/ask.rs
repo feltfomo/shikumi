@@ -68,8 +68,7 @@ impl Caller {
     }
 }
 
-/// what Cargo and the compiler say of a workspace, which needs no store, so a command can ask it
-/// while it connects.
+/// what Cargo and the compiler say of a workspace, which needs no store.
 #[derive(Debug)]
 pub(crate) struct Asked {
     pub(crate) host: Host,

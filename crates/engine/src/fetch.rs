@@ -222,7 +222,9 @@ fn spec(
     let placed = |text: &str| OsString::from(text.replace(&placeholder, shown));
     let mut env = drv.env().clone();
     env.insert(shikumi_action::OUTPUT.to_owned(), shown.to_owned());
-    let program = PathBuf::from(drv.builder());
+    // the owned sandbox is Shikumi's own, so nothing has to say what the program could see of it.
+    let (program, args) = shikumi_action::unit_program(drv);
+    let program = PathBuf::from(program);
     let mut binds = crate::owned::devices();
     binds.push(Bind {
         source: into.to_owned(),
@@ -234,7 +236,7 @@ fn spec(
             .file_name()
             .map_or_else(|| program.clone().into_os_string(), OsString::from),
         program,
-        args: drv.args().iter().map(|arg| placed(arg)).collect(),
+        args: args.iter().map(|arg| placed(arg)).collect(),
         // a download uses no cores to speak of.
         env: builder::environment(dir, env, 1)
             .into_iter()

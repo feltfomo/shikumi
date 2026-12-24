@@ -1,7 +1,6 @@
-//! the store transport over the Nix CLI. it's the conformance oracle and the fallback that works
-//! wherever a Nix CLI does, so it uses only commands every supported implementation shares and
-//! runs as whatever user starts it. which command serves each operation is in
-//! docs/architecture/store-transport.md.
+//! the store transport over the Nix CLI. it's the conformance oracle, so it uses only commands
+//! every supported implementation shares and runs as whatever user starts it. which command serves
+//! each operation is in docs/architecture/store-transport.md.
 
 mod derivation_json;
 mod hold;
@@ -16,9 +15,10 @@ use shikumi_derivation::{OutputName, Sha256, StoreDerivation, StoreDir, StorePat
 use shikumi_nixlog::Event;
 
 use self::implementation::Dialect;
-use self::process::{Realised, batches, describe, realise, run, stream};
+use self::process::{batches, describe, realise, run, stream};
 use crate::binary_cache::{CacheEntry, Durability, FileCache};
 use crate::jobs::run_all;
+use crate::logs::Logs;
 use crate::nar::{Lazy, Verified};
 use crate::{
     Answer, BuildLog, BuildTarget, Checked, Did, GcRoot, NarReader, PathInfo, SourceNar,
@@ -123,55 +123,61 @@ impl CliStore {
     }
 }
 
-/// what the commands of one call logged.
+/// what one command logged of its targets, read as it comes.
 #[derive(Debug, Default)]
 struct Logged {
-    /// what each derivation's builder printed, by the `.drv`'s path. one no builder ran for has no
-    /// entry.
-    built: HashMap<String, BuildLog>,
+    logs: Logs,
     /// each store path a substituter gave.
     substituted: HashSet<String>,
 }
 
 impl Logged {
-    fn read(&mut self, events: Vec<Event>) {
-        let mut running = HashMap::new();
-        for event in events {
-            match event {
-                Event::BuildStart { id, derivation } => {
-                    self.built.insert(derivation.clone(), BuildLog::default());
-                    running.insert(id, derivation);
-                }
-                Event::LogLine { id, text } => {
-                    if let Some(log) = running.get(&id).and_then(|drv| self.built.get_mut(drv)) {
-                        log.push(&text);
-                    }
-                }
-                Event::SubstituteStart { path } => {
-                    self.substituted.insert(path);
-                }
-                Event::Stop { .. } | Event::Message(_) | Event::Other => {}
-            }
+    fn of(targets: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            logs: Logs::of(targets),
+            substituted: HashSet::new(),
         }
     }
 
-    /// what was done for `target`, and what its builder printed. only its own build's start says it
-    /// was built. a store that logged nothing of it had it, or didn't say.
-    fn of(&mut self, dir: &StoreDir, target: &BuildTarget, outputs: &Outputs) -> (Did, BuildLog) {
-        let derivation = dir.display(&target.derivation).to_string();
-        if let Some(log) = self.built.remove(&derivation) {
-            return (Did::Built, log);
+    fn hear(&mut self, event: Event) {
+        match event {
+            Event::BuildStart { id, derivation } => self.logs.started(id, derivation),
+            Event::LogLine { id, text } => self.logs.line(id, &text),
+            Event::SubstituteStart { path } => {
+                self.substituted.insert(path);
+            }
+            Event::Stop { .. } | Event::Message(_) | Event::Other => {}
         }
-        let substituted = outputs
-            .values()
-            .any(|path| self.substituted.contains(&dir.display(path).to_string()));
-        let did = if substituted {
-            Did::Substituted
-        } else {
-            Did::Had
-        };
-        (did, BuildLog::default())
     }
+}
+
+/// what the commands that `logged` did for `target`, and what its builder printed. only its own
+/// build's start says it was built. a store that logged nothing of it had it, or didn't say.
+fn done_for(
+    logged: &mut [Logged],
+    dir: &StoreDir,
+    target: &BuildTarget,
+    outputs: &Outputs,
+) -> (Did, BuildLog) {
+    let derivation = dir.display(&target.derivation).to_string();
+    if let Some(log) = logged
+        .iter_mut()
+        .find_map(|logged| logged.logs.take(&derivation))
+    {
+        return (Did::Built, log);
+    }
+    let substituted = outputs.values().any(|path| {
+        let path = dir.display(path).to_string();
+        logged
+            .iter()
+            .any(|logged| logged.substituted.contains(&path))
+    });
+    let did = if substituted {
+        Did::Substituted
+    } else {
+        Did::Had
+    };
+    (did, BuildLog::default())
 }
 
 type Outputs = BTreeMap<OutputName, StorePath>;
@@ -210,7 +216,8 @@ impl StoreTransport for CliStore {
         let stdout = run("nix", &args, None).await?;
         let value: serde_json::Value = serde_json::from_slice(&stdout)
             .map_err(|error| TransportError::output(&command, error))?;
-        // CppNix writes a boolean, and older protocol versions leave the field out.
+        // it's a boolean or a number by the implementation, and left out where the daemon didn't
+        // say.
         match value.get("trusted") {
             None | Some(serde_json::Value::Null) => Ok(Trust::Unknown),
             Some(serde_json::Value::Bool(true)) => Ok(Trust::Trusted),
@@ -340,17 +347,21 @@ impl StoreTransport for CliStore {
                     .flatten()
                     .chain(batch.iter().map(|(_, _, arg)| arg.clone()))
                     .collect();
+                let of = batch
+                    .iter()
+                    .map(|(index, _, _)| self.store_dir.display(&targets[*index].derivation));
+                let mut logged = Logged::of(of.map(|path| path.to_string()));
                 async move {
-                    let Realised { paths, events } = realise(&args).await?;
-                    Ok((paths?, events))
+                    let paths = realise(&args, &mut logged).await?;
+                    Ok((paths, logged))
                 }
             })
             .collect();
         let outputs = run_all(self.parallelism, jobs).await?;
         let mut built = vec![Outputs::new(); targets.len()];
-        let mut logged = Logged::default();
-        for (batch, (stdout, events)) in batches.into_iter().zip(outputs) {
-            logged.read(events);
+        let mut logged = Vec::with_capacity(outputs.len());
+        for (batch, (stdout, heard)) in batches.into_iter().zip(outputs) {
+            logged.push(heard);
             let command = "nix-store --realise";
             let text = String::from_utf8_lossy(&stdout);
             let lines: Vec<&str> = text.lines().collect();
@@ -368,7 +379,7 @@ impl StoreTransport for CliStore {
             .iter()
             .zip(built)
             .map(|(target, outputs)| {
-                let (did, log) = logged.of(&self.store_dir, target, &outputs);
+                let (did, log) = done_for(&mut logged, &self.store_dir, target, &outputs);
                 Answer { outputs, did, log }
             })
             .collect())
@@ -383,10 +394,11 @@ impl StoreTransport for CliStore {
                         format!("{}!{output}", self.store_dir.display(&target.derivation))
                     }))
                     .collect();
+                let derivation = self.store_dir.display(&target.derivation).to_string();
+                let mut logged = Logged::of([derivation.clone()]);
                 async move {
-                    let Realised { paths, events } = realise(&args).await?;
-                    match paths {
-                        Ok(_) => Ok((true, events)),
+                    let same = match realise(&args, &mut logged).await {
+                        Ok(_) => true,
                         // a check whose bytes differ fails the command with 104. Lix 2.95.4 exits
                         // 1 with this message instead. the conformance checks hold every
                         // implementation to one of the two.
@@ -394,24 +406,16 @@ impl StoreTransport for CliStore {
                             if status.code() == Some(104)
                                 || stderr.contains("may not be deterministic") =>
                         {
-                            Ok((false, events))
+                            false
                         }
-                        Err(error) => Err(error),
-                    }
+                        Err(error) => return Err(error),
+                    };
+                    let log = logged.logs.take(&derivation).unwrap_or_default();
+                    Ok(Checked { same, log })
                 }
             })
             .collect();
-        let checked = run_all(self.parallelism, jobs).await?;
-        Ok(targets
-            .iter()
-            .zip(checked)
-            .map(|(target, (same, events))| {
-                let mut logged = Logged::default();
-                logged.read(events);
-                let (_, log) = logged.of(&self.store_dir, target, &Outputs::new());
-                Checked { same, log }
-            })
-            .collect())
+        run_all(self.parallelism, jobs).await
     }
 
     /// holds through a store server of the hold's own, which takes a temporary root on each path,

@@ -238,10 +238,9 @@ fn compile(
     let reached = reach(compile, names)?;
     steps.end(BuilderStep::Reach);
     // a daemon's builder gets each library only at its store path, so the builder links each where
-    // rustc reads it, in a directory of its build's own ([`Compile::names_dir`]). the
-    // owned sandbox has bound it there already. rustc 1.99.0 and 1.100.0 hash nothing of where
-    // they read one (`--extern` and `-L` are untracked options) under a derivation, whose runs
-    // start empty.
+    // rustc reads it, in a directory of its build's own ([`Compile::names_dir`]). the owned sandbox
+    // has bound it there already. a derivation's runs start empty, so where a library was read from
+    // decides nothing there.
     for (path, input) in &reached.libraries {
         match fs::symlink_metadata(path) {
             Ok(_) => {}
@@ -484,8 +483,8 @@ fn place_work(
 ///   session, on the session's mount. rustc 1.99.0 and 1.100.0 hard-link each work product
 ///   between their work and the session (`link_or_copy`), 1.100.0 from the previous session too.
 ///   across two mounts every link fails and becomes a copy.
-/// - one without a session works inside `out`, on the output's own mount, which the owned sandbox
-///   binds from disk, so its files rename into place.
+/// - one without a session works inside `out`, on the output's own mount, so its files rename into
+///   place.
 /// - one that stops at its metadata copies its one file and leaves the rest, so its work is
 ///   [`RUSTC_WORK`] in `cwd`, the run's working directory.
 fn work_dirs(
@@ -701,9 +700,7 @@ fn run_build_script(
         .stderr(Stdio::inherit());
     jobserver(&mut command)?;
     let token = token(std::env::var_os("CARGO_MAKEFLAGS"))?;
-    // the script is the tool this run starts, as rustc is a compile's. its own work, a C compile
-    // among it, is what Cargo's run of it costs too. so its exec to its exit is the floor the
-    // path holds the run to, and only the builder's work around it is Shikumi's.
+    // the script is the tool this run starts, timed as rustc is a compile's.
     let started = monotonic_ns();
     let output = command
         .output()
@@ -765,11 +762,9 @@ impl Drop for Token {
     }
 }
 
-/// under the owned sandbox each program the builder runs does so on a token it takes from the
-/// engine's jobserver just before it starts and gives back once it exits. this waits for a token
-/// from the pool `flags` names, `flags` being the value of `CARGO_MAKEFLAGS`. it reads GNU make's
-/// `fifo:` form, the one the owned sandbox gives (`Jobserver::makeflags` in shikumi-engine), and
-/// takes no token where `flags` names no such pool.
+/// waits for a token from the pool `flags` names, the value of `CARGO_MAKEFLAGS`. it reads GNU
+/// make's `fifo:` form, the one the owned sandbox gives (`Jobserver::makeflags` in shikumi-engine),
+/// and takes none where `flags` names no such pool.
 fn token(flags: Option<OsString>) -> Result<Option<Token>, String> {
     let Some(flags) = flags else {
         return Ok(None);

@@ -208,14 +208,10 @@ impl admit::Runner for Nix {
 /// `cores` for everything else its daemon builds, and the flake's derivations honour the
 /// `NIX_BUILD_CORES` that follows from them.
 ///
-/// `cores` is both the slot count and each build's cores, in each build the gate runs. every
-/// build may use every core. the cargo compiles overlap at the start and the kernel shares the
-/// cores between them. the binaries' compile, which most checks wait on, gets every core once
-/// it's alone. with a slot per core, a ready build waits for a slot only when it would have no
-/// core of its own anyway. a declared check's build holds one VM test, whose own cores are its
-/// VMs'.
+/// `cores` is both the slot count and each build's cores, in each build the gate runs. every build
+/// may use every core, and with a slot per core a ready build never waits for a slot while a core
+/// is free. a declared check's build holds one VM test, whose own cores are its VMs'.
 ///
-/// every build names derivations the listing evaluated once, so none evaluates the flake again.
 /// `--keep-going` makes a red gate name every failing check rather than the first. internal-json
 /// lets the gate time each build. Nix takes the last value a setting is given, so the caller's
 /// arguments come last and can still narrow the budget or pick the log's format.

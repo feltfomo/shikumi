@@ -123,6 +123,7 @@ async fn within<R>(
             operation,
             message: format!("no answer in {} ms", deadline.as_millis()),
             log: Vec::new(),
+            openings: Box::default(),
         })
     })
 }
@@ -130,7 +131,7 @@ async fn within<R>(
 /// prints what every process on the machine holds and waits in, for an operation still unanswered
 /// past [`STALL`]. that's each file lock from `/proc/locks`, with the inode and pid that hold or
 /// wait for it, and each process's pid, parent, state, name and kernel wait channel. the run's
-/// user reads all of it, the daemon's workers' included.
+/// user reads all of it but the daemon's workers' wait channels.
 fn stalled(step: &str, operation: &str, number: u64) {
     eprintln!(
         "conformance: {:.3}s op {number} {step} {operation} unanswered for {} s; what the machine holds:",

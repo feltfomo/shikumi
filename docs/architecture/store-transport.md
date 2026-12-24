@@ -29,7 +29,11 @@ the same, and what it printed.
   daemon sends each build's lines under an activity that names its `.drv`, so builds that run
   together don't mix. That holds whatever the daemon's own log settings are.
 
-A failed target still fails the request, in the daemon's words with its last 25 log lines.
+The first line of a derivation's log is [the build's
+own](provenance.md#what-a-build-says-of-itself), which the engine reads and never shows.
+
+A failed target still fails the request, in the daemon's words with its last 25 log lines, less that
+one.
 
 A build holds each log only until its unit is done. What that costs grows with the units building at
 once, never with the plan.
@@ -62,7 +66,7 @@ no connection until it's opened or first used, so a command that needs no daemon
 Opening it opens the three connections a build takes first side by side, two for operations, one
 of which the build's hold keeps for itself, and one for NAR reads, and returns once they're open.
 The rest of the operations pool, a connection for each slot, opens side by side in a task the store
-owns, while the build plans and walks, and ends when the store drops, closing every connection it
+owns, off the build's path, and ends when the store drops, closing every connection it
 was still greeting. An operation that finds no idle connection while that task still has greets
 pending waits for the next one to open rather than greeting its own. So none of the operations a
 build's ready units run at once, nor its hold, nor its first add or re-add, pays a handshake on the

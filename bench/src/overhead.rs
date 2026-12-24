@@ -41,6 +41,8 @@ pub struct Overhead {
     pub environment: NixEnvironment,
     /// the static busybox each unit runs, at `<package>/bin/busybox` in the store.
     pub busybox: PathBuf,
+    /// the package of the program every derivation starts with, a store path.
+    pub witness: PathBuf,
     pub socket: PathBuf,
     pub work_dir: PathBuf,
     /// units run at once, and connections in each of the transport's pools.
@@ -73,11 +75,14 @@ struct Busybox {
     binary: PathBuf,
     /// how long the binary is.
     bytes: NonZeroU64,
+    /// the package of the program each unit's derivation starts with.
+    witness: StorePath,
 }
 
 impl Busybox {
-    /// the busybox at `binary`, `<package>/bin/busybox` in the store.
-    fn at(binary: PathBuf) -> Result<Self, String> {
+    /// the busybox at `binary`, `<package>/bin/busybox` in the store, and the witness package at
+    /// `witness`.
+    fn at(binary: PathBuf, witness: &Path) -> Result<Self, String> {
         let package = StoreDir::default()
             .parse(
                 &binary
@@ -96,6 +101,9 @@ impl Busybox {
             package,
             binary,
             bytes,
+            witness: StoreDir::default()
+                .parse(&witness.to_string_lossy())
+                .map_err(|e| e.to_string())?,
         })
     }
 
@@ -116,6 +124,7 @@ impl Busybox {
                 package: self.package.clone(),
                 path: "bin/busybox".to_owned(),
             },
+            self.witness.clone(),
         );
         Ok(doing(program, does, self))
     }
@@ -344,7 +353,7 @@ struct Setup {
 impl Setup {
     fn new(overhead: &Overhead) -> Result<Self, String> {
         let dir = StoreDir::default();
-        let busybox = Busybox::at(overhead.busybox.clone())?;
+        let busybox = Busybox::at(overhead.busybox.clone(), &overhead.witness)?;
         let choice = match overhead.executor {
             Executor::OwnedSandbox => Choice::Edit,
             Executor::Derivation => Choice::Derivations,
@@ -788,7 +797,11 @@ mod tests {
 
     /// the test busybox, as a fixture runs it.
     fn busybox() -> Busybox {
-        Busybox::at(shikumi_testing::busybox()).unwrap()
+        Busybox::at(
+            shikumi_testing::busybox(),
+            Path::new("/nix/store/0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-witness"),
+        )
+        .unwrap()
     }
 
     // a fan-in unit has to bind what a crate with the same reach binds, so its plan declares

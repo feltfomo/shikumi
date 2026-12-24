@@ -107,6 +107,8 @@ Relaxing one is a design decision, never something a change does on its own.
   generates.
 - `rust-toolchain`: the Rust toolchain package builds, its builder compiled by rustc alone.
 - `rust-builder-lock`: the Rust builder's derivation follows libc's lock entry and no other.
+- `witness-files`: the derivation of the program every derivation starts with follows its own files
+  and no other.
 - `dependency-source`: the dependency builds read only the manifests, the lock and the Cargo
   config.
 

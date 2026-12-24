@@ -1,15 +1,6 @@
-//! the engine against a live daemon:
-//!
-//! - both executors run the same actions and have to give the same bytes;
-//! - an input named in an action is read at its named path under both;
-//! - a derivation's builder sees the cores the engine told it;
-//! - confirmation turns an asserted output built only in its own family and only for the same
-//!   bytes;
-//! - a process the kernel won't let sandbox falls back to derivations that give the same bytes;
-//! - Ctrl-C leaves no process and no temporary root behind.
-//!
-//! the owned sandbox binds its inputs from this machine's store, so its cases run on the socket and
-//! the CLI, whose daemon is this machine's, and not over `ssh-ng`.
+//! the engine against a live daemon. the owned sandbox binds its inputs from this machine's store,
+//! so its cases run on the socket and the CLI, whose daemon is this machine's, and not over
+//! `ssh-ng`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -38,6 +29,8 @@ pub(crate) struct Tools {
     pub(crate) busybox: StorePath,
     /// rustc, unwrapped, at `bin/rustc`.
     pub(crate) rustc: StorePath,
+    /// the program every derivation starts with, from the default toolchain.
+    pub(crate) witness: StorePath,
 }
 
 /// one unit of a plan the cases build.
@@ -118,6 +111,7 @@ impl Cases {
                     Writes::Directory,
                     &self.system,
                     program(&self.tools.busybox, "bin/busybox"),
+                    self.tools.witness.clone(),
                 )
                 .arg("sh")
                 .arg("-c")
@@ -134,6 +128,7 @@ impl Cases {
                 Writes::Directory,
                 &self.system,
                 program(&self.tools.rustc, "bin/rustc"),
+                self.tools.witness.clone(),
             )
             .arg("--crate-name")
             .arg(krate.as_str())
@@ -248,7 +243,8 @@ pub(crate) async fn fixture_crate<T: StoreTransport>(
 }
 
 /// the units every executor builds alike: the overhead fixture's empty output, a chain reading it,
-/// what a builder sees, and a fixture crate at opt-level 0.
+/// what a builder sees, and a fixture crate at opt-level 0. each has to give the same bytes under
+/// every executor.
 fn identity(salt: &Salt, system: &str, tools: &Tools, krate: (String, StorePath)) -> Cases {
     let named = |name: &str| format!("{name}-{}", salt.as_str());
     let (krate, source) = krate;
@@ -273,9 +269,9 @@ fn identity(salt: &Salt, system: &str, tools: &Tools, krate: (String, StorePath)
         ],
         kinds: vec![
             Kind::Shell("{bb} touch $out".to_owned()),
-            // the input at its named path. the owned sandbox binds it there. under a derivation
-            // the program links it there, in the store directory a daemon's sandbox makes
-            // writable to its builder's group, as the Rust builder links a library.
+            // the input is read at its named path under both. the owned sandbox binds it there.
+            // under a derivation the program links it there, in the store directory a daemon's
+            // sandbox makes writable to its builder's group, as the Rust builder links a library.
             Kind::Shell(
                 "[ -e {named} ] || {bb} ln -s {input} {named}; {bb} cat {named} > $out; \
                  echo chain >> $out"

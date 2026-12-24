@@ -127,6 +127,12 @@
             root = ./.;
           };
 
+          # the program every derivation starts with, whatever its backend.
+          witness = import ./nix/witness {
+            inherit pkgs;
+            root = ./.;
+          };
+
           # every Rust release Shikumi builds with. the first is the default, which `shikumi build`
           # builds with unless it's given another, and it's the pinned nixpkgs' own. each later one
           # is rust-lang's release, which that nixpkgs doesn't carry.
@@ -218,6 +224,7 @@
                 inherit (stdenv) cc;
                 bintools = stdenv.cc.bintools;
                 builder = rustBuilder;
+                inherit witness;
                 curl = curl.bin;
                 tar = gnutar;
                 rust-src = release.rustLibSrc;
@@ -346,6 +353,7 @@
           packages = {
             repo-check = repoCheck;
             rust-builder = rustBuilder;
+            inherit witness;
             rust-toolchain = rustToolchain;
             comparison-toolchain = comparisonToolchain;
             inherit conformance shikumi;
@@ -456,6 +464,41 @@
                       --argstr manifest ${./crates/rust-builder/Cargo.toml} \
                       --argstr source ${./crates/rust-builder/src} \
                       --argstr workspace ${./Cargo.toml} --argstr root ${builderCrates}
+                    touch $out
+                  '';
+              witness-files =
+                pkgs.runCommand "witness-files" { nativeBuildInputs = [ nix-unit.packages.${system}.default ]; }
+                  ''
+                    export XDG_CACHE_HOME="$TMPDIR/cache"
+                    tracked=${
+                      lib.fileset.toSource {
+                        root = ./.;
+                        fileset = lib.fileset.unions [
+                          ./Cargo.toml
+                          ./Cargo.lock
+                          ./crates/closed
+                          ./crates/parallel
+                          ./crates/witness
+                        ];
+                      }
+                    }
+                    edited() {
+                      cp -r "$tracked" "copies/$1"
+                      chmod -R u+w "copies/$1"
+                      echo "$3" >> "copies/$1/$2"
+                    }
+                    mkdir copies
+                    edited lock Cargo.lock "# edited"
+                    edited other-crate crates/parallel/src/lib.rs "// edited"
+                    edited own-tests crates/witness/tests/run.rs "// edited"
+                    edited own-program crates/witness/src/main.rs "// edited"
+                    edited taken-crate crates/closed/src/lib.rs "// edited"
+                    edited dependency crates/witness/Cargo.toml "[dependencies.libc]
+                    workspace = true"
+                    nix-unit --eval-store "$TMPDIR/store" --option store "$TMPDIR/store" \
+                      ${sourceOf ./nix/witness}/tests.nix --argstr nixpkgs ${nixpkgs} \
+                      --argstr system ${system} --argstr tracked "$tracked" \
+                      --argstr copies "$PWD/copies"
                     touch $out
                   '';
               # the root AGENTS.md lists every check, so a check added here without its line there

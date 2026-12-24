@@ -86,6 +86,7 @@ impl Plan for Sourced {
                 package: StorePath::from_base_name(PROGRAM).map_err(|e| e.to_string())?,
                 path: "bin/program".to_owned(),
             },
+            StorePath::from_base_name(PROGRAM).map_err(|e| e.to_string())?,
         );
         if unit == 0 {
             action = action.input(self.source().clone());

@@ -13,6 +13,7 @@ mod error;
 mod jobs;
 mod links;
 mod local;
+mod logs;
 #[cfg(feature = "memory")]
 mod memory;
 mod nar;

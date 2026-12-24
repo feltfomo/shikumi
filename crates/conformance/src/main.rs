@@ -18,6 +18,7 @@ mod refusal;
 mod registry_listing;
 mod roots;
 mod rust;
+mod settings;
 mod stamp;
 mod store;
 mod unconnected;
@@ -135,6 +136,13 @@ struct Args {
     /// nix/conformance.nix's. without it, the sandbox's fetch isn't checked.
     #[arg(long)]
     fetch_served: Option<PathBuf>,
+    /// runs only the cases of a daemon set so, through the CLI, which its machine's script has
+    /// restarted it as.
+    #[arg(long, value_enum, requires = "setting_read")]
+    setting: Option<settings::Setting>,
+    /// what that daemon reads the setting as, as `nix config show` prints it in its environment.
+    #[arg(long)]
+    setting_read: Option<String>,
     /// a part of a run this harness starts as a process of its own. it's never given by hand.
     #[arg(long = engine::CHILD, value_enum, hide = true)]
     child: Option<engine::Child>,
@@ -438,6 +446,7 @@ fn tools(args: &Args, dir: &StoreDir) -> Result<engine::Tools, HarnessError> {
     Ok(engine::Tools {
         busybox: package(&args.busybox, 2)?,
         rustc: package(&args.rustc, 0)?,
+        witness: Toolchains::parse(args, dir)?.default.witness,
     })
 }
 
@@ -514,6 +523,12 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
     let dir = StoreDir::default();
     let salt = Salt(args.transport.name());
     let system = shikumi_derivation::system();
+    watch::step("connect");
+    let cli = Arc::new(Watched::new(
+        CliStore::connect(dir.clone(), &args.work_dir).await?,
+    ));
+    // the default toolchain names the witness, so it's read once there's a store, whose failure
+    // stays the run's own.
     let tools = tools(&args, &dir)?;
     let context = engine::Context {
         dir: &dir,
@@ -523,10 +538,6 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
         work_dir: &args.work_dir,
         daemon_cores: args.expect_daemon_cores,
     };
-    watch::step("connect");
-    let cli = Arc::new(Watched::new(
-        CliStore::connect(dir.clone(), &args.work_dir).await?,
-    ));
     let found = cli.inner().implementation();
     report.found(found.banner.clone());
     if let Some(expected) = &args.expect {
@@ -548,6 +559,15 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
                 read.max_silent_time, read.substitute
             ),
         );
+    }
+    if let (Some(setting), Some(read)) = (args.setting, &args.setting_read) {
+        watch::step("daemon-setting");
+        let toolchain = Toolchains::parse(&args, &dir)?.default;
+        let store = Arc::new(Watched::new(Store::Cli(
+            CliStore::connect(dir.clone(), &args.work_dir).await?,
+        )));
+        settings::run(store, (setting, read), &context, &toolchain, report).await?;
+        return finish(&args, &dir, report);
     }
     let rooting = args.remove != Some(Step::Root);
     // more than one, so every pool in the transport holds several connections even in a VM with
@@ -576,12 +596,10 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
             watch::step("windows");
             windows::run(store.clone(), &context, report).await?;
             watch::step("net-zero");
-            // the CLI holds nothing open between invocations, so there's nothing to close.
             netzero::run(store, |_| async { Ok(()) }, &context, report).await?;
             watch::step("roots");
             let rooted =
                 roots::prepare(&*cli, &dir, &system, &salt, &args.work_dir, rooting).await?;
-            // the CLI holds no connection between invocations, so nothing of this run's is open.
             if args.collect_garbage {
                 watch::step("collect");
                 roots::collect(report).await?;
@@ -742,8 +760,7 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
 }
 
 fn finish(args: &Args, dir: &StoreDir, report: &mut Report) -> Result<(), HarnessError> {
-    // the cases name themselves as they run, so a perturbation is checked against the report
-    // rather than a list kept beside it.
+    // the cases name themselves as they run, so a perturbation is checked against the report.
     if let Some(case) = &args.perturb
         && report.perturb(case, dir) == 0
     {

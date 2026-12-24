@@ -456,6 +456,8 @@ struct Build<T: StoreTransport, P> {
     placed: crate::inputs::Placed,
     /// what each unit's program printed when it succeeded, by unit.
     printed: Mutex<Vec<(usize, String)>>,
+    /// each unit whose derivation's build doesn't make its output built here, with why.
+    unvouched: Mutex<Vec<(usize, crate::Unvouched)>>,
     /// what the build writes once its units are done, that none of them reads: the source-reads
     /// records units reused that are due for a refresh, and the rest [`Bookkeeping`] holds. it's
     /// one write, once the units are done.
@@ -1374,6 +1376,7 @@ where
         jobserver,
         placed,
         printed: Mutex::new(Vec::new()),
+        unvouched: Mutex::new(Vec::new()),
         bookkeeping: Mutex::new(Bookkeeping {
             refreshed,
             gone,
@@ -1727,6 +1730,7 @@ where
         counts,
         slots,
         printed,
+        unvouched,
         bookkeeping,
         stored,
         nodes,
@@ -1754,6 +1758,12 @@ where
     let mut warnings = warnings
         .into_inner()
         .expect("no panic holds the build's warnings");
+    warnings.extend(asserted_builds(
+        unvouched
+            .into_inner()
+            .expect("no panic holds why the build's outputs aren't vouched for"),
+        &names,
+    ));
     let (done, sent, source_bytes, homed, published) = match built {
         Ok((done, gathered, rows)) => {
             let Gathered {
@@ -2658,6 +2668,22 @@ async fn tidy<T>(core: &Core<T>, trace: &Trace, chain: &Chain, ran: bool) -> Tid
             .map(|error| format!("tidying the worktree's sessions: {error}")),
         span,
     }
+}
+
+/// what a build says, once, of the units it built as derivations whose builds don't vouch for their
+/// outputs: how many, and the first in the plan with why.
+fn asserted_builds(
+    mut unvouched: Vec<(usize, crate::Unvouched)>,
+    names: &[UnitName],
+) -> Option<String> {
+    unvouched.sort_by_key(|(unit, _)| *unit);
+    let ((unit, why), rest) = unvouched.split_first()?;
+    let name = &names[*unit];
+    Some(match rest.len() {
+        0 => format!("{name}'s output can't be shared yet: {why}"),
+        1 => format!("the outputs of {name} and 1 other unit can't be shared yet: {why}"),
+        more => format!("the outputs of {name} and {more} other units can't be shared yet: {why}"),
+    })
 }
 
 /// what tidying a build's sessions said, and its span, for what waits on it.
@@ -4414,6 +4440,8 @@ where
                             build_slot,
                             place: to.place.as_deref_mut(),
                             tokens: None,
+                            listed: self.listed(action),
+                            again: false,
                         },
                         &self.hold,
                         &self.trace,
@@ -4430,17 +4458,22 @@ where
                     .iter()
                     .find(|pair| pair.codegen == unit)
                     .map(|pair| pair.line.as_str());
-                let mut printed =
-                    crate::owned::for_the_user(derived.log.text(), released, &*self.plan, |_| {});
-                if derived.log.dropped() > 0 {
+                let (said, dropped) = &derived.printed;
+                let mut printed = crate::owned::for_the_user(said, released, &*self.plan, |_| {});
+                if *dropped > 0 {
                     printed.push_str(&format!(
-                        "{} more lines weren't kept, past the {} KiB a build keeps of each unit's \
-                         log\n",
-                        derived.log.dropped(),
+                        "{dropped} more lines weren't kept, past the {} KiB a build keeps of each \
+                         unit's log\n",
                         shikumi_transport::LOG_BYTES >> 10
                     ));
                 }
                 self.show(unit, printed);
+                if let Some(why) = derived.unvouched {
+                    self.unvouched
+                        .lock()
+                        .expect("no panic holds why the build's outputs aren't vouched for")
+                        .push((unit, why));
+                }
                 let output = derived.readdressed.address.path().clone();
                 // a store reached over ssh-ng isn't on this machine's disk, and its outputs say
                 // nothing here.
@@ -4521,6 +4554,20 @@ where
             env,
             tool: &*self.plan,
         }
+    }
+
+    /// every output the nodes `action` reads list, through the nodes those name in turn.
+    fn listed(&self, action: &Action) -> Vec<StorePath> {
+        let mut listed = Vec::new();
+        let mut walking = self.direct_nodes(action);
+        let mut seen: HashSet<*const Reach> = HashSet::new();
+        while let Some(reach) = walking.pop() {
+            if seen.insert(Arc::as_ptr(&reach)) {
+                listed.extend(reach.node.references());
+                walking.extend(reach.below.iter().cloned());
+            }
+        }
+        listed
     }
 
     /// the nodes the build has that `action` reads directly, which [`reached`] walks from.
@@ -5465,6 +5512,7 @@ mod tests {
                     package: self.store.busybox.clone(),
                     path: "bin/busybox".to_owned(),
                 },
+                self.store.busybox.clone(),
             )
             .arg("sh")
             .arg("-c")
@@ -5650,9 +5698,10 @@ mod tests {
                 Writes::File,
                 "x86_64-linux",
                 Program {
-                    package,
+                    package: package.clone(),
                     path: "bin/busybox".to_owned(),
                 },
+                package,
             )
             .arg("sh")
             .arg("-c")

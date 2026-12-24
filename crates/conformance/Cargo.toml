@@ -33,6 +33,7 @@ shikumi-testing.workspace = true
 shikumi-trace.workspace = true
 shikumi-transport = { workspace = true, features = ["trust-probes"] }
 shikumi-tree.workspace = true
+shikumi-witness.workspace = true
 tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]

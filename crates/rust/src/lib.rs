@@ -9,6 +9,7 @@ mod build;
 pub mod cli;
 mod closure;
 mod crate_id;
+mod form;
 mod lints;
 mod lock;
 mod manifests;
@@ -61,6 +62,8 @@ pub struct Toolchain {
     pub link_args: Vec<String>,
     /// Shikumi's Rust builder, at `bin/shikumi-rust-builder`.
     pub builder: StorePath,
+    /// the program every derivation starts with, at `bin/shikumi-witness`. no unit reads it.
+    pub witness: StorePath,
     /// curl, at `bin/curl`, and a CA bundle at `etc/ssl/certs/ca-bundle.crt`, for registry
     /// crates.
     pub curl: StorePath,
@@ -109,8 +112,9 @@ pub const TOOLCHAIN_VARIABLE: &str = "SHIKUMI_RUST_TOOLCHAIN";
 
 /// the names in a toolchain directory, each a link to its tool's store path. the flake's
 /// `rust-toolchain` package links exactly these, and the `shikumi` package and the tests name it.
-pub const TOOLCHAIN_LINKS: [&str; 10] = [
-    "rustc", "cc", "bintools", "builder", "curl", "cacert", "tar", "gzip", "rust-src", "cargo",
+pub const TOOLCHAIN_LINKS: [&str; 11] = [
+    "rustc", "cc", "bintools", "builder", "witness", "curl", "cacert", "tar", "gzip", "rust-src",
+    "cargo",
 ];
 
 /// the name of the toolchain directory's link to lld, which the flake makes only on Linux.
@@ -177,6 +181,7 @@ impl Toolchain {
             cc,
             bintools,
             builder,
+            witness,
             curl,
             cacert,
             tar,
@@ -216,6 +221,7 @@ impl Toolchain {
             link_rpath,
             link_args,
             builder,
+            witness,
             curl,
             cacert,
             tar,
@@ -536,8 +542,7 @@ pub(crate) struct Made {
     pub(crate) span: Option<SpanId>,
 }
 
-/// [`plan`] for `caller`, its source caches vouching for `boot`. none of it needs the store, so a
-/// build makes its plan while its store's connections open.
+/// [`plan`] for `caller`, its source caches vouching for `boot`. none of it needs the store.
 pub(crate) async fn make(
     dir: &StoreDir,
     toolchain: &Toolchain,

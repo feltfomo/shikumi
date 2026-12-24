@@ -23,6 +23,7 @@ shikumi-state.workspace = true
 shikumi-trace.workspace = true
 shikumi-transport.workspace = true
 shikumi-tree.workspace = true
+shikumi-witness.workspace = true
 # `signal` is for Ctrl-C, which stops a build by dropping it. `net` is for the owned sandbox's
 # jobserver FIFO. `time` is the timer the machine's reserve is read on while runs are in memory.
 tokio = { workspace = true, features = ["net", "signal", "time"] }

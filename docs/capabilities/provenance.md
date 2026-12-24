@@ -20,8 +20,10 @@ How it works: [provenance](../architecture/provenance.md).
 ## Built and asserted outputs
 
 Every output is either built by a sandboxed derivation or asserted by Shikumi: warm state,
-fingerprint reuse, or Shikumi running the compiler itself. Asserted outputs are never pushed to a
-shared cache until a sandboxed build confirms them.
+fingerprint reuse, or Shikumi running the compiler itself. A derivation's build says itself whether
+it ran in a sandbox. Where the daemon doesn't sandbox, had the output already or took it from a
+binary cache, the output is asserted, and the build warns once, saying why. Asserted outputs are
+never pushed to a shared cache until a sandboxed build confirms them.
 
 A push is refused, and nothing uploaded, when:
 
@@ -51,10 +53,10 @@ differ per build, and until it exists the push leaves them out, as above.
 ## Confirmation
 
 An asserted output becomes built when the action that produced it, built as a derivation in its own
-output family, gives the bytes its record holds. Other bytes leave it asserted, and mark nothing,
-since a seeded output differs from a cold build by design; an action in another family is refused
-before anything builds. An output family is the flags, incremental mode among
-them, that decide what bytes a unit's build gives.
+output family, gives the bytes its record holds. The daemon builds it again even where it has the
+output already. Other bytes leave it asserted, and mark nothing, since a seeded output differs from
+a cold build by design; an action in another family is refused before anything builds. An output
+family is the flags, incremental mode among them, that decide what bytes a unit's build gives.
 
 ## Non-redistributable outputs
 

@@ -1,13 +1,8 @@
 //! running a composition's evaluations: each project's declaration in batches, and the catalog and
 //! the toolchain context once per system. every job runs against the evaluator of the copy it
-//! reads, with as many evaluator processes at once as the process has cores, and each answer is
-//! read on Rayon's pool as it arrives. docs/architecture/declarations.md, "Isolation" and "Cost",
+//! reads. docs/architecture/declarations.md, "Isolation" and "Cost",
 //! says how a failure is isolated to its project, what that costs, and how the evaluator processes
 //! end with the run.
-//!
-//! the batching leans on one fact alone: the evaluator is pure, and a failed evaluation leaves
-//! nothing behind. so a project comes out exactly as it would evaluated alone, however batches
-//! split around a failure.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Condvar, Mutex, PoisonError};
@@ -28,8 +23,7 @@ use crate::vocabulary::names;
 const BATCHES_PER_CORE: usize = 4;
 
 /// the most projects one batch holds. a failure evaluates again the projects its batch evaluated
-/// before it, so this bounds what each failure costs whatever the repository's size. a batch this
-/// size costs a few times what starting its evaluator does.
+/// before it, so this bounds what each failure costs whatever the repository's size.
 const BATCH_PROJECTS: usize = 64;
 
 /// the most bytes of project names one batch's request carries. a command-line argument can't be
@@ -248,7 +242,7 @@ fn dependencies(entry: &Entry) -> impl Iterator<Item = &str> {
     })
 }
 
-/// the projects in contiguous batches: at least `BATCHES_PER_CORE` for each core, none of more than
+/// the projects in contiguous batches: about `BATCHES_PER_CORE` for each core, none of more than
 /// `BATCH_PROJECTS`, and none whose request is longer than `REQUEST_BYTES`.
 fn batches(projects: Vec<Project>, parallelism: usize) -> Vec<Vec<Project>> {
     let size = projects
@@ -347,7 +341,6 @@ fn evaluate<E: Evaluate>(
     rayon::in_place_scope(|reads| {
         shikumi_parallel::thread::beside(|threads| {
             for _ in 0..workers {
-                // std's scoped spawn panicked on a thread that couldn't start, and this keeps that.
                 threads
                     .start("evaluate", || work(&shared, &changed, reads))
                     .expect("an evaluation worker gets a thread");
@@ -361,8 +354,7 @@ fn evaluate<E: Evaluate>(
     }
 }
 
-// the shared state stays sound when a thread panics holding it: every change to it is one
-// statement, and a panic is reported when the scope rejoins the thread anyway.
+// a thread's panic is reported when the scope rejoins it.
 fn recovered<T>(result: Result<T, PoisonError<T>>) -> T {
     result.unwrap_or_else(PoisonError::into_inner)
 }
@@ -675,10 +667,10 @@ mod tests {
         }
     }
 
-    // batches hold every project once, in order, at least four to a core and none over the most a
+    // batches hold every project once, in order, about four to a core and none over the most a
     // batch holds.
     #[test]
-    fn batches_cover_every_name_in_order_four_to_a_core() {
+    fn batches_cover_every_name_in_order_about_four_to_a_core() {
         let names: Vec<String> = (0..100).map(|i| format!("p{i:03}")).collect();
         let split = batches(projects(&names), 4);
         assert_eq!(split.len(), 15);

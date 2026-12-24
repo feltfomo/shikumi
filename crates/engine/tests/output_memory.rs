@@ -79,6 +79,7 @@ impl Plan for Large {
                 package: self.package.clone(),
                 path: "bin/busybox".to_owned(),
             },
+            self.package.clone(),
         )
         .arg("truncate")
         .arg("-s")

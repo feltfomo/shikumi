@@ -42,8 +42,12 @@ pub struct MemoryStore {
     irreproducible: Mutex<BTreeSet<StorePath>>,
     /// how many builds of those derivations ran, which each build's bytes name.
     irreproducible_runs: AtomicU64,
+    /// set by [`MemoryStore::says`]. none is a sandboxed build's word.
+    word: Mutex<Option<Option<String>>>,
     /// set by [`MemoryStore::prints`].
     printing: Mutex<BTreeMap<StorePath, Vec<String>>>,
+    /// set by [`MemoryStore::fails`].
+    failing: Mutex<BTreeSet<StorePath>>,
     /// what each build was told, as a daemon would apply it.
     told: Mutex<BTreeSet<Option<Told>>>,
     /// set by [`MemoryStore::elsewhere`].
@@ -383,6 +387,24 @@ impl MemoryStore {
             .insert(derivation.clone());
     }
 
+    /// makes every build here say `word` first where its derivation starts with the witness, as one
+    /// under another sandbox would, or nothing for none. it starts as a daemon that sandboxes.
+    pub fn says(&self, word: Option<&str>) {
+        *self
+            .word
+            .lock()
+            .expect("the store's lock is never poisoned") = Some(word.map(str::to_owned));
+    }
+
+    /// makes every build of `derivation` print its lines and fail, as a daemon says it: the end of
+    /// the log quoted in its message, and again beside it.
+    pub fn fails(&self, derivation: &StorePath) {
+        self.failing
+            .lock()
+            .expect("the store's lock is never poisoned")
+            .insert(derivation.clone());
+    }
+
     /// makes every build of `derivation` print `lines`, a check of it included.
     pub fn prints(&self, derivation: &StorePath, lines: &[&str]) {
         self.printing
@@ -396,6 +418,21 @@ impl MemoryStore {
 
     fn log_of(&self, derivation: &StorePath) -> BuildLog {
         let mut log = BuildLog::default();
+        let witnessed = self
+            .derivations
+            .lock()
+            .expect("the store's lock is never poisoned")
+            .get(derivation)
+            .is_some_and(|drv| drv.builder().ends_with(shikumi_witness::PROGRAM));
+        let word = self
+            .word
+            .lock()
+            .expect("the store's lock is never poisoned")
+            .clone()
+            .unwrap_or_else(|| Some(shikumi_witness::line(&[])));
+        if let Some(word) = word.filter(|_| witnessed) {
+            log.push(&word);
+        }
         let printing = self
             .printing
             .lock()
@@ -811,7 +848,8 @@ impl StoreTransport for MemoryStore {
         told: Option<Told>,
     ) -> Result<Vec<Answer>, TransportError> {
         // a build registers each output it's asked for, with the derivation's path as its only
-        // content, so a test can drive one derivation per unit without a sandbox.
+        // content, and its run's number where it's told to differ, so a test can drive one
+        // derivation per unit without a sandbox.
         self.called(Operation::Build).await?;
         self.told
             .lock()
@@ -839,6 +877,22 @@ impl StoreTransport for MemoryStore {
                         self.dir.display(&target.derivation)
                     ))
                 })?;
+            if self
+                .failing
+                .lock()
+                .expect("the store's lock is never poisoned")
+                .contains(drv.path())
+            {
+                let log = self.log_of(drv.path());
+                let quoted: String = log.text().lines().map(|l| format!("\n  > {l}")).collect();
+                return Err(TransportError::Daemon {
+                    endpoint: "a store in memory".to_owned(),
+                    operation: "build",
+                    message: format!("builder for '{}' failed;{quoted}", drv.path()),
+                    log: log.text().lines().map(str::to_owned).collect(),
+                    openings: log.first().map(str::to_owned).into_iter().collect(),
+                });
+            }
             let mut outputs = BTreeMap::new();
             let mut did = Did::Had;
             for name in &target.outputs {

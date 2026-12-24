@@ -59,15 +59,16 @@ which the action index keys on.
 | Executor | Runs | Its outputs |
 | --- | --- | --- |
 | The owned sandbox | the developer's edit loop | asserted |
-| One derivation per unit, over the daemon socket | confirmation of asserted outputs, CI, the push path, remote builders | built |
+| One derivation per unit, over the daemon socket | confirmation of asserted outputs, CI, the push path, remote builders | built here, where the build says it ran in a sandbox |
 
 - **The owned sandbox.** Shikumi runs the program itself in an unprivileged namespace sandbox, keeps
   the output in its own cache, as [the cache](cache.md) says, and seeds a unit's warm state there,
   as [Rust below the crate](rust-incremental.md) describes. What it isolates and how is on [its own
   page](sandbox.md).
 - **One derivation per unit** is the sandboxed build that makes an output built, and the only kind a
-  shared cache or a remote builder sees. Its output is built unless one of its inputs is asserted.
-  Batched derivations aren't built.
+  shared cache or a remote builder sees. Its output is [built
+  here](provenance.md#what-a-build-says-of-itself) unless its build couldn't vouch for itself or one
+  of its inputs is asserted. Batched derivations aren't built.
 - **Transport.** Both go through the worker protocol over the local daemon's socket by default. The
   CLI is the conformance oracle. The owned sandbox binds its inputs from this machine's store, so it
   runs against a local daemon only.
@@ -286,9 +287,9 @@ build's timer, recording the wait beside the row, and adds the owner's count to 
 Nothing on a command's wall path waits on store work whose size grows with what the build made. An
 output the owned sandbox made is found, bound, placed and kept live through Shikumi's own records,
 its toolchain is held open rather than asked about, and its downloads are Shikumi's own. So a build
-there opens no connection to the daemon before it returns, but for two adds: a source one of its
-units may list, and a source a placed program names that the store lacks. What the store has to hold
-beyond that, a placed program's references and the root that keeps them, is the owner's to add.
+there opens no connection to the daemon before it returns, but for one add: a source a placed
+program names that the store lacks. What the store has to hold beyond that, a placed program's
+references and the root that keeps them, is the owner's to add.
 
 The derivation executor asks the daemon about everything its units read and give.
 

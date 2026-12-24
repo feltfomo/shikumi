@@ -1,6 +1,4 @@
-//! the worktree's ingest owner against a real daemon, for the outputs whose home is the store. a
-//! collection held into the window between a build's return and its owner's hold takes nothing
-//! the build held. a build whose owner can't start does the owner's work before it returns. each
+//! the worktree's ingest owner against a real daemon, for the outputs whose home is the store. each
 //! case runs again with a planted fault, an owner that exits before its hold, whose reading has
 //! to differ, so a check that can't fail doesn't pass.
 
@@ -146,7 +144,9 @@ pub(crate) async fn window(
             CASE,
             format!("warnings from {name}'s first build"),
             &first.warnings,
-            |_| false,
+            // an earlier case's workspace has crates of the same bytes, whose derivations the
+            // store has built already, so this build can't say what they could see.
+            |warning| warning.contains("the store had it already"),
         );
         drop(first);
         shikumi_engine::wait_for_owner(&generations)

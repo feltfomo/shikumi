@@ -1,6 +1,5 @@
-//! the Rust backend's plan for a workspace written for it: a library with a build script, a proc
-//! macro, and a member with a binary and an integration test, planned with the real toolchain.
-//! planning needs no store. building the plan needs its sources on disk in a real store.
+//! the Rust backend's plans for workspaces written for them, made with the real toolchain. planning
+//! needs no store.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -34,7 +33,8 @@ fn write(root: &Path, files: &[(&str, &str)]) {
 }
 
 /// the files of a workspace with one of each kind of unit the backend makes, by their paths from
-/// its root.
+/// its root: a library with a build script, a proc macro, and a member with a binary and an
+/// integration test.
 const WORKSPACE: &[(&str, &str)] = &[
     (
         "Cargo.toml",

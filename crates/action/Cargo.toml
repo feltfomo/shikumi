@@ -11,9 +11,11 @@ repository.workspace = true
 [dependencies]
 schemars.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 shikumi-contract.workspace = true
 shikumi-derivation.workspace = true
 shikumi-trace.workspace = true
+shikumi-witness.workspace = true
 
 [lints]
 workspace = true

@@ -68,6 +68,52 @@ let
     ssh = 2048;
   };
 
+  # how the `cli` machine's daemon is set for each run of the harness's daemon-setting cases, by the
+  # name `--setting` takes, as lines of Nix configuration. the first is the machine's own setting.
+  daemonSettings = [
+    {
+      name = "sandboxed";
+      lines = "";
+    }
+    {
+      name = "unsandboxed";
+      lines = "sandbox = false";
+    }
+    {
+      name = "relaxed";
+      lines = "sandbox = relaxed";
+    }
+    {
+      # a file under a directory every sandbox has, which the daemon mounts there. the path is
+      # crates/conformance/src/settings.rs's.
+      name = "added";
+      lines = "extra-sandbox-paths = /etc/shikumi-added=/var/lib/shikumi-added";
+    }
+    {
+      # a symlink, as NixOS's own files in /etc are, which the daemon copies there instead.
+      name = "linked";
+      lines = "extra-sandbox-paths = /etc/shikumi-linked=/etc/hostname";
+    }
+  ];
+
+  # restarts the machine's daemon with `$1` added to its configuration, through the variable every
+  # implementation reads after its files, and prints the sandbox settings as the restarted daemon
+  # reads them, in that process's own environment.
+  restartDaemon = pkgs.writeShellScript "restart-daemon" ''
+    set -euo pipefail
+    shopt -s inherit_errexit
+    mkdir -p /run/systemd/system/nix-daemon.service.d
+    printf '[Service]\nEnvironment="NIX_CONFIG=%s"\n' "$1" \
+      > /run/systemd/system/nix-daemon.service.d/setting.conf
+    systemctl daemon-reload
+    systemctl restart nix-daemon.service
+    systemctl is-active --quiet nix-daemon.service
+    pid=$(systemctl show --property MainPID --value nix-daemon.service)
+    config=$(tr '\0' '\n' < "/proc/$pid/environ" | sed -n 's/^NIX_CONFIG=//p')
+    NIX_CONFIG="$config" nix --extra-experimental-features nix-command config show \
+      | sed -n '/^sandbox = /p;/^sandbox-paths = /p'
+  '';
+
   # settings a derivation build tells the daemon, away from Nix's defaults, so the harness shows
   # each implementation's `nix config show` read gives the configuration's values.
   clientOptions = {
@@ -81,7 +127,7 @@ let
   daemonCores = 3;
 
   # the most memory the guest's processes held at once, sampled from inside it for its whole life,
-  # so a machine's size rests on a reading rather than a guess.
+  # so a machine's size rests on a reading.
   memoryPeak = pkgs.writeShellScript "memory-peak" ''
     set -euo pipefail
     shopt -s inherit_errexit
@@ -194,7 +240,11 @@ let
         virtualisation.diskSize = if transport == "socket" then 8192 else 1536;
         systemd = {
           # a proxy that answers nothing, so a fetch that read the user's own settings would fail.
-          tmpfiles.rules = [ "f /home/alice/.curlrc 0644 alice users - proxy=http://127.0.0.1:9" ];
+          tmpfiles.rules = [
+            "f /home/alice/.curlrc 0644 alice users - proxy=http://127.0.0.1:9"
+            # what the `added` setting puts in the sandbox.
+            "f /var/lib/shikumi-added 0644 root root - added"
+          ];
           # the wrong-address case has the CLI add a path these implementations' `nix` aborts on,
           # so a core is dumped by design, and as large as that process's memory. no case reads it
           # and the VM is thrown away, so the crash is only logged. `Storage` alone still writes
@@ -216,12 +266,15 @@ let
           sshSetup
           served
           run
+          restartDaemon
         ];
       }) transports;
       # the three machines run their transports at once, each from a thread of its own: the
       # driver talks to each machine over that machine's own shell.
       testScript = ''
         import json
+        import shlex
+        import time
         from concurrent.futures import ThreadPoolExecutor
 
         nodes = {${
@@ -229,6 +282,28 @@ let
             lib.attrNames transports
           )
         }}
+
+        # the daemon-setting cases, once the machine's run and its collection are over, so nothing
+        # else is asked of the daemon they restart.
+        def settings(node):
+            failed = 0
+            for name, lines in [${
+              lib.concatMapStringsSep ", " (
+                { name, lines }: "(${builtins.toJSON name}, ${builtins.toJSON lines})"
+              ) daemonSettings
+            }]:
+                began = time.monotonic()
+                back, read = node.execute(f"${restartDaemon} {shlex.quote(lines)}")
+                assert back == 0, f"the daemon didn't come back set as {name}: {read}"
+                node.succeed(f"echo {shlex.quote(read)} > /tmp/setting-read; chmod 644 /tmp/setting-read")
+                status, said = node.execute(
+                    f"su - alice -c '${run} cli --setting {name} --setting-read \"$(cat /tmp/setting-read)\"' 2>&1",
+                    timeout=None,
+                )
+                print(said)
+                print(f"daemon set as {name}: exit {status}, {time.monotonic() - began:.1f} s")
+                failed = failed or status
+            return failed
 
         def run(transport):
             node = nodes[transport]
@@ -253,6 +328,9 @@ let
             print(node.succeed(f"cat /home/alice/stderr-{transport}.txt"))
             report = json.loads(node.succeed(f"cat /home/alice/report-{transport}.json"))
             print(json.dumps(report, indent=1))
+            # after a red run too, since they rest on nothing it left but the store.
+            if transport == "cli":
+                status = settings(node) or status
             peak = int(node.succeed("cat /run/memory-peak-kib"))
             print(f"memory peak {transport}: {peak} KiB of {node.succeed('grep MemTotal /proc/meminfo').split()[1]} KiB")
             return status, report

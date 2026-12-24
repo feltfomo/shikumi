@@ -60,6 +60,7 @@ use shikumi_trace::{Chain, Outcome, Seed, Step, Trace};
 use shikumi_transport::{StoreTransport, TransportError};
 
 pub use aside::{has_set_aside, remove_set_aside};
+pub use derive::Unvouched;
 pub use fetch::{FetchError, Resolver, fetch};
 pub use gaps::Excepted;
 pub use homing::Fetching;

@@ -11,6 +11,11 @@ use shikumi_derivation::StorePath;
 use crate::database::{Read, Write};
 use crate::{Binding, Origin, StateError};
 
+/// what the output named by `?1` is worth to what's built from it: the origin of the binding of the
+/// derivation kept as having given it, while the index still names that output.
+const WORTH: &str = "SELECT actions.origin FROM gave JOIN actions USING (derivation, output)
+     WHERE gave.output = ?1";
+
 impl Read<'_> {
     /// what vouches for the binding of each of `derivations`, for those the index has.
     pub fn origins<'p>(
@@ -53,6 +58,17 @@ impl Read<'_> {
             .into_iter()
             .filter_map(|output| found.remove_entry(output))
             .collect())
+    }
+
+    /// what vouches for each of `outputs` an action is known to have given: the origin of the
+    /// binding of the derivation that gave it, while the index still names that output.
+    pub fn origins_of<'p>(
+        &self,
+        outputs: impl IntoIterator<Item = &'p StorePath>,
+    ) -> Result<HashMap<StorePath, Origin>, StateError> {
+        self.each("look up an output's worth", WORTH, outputs, |row| {
+            row.get(0)
+        })
     }
 
     /// the metadata output each of `codegens`' compile released, for those recorded.
@@ -118,6 +134,10 @@ impl Write<'_> {
     /// a derivation whose built output meets another built output is marked irreproducible, since
     /// two of its builds gave different bytes. an asserted output differing from a built one says
     /// nothing of the derivation, since a seeded run differs from a cold build by design.
+    ///
+    /// where several derivations gave one output, the one kept as having given it is the first
+    /// whose binding is worth the most. the output's bytes are its path's, so any one of them that
+    /// was built here shows them to be.
     pub fn record_actions(&self, bindings: &[Binding]) -> Result<(), StateError> {
         self.writing(crate::durability::Kind::Actions, |statements| {
             let mut rebuilt = statements.prepare(
@@ -126,8 +146,11 @@ impl Write<'_> {
             )?;
             let mut gave = statements.prepare(
                 "prepare an output's derivation",
-                "INSERT INTO gave (output, derivation) VALUES (?2, ?1)
-                     ON CONFLICT (output) DO NOTHING",
+                &format!(
+                    "INSERT INTO gave (output, derivation) VALUES (?1, ?2)
+                         ON CONFLICT (output) DO UPDATE SET derivation = excluded.derivation
+                         WHERE ?3 > COALESCE(({WORTH}), -1)"
+                ),
             )?;
             let mut statement = statements.prepare(
                 "prepare an action entry",
@@ -153,7 +176,7 @@ impl Write<'_> {
                 statement
                     .execute(rusqlite::params![derived, gives, origin])
                     .map_err(self.fail("record an action"))?;
-                gave.execute([derived, gives])
+                gave.execute(rusqlite::params![gives, derived, origin])
                     .map_err(self.fail("record an output's derivation"))?;
             }
             Ok(())
@@ -334,6 +357,30 @@ mod tests {
             !world.marked("unit.drv"),
             "one build of an action was counted as two that disagree"
         );
+    }
+
+    // an output two actions gave is worth the better of their bindings, whichever came first, to
+    // what's built from it. so an output an older Shikumi built, with nothing to say it was
+    // sandboxed, takes nothing from a build of its bytes that says it was.
+    #[test]
+    fn an_output_is_worth_the_best_binding_that_gave_it() {
+        for (at, &first) in Origin::ALL.iter().enumerate() {
+            for (later_at, &second) in Origin::ALL.iter().enumerate() {
+                let world = World::new();
+                world.gave("older.drv", "same", first);
+                world.gave("newer.drv", "same", second);
+                let output = path("same");
+                let origins = world
+                    .database
+                    .read(|read| read.origins_of([&output]))
+                    .unwrap();
+                assert_eq!(
+                    origins.get(&output),
+                    Some(&Origin::ALL[at.max(later_at)]),
+                    "{second:?} after {first:?}"
+                );
+            }
+        }
     }
 
     // a derivation two of whose builds gave different bytes is marked, and a later build that gives

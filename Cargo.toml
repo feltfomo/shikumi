@@ -32,6 +32,7 @@ members = [
     "crates/closed",
     "crates/rustc-session",
     "crates/platforms",
+    "crates/witness",
 ]
 
 [workspace.package]
@@ -92,16 +93,17 @@ shikumi-tree = { path = "crates/tree" }
 shikumi-testing = { path = "crates/testing" }
 shikumi-registry = { path = "crates/registry" }
 shikumi-transport = { path = "crates/transport" }
+shikumi-witness = { path = "crates/witness" }
 tempfile = "3.27"
 # Cargo's own manifests, configs and lock, which the Rust backend reads to key its plan.
 toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
 unicode-width = "0.2"
-# one runtime per process, as the core will run. only the parts the store transport uses.
+# one runtime per process.
 tokio = { version = "1.54", default-features = false, features = ["fs", "io-util", "macros", "net", "process", "rt", "sync"] }
 # tests only: holds each contract's schema patterns, written in ECMA's regex with lookaround, to
 # the predicates that check the same strings.
 fancy-regex = "0.14"
-# the sandbox's system calls, where it wraps them: already in the tree through tempfile.
+# the sandbox's system calls, where it wraps them.
 rustix = { version = "1.1", features = ["fs", "net", "pipe", "process"] }
 
 # every lint here fails the gate, `warn` included, since the gate's Clippy denies warnings. each

@@ -939,6 +939,7 @@ mod tests {
                 command: "nix-store --serve".to_owned(),
                 status: command,
                 stderr: format!("error: {}", out()),
+                openings: Box::default(),
             },
         ));
         assert!(!matches!(said, RustError::RanOut { .. }), "{said}");

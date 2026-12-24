@@ -25,6 +25,7 @@ shikumi-stat.workspace = true
 shikumi-state.workspace = true
 shikumi-transport.workspace = true
 shikumi-tree.workspace = true
+shikumi-witness.workspace = true
 
 [dev-dependencies]
 shikumi-sandbox.workspace = true

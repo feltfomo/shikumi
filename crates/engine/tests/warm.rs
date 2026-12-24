@@ -169,6 +169,7 @@ impl Plan for Warmed {
                 package: self.store.busybox.clone(),
                 path: "bin/busybox".to_owned(),
             },
+            self.store.busybox.clone(),
         )
         .arg("sh")
         .arg("-c")
@@ -1373,6 +1374,7 @@ impl Plan for Paired {
                 package: self.store.busybox.clone(),
                 path: "bin/busybox".to_owned(),
             },
+            self.store.busybox.clone(),
         )
         .arg("sh")
         .arg("-c")
@@ -1467,6 +1469,7 @@ impl Plan for Leaves {
                 package: self.store.busybox.clone(),
                 path: "bin/busybox".to_owned(),
             },
+            self.store.busybox.clone(),
         )
         .arg("sh")
         .arg("-c")

@@ -1366,6 +1366,12 @@ struct OverheadArgs {
         long
     )]
     busybox: PathBuf,
+    #[arg(
+        help = "The Rust toolchain directory whose witness every derivation starts with",
+        long,
+        env = shikumi_rust::TOOLCHAIN_VARIABLE
+    )]
+    toolchain: PathBuf,
     #[arg(long, default_value = shikumi_transport::LOCAL_SOCKET)]
     socket: PathBuf,
     #[arg(
@@ -2617,6 +2623,10 @@ fn overhead(args: OverheadArgs) -> Result<(), String> {
         run: args.run.identity()?,
         environment: args.nix_environment,
         busybox: args.busybox,
+        witness: {
+            let link = args.toolchain.join("witness");
+            fs::read_link(&link).map_err(|e| format!("reading {}: {e}", link.display()))?
+        },
         socket: args.socket,
         work_dir: args.work_dir,
         slots: args.slots,

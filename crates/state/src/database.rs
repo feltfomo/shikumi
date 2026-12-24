@@ -1,8 +1,8 @@
-//! the database file and the transactions every access goes through. every write starts with
-//! `BEGIN IMMEDIATE`, and a write that finds the lock taken waits in the busy handler below, so
-//! contention costs time, never a write. within one process every write goes through its
-//! committer, so the busy handler only ever waits for another process. why, and how reads run
-//! beside the committer, is in docs/architecture/roots-and-state.md, "Transactions", "The
+//! the database file and the transactions every access goes through. every write starts with `BEGIN
+//! IMMEDIATE`, and a write that finds the lock taken waits in the busy handler below, so contention
+//! costs time, never a write. within one process every write after the schema's own change goes
+//! through its committer, so the busy handler only ever waits for another process. why, and how
+//! reads run beside the committer, is in docs/architecture/roots-and-state.md, "Transactions", "The
 //! committer" and "Reads".
 
 use std::cell::Cell;
@@ -802,10 +802,9 @@ mod tests {
         );
     }
 
-    // a write behind another command's write lock and behind a write of its own process's queued
-    // before it says where its time went. its parts are the queue while the committer ran the
-    // earlier write's group, the next transaction's wait for the lock, its own rows and the
-    // commit, in order, with nothing overlapping.
+    // a write behind another command's write lock says where its time went. its parts are the queue
+    // before the committer, the wait for the lock, its own rows and the commit, in order, with
+    // nothing overlapping.
     #[test]
     fn a_timed_write_splits_its_wait_into_queue_lock_rows_and_commit() {
         let directory = tempfile::tempdir().unwrap();

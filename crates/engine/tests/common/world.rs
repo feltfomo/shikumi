@@ -220,6 +220,7 @@ impl Plan for Many {
                 package: self.store.busybox.clone(),
                 path: "bin/busybox".to_owned(),
             },
+            self.store.busybox.clone(),
         )
         .arg("sh")
         .arg("-c")

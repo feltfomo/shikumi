@@ -24,7 +24,7 @@ use crate::{BUILDER, Host, RustError, Toolchain};
 shikumi_contract::closed_set! {
     /// the output families a Rust unit builds in: Cargo's dev profile, with incremental state for
     /// the packages Cargo keeps it for, and without it for every other. the two never confirm each
-    /// other, since a crate's hash covers its definitions' spans only with incremental state.
+    /// other, since they can give one crate different bytes.
     RustFamily {
         Dev = "rust-dev": "Cargo's dev profile without incremental state: registry and git packages, and every package where seeding isn't supported",
         DevIncremental = "rust-dev-incremental": "Cargo's dev profile with an incremental session: a path package's units on Linux, where seeding is supported",
@@ -1174,6 +1174,11 @@ impl RustPlan {
         self.fixed_paths
     }
 
+    /// whether `unit` is a node, a file the engine writes rather than runs a program for.
+    pub(crate) fn is_node(&self, unit: usize) -> bool {
+        matches!(self.recipes[unit].what, What::Node)
+    }
+
     /// the workspace's root directory, which roots its outputs under `.shikumi/`.
     pub fn root(&self) -> &Path {
         &self.root
@@ -1530,6 +1535,7 @@ fn unpack(
         Writes::Directory,
         toolchain.system.clone(),
         builder(toolchain),
+        toolchain.witness.clone(),
     );
     for arg in Command::Wait.args() {
         action = action.arg(Template::text(arg));
@@ -1796,6 +1802,7 @@ impl RustPlan {
                     Writes::Directory,
                     system,
                     builder(&self.toolchain),
+                    self.toolchain.witness.clone(),
                 );
                 for arg in command.args() {
                     action = action.arg(Template::text(arg));
@@ -1826,6 +1833,7 @@ impl RustPlan {
                     Writes::Directory,
                     system,
                     builder(&self.toolchain),
+                    self.toolchain.witness.clone(),
                 );
                 self.compile(action, recipe, inputs, compiled)?
             }
@@ -2331,10 +2339,9 @@ mod tests {
         assert_eq!(action.work().step(), shikumi_trace::Step::Unpack);
     }
 
-    // a daemon takes EOF on a builder's log for its end and kills it, and GNU tar closes its
-    // stdout and stderr just before it exits, so an unpack whose builder was tar was killed
-    // whenever the kill landed in between. the stand-in holds that gap open for half a second:
-    // the log has to stay open until tar has exited, with everything tar wrote in it.
+    // an unpack runs tar under the builder's `Command::Wait`, which says why. the stand-in closes
+    // its output half a second before it exits: the log has to stay open until then, with
+    // everything tar wrote in it.
     #[test]
     fn an_unpack_s_log_stays_open_until_tar_has_exited() {
         let (said, open, status) = run_unpack(

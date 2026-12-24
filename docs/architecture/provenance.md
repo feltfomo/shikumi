@@ -26,9 +26,9 @@ that this action gave this output. Each row of the action index is one, with whe
 | Here | built here, in a sandbox the build itself reported |
 | Signed | signed by a key the reading worktree trusts |
 
-No daemon tells a client whether it sandboxes a build, so every daemon build is recorded `Unshown`,
-and nothing records `Here` or `Signed`: the build's own report of its sandbox and the signatures are
-targets. Confirmation and the push take an output a daemon built as built.
+A derivation's build is recorded `Here` or `Asserted`, by [what it says of
+itself](#what-a-build-says-of-itself). `Unshown` is only in what an older Shikumi recorded, and
+nothing records `Signed` yet: signatures are a target.
 
 - **A binding is worth no more than what it was built from.** A build from an asserted input is
   asserted, and so is one that rests on a source-reads match, whatever the match's own record says.
@@ -38,6 +38,30 @@ targets. Confirmation and the push take an output a daemon built as built.
 - **A record on the same bytes vouches for no binding but its own.** Another action's daemon build
   of the same bytes makes the output's record built. It says nothing of what this action gives, so
   this action's binding stays asserted.
+
+## What a build says of itself
+
+No daemon tells a client whether it sandboxed a build. So every derivation starts with
+`shikumi-witness`, a program that looks at what the build can see, prints one line and then becomes
+the unit's program. The line is [a contract](contracts.md), and [the
+sandbox](sandbox.md#what-a-build-says-of-its-sandbox) says what it looks at and what it can't tell.
+
+An output is built here when all of these hold:
+
+- the daemon says it ran the builder for this request;
+- the first line of that build's log says it saw a sandbox and nothing past it;
+- no source-reads match stands under it;
+- every output it was built from that an action made is itself built here or signed. A node counts
+  as the outputs it lists.
+
+Anything less is asserted. An output the daemon substituted or already had is, since no build for
+this request says what it could see, and so is one whose build printed no such line. A build warns
+once with how many of its outputs can't be shared yet, and the first one's reason. Only the log's
+first line is read, so a unit's program that prints the line vouches for nothing.
+
+A confirmation has the daemon build again what the store already holds. The output is built here on
+that build's own line and equal bytes. Where the build can't vouch for itself, the confirmation says
+why and changes nothing.
 
 ## The rule
 
@@ -99,7 +123,9 @@ next. Two sources set it:
 The check never runs on a build a user waits for. It costs one or two builds of each derivation a
 push reaches that no push has checked, so it grows with what's pushed for the first time. The state
 database also keeps which derivation gave each output, `gave`, since the action index forgets an
-output once a rebuild replaces it, and a dependent may have been built on the older one.
+output once a rebuild replaces it, and a dependent may have been built on the older one. Where
+several gave one output, it names the first whose binding is worth the most, and that binding is
+what the output is worth to what's built from it.
 
 ## The push path
 

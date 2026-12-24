@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use shikumi_derivation::StoreDir;
 
 /// the builder's working directory and temporary directory.
-pub const BUILD_DIR: &str = "/build";
+pub use shikumi_witness::BUILD_DIR;
 /// the user and group a builder runs as inside its user namespace.
 pub const UID: u32 = 1000;
 pub const GID: u32 = 100;
