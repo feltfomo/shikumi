@@ -136,6 +136,24 @@ the reading before it from the latest one the worker took, so a poll costs no re
 harness fails the measured build for a held poll as it does for a late step, and names one its
 readings can't tell from a wait for a CPU as unsure.
 
+Each worker keeps the poll it has under way in a cell of its own, which any thread can read. A poll
+that began while the trace was the runtime's is the trace's until the trace ends, whoever let the
+runtime go first. The poll's own hook records it, or the trace's end does, whichever takes it from
+the cell. A poll under the bound writes its own worker's cell and nothing any other worker writes.
+
+A trace's end first stops new polls from being its own, then waits for those under way, for the
+scheduling bound at most. One still under way then has held its worker past the bound, so the end
+records it up to there, and a poll that never ends keeps no build waiting. The wait runs on the
+thread that finishes the trace, in a build one of the data-parallel pool's. A trace finished on one
+of the runtime's own workers waits for nothing, so a poll that passes the bound only afterwards is
+missing from it.
+
+The kernel counts a thread's wait for a CPU once the wait is over. A worker that's runnable and off
+its CPU as the trace ends may have a wait no counter holds yet, and nothing tells that wait from an
+earlier sleep. Its line says the most the wait can be. A poll past the bound even with all of that
+off is held like any other. One it could bring under fails no build, and the harness names it and
+counts it apart.
+
 The `shikumi` binary allocates through mimalloc, which takes its memory with `mmap` and never from
 the program break. glibc's malloc serves a thread from its main arena when it has no other arena for
 it, and the main arena grows the break with `brk`. A test in the gate allocates 256 MiB, in blocks

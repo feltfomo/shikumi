@@ -230,7 +230,7 @@
           "$ref": "#/$defs/Outcome"
         },
         "parts": {
-          "description": "the parts of the unit's setup and of its program's own work around its tool, each where its\nexecutor or its program timed it, in the order they were recorded. a part sits inside one of\nthe unit's sandbox-setup, process-start or compile spans, so no bucket counts it twice.",
+          "description": "the parts of the unit's setup and of its program's own work around its tool, each where its\nexecutor or its program timed it, in the order they were recorded. a part sits inside one of\nthe unit's sandbox-setup, process-start, compile or link spans, so no bucket counts it\ntwice.",
           "type": "array",
           "default": [],
           "items": {
@@ -514,7 +514,7 @@
           "const": "wake"
         },
         "site": {
-          "description": "where the job whose wake ended the park was started, on an unpark woken by the blocking\npool or the data-parallel pool alone. null where no job's start named it. a trace from\nbefore wakes said leaves it out.",
+          "description": "where the job or the thread whose wake ended the park was started, on an unpark woken by the\nblocking pool, the data-parallel pool or a thread Shikumi named. null where no start named\nit. a trace from before wakes said leaves it out.",
           "anyOf": [
             {
               "$ref": "#/$defs/WakeSite"
@@ -632,6 +632,16 @@
           "format": "uint32",
           "default": null,
           "minimum": 0
+        },
+        "unfinished_wait_ns": {
+          "description": "the most a held poll still under way as the trace ended may have been waiting for a CPU\nthen, which the kernel counts only once such a wait is over. null on every other line, and\nleft out by a trace from before lines said.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 1
         },
         "what": {
           "description": "what was waited on, a lock file or a statement. null for a wait with no such name.",
@@ -2232,7 +2242,7 @@
         },
         "minor": {
           "type": "integer",
-          "maximum": 10,
+          "maximum": 11,
           "minimum": 0
         }
       },
@@ -2332,7 +2342,7 @@
       ]
     },
     "WakeSite": {
-      "description": "where the job whose wake ended a park was started: the call that handed it to its pool.",
+      "description": "a call in the source, as a line names one: what handed a job to its pool or started a thread,\nwhat a wait's poll was spawned by, or what took a lock.",
       "type": "object",
       "properties": {
         "file": {

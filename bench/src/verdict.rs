@@ -126,7 +126,7 @@ pub struct Row {
     /// the round it was in.
     pub late: Vec<(u32, LateStep)>,
     /// each poll of Shikumi's builds that held its worker past the late bound, with the round it
-    /// was in. any fails the row.
+    /// was in. any that [`crate::record::HeldPoll::fails`] says fails the row.
     pub held: Vec<(u32, crate::record::HeldPoll)>,
     /// for a row in a copy of its own, its control's Shikumi side from the same records and
     /// candidate, where they measured it. the control is the row's scenario's.
@@ -393,7 +393,7 @@ pub fn rows(measured: &[Measured], last: &[Measured]) -> Vec<Row> {
                     .map(|poll| (one.round, poll.clone()))
             })
             .collect();
-        if !held.is_empty() {
+        if held.iter().any(|(_, poll)| poll.fails()) {
             failures.push(Failure::Held);
         }
         // a compile or link on the path that didn't say when its tool ran can't be held to the
@@ -895,19 +895,17 @@ fn opening(rows: &[Row]) -> String {
         };
         // a row's held polls are counted apart by whether their readings leave each surely past
         // the bound, so a row failed by unsure ones alone shows as that.
-        let unsure = row
+        let past = row
             .held
             .iter()
-            .filter(|(_, poll)| poll.holding() != Some(shikumi_trace::Holding::Past))
+            .filter(|(_, poll)| poll.holding() == Some(shikumi_trace::Holding::Past))
             .count();
+        let failing = row.held.iter().filter(|(_, poll)| poll.fails()).count();
+        let unsure = failing - past;
         let why: Vec<String> = std::iter::once(first)
             .chain(rest)
             .map(|failure| match failure {
-                Failure::Held => format!(
-                    "{}: {} past it, {unsure} unsure",
-                    failure.words(),
-                    row.held.len() - unsure
-                ),
+                Failure::Held => format!("{}: {past} past it, {unsure} unsure", failure.words()),
                 _ => failure.words().to_owned(),
             })
             .collect();
@@ -1054,6 +1052,18 @@ pub fn render(rows: &[Row]) -> String {
                 late.by_ns as f64 / 1e6,
             ));
         }
+        let unended = row
+            .held
+            .iter()
+            .filter(|(_, poll)| poll.holding() == Some(shikumi_trace::Holding::Waiting))
+            .count();
+        if unended > 0 {
+            failed.push_str(&format!(
+                "- {named_row}: {unended} poll{} still under way past the late bound as its trace \
+                 ended, which a wait for a CPU could account for\n",
+                if unended == 1 { " was" } else { "s were" }
+            ));
+        }
         for (round, poll) in &row.held {
             let site = shikumi_trace::WakeSite::named(poll.site.as_ref());
             let cpu = poll.cpu_wait.map_or_else(String::new, |wait| {
@@ -1065,10 +1075,13 @@ pub fn render(rows: &[Row]) -> String {
             });
             // a poll its readings can't tell from a wait for a CPU fails its row as one past the
             // bound does, and says so.
-            let unsure = if poll.holding() == Some(shikumi_trace::Holding::Past) {
-                ""
-            } else {
-                ", unsure whether past the bound"
+            let unsure = match poll.holding() {
+                Some(shikumi_trace::Holding::Past) => "",
+                Some(shikumi_trace::Holding::Unsure) | None => ", unsure whether past the bound",
+                Some(shikumi_trace::Holding::Waiting) => {
+                    ", still under way as its trace ended, when its worker may have been waiting \
+                     for a CPU, so it fails nothing"
+                }
             };
             failed.push_str(&format!(
                 "- {named_row}, round {round}: a poll of the task spawned at {site} held its \
@@ -1985,6 +1998,7 @@ mod tests {
             at_ns: 1_000_000,
             held_ns: 30_000_000,
             cpu_wait: shikumi_trace::CpuWait::new(1_000_000, 2_000_000),
+            unfinished_wait_ns: None,
         };
         // one whose readings could put all but 3 ms of it on a wait for a CPU fails it too.
         let unsure = crate::record::HeldPoll {
@@ -2015,6 +2029,42 @@ mod tests {
         assert!(
             words.contains("held its worker past the late bound: 1 past it, 1 unsure"),
             "{table}"
+        );
+    }
+
+    // a poll still under way as its trace ended, whose worker may only have been waiting for its
+    // CPU then, fails no row. the report still counts it and names it.
+    #[test]
+    fn a_poll_that_may_have_been_waiting_as_its_trace_ended_is_named_and_fails_no_row() {
+        let waiting = crate::record::HeldPoll {
+            site: Some(shikumi_trace::WakeSite {
+                file: "crates/engine/src/schedule.rs".into(),
+                line: std::num::NonZeroU32::new(42).unwrap(),
+            }),
+            at_ns: 1_000_000,
+            held_ns: 6_000_000,
+            cpu_wait: shikumi_trace::CpuWait::new(0, 0),
+            unfinished_wait_ns: std::num::NonZeroU64::new(5_000_000),
+        };
+        let mut ours = measured(false, 0, 1, Vec::new());
+        ours.held = Some(vec![waiting]);
+        let met = rows(&[ours, measured(true, 0, 100, Vec::new())], &[]);
+        assert_eq!(met[0].verdict, Verdict::Met);
+        let words = render(&met)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            words.contains("1 poll was still under way past the late bound as its trace ended"),
+            "{words}"
+        );
+        assert!(
+            words.contains(
+                "a poll of the task spawned at crates/engine/src/schedule.rs:42 held its worker \
+                 6.000 ms, 0.000 to 0.000 ms of it waiting for a CPU, still under way as its \
+                 trace ended"
+            ),
+            "{words}"
         );
     }
 

@@ -1,8 +1,9 @@
-//! what let each step of a build start, and the check that holds a build to it. the rule, and why
-//! it's checked rather than reviewed, is in docs/architecture/scheduling.md, under No wait without
-//! a reason.
+//! what let each step of a build start, the check that holds a build to it, the judging of polls
+//! that held their workers, and the critical path. the rule, and why it's checked rather than
+//! reviewed, is in docs/architecture/scheduling.md, under No wait without a reason.
 
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -416,20 +417,43 @@ pub enum Holding {
     /// time outside the poll, or none was taken before it, so they can't tell the poll's own wait
     /// for a CPU from the rest.
     Unsure,
+    /// still under way as its trace ended, and under the bound if its worker was waiting for a CPU
+    /// then. nothing tells such a wait from a sleep until it's over.
+    Waiting,
+}
+
+impl Holding {
+    /// whether a build with such a poll fails, as one with a late step does. one that may only have
+    /// been waiting for its CPU as the trace ended doesn't.
+    pub fn fails(self) -> bool {
+        match self {
+            Self::Past | Self::Unsure => true,
+            Self::Waiting => false,
+        }
+    }
 }
 
 /// whether a poll that held its worker `held_ns` is held past [`SCHEDULING_BOUND_NS`] by
 /// [`is_late`]'s rule, with its wait for a CPU anywhere `cpu_wait` allows. none where even the
 /// most brings it under. a poll whose worker had no reading before it could have waited for a
-/// CPU its whole length.
-pub fn holding(held_ns: u64, cpu_wait: Option<crate::CpuWait>) -> Option<Holding> {
+/// CPU its whole length. `unfinished_ns` is the most that a wait not over as its trace ended can
+/// add, none for a poll that ended or whose worker wasn't waiting.
+pub fn holding(
+    held_ns: u64,
+    cpu_wait: Option<crate::CpuWait>,
+    unfinished_ns: Option<NonZeroU64>,
+) -> Option<Holding> {
+    let unfinished_ns = unfinished_ns.map_or(0, NonZeroU64::get);
     let (least_ns, most_ns) =
         cpu_wait.map_or((0, held_ns), |wait| (wait.least_ns(), wait.most_ns()));
     if !is_late(held_ns, Some(least_ns)) {
         return None;
     }
-    Some(if is_late(held_ns, Some(most_ns)) {
+    let past = |taken_ns: u64| is_late(held_ns, Some(taken_ns));
+    Some(if past(most_ns.saturating_add(unfinished_ns)) {
         Holding::Past
+    } else if past(most_ns) || !past(least_ns.saturating_add(unfinished_ns)) {
+        Holding::Waiting
     } else {
         Holding::Unsure
     })
@@ -490,7 +514,7 @@ pub fn held<'a>(
             Some(HeldLine {
                 line,
                 cpu_wait,
-                holding: holding(held_ns, cpu_wait)?,
+                holding: holding(held_ns, cpu_wait, line.unfinished_wait_ns())?,
             })
         })
         .collect()
@@ -505,8 +529,8 @@ pub struct HeldStretch {
     pub began_ns: u64,
     pub ended_ns: u64,
     pub site: Option<crate::WakeSite>,
-    /// the span of the polled task that covers the hold, which says what the task was doing. none
-    /// where the hold fell between its task's spans, or the line names no task.
+    /// the first span of the polled task that overlaps the hold, which says what the task was
+    /// doing. none where the hold fell between its task's spans, or the line names no task.
     pub under: Option<(SpanId, Step, Option<Text>)>,
     /// what the worker's thread counted, and from when, where its line says.
     pub counts: Option<crate::Counts>,
@@ -570,8 +594,14 @@ impl std::fmt::Display for HeldStretch {
                 asleep(wait.least_ns(), on_cpu.least_ns())
             )?;
         }
-        if self.holding == Holding::Unsure {
-            write!(f, ", unsure whether past the bound")?;
+        match self.holding {
+            Holding::Past => {}
+            Holding::Unsure => write!(f, ", unsure whether past the bound")?,
+            Holding::Waiting => write!(
+                f,
+                ", still under way as the trace ended, when its worker may have been waiting for a \
+                 CPU"
+            )?,
         }
         let Some(counts) = &self.counts else {
             return Ok(());
@@ -596,8 +626,8 @@ impl std::fmt::Display for HeldStretch {
 }
 
 /// each held line of `waits` that names the worker it held, as a stretch a reader breaks down over
-/// that worker as it does a late step's, set on the span of its task that covers the hold where
-/// one does.
+/// that worker as it does a late step's, set on the first span of its task that overlaps the
+/// hold where one does.
 pub fn held_stretches(
     spans: &[Span],
     wakes: &[WakeLine],
@@ -971,8 +1001,8 @@ pub enum Critical {
     /// getting from one step to the next.
     Between,
     /// between what released a step and its start, past [`SCHEDULING_BOUND_NS`], where a wait line
-    /// of the step's task, or of a task that awaited it, covers it. it counts as the wait the line
-    /// names.
+    /// of the step's task, or of a task it awaited, covers it, or a busy or held line of any. it
+    /// counts as the wait the line names.
     Waited { on: WaitKind },
     /// between what released a step and its start, past [`SCHEDULING_BOUND_NS`], where a busy
     /// poll's line covers it past what its readings show its own work ran. its worker ran it or
@@ -2829,11 +2859,33 @@ mod tests {
     fn a_held_poll_is_past_the_bound_only_as_far_as_its_readings_tell() {
         let ms = 1_000_000;
         let range = |least, most| crate::CpuWait::new(least * ms, most * ms);
-        assert_eq!(holding(12 * ms, range(1, 2)), Some(Holding::Past));
-        assert_eq!(holding(12 * ms, range(1, 8)), Some(Holding::Unsure));
-        assert_eq!(holding(12 * ms, range(7, 8)), None);
-        assert_eq!(holding(12 * ms, None), Some(Holding::Unsure));
-        assert_eq!(holding(5 * ms, None), None);
+        assert_eq!(holding(12 * ms, range(1, 2), None), Some(Holding::Past));
+        assert_eq!(holding(12 * ms, range(1, 8), None), Some(Holding::Unsure));
+        assert_eq!(holding(12 * ms, range(7, 8), None), None);
+        assert_eq!(holding(12 * ms, None, None), Some(Holding::Unsure));
+        assert_eq!(holding(5 * ms, None, None), None);
+        // an unfinished wait excuses only a poll it could bring under the bound. it changes nothing
+        // of one past the bound with all of it off, or already under without it, or unsure by its
+        // finished waits alone.
+        let unfinished = |n: u64| NonZeroU64::new(n * ms);
+        assert_eq!(
+            holding(12 * ms, range(1, 2), unfinished(4)),
+            Some(Holding::Past)
+        );
+        assert_eq!(
+            holding(12 * ms, range(1, 2), unfinished(6)),
+            Some(Holding::Waiting)
+        );
+        assert_eq!(
+            holding(12 * ms, range(1, 8), unfinished(1)),
+            Some(Holding::Unsure)
+        );
+        assert_eq!(holding(12 * ms, range(7, 8), unfinished(1)), None);
+        assert_eq!(
+            holding(12 * ms, None, unfinished(12)),
+            Some(Holding::Waiting)
+        );
+        assert!(Holding::Past.fails() && Holding::Unsure.fails() && !Holding::Waiting.fails());
     }
 
     // a held line a trace wrote before held lines carried their wait for a CPU, a poll of 11 ms,

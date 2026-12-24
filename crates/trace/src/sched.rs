@@ -1,6 +1,7 @@
 //! the build's runtime workers' scheduler counters, read beside the clock where a step starts and
 //! ends and where a worker parks and comes back, so a reader can tell a step that started late
-//! because its worker waited for a CPU from one whose worker was parked.
+//! because its worker waited for a CPU from one whose worker was parked. it also takes the readings
+//! at a queue's ask and grant, and reads another thread's clock, counters and sleep.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -75,8 +76,8 @@ impl From<Scheduling> for RawScheduling {
 }
 
 /// a monotonic-clock reading and, when it was taken on one of the build's runtime workers, that
-/// worker's counters read just after it. a reading from anywhere else, another process's
-/// included, is the clock alone, which is what a bare nanosecond count converts to.
+/// worker's counters read just after it. a reading taken off the workers has its thread
+/// and no counters, and a time converted from a bare nanosecond count is the clock alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Moment {
     ns: u64,
@@ -149,6 +150,72 @@ impl From<u64> for Moment {
 }
 
 pub(crate) use shikumi_parallel::sched::thread_counters as read;
+
+/// a thread's own CPU clock, which any thread of the process can read, exact to when it's read. a
+/// running thread's schedstat, read from another, can lag it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ThreadClock {
+    #[cfg(target_os = "linux")]
+    id: libc::clockid_t,
+}
+
+impl ThreadClock {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn here() -> Option<Self> {
+        // SAFETY: pthread_self takes nothing and can't fail.
+        let this = unsafe { libc::pthread_self() };
+        let mut id = 0;
+        // SAFETY: `this` is the calling thread, which is alive, and the call writes one clock id
+        // into the pointer, a live local of that type.
+        let status = unsafe { libc::pthread_getcpuclockid(this, &raw mut id) };
+        (status == 0).then_some(Self { id })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn here() -> Option<Self> {
+        None
+    }
+
+    /// how long the thread has run on a CPU. none once it has ended.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn on_cpu_ns(self) -> Option<u64> {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: clock_gettime writes one timespec into the pointer, a live local of that type,
+        // and refuses the clock of a thread that has ended.
+        if unsafe { libc::clock_gettime(self.id, &raw mut now) } != 0 {
+            return None;
+        }
+        let seconds = u64::try_from(now.tv_sec).ok()?;
+        Some(seconds * 1_000_000_000 + u64::try_from(now.tv_nsec).ok()?)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn on_cpu_ns(self) -> Option<u64> {
+        None
+    }
+}
+
+/// whether `thread` of this process is neither on a CPU nor waiting for one. none where procfs
+/// doesn't say.
+pub(crate) fn asleep(thread: u32) -> Option<bool> {
+    let stat = std::fs::read(format!("/proc/self/task/{thread}/stat")).ok()?;
+    let (_, mut fields) = shikumi_parallel::sched::stat_fields(&stat)?;
+    Some(fields.next()? != b"R")
+}
+
+/// the counters of `thread` of this process, read from another thread.
+pub(crate) fn counters_of(thread: u32) -> Option<Schedstat> {
+    let text = std::fs::read(format!("/proc/self/task/{thread}/schedstat")).ok()?;
+    let (on_cpu_ns, run_delay_ns) = shikumi_parallel::sched::schedstat(&text)?;
+    Some(Schedstat {
+        on_cpu_ns,
+        run_delay_ns,
+        thread: Some(thread),
+    })
+}
 
 #[cfg(test)]
 mod tests {

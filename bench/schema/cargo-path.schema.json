@@ -338,7 +338,7 @@
           ]
         },
         {
-          "description": "between what released a step and its start, past [`SCHEDULING_BOUND_NS`], where a wait line\nof the step's task, or of a task that awaited it, covers it. it counts as the wait the line\nnames.",
+          "description": "between what released a step and its start, past [`SCHEDULING_BOUND_NS`], where a wait line\nof the step's task, or of a task it awaited, covers it, or a busy or held line of any. it\ncounts as the wait the line names.",
           "type": "object",
           "properties": {
             "kind": {

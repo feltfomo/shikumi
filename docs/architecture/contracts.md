@@ -14,10 +14,10 @@ contract a build's every reader shares, so its lines are described here.
 | Evaluation answer `shikumi.evaluation` | JSON with a schema, `evaluation.schema.json` version 1.0 | the declaration layer's `produce.nix`, for each evaluation | the producer, which assembles the serialized declarations from the answers | Current |
 | Lock `shikumi.lock` | JSON lines, one artifact per line, sorted and sharded, with `lock.schema.json` for `lock.json` and `lock-entry.schema.json` for a line, version 1.0 | `shikumi-lock` | the producer, reviewers, grep | Current |
 | Toolchain context `shikumi.toolchain-context` | JSON with a schema, `toolchain-context.schema.json` version 1.0, unpublished | `shikumi-registry`'s producer, from the catalog | backends and shells, once they exist | Current |
-| Build trace | JSON lines with a schema, `trace.schema.json` version 15.10, which reads 15.0 to 15.10, each minor additive | core | benchmarks, profiling tools | Current |
+| Build trace | JSON lines with a schema, `trace.schema.json` version 15.11, which reads 15.0 to 15.11, each minor additive | core | benchmarks, profiling tools | Current |
 | Additions journal | JSON lines with a schema, `journal.schema.json` version 1.0, beside a build's trace with `.added` after its name, appended as each store path is added and removed once the trace is written | core | `shikumi-bench journal`, which lists the store paths a build ended before it wrote its trace added | Current |
 | Cache manifest | JSON with a schema | core | core on other machines | Accepted target |
-| Benchmark record | JSON lines with a schema, `record.schema.json` version 18.7, which reads 14.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims | Current |
+| Benchmark record | JSON lines with a schema, `record.schema.json` version 18.8, which reads 14.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims | Current |
 | Operation counts | JSON lines with a schema, `counts.schema.json` version 1.2, which reads 1.0 | benchmark harness | the bar's verdict, every report of a build's filesystem, mount and connection work | Current |
 | Cargo critical path | JSON lines with a schema, `cargo-path.schema.json` version 6.0 | benchmark harness | every report setting Shikumi's critical path beside Cargo's | Current |
 | Overhead fixture graph | JSON with a schema, `overhead-units.schema.json` version 4.0, which writes its version as `{"major", "minor"}` like every other contract | benchmark harness | the execution measurement | Current |
@@ -116,6 +116,13 @@ its thread's readings bound it, so no time it spent off its CPU reads as its wor
 poll hooks record a held poll of any task on the build's runtime, with the worker's thread, the wait
 for a CPU as the worker's readings bound it, and, where the kernel counts them, the thread's page
 faults and switches. A job awaited by a task nothing watches is recorded by no one.
+
+A held poll still under way as its trace ends is recorded by the trace's end, up to there. So a held
+line that ends where its trace does may have gone on, and it has no faults or switches, which the
+kernel gives only to the thread itself. Such a line also says the most its worker may have been
+waiting for a CPU at that moment, `unfinished_wait_ns`, since the kernel counts a wait only once
+it's over. A poll that this could bring under the late bound fails no build, and
+[scheduling](scheduling.md#no-wait-without-a-reason) has the rule.
 
 Every watched task gets a number in its trace, and each wait line and span names the task it was
 made for: a job's line the task that started it, a busy poll's the task polled, and a sleep, a lock

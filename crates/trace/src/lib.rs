@@ -9,6 +9,7 @@ mod handoff;
 mod idle;
 mod journal;
 mod parted;
+mod poll;
 mod release;
 mod sched;
 mod stage;
@@ -19,7 +20,7 @@ mod wake;
 use std::borrow::Cow;
 use std::fmt;
 use std::io;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 
 use schemars::{JsonSchema, Schema};
@@ -48,7 +49,7 @@ contract_version!(
     /// the trace contract's version.
     TraceVersion,
     15,
-    10,
+    11,
     reads_minors_from = 0
 );
 
@@ -203,14 +204,16 @@ pub struct WaitLine {
 }
 
 /// what only some waits carry, kept apart from the rest of a wait, pending or a line: a lock's or a
-/// statement's name, what a held poll's worker counted over the poll and how long it waited for a
-/// CPU across it, and how long a busy poll's own work, or a held poll, ran on its CPU.
+/// statement's name, what a held poll's worker counted over the poll, how long it waited for a CPU
+/// across it and how long more it may have been waiting as the trace ended, and how long a busy
+/// poll's own work, or a held poll, ran on its CPU.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Rare {
     what: Option<Text>,
     counts: Option<Counts>,
     cpu_wait: Option<CpuWait>,
     on_cpu: Option<OnCpu>,
+    unfinished_wait_ns: Option<NonZeroU64>,
     /// the outermost watched task whose poll polled the wait's own task, where that task's future
     /// ran inside another's.
     within: Option<u64>,
@@ -419,6 +422,20 @@ impl WaitLine {
                 )));
             }
         }
+        if let Some(unfinished_ns) = rare.as_deref().and_then(|rare| rare.unfinished_wait_ns) {
+            if kind != WaitKind::Held {
+                return Err(ContractError::new(format!(
+                    "a {kind} wait carries an unfinished wait for a CPU, which only a held poll's \
+                     line does"
+                )));
+            }
+            if unfinished_ns.get() > ended_ns.saturating_sub(began_ns) {
+                return Err(ContractError::new(format!(
+                    "a held poll from {began_ns} ns to {ended_ns} ns has an unfinished wait of up \
+                     to {unfinished_ns} ns, past its length"
+                )));
+            }
+        }
         if counts.is_some() && kind != WaitKind::Held {
             return Err(ContractError::new(format!(
                 "a {kind} wait carries a thread's counts, which only a held poll's line does"
@@ -518,8 +535,31 @@ impl WaitLine {
         self.rare.as_deref().and_then(|rare| rare.cpu_wait)
     }
 
+    /// the line, with the most its worker may have been waiting for a CPU as the trace ended, or
+    /// none where that would make the line one no reader takes: on a line that isn't held, or past
+    /// the poll's own length.
+    pub fn with_unfinished_wait(self, unfinished_wait_ns: Option<NonZeroU64>) -> Option<Self> {
+        let rare = Rare {
+            unfinished_wait_ns,
+            ..self.rare()
+        }
+        .boxed();
+        let times = self.times();
+        Self::checked((self.kind, self.site, self.task, self.thread), times, rare).ok()
+    }
+
+    /// the most the held poll's worker may have been waiting for a CPU as the trace ended, which
+    /// no counter holds until the wait is over. none on every other line, on a poll that ended
+    /// before its trace, and where the worker was seen not to wait.
+    pub fn unfinished_wait_ns(&self) -> Option<NonZeroU64> {
+        self.rare
+            .as_deref()
+            .and_then(|rare| rare.unfinished_wait_ns)
+    }
+
     /// the line, with how long its busy poll's own work ran on its CPU, or none where that would
-    /// make the line one no reader takes: on a line that isn't busy, or past the poll's own length.
+    /// make the line one no reader takes: on a line neither busy nor held, or past the poll's own
+    /// length.
     pub fn with_on_cpu(self, on_cpu: Option<OnCpu>) -> Option<Self> {
         let rare = Rare {
             on_cpu,
@@ -645,6 +685,12 @@ struct RawWaitLine {
     #[serde(default)]
     #[schemars(extend("default" = null))]
     within: Option<u64>,
+    /// the most a held poll still under way as the trace ended may have been waiting for a CPU
+    /// then, which the kernel counts only once such a wait is over. null on every other line, and
+    /// left out by a trace from before lines said.
+    #[serde(default)]
+    #[schemars(extend("default" = null))]
+    unfinished_wait_ns: Option<NonZeroU64>,
 }
 
 impl TryFrom<RawWaitLine> for WaitLine {
@@ -663,6 +709,7 @@ impl TryFrom<RawWaitLine> for WaitLine {
                 counts: raw.counts,
                 cpu_wait: raw.cpu_wait,
                 on_cpu: raw.on_cpu,
+                unfinished_wait_ns: raw.unfinished_wait_ns,
                 within: raw.within,
             }
             .boxed(),
@@ -677,6 +724,7 @@ impl From<WaitLine> for RawWaitLine {
             counts,
             cpu_wait,
             on_cpu,
+            unfinished_wait_ns,
             within,
         } = line.rare.map(|rare| *rare).unwrap_or_default();
         Self {
@@ -692,6 +740,7 @@ impl From<WaitLine> for RawWaitLine {
             cpu_wait,
             on_cpu,
             within,
+            unfinished_wait_ns,
         }
     }
 }
@@ -875,7 +924,8 @@ impl WokenBy {
     }
 }
 
-/// where the job whose wake ended a park was started: the call that handed it to its pool.
+/// a call in the source, as a line names one: what handed a job to its pool or started a thread,
+/// what a wait's poll was spawned by, or what took a lock.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WakeSite {
@@ -899,7 +949,7 @@ impl WakeSite {
 }
 
 /// a wake line. only an unpark says what woke the thread, and only one woken by a pool's job
-/// where that job was started, which reading one checks.
+/// or a thread Shikumi named where that was started, which reading one checks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "RawWakeLine", into = "RawWakeLine")]
 pub struct WakeLine {
@@ -909,8 +959,8 @@ pub struct WakeLine {
     /// what ended the park an unpark line marks. none for every other line, and for an unpark in
     /// a trace written before unparks said.
     pub by: Option<WokenBy>,
-    /// where the job whose wake ended the park was started. none for a wake no job of
-    /// shikumi-parallel's fired, and in a trace written before wakes said.
+    /// where the job or the thread whose wake ended the park was started. none for a wake nothing
+    /// of shikumi-parallel's fired, and in a trace written before wakes said.
     pub site: Option<WakeSite>,
     /// the counters of the worker that parked or came back, read beside its time. a late step's
     /// wait for a CPU is read from its worker's readings, and a park is one. none for a line no
@@ -929,9 +979,9 @@ struct RawWakeLine {
     /// unparks said leaves it out.
     #[serde(default)]
     by: Option<WokenBy>,
-    /// where the job whose wake ended the park was started, on an unpark woken by the blocking
-    /// pool or the data-parallel pool alone. null where no job's start named it. a trace from
-    /// before wakes said leaves it out.
+    /// where the job or the thread whose wake ended the park was started, on an unpark woken by the
+    /// blocking pool, the data-parallel pool or a thread Shikumi named. null where no start named
+    /// it. a trace from before wakes said leaves it out.
     #[serde(default)]
     site: Option<WakeSite>,
     /// the counters of the worker that parked or came back, read beside its time. null on a
@@ -984,19 +1034,17 @@ impl From<WakeLine> for RawWakeLine {
     }
 }
 
-/// where a build's waits are recorded from, on any thread, a blocking job's included, apart from
-/// the trace's own lock so a job holds no reference to the trace. a wait recorded after the trace
+/// where a build's waits are recorded from, on any thread, a blocking job's included, so a
+/// job holds no reference to the trace. a wait recorded after the trace
 /// is finished isn't the build's, so it's left out, as a wake is.
 #[derive(Debug, Clone)]
 pub struct Waits {
     start_ns: u64,
     log: Arc<parted::Parted<Pending>>,
     /// each watched task whose future was first polled inside another's, by the task polling it:
-    /// one entry a nested future, made at its first poll, so a lock across a build's few is free.
-    /// a thread off its CPU while it adds one holds another thread's nested first poll, inside
-    /// that poll, once per nested future.
+    /// one entry a nested future, made at its first poll. a thread off its CPU while it adds one
+    /// holds another thread's nested first poll, inside that poll, once per nested future.
     nested: Arc<std::sync::Mutex<std::collections::HashMap<u64, u64>>>,
-    /// a mutex, since a build takes a handful of locks and each take costs a system call anyway.
     /// a thread off its CPU while it records a take or a release holds another thread's, once per
     /// take and once per release.
     locks: Arc<std::sync::Mutex<Locks>>,
@@ -1103,7 +1151,8 @@ pub(crate) struct Pending {
 /// the watched task a wait was made for, and what a held or busy poll's line adds.
 ///
 /// - a held poll adds the worker it held, by its thread id, what that worker counted over it, how
-///   long it waited for a CPU across it and how long it ran on one.
+///   long it waited for a CPU across it and how long it ran on one, and how long more it may have
+///   been waiting where the trace ended before the poll did.
 /// - a busy poll adds how long its own work ran on its CPU.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Tags {
@@ -1112,6 +1161,7 @@ pub(crate) struct Tags {
     pub(crate) counts: Option<Counts>,
     pub(crate) cpu_wait: Option<CpuWait>,
     pub(crate) on_cpu: Option<OnCpu>,
+    pub(crate) unfinished_wait_ns: Option<NonZeroU64>,
 }
 
 /// a wait's three monotonic-clock readings, or offsets from a trace's start: its ask, its begin
@@ -1136,6 +1186,9 @@ impl Pending {
             rare.cpu_wait = rare
                 .cpu_wait
                 .filter(|cpu_wait| held && cpu_wait.fits(self.began, self.ended));
+            rare.unfinished_wait_ns = rare
+                .unfinished_wait_ns
+                .filter(|wait| held && wait.get() <= self.ended.saturating_sub(self.began));
             let polled = carries_on_cpu(self.kind);
             rare.on_cpu = rare
                 .on_cpu
@@ -1202,7 +1255,22 @@ impl Waits {
         self.record_on(kind, site, what, tags, times);
     }
 
-    /// [`Waits::record`], with what `tags` adds of a held poll's.
+    /// [`Waits::record_on`] for a poll that `take` takes for this record, which it does only while
+    /// the trace is open.
+    pub(crate) fn record_taking(
+        &self,
+        kind: WaitKind,
+        site: Option<&'static std::panic::Location<'static>>,
+        tags: Tags,
+        times: Times,
+        take: impl FnOnce() -> bool,
+    ) {
+        if let Some(pending) = self.pending(kind, site, None, tags, times) {
+            let _ = self.log.push_taking(pending, take, &mut |_| {});
+        }
+    }
+
+    /// [`Waits::record`], with what `tags` adds of a busy poll's.
     pub(crate) fn record_on(
         &self,
         kind: WaitKind,
@@ -1245,6 +1313,7 @@ impl Waits {
             counts,
             cpu_wait,
             on_cpu,
+            unfinished_wait_ns,
         }: Tags,
         Times {
             asked_ns,
@@ -1266,6 +1335,7 @@ impl Waits {
             counts,
             cpu_wait,
             on_cpu,
+            unfinished_wait_ns,
             within: None,
         }
         .boxed();
@@ -1792,7 +1862,8 @@ pub struct UnitLine {
     pub tool: Option<Interval>,
     /// the parts of the unit's setup and of its program's own work around its tool, each where its
     /// executor or its program timed it, in the order they were recorded. a part sits inside one of
-    /// the unit's sandbox-setup, process-start or compile spans, so no bucket counts it twice.
+    /// the unit's sandbox-setup, process-start, compile or link spans, so no bucket counts it
+    /// twice.
     #[serde(default)]
     pub parts: Vec<Part>,
     /// each bounded resource the unit held, from its grant to its release, in the order they were
@@ -2091,7 +2162,7 @@ shikumi_contract::closed_set! {
         Closure = "closure": "walking the unit's input closure",
         RunDirectory = "run-directory": "making the run's directory in the build's staging",
         SlotChoice = "slot-choice": "choosing the free slot nearest the unit's closure",
-        OutputDirectory = "output-directory": "making the output's directory on disk",
+        OutputDirectory = "output-directory": "making the output's directory in the run's",
         Entries = "entries": "working out the view's entries against the slot's last run",
         SlotProcess = "slot-process": "the slot's process being there for the run, started if new",
         Plan = "plan": "working out the run's binds against the last run's",
@@ -2539,7 +2610,7 @@ fn partway(spans: &[&Span]) -> Result<(), ContractError> {
 }
 
 /// a trace that can't be written: a step ran before the trace started, which a span can't say,
-/// so the step would vanish, or a span breaks a rule reading it back would refuse it for.
+/// so the step would vanish, or a span or a part breaks a rule reading it back would refuse it for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TraceError {
     BeforeStart(Step),
@@ -2589,6 +2660,8 @@ pub struct Trace {
     each_poll: std::sync::atomic::AtomicBool,
     /// whether the process writes the trace, which [`Trace::keep`] sets.
     kept: std::sync::atomic::AtomicBool,
+    /// the runtimes [`Trace::waking`] was called on, whose polls under way the finish settles.
+    slots: std::sync::Mutex<Vec<Arc<poll::Slot>>>,
     spans: Arc<parted::Parted<Recording>>,
 }
 
@@ -2860,6 +2933,7 @@ impl Trace {
             journal: std::sync::OnceLock::new(),
             each_poll: std::sync::atomic::AtomicBool::new(false),
             kept: std::sync::atomic::AtomicBool::new(false),
+            slots: std::sync::Mutex::default(),
             spans: Arc::new(parted::Parted::closing_with(&closed)),
         }
     }
@@ -3359,6 +3433,7 @@ impl Trace {
     /// build added. those paths are in the store whatever the steps' record says, and only the
     /// trace names them for whoever deletes them.
     pub fn finish_naming_added(&self) -> Result<Finished, Box<(TraceError, Finished)>> {
+        self.settle_polls();
         self.finish_recorded(Recorded::of(self.entries.take()))
             .map_err(|(error, added)| {
                 let named = Finished {
@@ -3376,10 +3451,16 @@ impl Trace {
             })
     }
 
-    /// the trace's lines, or the first step recorded as starting before it. it takes what was
+    /// the trace's lines, or the first rule what was recorded breaks. it takes what was
     /// recorded, so a failed build's caller can finish it while a task it stopped still holds a
     /// handle.
+    ///
+    /// it first waits for the traced runtimes' polls under way to end, up to
+    /// [`SCHEDULING_BOUND_NS`]. one still under way then has held its worker past the late bound,
+    /// so it's a held line that ends here. called on one of those runtimes' own workers, it waits
+    /// for none, and a poll that hasn't passed the bound yet and goes on past it is missing.
     pub fn finish(&self) -> Result<Finished, TraceError> {
+        self.settle_polls();
         self.finish_recorded(Recorded::of(self.entries.take()))
             .map_err(|(error, _)| error)
     }
@@ -4192,6 +4273,7 @@ mod tests {
                 counts,
                 cpu_wait,
                 on_cpu: None,
+                unfinished_wait_ns: None,
                 within: None,
             };
         let written = [
@@ -4286,6 +4368,7 @@ mod tests {
                 counts: Some(counts),
                 cpu_wait: Some(cpu_wait),
                 on_cpu: None,
+                unfinished_wait_ns: None,
             },
             Times {
                 asked_ns: start + 10,
@@ -4633,8 +4716,8 @@ mod tests {
         );
     }
 
-    // a site comes only with an unpark a pool's job ended, and names a file and a line. any other
-    // wake naming one is refused.
+    // a site comes only with an unpark a pool's job or a thread Shikumi named ended, and names a
+    // file and a line. any other wake naming one is refused.
     #[test]
     fn only_a_wake_from_a_pool_s_job_names_where_it_started() {
         let header = serde_json::to_string(&Line::Header(Header {

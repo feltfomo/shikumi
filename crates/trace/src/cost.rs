@@ -447,6 +447,7 @@ const JOB: Tags = Tags {
     counts: None,
     cpu_wait: None,
     on_cpu: None,
+    unfinished_wait_ns: None,
 };
 
 /// a measured job's times, asked and begun at `at` and ended a nanosecond later.

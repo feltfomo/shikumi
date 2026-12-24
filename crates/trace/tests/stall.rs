@@ -21,7 +21,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// the runtime's workers, as many as a build's on a small machine.
 const WORKERS: usize = 8;
 
-/// how long the workers run beside the churn: past every forced operation's end.
+/// how long the workers run beside the churn.
 const RUN: Duration = Duration::from_secs(2);
 
 /// a poll whose map and unmap took past the late bound: the worker's thread, by its kernel id,
@@ -138,9 +138,9 @@ fn attached(runtime: &tokio::runtime::Runtime, trace: &Arc<Trace>) -> shikumi_tr
         .unwrap()
 }
 
-/// how much a holder of the memory map populates at a time. it's enough that its hold outlasts
-/// the late bound every time, and small enough that three tests beside each other hold under a
-/// GiB.
+/// how much a holder of the memory map populates at a time. it's enough that its hold outlasts the
+/// late bound every time, and small enough that the four tests that hold it take a GiB beside each
+/// other.
 const POPULATED: usize = 256 << 20;
 
 /// `work`, with a thread beside it holding the process's memory map on purpose until it returns.
@@ -209,9 +209,7 @@ fn each_poll_the_lock_held_is_a_held_line_spanning_it(held: &[WaitLine], mapped:
 
 // a poll the memory map's lock held on its CPU, as a writer waiting on a writer that holds the lock
 // on its own CPU spins (Linux v7.3.1, kernel/locking/rwsem.c, `rwsem_spin_on_owner`). it never
-// switched out waiting, and its held line still spans its map. the line and the map are the ones
-// a workspace run's threads-started-and-ended case printed when it failed a check that asked the
-// counts for a sleep, so the check meets them every time.
+// switched out waiting, and its held line still spans its map.
 #[test]
 fn a_poll_the_memory_map_held_on_its_cpu_is_a_held_line_spanning_its_map() {
     let kept: WaitLine = serde_json::from_value(serde_json::json!({
@@ -280,9 +278,10 @@ fn threads_started_and_ended() {
 
 // the allocator mapping memory and giving it back, as a build's large buffers make it: a NAR's
 // reading and a session's reads, from a chunk to many, allocated, written through and freed. here
-// it's 64 MiB at a time, past mimalloc's huge-object size, so each is mapped for itself and
-// unmapped as it's freed. one thread does it as fast as it can, beside the map's holder and
-// workers whose every poll maps and unmaps.
+// it's 64 MiB at a time, past the 16 MiB mimalloc keeps in pages of its own at most
+// (libmimalloc-sys 0.1.49, `MI_LARGE_OBJ_SIZE_MAX` in v2's include/mimalloc/types.h), so each is
+// mapped for itself and unmapped as it's freed. one thread does it as fast as it can, beside the
+// map's holder and workers whose every poll maps and unmaps.
 #[test]
 fn a_poll_the_memory_map_holds_beside_memory_the_allocator_maps_and_returns_is_a_held_line_spanning_it()
  {
@@ -483,19 +482,24 @@ struct Spinners {
 }
 
 impl Spinners {
+    /// returns once every spinner is on its CPU, so whatever runs there next shares it from its
+    /// start.
     fn on(cpu: usize, count: usize) -> Self {
         let spinning = Arc::new(AtomicBool::new(true));
+        let up = Arc::new(std::sync::Barrier::new(count + 1));
         let threads = (0..count)
             .map(|_| {
-                let spinning = Arc::clone(&spinning);
+                let (spinning, up) = (Arc::clone(&spinning), Arc::clone(&up));
                 std::thread::spawn(move || {
                     pin_to(cpu);
+                    up.wait();
                     while spinning.load(Ordering::Relaxed) {
                         std::hint::spin_loop();
                     }
                 })
             })
             .collect();
+        up.wait();
         Self { spinning, threads }
     }
 }
@@ -647,4 +651,100 @@ fn time_no_counter_counted_before_a_poll_leaves_it_a_held_line() {
         "the lost time was taken off the poll"
     );
     waited.held_only_by_its_readings();
+}
+
+/// makes the calling thread run only where no other thread wants its CPU.
+fn run_only_when_idle() {
+    let parameters = libc::sched_param { sched_priority: 0 };
+    // SAFETY: the call reads one sched_param through the pointer, a live local of that type, and
+    // zero names the calling thread. a thread may always lower itself to this policy.
+    let set = unsafe { libc::sched_setscheduler(0, libc::SCHED_IDLE, &raw const parameters) };
+    assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+}
+
+/// the polls of a finished trace judged past the late bound, or possibly past it, where a poll that
+/// worked `worked` on its CPU was then kept off it by other threads from before the trace's end
+/// until after it. beside them, what the poll worked in all, by its thread's own clock.
+fn finished_over_a_starved_poll(
+    worked: Duration,
+) -> (Vec<(shikumi_trace::Holding, WaitLine)>, Duration) {
+    let cpu = rustix::thread::sched_getcpu();
+    // a scheduler may share a CPU evenly whatever a thread's policy, as sched_ext's scx_lavd 1.1.5
+    // does, and what the poll is given then is work of its own. so there are enough of them that an
+    // even share is a thirty-second.
+    let spinners = Spinners::on(cpu, 31);
+    let runtime = shikumi_parallel::runtime(NonZeroUsize::MIN, shikumi_trace::watch_wakes).unwrap();
+    let trace = Arc::new(Trace::start());
+    let waking = attached(&runtime, &trace);
+    let stop = Arc::new(AtomicBool::new(false));
+    let (starved, worker) = std::sync::mpsc::channel();
+    let polled = runtime.spawn({
+        let stop = Arc::clone(&stop);
+        async move {
+            pin_to(cpu);
+            let from = thread_cpu();
+            while thread_cpu() - from < worked {
+                std::hint::spin_loop();
+            }
+            run_only_when_idle();
+            starved
+                .send(shikumi_parallel::sched::thread_id().unwrap())
+                .unwrap();
+            // lowering a thread doesn't take its CPU at once, so it's given up here.
+            std::thread::yield_now();
+            while !stop.load(Ordering::Relaxed) {
+                std::hint::spin_loop();
+            }
+            thread_cpu() - from
+        }
+    });
+    let worker = worker.recv().unwrap();
+    // the trace ends only once the worker has been off its CPU for 3 ms.
+    let counters = || std::fs::read(format!("/proc/self/task/{worker}/schedstat")).unwrap();
+    let (mut last, mut since) = (counters(), Instant::now());
+    while since.elapsed() < Duration::from_millis(3) {
+        std::thread::sleep(Duration::from_micros(200));
+        let now = counters();
+        if now != last {
+            (last, since) = (now, Instant::now());
+        }
+    }
+    let finished = trace.finish().unwrap();
+    stop.store(true, Ordering::Relaxed);
+    drop(spinners);
+    let worked = runtime.block_on(polled).unwrap();
+    drop(waking);
+    let held = shikumi_trace::held(&finished.spans, &finished.wakes, &finished.waits)
+        .into_iter()
+        .map(|held| (held.holding, held.line.clone()))
+        .collect();
+    (held, worked)
+}
+
+// a poll that worked a millisecond and then lost its CPU is still under way, long past the late
+// bound, as its trace ends. its wait isn't over, so no counter holds it. the poll fails no build. a
+// machine that gave it enough of the CPU meanwhile to pass the bound by its own work starved
+// nothing, so that run says nothing and another is set up.
+#[test]
+fn a_short_poll_kept_off_its_cpu_as_its_trace_ends_fails_no_build() {
+    let bound = Duration::from_nanos(shikumi_trace::SCHEDULING_BOUND_NS);
+    let held = (0..20)
+        .map(|_| finished_over_a_starved_poll(Duration::from_millis(1)))
+        .find_map(|(held, worked)| (worked < bound).then_some(held))
+        .expect("a poll that shares its CPU with 31 others is starved in one run of 20");
+    assert!(
+        held.iter().all(|(holding, _)| !holding.fails()),
+        "a poll that worked 1 ms failed its build for its wait for a CPU: {held:?}"
+    );
+}
+
+// a poll past the bound by its own work, starved as the trace ends just the same, is surely past it
+// whatever its unfinished wait comes to.
+#[test]
+fn a_poll_past_the_bound_by_its_own_work_as_its_trace_ends_is_held() {
+    let (held, _) = finished_over_a_starved_poll(Duration::from_millis(12));
+    assert!(
+        matches!(&held[..], [(shikumi_trace::Holding::Past, _)]),
+        "a poll that worked 12 ms isn't surely past the bound: {held:?}"
+    );
 }

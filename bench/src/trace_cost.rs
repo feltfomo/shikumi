@@ -32,6 +32,9 @@ pub struct Costs {
     /// a task's poll on a runtime with the trace's poll hooks, under its waking guard, less on one
     /// without: what the hooks add to every poll of a build's tasks.
     pub hook_ns: f64,
+    /// how long a trace's finish waits for the polls under way as it's called, as a build calls it:
+    /// in a job the data-parallel pool runs, which a task's poll started. the median, and the most.
+    pub end_wait_ns: (f64, f64),
     /// recording one store path a build added into a trace with an additions journal, less into
     /// one without: the journal's append.
     pub journal_ns: f64,
@@ -110,6 +113,7 @@ pub fn measure(count: u32, journal_dir: &std::path::Path) -> Result<Costs, Strin
     }
     differences.sort_by(f64::total_cmp);
     let hook_ns = differences[PAIRS / 2];
+    let end_wait_ns = end_wait()?;
     let journal = shikumi_trace::journal_beside(&journal_dir.join("trace-cost.jsonl"));
     let adding = |journaled: bool| -> Result<f64, String> {
         let trace = Trace::start();
@@ -143,6 +147,7 @@ pub fn measure(count: u32, journal_dir: &std::path::Path) -> Result<Costs, Strin
         write_ns,
         poll_ns,
         hook_ns,
+        end_wait_ns,
         journal_ns,
     })
 }
@@ -181,6 +186,45 @@ fn task_polled(count: u32, hooked: bool) -> Result<f64, String> {
         .block_on(measured)
         .map_err(|e| format!("the measured task: {e}"))?
         .map_err(|e| format!("the measured task's polls: {e}"))
+}
+
+/// how many traces' finishes are timed for their wait.
+const ENDS: usize = 201;
+
+/// [`Costs::end_wait_ns`]. each finish is of a trace with nothing in it, so its time is the wait
+/// and the finish's own fixed cost, which the same finish of a trace no runtime is under pays too.
+fn end_wait() -> Result<(f64, f64), String> {
+    let cores = std::thread::available_parallelism()
+        .map_err(|e| format!("reading the cores this process may use: {e}"))?;
+    let runtime = shikumi_parallel::runtime(cores, shikumi_trace::watch_wakes)
+        .map_err(|e| format!("starting a runtime: {e}"))?;
+    let mut waits = Vec::with_capacity(ENDS);
+    for _ in 0..ENDS {
+        let finishing = |traced: bool| async move {
+            let trace = std::sync::Arc::new(Trace::start());
+            let waking = traced.then(|| trace.waking());
+            // the guard's own poll ends here, so the finish is started from a later one.
+            tokio::task::yield_now().await;
+            let took = shikumi_parallel::run(move || {
+                let started = Instant::now();
+                let finished = trace.finish();
+                let took = started.elapsed();
+                drop(finished);
+                took
+            })
+            .await;
+            drop(waking);
+            took.as_nanos() as f64
+        };
+        let measured = runtime.spawn(async move { finishing(true).await - finishing(false).await });
+        waits.push(
+            runtime
+                .block_on(measured)
+                .map_err(|e| format!("the measured finish: {e}"))?,
+        );
+    }
+    waits.sort_by(f64::total_cmp);
+    Ok((waits[ENDS / 2], waits[ENDS - 1]))
 }
 
 fn per(started: Instant, count: u32) -> f64 {

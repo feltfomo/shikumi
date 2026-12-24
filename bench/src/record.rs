@@ -22,7 +22,7 @@ use crate::fixture::overhead::{self, Shape, UnitGraph};
 use crate::steps::{Bucket, Step};
 use shikumi_fixtures::rust_workspace::{Edit, RustWorkspace, RustWorkspaceParams};
 
-contract_version!(RecordVersion, 18, 7);
+contract_version!(RecordVersion, 18, 8);
 
 shikumi_contract::closed_set! {
     /// a record's version the bench reads, named `major.minor` as its `schema_version` has it.
@@ -46,12 +46,13 @@ shikumi_contract::closed_set! {
         EighteenFive = "18.5": "as 18.4, with a record able to name trace 15.4, whose held wait lines say their worker's faults and switches over the poll",
         EighteenSix = "18.6": "as 18.5, with a record able to name traces 15.5 to 15.8, and a critical path's polled stretch: a busy poll's time past what its readings show its own work ran on its CPU",
         EighteenSeven = "18.7": "as 18.6, with a record able to name traces 15.9 and 15.10, and an owned build's that asked no daemon, whose steps of the store's have no bucket",
+        EighteenEight = "18.8": "as 18.7, with a record able to name trace 15.11, and each held poll still under way as its trace ended saying the most its worker may have been waiting for a CPU then",
     }
 }
 
 impl ReadRecord {
     /// the version the bench writes.
-    pub const CURRENT: Self = Self::EighteenSeven;
+    pub const CURRENT: Self = Self::EighteenEight;
 
     /// the version's major and minor numbers, read from its name in the set.
     pub fn numbers(self) -> (u32, u32) {
@@ -1485,6 +1486,11 @@ pub struct HeldPoll {
     /// before polls said, whose polls are judged whole.
     #[serde(default)]
     pub cpu_wait: Option<shikumi_trace::CpuWait>,
+    /// the most its worker may have been waiting for a CPU as the trace ended, where the poll was
+    /// still under way then. null for one that had ended, and absent from a record written before
+    /// polls said.
+    #[serde(default)]
+    pub unfinished_wait_ns: Option<std::num::NonZeroU64>,
 }
 
 impl HeldPoll {
@@ -1494,13 +1500,19 @@ impl HeldPoll {
             at_ns: held.line.began_ns(),
             held_ns: held.line.ended_ns() - held.line.began_ns(),
             cpu_wait: held.cpu_wait,
+            unfinished_wait_ns: held.line.unfinished_wait_ns(),
         }
     }
 
     /// whether it's past the bound for sure, by the trace's rule. none for a poll its wait for a
     /// CPU brings under, which no record written since held lines carried that wait lists.
     pub fn holding(&self) -> Option<shikumi_trace::Holding> {
-        shikumi_trace::holding(self.held_ns, self.cpu_wait)
+        shikumi_trace::holding(self.held_ns, self.cpu_wait, self.unfinished_wait_ns)
+    }
+
+    /// whether it fails its build's row, by the trace's rule.
+    pub fn fails(&self) -> bool {
+        self.holding().is_none_or(shikumi_trace::Holding::fails)
     }
 }
 
@@ -1605,8 +1617,9 @@ pub enum Outcome {
         late: Option<Vec<LateStep>>,
         /// every poll of a task on the build's runtime that held its worker past the late bound,
         /// as [`shikumi_trace::held`] finds them: a step queued behind that worker could wait the
-        /// poll out, so any fails the build's row as a late step does. null for a build that
-        /// keeps no trace, as Cargo's, and absent from a record taken before traces named them.
+        /// poll out, so any that [`HeldPoll::fails`] says fails the build's row as a late step
+        /// does. null for a build that keeps no trace, as Cargo's, and absent from a record taken
+        /// before traces named them.
         // the one field a writer leaves out: a record of a version from before it writes back as
         // it was read, which the record tests hold.
         #[serde(default, skip_serializing_if = "Option::is_none")]

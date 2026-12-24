@@ -1906,8 +1906,9 @@ fn trace_cost(count: u32, journal_dir: &Path) -> Result<(), String> {
          bytes, {:.1} ns and the rest, its append among it, {:.1} ns; the trace's finish a wait \
          {}; on a trace of the same waits, the finish's wait log take, merging the parts and \
          building each line, {}, the whole finish short of it by {:.1} ns; its write {:.1} ns; \
-         watching a poll {:.1} ns; the runtime's poll hooks {:.1} ns a task poll; journaling an \
-         addition {:.1} ns; load before {before}, after {after}",
+         watching a poll {:.1} ns; the runtime's poll hooks {:.1} ns a task poll; the finish's \
+         wait for the polls under way {:.1} us, {:.1} us at most; journaling an addition {:.1} ns; \
+         load before {before}, after {after}",
         costs.count,
         costs.record_ns,
         costs.line_bytes,
@@ -1919,6 +1920,8 @@ fn trace_cost(count: u32, journal_dir: &Path) -> Result<(), String> {
         costs.write_ns,
         costs.poll_ns,
         costs.hook_ns,
+        costs.end_wait_ns.0 / 1e3,
+        costs.end_wait_ns.1 / 1e3,
         costs.journal_ns
     );
     let cores = std::thread::available_parallelism()

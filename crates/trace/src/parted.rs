@@ -1,6 +1,4 @@
-//! a log every thread of a build appends to, each thread to a part of its own. every item is
-//! numbered from one counter. the log's owner closes the log and takes the parts whole, in that
-//! order.
+//! a log every thread of a build appends to, each thread to a part of its own.
 
 use std::any::Any;
 use std::cell::RefCell;
@@ -88,10 +86,22 @@ impl<T: Send + 'static> Parted<T> {
         item: T,
         mark: &mut impl FnMut(Mark),
     ) -> Option<u64> {
+        self.push_taking(item, || true, mark)
+    }
+
+    /// [`Parted::push_marking`], appending `item` only once `take` says it's this caller's. `take`
+    /// runs under the part's lock, and only while the log is open. so whoever sees it taken and
+    /// then closes the log finds the item there.
+    pub(crate) fn push_taking(
+        self: &Arc<Self>,
+        item: T,
+        take: impl FnOnce() -> bool,
+        mark: &mut impl FnMut(Mark),
+    ) -> Option<u64> {
         // whether the log is closed is read under the part's lock alone. a check before finding
         // the part would only spare a closed log's late appends that search.
         mark(Mark::Checked);
-        let mut item = Some(item);
+        let mut item = Some((item, take));
         let mut at = None;
         let pushed = PARTS.try_with(|parts| {
             let mut parts = parts.borrow_mut();
@@ -134,13 +144,13 @@ impl<T: Send + 'static> Parted<T> {
     fn append_marking(
         &self,
         part: &Part<T>,
-        item: Option<T>,
+        item: Option<(T, impl FnOnce() -> bool)>,
         mark: &mut impl FnMut(Mark),
     ) -> Option<u64> {
-        let item = item?;
+        let (item, take) = item?;
         let mut items = part.lock().unwrap_or_else(PoisonError::into_inner);
         mark(Mark::Locked);
-        if self.closed.load(Relaxed) {
+        if self.closed.load(Relaxed) || !take() {
             return None;
         }
         mark(Mark::Rechecked);

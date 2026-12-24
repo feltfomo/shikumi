@@ -220,6 +220,9 @@ poll that held its worker past the same bound, judged the same way, which the tr
 the task was spawned and the table names with its round and how long it held. None of those has a
 margin: a spread of differences is answered with more rounds.
 
+A poll still under way as its trace ended, whose worker may only have been waiting for a CPU then,
+fails nothing. The table counts such polls and names each.
+
 ### The floor and the critical path
 
 Each row also sets the floor beside both wall times: rustc's, the linker's and the build scripts'
