@@ -539,13 +539,21 @@ fn voluntary_switches() -> u64 {
     u64::try_from(usage.ru_nvcsw).unwrap()
 }
 
-// a poll that stamps a step, as every poll of a build's unit task does, and then works its own 3
-// ms on a CPU two other threads spin on, takes about three times that on the clock. the rest is
-// its wait for the CPU, which the scheduler made, not the poll. less that wait it's under the
-// late bound, so it's no held line, whenever its worker's counters were last read.
-#[test]
-fn a_poll_preempted_on_a_shared_cpu_is_no_held_line() {
+/// what a poll that worked its own 3 ms and then waited 6 ms for a CPU two other threads spin on
+/// left.
+struct Waited {
+    /// its held line, if it's one.
+    line: Option<WaitLine>,
+    /// how long it saw itself off its CPU.
+    waited: Duration,
+}
+
+/// polls once as [`Waited`] says, on a worker whose last reading before the poll is `stale` older
+/// than it. the worker sleeps that long, which no counter of its counts. the poll stamps a step
+/// first, as every poll of a build's unit task does, which takes a reading inside it.
+fn waiting_for_a_shared_cpu(stale: Duration) -> Waited {
     const WORKED: Duration = Duration::from_millis(3);
+    const WAITED: Duration = Duration::from_millis(6);
     let cpu = rustix::thread::sched_getcpu();
     let spinners = Spinners::on(cpu, 2);
     let runtime = shikumi_parallel::runtime(NonZeroUsize::MIN, shikumi_trace::watch_wakes).unwrap();
@@ -554,32 +562,89 @@ fn a_poll_preempted_on_a_shared_cpu_is_no_held_line() {
         let trace = Arc::clone(&trace);
         async move {
             let waking = trace.waking();
+            let _read = trace.now();
+            std::thread::sleep(stale);
             let worked = tokio::spawn(trace.watched({
                 let trace = Arc::clone(&trace);
                 async move {
+                    let began_ns = shikumi_trace::monotonic_ns();
                     pin_to(cpu);
                     let _stamped = trace.now();
-                    let from = thread_cpu();
-                    while thread_cpu() - from < WORKED {
-                        std::hint::spin_loop();
-                    }
+                    let (began, from) = (Instant::now(), thread_cpu());
+                    let waited = loop {
+                        let ran = thread_cpu() - from;
+                        let waited = began.elapsed().saturating_sub(ran);
+                        if ran < WORKED {
+                            std::hint::spin_loop();
+                        } else if waited < WAITED {
+                            std::thread::yield_now();
+                        } else {
+                            break waited;
+                        }
+                    };
+                    (began_ns, shikumi_trace::monotonic_ns(), waited)
                 }
             }));
-            worked.await.unwrap();
+            let worked = worked.await.unwrap();
             drop(waking);
+            worked
         }
     });
-    runtime.block_on(polled).unwrap();
+    let (began_ns, ended_ns, waited) = runtime.block_on(polled).unwrap();
     drop(spinners);
-    let held: Vec<WaitLine> = trace
-        .finish()
-        .unwrap()
-        .waits
-        .into_iter()
-        .filter(|wait| wait.kind() == WaitKind::Held)
-        .collect();
+    let finished = trace.finish().unwrap();
+    let start_ns = finished.header.started_at_monotonic_ns;
+    let line = finished.waits.into_iter().find(|wait| {
+        wait.kind() == WaitKind::Held
+            && wait.began_ns() <= began_ns - start_ns
+            && wait.ended_ns() >= ended_ns - start_ns
+    });
+    Waited { line, waited }
+}
+
+impl Waited {
+    /// checks that the poll's line, if it's one, is one by its own readings. it bounds the poll's
+    /// wait for a CPU, which a reading taken inside the poll, or none before it, can't. the least
+    /// of that wait leaves the poll past the late bound. the most of it covers what the poll saw,
+    /// but for the time interrupts took, which the kernel counts as no wait.
+    fn held_only_by_its_readings(&self) {
+        let Some(line) = &self.line else {
+            return;
+        };
+        let wait = line
+            .cpu_wait()
+            .unwrap_or_else(|| panic!("the line's readings don't bracket its poll: {line:?}"));
+        let held_ns = line.ended_ns() - line.began_ns();
+        assert!(
+            held_ns - wait.least_ns() > shikumi_trace::SCHEDULING_BOUND_NS,
+            "a poll whose wait for its CPU brings it under the bound was a held line: {line:?}"
+        );
+        assert!(
+            u128::from(wait.most_ns()) >= self.waited.as_nanos() / 2,
+            "the poll waited {:?} for its CPU, and its line counts less: {line:?}",
+            self.waited
+        );
+    }
+}
+
+// a poll that works 3 ms and waits 6 for its CPU is past the late bound on the clock, and under it
+// once its wait is taken off, so it's no held line. where a reading beside the poll loses its CPU
+// between its clock and its counters, that time is outside the poll and counted by nothing, so it
+// could hide as much of the wait. a busy machine does that now and then, and the poll is a held
+// line then, which says so by its own bounds.
+#[test]
+fn a_poll_s_wait_for_a_shared_cpu_is_taken_off_its_hold() {
+    waiting_for_a_shared_cpu(Duration::ZERO).held_only_by_its_readings();
+}
+
+// time that passes between the reading before a poll and the poll, counted by nothing, comes off
+// what the poll can be shown to have waited. 4 ms of it leave the poll past the bound every time.
+#[test]
+fn time_no_counter_counted_before_a_poll_leaves_it_a_held_line() {
+    let waited = waiting_for_a_shared_cpu(Duration::from_millis(4));
     assert!(
-        held.is_empty(),
-        "a poll that worked {WORKED:?} on a shared CPU was a held line: {held:?}"
+        waited.line.is_some(),
+        "the lost time was taken off the poll"
     );
+    waited.held_only_by_its_readings();
 }
