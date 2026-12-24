@@ -35,6 +35,9 @@ A pushed path that rests on a derivation marked irreproducible, or on one never 
 gone from the store, is left out, and everything else uploads; the push's result names each path it
 left out, with the derivation and why.
 
+Where something is asserted, the refusal lists every output to confirm, in the order that works.
+Once they're confirmed, the same push goes through.
+
 Pushing goes to a local file binary cache; substitution and signing are targets.
 
 ## Reproducibility

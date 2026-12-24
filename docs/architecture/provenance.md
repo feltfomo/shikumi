@@ -134,6 +134,12 @@ runtime closure of what it pushes and the direct inputs of the derivations that 
 refuses, uploading nothing, when a pushed path has no record, when anything it reached is asserted,
 or when the cache is public and anything is marked not redistributable.
 
+It goes by the output's record, not its binding's origin. So an output an older Shikumi recorded as
+built still goes to a shared cache, though nothing shows its build was sandboxed.
+
+A refusal over asserted outputs names each one under what was pushed, after those it was built from.
+Confirming them in that order lifts it, since a confirmation rests on its inputs being confirmed.
+
 It then walks, for each pushed path, the derivations it rests on, through `gave` and each
 derivation's inputs. The walk stops at anything Shikumi didn't record, such as a toolchain. It
 checks each derivation not yet checked.

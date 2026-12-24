@@ -127,6 +127,8 @@ The details each check holds:
   Each time, what the restarted daemon reads the setting as is checked first. A build's outputs are
   built here only where it was sandboxed with nothing added. Otherwise the build and a confirmation
   both say why. A Rust workspace builds without a sandbox.
+- **Lifting a refused push.** From a fresh state database, a push of outputs the store already held
+  is refused, and confirming what the refusal lists, in its order, lets the same push through.
 - **Trust.** The daemon reports the user as untrusted on the socket and on the far side of `ssh-ng`.
 
 The owned sandbox binds its inputs from the machine's own store, so the sandboxed fetch and the

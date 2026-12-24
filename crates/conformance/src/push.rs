@@ -79,7 +79,7 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync>(
 
     let answer = |result: Result<_, PushError>| match result {
         Ok(_) => Ok("uploaded".to_owned()),
-        Err(PushError::Refused(_)) => Ok("refused".to_owned()),
+        Err(PushError::Refused { .. }) => Ok("refused".to_owned()),
         Err(error) => Err(HarnessError::Push(error)),
     };
     let recording =

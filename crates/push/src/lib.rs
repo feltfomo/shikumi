@@ -34,9 +34,14 @@ pub enum Refusal {
 
 #[derive(Debug)]
 pub enum PushError {
-    Refused(Vec<Refusal>),
+    /// `confirm` is every asserted output under what was refused, each after those it was built
+    /// from. confirming them in that order lifts what `refusals` says is asserted.
+    Refused {
+        refusals: Vec<Refusal>,
+        confirm: Vec<StorePath>,
+    },
     /// paths of the closure that were collected after the walk found them and before the push
-    /// could hold them. nothing is uploaded.
+    /// could hold them, or an input neither the store nor the cache has. nothing is uploaded.
     Gone(Vec<StorePath>),
     State(StateError),
     Transport(TransportError),
@@ -47,7 +52,7 @@ pub enum PushError {
 impl fmt::Display for PushError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Refused(refusals) => {
+            Self::Refused { refusals, confirm } => {
                 f.write_str("refusing the push, and uploading nothing:")?;
                 for refusal in refusals {
                     match refusal {
@@ -70,10 +75,19 @@ impl fmt::Display for PushError {
                         )?,
                     }
                 }
+                if !confirm.is_empty() {
+                    f.write_str(
+                        "\nto lift that, confirm each of these with a sandboxed build of the \
+                         derivation that gave it, in this order, and push again:",
+                    )?;
+                    for path in confirm {
+                        write!(f, "\n  '{}'", path.base_name())?;
+                    }
+                }
                 Ok(())
             }
             Self::Gone(paths) => {
-                f.write_str("the store collected paths of the closure before the push could hold them, so nothing was uploaded:")?;
+                f.write_str("the push needs these paths, which the store no longer has and nothing else holds, so nothing was uploaded:")?;
                 for path in paths {
                     write!(f, "\n  '{}'", path.base_name())?;
                 }
@@ -249,7 +263,15 @@ pub async fn push<T: StoreTransport + Send + Sync>(
         }
     }
     if !refusals.is_empty() {
-        return Err(PushError::Refused(refusals));
+        let asserted = refusals
+            .iter()
+            .filter_map(|refusal| match refusal {
+                Refusal::Asserted { path, .. } => Some(path.clone()),
+                Refusal::Unrecorded { .. } | Refusal::NotRedistributable { .. } => None,
+            })
+            .collect();
+        let confirm = unconfirmed(store, database, asserted).await?;
+        return Err(PushError::Refused { refusals, confirm });
     }
     drop(inputs);
     // each pushed path's own runtime closure, so one resting on a marked derivation is skipped
@@ -326,9 +348,8 @@ pub async fn push<T: StoreTransport + Send + Sync>(
         .map(|(info, _)| CacheEntry {
             nar: store.read_nar(&info),
             info,
-            // the daemon's path info doesn't say whether a path is content-addressed, and a
-            // substituter takes an unsigned path only when it is. signing is how a cache's
-            // paths become trusted, and that's outside the push path.
+            // [`PathInfo`] doesn't carry whether a path is content-addressed. an unsigned path that
+            // doesn't say so has to be signed before a substituter takes it, outside the push path.
             content_address: None,
         })
         .collect();
@@ -399,6 +420,73 @@ impl Cone {
         }
         Ok(Self { derivations, valid })
     }
+}
+
+/// every asserted output that `paths`, asserted themselves, rest on, and those paths, each after
+/// what it was built from, which is the order confirming them works in. it goes from an output to
+/// the inputs of the derivation that gave it, and through a path nothing recorded, such as a node,
+/// to what that refers to. it runs only for a refusal, one round of queries for each level down.
+async fn unconfirmed<T: StoreTransport>(
+    store: &T,
+    database: &Database,
+    paths: Vec<StorePath>,
+) -> Result<Vec<StorePath>, PushError> {
+    let mut asserted: HashSet<StorePath> = HashSet::new();
+    let mut under: HashMap<StorePath, Vec<StorePath>> = HashMap::new();
+    let mut reached: HashSet<StorePath> = paths.iter().cloned().collect();
+    let mut level = paths.clone();
+    while !level.is_empty() {
+        let asked = level.clone();
+        let (records, gave) = database
+            .read_blocking(move |read| Ok((read.outputs(&asked)?, read.derivations_of(&asked)?)))
+            .await?;
+        let gave: HashMap<StorePath, StorePath> = gave.into_iter().collect();
+        // what's read for each path: the derivation that gave it, or the path itself where nothing
+        // recorded it. a built or signed output has nothing under it to confirm.
+        let mut read_for: HashMap<StorePath, Vec<StorePath>> = HashMap::new();
+        for path in level {
+            let record = records.get(&path);
+            if record.is_some_and(|record| record.facts.provenance != Provenance::Asserted) {
+                continue;
+            }
+            if record.is_some() {
+                asserted.insert(path.clone());
+            }
+            let from = gave.get(&path).unwrap_or(&path).clone();
+            read_for.entry(from).or_default().push(path);
+        }
+        let from: Vec<StorePath> = read_for.keys().cloned().collect();
+        let valid: Vec<StorePath> = store.query_valid(&from).await?.into_iter().collect();
+        level = Vec::new();
+        for info in store.query_path_info(&valid).await? {
+            for path in &read_for[&info.path] {
+                let inputs = info.references.iter().filter(|input| *input != path);
+                under.insert(path.clone(), inputs.cloned().collect());
+            }
+            for input in info.references {
+                if reached.insert(input.clone()) {
+                    level.push(input);
+                }
+            }
+        }
+    }
+    let mut ordered = Vec::with_capacity(asserted.len());
+    let mut entered: HashSet<StorePath> = HashSet::new();
+    // each path twice: first to put what's under it before it, then to take its own place.
+    let mut stack: Vec<(StorePath, bool)> =
+        paths.into_iter().rev().map(|path| (path, false)).collect();
+    while let Some((path, under_it_done)) = stack.pop() {
+        if under_it_done {
+            if asserted.contains(&path) {
+                ordered.push(path);
+            }
+        } else if entered.insert(path.clone()) {
+            let inputs = under.remove(&path).unwrap_or_default();
+            stack.push((path, true));
+            stack.extend(inputs.into_iter().map(|input| (input, false)));
+        }
+    }
+    Ok(ordered)
 }
 
 /// the build-twice check of `derivations` alone, as a push runs it over what it rests on, with
@@ -878,6 +966,46 @@ mod tests {
         );
     }
 
+    // a refusal names every asserted output under what was pushed, those the push itself never
+    // reached included, each after what it was built from, since a confirmation rests on its inputs
+    // being confirmed. once they're built, taken in that order, the same push goes through.
+    #[test]
+    fn a_refusal_says_what_to_confirm_and_in_what_order() {
+        let world = World::new();
+        let bottom = world.derivation("bottom", &[]);
+        let bottom_out = world.built(&bottom, "bottom-out", Provenance::Asserted);
+        // a node, which nothing records, between the two.
+        let node = world.path("node", &[&bottom_out], None, None);
+        let middle = world.derivation("middle", &[&node]);
+        let middle_out = world.built(&middle, "middle-out", Provenance::Asserted);
+        let top = world.derivation("top", &[&middle_out]);
+        let top_out = world.built(&top, "top-out", Provenance::Asserted);
+        let Err(refused) = world.push(Audience::Private, &[&top_out]) else {
+            panic!("an asserted output was pushed");
+        };
+        let said = refused.to_string();
+        let PushError::Refused { confirm, .. } = refused else {
+            panic!("the push failed another way: {said}");
+        };
+        assert_eq!(confirm, [bottom_out, middle_out, top_out.clone()]);
+        assert!(
+            said.ends_with(&format!(
+                "push again:\n  '{}'\n  '{}'\n  '{}'",
+                confirm[0].base_name(),
+                confirm[1].base_name(),
+                confirm[2].base_name()
+            )),
+            "{said}"
+        );
+        for path in &confirm {
+            world.record(path, Provenance::Built, Redistribution::Allowed);
+        }
+        assert_eq!(
+            world.push(Audience::Private, &[&top_out]).unwrap().skipped,
+            []
+        );
+    }
+
     // a push whose derivations all build the same bytes twice uploads, and the next push of it
     // builds nothing.
     #[test]
@@ -918,7 +1046,7 @@ mod tests {
 
     fn refusals(result: Result<Pushed, PushError>) -> Vec<Refusal> {
         match result {
-            Err(PushError::Refused(refusals)) => refusals,
+            Err(PushError::Refused { refusals, .. }) => refusals,
             other => panic!("the push should have been refused, and it gave {other:?}"),
         }
     }

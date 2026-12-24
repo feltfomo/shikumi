@@ -13,9 +13,11 @@ use clap::ValueEnum;
 use shikumi_action::{Action, Program, Template, Work, Writes};
 use shikumi_derivation::{StoreName, StorePath};
 use shikumi_engine::{Built, Choice, Confirmation, Engine, Plan, Unit};
+use shikumi_push::{Audience, PushError};
 use shikumi_state::{Database, Origin};
 use shikumi_trace::Trace;
 use shikumi_transport::StoreTransport;
+use shikumi_transport::binary_cache::{Durability, FileCache};
 
 use crate::HarnessError;
 use crate::engine::{Context, Tools, engine, engine_error, opt0};
@@ -264,6 +266,7 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
         }
     }
     match setting {
+        Setting::Sandboxed => lifted(&store, &plan, context, &case, report).await?,
         Setting::Unsandboxed => {
             // a daemon that doesn't sandbox starts a builder in a directory of its own choosing.
             let root = crate::rust::work_dir(context, "unsandboxed", toolchain).join("ws");
@@ -287,7 +290,91 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
                 origins(&work, &built).await?,
             );
         }
-        Setting::Sandboxed | Setting::Added | Setting::Linked => {}
+        Setting::Added | Setting::Linked => {}
     }
+    Ok(())
+}
+
+/// from a fresh state database beside the store that already holds `plan`'s outputs, a push of them
+/// is refused, and confirming what its refusal names, in its order, lets the same push through.
+async fn lifted<T: StoreTransport + Send + Sync + 'static>(
+    store: &Arc<T>,
+    plan: &Arc<Seen>,
+    context: &Context<'_>,
+    case: &str,
+    report: &mut Report,
+) -> Result<(), HarnessError> {
+    let work = context.work_dir.join("settings-fresh");
+    let (engine, _) = engine(store, &work, Choice::Derivations).await?;
+    let built = build(&engine, plan).await?;
+    report.push(
+        case,
+        "from a fresh database, what vouches for outputs the store had",
+        both(Origin::Asserted),
+        origins(&work, &built).await?,
+    );
+    let database = Database::open(&work.join("state.sqlite"))?;
+    let recording =
+        shikumi_cache::Recording::new(store.clone(), database.clone(), shikumi_cache::Adder::Build);
+    let cached =
+        shikumi_cache::Cache::new(shikumi_cache::CacheDir::new(work.join("cache")), database);
+    let exporting = shikumi_push::Exporting {
+        cached: &cached,
+        dir: context.dir,
+    };
+    let cache = FileCache::open(&work.join("pushed"), context.dir, Durability::Synced).await?;
+    let pushing = std::slice::from_ref(&built.units[1].output);
+    let push = || shikumi_push::push(&recording, exporting, &cache, Audience::Private, pushing, 4);
+    let names = |paths: &[StorePath]| -> String {
+        let names: Vec<&str> = paths.iter().map(StorePath::base_name).collect();
+        names.join(", ")
+    };
+    let outputs: Vec<StorePath> = built.units.iter().map(|unit| unit.output.clone()).collect();
+    let confirm = match push().await {
+        Err(PushError::Refused { confirm, .. }) => confirm,
+        Err(error) => return Err(error.into()),
+        Ok(_) => Vec::new(),
+    };
+    report.push(
+        case,
+        "what a refused push says to confirm, in its order",
+        names(&outputs),
+        names(&confirm),
+    );
+    let actions = plan.actions(&built)?;
+    let trace = Arc::new(Trace::start());
+    let mut answers = Vec::new();
+    for path in &confirm {
+        let Some(unit) = outputs.iter().position(|output| output == path) else {
+            continue;
+        };
+        let (answer, _hold) = engine
+            .confirm(
+                path,
+                &actions[unit],
+                &[],
+                &trace,
+                shikumi_trace::Chain::start(),
+            )
+            .await
+            .map_err(engine_error)?;
+        answers.push(answer);
+    }
+    report.push(
+        case,
+        "confirming each, whose bytes the store already held",
+        format!("{:?}", [Confirmation::Confirmed, Confirmation::Confirmed]),
+        format!("{answers:?}"),
+    );
+    let pushed = match push().await {
+        Ok(pushed) => format!("uploaded, leaving out {}", pushed.skipped.len()),
+        Err(error) => error.to_string(),
+    };
+    report.push(
+        case,
+        "the same push again",
+        "uploaded, leaving out 0",
+        pushed,
+    );
     Ok(())
 }
