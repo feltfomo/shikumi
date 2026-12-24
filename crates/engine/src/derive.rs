@@ -5,17 +5,18 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use shikumi_action::word::Word;
+use shikumi_action::word::{Said, Word};
 use shikumi_action::{Action, OUTPUT, output};
 use shikumi_derivation::{StoreDerivation, StorePath};
 use shikumi_outputs::{Readdressed, readdress_with};
 use shikumi_state::{
-    Binding, Facts, Origin, OutputRecord, Provenance, Redistribution, StateError, Write,
+    Binding, Facts, Origin, OutputRecord, Provenance, Read, Redistribution, StateError, Write,
 };
 use shikumi_trace::{Chain, Resource, SpanId, Step, Trace, UnitName};
 use shikumi_transport::{Answer, BuildTarget, ClientOptions, Did, StoreTransport, Told};
 
 use crate::queue::Holder;
+use crate::schedule::Reach;
 use crate::{Core, EngineError};
 
 /// why a derivation's build doesn't make its output built here, as the end of a sentence naming the
@@ -26,10 +27,33 @@ pub enum Unvouched {
     NotBuilt(Did),
     /// the builder's first line wasn't its own word.
     Silent,
+    /// the build's word is of a version this Shikumi doesn't read.
+    Version { major: u32, minor: u32 },
     /// the build could see more than its sandbox.
     Unlike(Word),
     /// a second build gave other bytes than the ones the store holds.
     Differs,
+    /// the build vouches for itself, and something it was built from isn't built here or signed.
+    Rests,
+}
+
+impl Unvouched {
+    /// what makes the outputs ones a shared cache takes, after "to share them,".
+    pub(crate) fn lifted_by(&self) -> &'static str {
+        match self {
+            Self::NotBuilt(_) | Self::Differs | Self::Rests => {
+                "confirm each one a push names, which builds it again"
+            }
+            Self::Silent | Self::Version { .. } => {
+                "build with a toolchain and a Shikumi of one release, then confirm each one a push \
+                 names"
+            }
+            Self::Unlike(_) => {
+                "have the Nix daemon sandbox its builds and add nothing to the sandbox, then \
+                 confirm each one a push names"
+            }
+        }
+    }
 }
 
 impl std::fmt::Display for Unvouched {
@@ -43,18 +67,27 @@ impl std::fmt::Display for Unvouched {
             ),
             Self::Silent => f.write_str("its build said nothing of what it could see"),
             Self::Unlike(word) => write!(f, "its build didn't run in a sandbox alone: {word}"),
+            Self::Version { major, minor } => write!(
+                f,
+                "its build said what it could see in version {major}.{minor}, and this Shikumi \
+                 reads {}.{}",
+                shikumi_witness::MAJOR,
+                shikumi_witness::MINOR
+            ),
             Self::Differs => f.write_str("building it again gave other bytes"),
+            Self::Rests => f.write_str("something it was built from can't be shared yet itself"),
         }
     }
 }
 
-/// what vouches for a build the store did as `did`, whose builder said `word` first.
-fn vouched(did: Did, word: Option<Word>) -> Result<(), Unvouched> {
-    match (did, word) {
+/// what vouches for a build the store did as `did`, whose builder `said` so first.
+fn vouched(did: Did, said: Said) -> Result<(), Unvouched> {
+    match (did, said) {
         (Did::Substituted | Did::Had, _) => Err(Unvouched::NotBuilt(did)),
-        (Did::Built, None) => Err(Unvouched::Silent),
-        (Did::Built, Some(word)) if word.sandboxed() => Ok(()),
-        (Did::Built, Some(word)) => Err(Unvouched::Unlike(word)),
+        (Did::Built, Said::Nothing) => Err(Unvouched::Silent),
+        (Did::Built, Said::Version { major, minor }) => Err(Unvouched::Version { major, minor }),
+        (Did::Built, Said::Word(word)) if word.sandboxed() => Ok(()),
+        (Did::Built, Said::Word(word)) => Err(Unvouched::Unlike(word)),
     }
 }
 
@@ -68,7 +101,10 @@ pub(crate) struct Derived {
     /// what the unit's own program printed, without the word its build starts with, and how many
     /// lines weren't kept. empty where the daemon ran no builder.
     pub(crate) printed: (String, usize),
-    /// why the build itself doesn't make the output built here, where it doesn't.
+    /// why each source the build couldn't show as its sorted copy was shown as the store has it.
+    pub(crate) as_found: Vec<shikumi_witness::AsFound>,
+    /// why the output isn't built here, where it isn't: what the build's own word lacks, or what
+    /// it was built from.
     pub(crate) unvouched: Option<Unvouched>,
 }
 
@@ -91,8 +127,10 @@ pub(crate) struct Deriving<'a, 'p> {
     /// the engine's pool of tokens and how many the build takes after its slot, for a build
     /// whose cores this machine's other work shares.
     pub(crate) tokens: Option<(&'a crate::jobserver::Jobserver, usize)>,
-    /// the outputs listed by the nodes among the action's inputs. no action made a node, so it
-    /// counts as what it lists.
+    /// the build's nodes among the action's inputs. no action made a node, so it counts as what it
+    /// lists.
+    pub(crate) nodes: Vec<Arc<Reach>>,
+    /// the outputs its nodes list, for a confirmation, which has no build's nodes.
     pub(crate) listed: Vec<StorePath>,
     /// whether the output is built again where the store has it already. a confirmation needs that,
     /// since only a build says what it could see.
@@ -100,12 +138,12 @@ pub(crate) struct Deriving<'a, 'p> {
 }
 
 /// the client's Nix configuration as the engine read it, once, for every derivation build after.
-/// the span is in the trace of the build that read it, and only that trace may name it. the weak
-/// handle keeps that trace's allocation, so no later trace can have its address while this lives.
+/// the span is in the trace of the build that read it, and only that trace may name it.
 #[derive(Debug)]
 pub(crate) struct OptionsRead {
     options: ClientOptions,
     span: Option<SpanId>,
+    /// a weak handle keeps its trace's allocation, so no later trace has its address meanwhile.
     reader: std::sync::Weak<Trace>,
 }
 
@@ -165,6 +203,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             build_slot,
             mut place,
             tokens,
+            nodes,
             listed,
             again,
         } = deriving;
@@ -285,14 +324,24 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             Some(checked) => (Did::Built, checked.log, checked.same),
             None => (did, log, true),
         };
-        let word = Word::read(log.first());
-        let printed = match &word {
-            Some(_) => log.text().split_once('\n').map_or("", |(_, rest)| rest),
-            None => log.text(),
+        let said = Said::read(log.first());
+        let printed = match &said {
+            Said::Word(_) | Said::Version { .. } => {
+                log.text().split_once('\n').map_or("", |(_, rest)| rest)
+            }
+            Said::Nothing => log.text(),
         };
         let printed = (printed.to_owned(), log.dropped());
+        let as_found = match &said {
+            Said::Word(word) => word
+                .as_found()
+                .iter()
+                .map(|found| found.why.into())
+                .collect(),
+            Said::Version { .. } | Said::Nothing => Vec::new(),
+        };
         let unvouched = match same {
-            true => vouched(did, word).err(),
+            true => vouched(did, said).err(),
             false => Some(Unvouched::Differs),
         };
         // only what the store lacked before this build is its own to name.
@@ -334,7 +383,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                             output,
                             nar_hash,
                             family,
-                            &inputs,
+                            (&inputs, &nodes),
                             whole && !rests,
                         )?;
                         if !same {
@@ -366,36 +415,30 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         );
         Ok((
             Derived {
-                built,
                 readdressed,
                 printed,
-                unvouched,
+                as_found,
+                unvouched: match built.facts.provenance {
+                    Provenance::Asserted => Some(unvouched.unwrap_or(Unvouched::Rests)),
+                    Provenance::Built => None,
+                },
+                built,
             },
             within,
         ))
     }
 }
 
-/// records a derivation's output as its producer does, and gives what vouches for its binding. it's
-/// built here in the action's family where `vouched` says its own build shows it was sandboxed and
-/// rests on no source-reads hit, and is worth no more than what it was built from. an input with no
-/// record, such as a toolchain, was never Shikumi's to vouch for and takes nothing away.
-fn record_built(
-    write: &Write<'_>,
-    derivation: &StorePath,
-    output: StorePath,
-    nar_hash: shikumi_derivation::Sha256,
-    family: shikumi_state::Family,
-    inputs: &[StorePath],
-    vouched: bool,
-) -> Result<(OutputRecord, Origin), StateError> {
-    let recorded = write.outputs(inputs)?;
-    let origins = write.origins_of(recorded.keys())?;
-    let own = match vouched {
-        true => Origin::Here,
-        false => Origin::Asserted,
-    };
-    let rested = own.resting_on(recorded.iter().map(|(path, input)| {
+/// what `outputs` are worth together to what's built from them, those with a record, and whether
+/// each has one. what has none, such as a toolchain, was never Shikumi's to vouch for and takes
+/// nothing away.
+pub(crate) fn recorded_worth<'p>(
+    read: &Read<'_>,
+    outputs: impl Iterator<Item = &'p StorePath> + Clone,
+) -> Result<(Origin, bool), StateError> {
+    let recorded = read.outputs(outputs.clone())?;
+    let origins = read.origins_of(recorded.keys())?;
+    let worth = Origin::Signed.resting_on(recorded.iter().map(|(path, input)| {
         match input.facts.provenance {
             Provenance::Asserted => Origin::Asserted,
             // a record says built with no more than that. only the binding that gave the output
@@ -403,6 +446,29 @@ fn record_built(
             Provenance::Built => origins.get(path).copied().unwrap_or(Origin::Unshown),
         }
     }));
+    Ok((worth, { outputs }.all(|path| recorded.contains_key(path))))
+}
+
+/// records a derivation's output as its producer does, and gives what vouches for its binding. it's
+/// built here in the action's family where `vouched` says its own build shows it was sandboxed and
+/// rests on no source-reads hit, and is worth no more than what it was built from: its inputs, and
+/// what the nodes it reads list.
+fn record_built(
+    write: &Write<'_>,
+    derivation: &StorePath,
+    output: StorePath,
+    nar_hash: shikumi_derivation::Sha256,
+    family: shikumi_state::Family,
+    (inputs, nodes): (&[StorePath], &[Arc<Reach>]),
+    vouched: bool,
+) -> Result<(OutputRecord, Origin), StateError> {
+    let (from_inputs, _) = recorded_worth(write, inputs.iter())?;
+    let from_nodes = Reach::worth_of(nodes, write)?;
+    let own = match vouched {
+        true => Origin::Here,
+        false => Origin::Asserted,
+    };
+    let rested = own.resting_on([from_inputs, from_nodes]);
     // built here rests on nothing less than that. an input whose own build never said it was
     // sandboxed, as one an older Shikumi recorded, leaves this output asserted.
     let origin = if rested < Origin::Here {
@@ -491,7 +557,7 @@ mod tests {
                         path("unit"),
                         Sha256::from_bytes([2; 32]),
                         family,
-                        &[path("input")],
+                        (&[path("input")], &[]),
                         true,
                     )?;
                     Ok((record.facts.provenance, origin))

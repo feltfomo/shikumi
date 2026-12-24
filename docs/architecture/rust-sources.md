@@ -108,22 +108,24 @@ worktree. An edit's tree costs a link per file and the bytes of the files it cha
 
 ### Which units see a tree
 
-The owned sandbox shows a unit the tree in its source's place, apart from a source a program of its
-package's own may list. A build script's run, and a compile that loads a proc macro, run the
-package's code over its source. So a source either reads keeps no tree, and every unit of the
-package is shown its store path, since the source is in the store for those units anyway.
+The owned sandbox shows a unit the tree in its source's place, so an edit sends the store nothing
+before its first compile.
 
-A store path lists as a derivation's does on every filesystem. A tree and its store path are two
-directories, and how each lists turns on its filesystem as well as the order its entries were made
-in. rustc itself lists no source directory, since it opens only the files a module tree and an
-`include!` name, so every other source keeps its tree and an edit to it sends the store nothing.
+A build script's run, and a compile that loads a proc macro, run the package's own code over its
+source, which may list it. A tree and its store path are two directories, and how each lists turns
+on its filesystem as well as the order its entries were made in. So every unit of such a package
+reads a copy of the source whose directories list in name order, at the source's store path, under
+either executor. [The sandbox](sandbox.md#sorted-copies) says how a copy is made, and what a unit
+reads where one can't be.
+
+rustc itself lists no source directory, since it opens only the files a module tree and an
+`include!` name, so every other package's units read the source as it is.
 
 ### What still reaches the store
 
-The owned sandbox still adds each source its hold found missing at the build's start, in one request
-before any unit runs. An output can name it, as a test that reads its package at run time does, and
-a program run right after the build reads it in the store. What that sends follows the edit, not
-what the build makes.
+An output can name its source, as a test that reads its package at run time does, and a program run
+right after the build reads it in the store. So once its compilers are done, a build in the owned
+sandbox adds each source its outputs name that the store lacks, in one request before it returns.
 
 No other executor reads a tree. A build that asks for derivations, or runs where the owned sandbox
 doesn't exist, keeps none and adds every source the store lacks before its units run; one that asks

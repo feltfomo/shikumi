@@ -299,11 +299,9 @@ pub(crate) fn devices() -> Vec<Bind> {
         .collect()
 }
 
-/// what one slot's view may hold. a program's output is a directory on disk the slot binds into
-/// the view, so what the view holds in memory is its entries' mountpoints, an inode each, and
-/// whatever a program writes in the store directory beside its output, which a daemon's builder
-/// would leave behind unread and the Rust builder doesn't write beyond a link. this leaves that
-/// ample room while the machine's slots together hold a small fraction of any machine's memory.
+/// what one slot's view may hold: its entries' mountpoints, a run's sorted copies, which take half
+/// of this at most ([`shikumi_witness::copy::COPY_BYTES`]), and whatever a program writes beside
+/// its output. docs/architecture/sandbox.md, "The view", says why a program's output isn't in it.
 const VIEW_SIZE: std::num::NonZeroU64 = std::num::NonZeroU64::new(64 << 20).expect("64 MiB");
 
 /// a slot's view, at the store's directory `store`.
@@ -323,8 +321,8 @@ fn view_filled(view: &View, full: Full) -> String {
     };
     format!(
         "\nit wrote {bound} into the store directory beside its output, which the owned sandbox \
-         keeps in memory and bounds at that; its output, the directory the engine binds there \
-         from disk, isn't counted"
+         keeps in memory and bounds at that; its output, a run directory the engine binds there, \
+         isn't counted"
     )
 }
 
@@ -433,17 +431,21 @@ struct Handed {
     staged: HashMap<StorePath, PathBuf>,
     /// the named inputs' entries, by entry name, each with where it was bound from.
     named: BTreeMap<OsString, PathBuf>,
+    /// what of the closure the last run was shown as sorted copies, which are no entries.
+    sorted: BTreeSet<StorePath>,
     runs: u64,
 }
 
 impl Handed {
-    /// the entries that make `closure` and the `named` entries, bound from `sources`, of what the
-    /// slot has. a run whose closure is the last one's compares nothing of it. a path bound from
-    /// another place than before, as one the store has taken since, goes and comes again, as does
-    /// a named entry whose input changed, which is the one bind an edit that rebuilt it costs.
+    /// the entries that make `closure`, less what of it is `sorted`, and the `named` entries, bound
+    /// from `sources`, of what the slot has. a run whose closure is the last one's compares nothing
+    /// of it. a path bound from another place than before, as one the store has taken since, goes
+    /// and comes again, as does a named entry whose input changed, which is the one bind an edit
+    /// that rebuilt it costs.
     fn entries(
         &self,
         closure: &Arc<Closure>,
+        sorted: &BTreeSet<StorePath>,
         sources: &OnDisk,
         named: &BTreeMap<OsString, PathBuf>,
     ) -> Entries {
@@ -451,6 +453,17 @@ impl Handed {
         if !Arc::ptr_eq(&self.closure, closure) {
             removed.extend(self.closure.difference(closure));
             added.extend(closure.difference(&self.closure));
+            removed.retain(|path| !self.sorted.contains(*path));
+            added.retain(|path| !sorted.contains(*path));
+        }
+        for path in self.sorted.symmetric_difference(sorted) {
+            if self.closure.contains(path) && closure.contains(path) {
+                if sorted.contains(path) {
+                    removed.push(path);
+                } else {
+                    added.push(path);
+                }
+            }
         }
         let moved = self
             .staged
@@ -463,7 +476,8 @@ impl Handed {
                     .keys()
                     .filter(|path| !self.staged.contains_key(*path)),
             )
-            .filter(|path| self.closure.contains(path) && closure.contains(path));
+            .filter(|path| self.closure.contains(path) && closure.contains(path))
+            .filter(|path| !self.sorted.contains(*path) && !sorted.contains(*path));
         for path in moved {
             removed.push(path);
             added.push(path);
@@ -607,9 +621,9 @@ impl Slots {
 /// the run directories of one build's owned units, all in one directory of the build's own. it
 /// holds the outputs in them that dependents bind, and moves those that staged an output into the
 /// cache's front tier. docs/architecture/execution.md says when each directory goes, and
-/// memory-root.md how a run is placed. no directory goes while the build runs, so no removal is
-/// beside a unit's compile. the plan's inputs kept on disk are shown from their trees, which the
-/// plan keeps, and are never removed here.
+/// memory-root.md how a run is placed. no directory that staged an output goes while the build
+/// runs, so no removal is beside a unit's compile. the plan's inputs kept on disk are shown from
+/// their trees, which the plan keeps, and are never removed here.
 #[derive(Debug)]
 pub(crate) struct Staging {
     state: Mutex<StagingState>,
@@ -645,9 +659,6 @@ struct StagingState {
     held: HashMap<StorePath, HeldBy>,
     /// what the build has put in the store of its own, or found there as it went to.
     exported: HashSet<StorePath>,
-    /// the outputs a program may list, once the batch before the first compile has put them in the
-    /// store. every unit reads each at its store path from then on, whatever holds it.
-    from_store: HashSet<StorePath>,
 }
 
 /// what holds a path for a build, outside the store. of two holders of one path, whose bytes are
@@ -709,7 +720,8 @@ enum Stage {
     /// it's the build's copy of those bytes.
     New,
     /// another run staged the same bytes first. `kept` is that run's output, which dependents
-    /// bind, and this run's directory goes with the build's.
+    /// bind, and this run's directory goes once the reserve has drained it, or with the
+    /// build's.
     Same { kept: PathBuf },
 }
 
@@ -957,8 +969,8 @@ impl Staging {
 
     /// the staging's lock, with room in the map `of` picks for one more entry. a full map is
     /// grown into a table allocated with the lock let go, which goes in under the lock in place of
-    /// the old, freed after. only a unit run more than once, such as one retried on disk, fills
-    /// the room [`Staging::new`] makes.
+    /// the old, freed after. only a run retried or a download
+    /// takes more than the room [`Staging::new`] makes.
     fn lock_with_room<K: std::hash::Hash + Eq, V>(
         &self,
         of: fn(&mut StagingState) -> &mut HashMap<K, V>,
@@ -1050,15 +1062,9 @@ impl Staging {
             .collect()
     }
 
-    /// the outputs a program may list, now that the store has every one. from here on each is
-    /// read at its store path.
-    pub(crate) fn read_from_store(&self, paths: HashSet<StorePath>) {
-        self.lock().from_store = paths;
-    }
-
     /// where each of `paths` is on disk, in the store `dir` unless something of the build's holds
-    /// it and it's not one a program may list. a staged output is read from its run directory,
-    /// which stays as long as the build does, and a cached one from the copy its lease keeps.
+    /// it. a staged output is read from its run directory, which stays as long as the build does,
+    /// and a cached one from the copy its lease keeps.
     pub(crate) fn located<'a>(
         &self,
         paths: impl IntoIterator<Item = &'a StorePath>,
@@ -1067,7 +1073,6 @@ impl Staging {
         let state = self.lock();
         let staged = paths
             .into_iter()
-            .filter(|path| !state.from_store.contains(*path))
             .filter_map(|path| {
                 let at = match state.held.get(path)? {
                     HeldBy::Run(_) => state.staged_at(path)?.1.clone(),
@@ -1131,9 +1136,7 @@ impl Staging {
     /// where each of `paths` that's staged is once [`Staging::hand_over`] has moved the build's
     /// directory on its run's filesystem to the one `to` names for that filesystem. one a publish
     /// put in the store is handed over too. its home is the cache, and the store's copy is an
-    /// export. the build leases the directories `to` names before it calls
-    /// [`Staging::hand_over`] and records the rows after, so a crash between leaves bytes no row
-    /// names, which the cache's sweep removes once the lease is gone.
+    /// export. docs/architecture/execution.md, "The hand-over", says what a crash part way leaves.
     pub(crate) fn handable(
         &self,
         paths: &[StorePath],
@@ -1243,7 +1246,7 @@ impl Drop for Staging {
     }
 }
 
-/// removes run directories and slot views, which hold only what their programs wrote, however
+/// removes run directories, which hold only what their programs wrote, however
 /// they left it. one left behind by a failure here is scratch, never anything a later build reads.
 fn remove_dirs(dirs: &[PathBuf]) {
     for dir in dirs {
@@ -1316,7 +1319,7 @@ impl Owned {
     }
 }
 
-/// a running unit's output as [`Owned::hand`] copies out of it. it's the directory on disk its
+/// a running unit's output as [`Owned::hand`] copies out of it. it's the run directory its
 /// program writes, and the output's name, for a failure to give.
 #[derive(Debug)]
 struct Writing<'a> {
@@ -1328,7 +1331,8 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
     /// runs a unit's action in the owned sandbox and addresses its output, staging it for the
     /// units that read it directly. with a `release`, it also hands the released file over as
     /// soon as the program says it's written. its steps are `chain`'s sequence. what the program
-    /// printed comes back beside its output, for the build to show.
+    /// printed comes back beside its output, for the build to show, with why each source it lists
+    /// that had no sorted copy was shown as found.
     pub(crate) async fn run_owned(
         &self,
         owned: &Owned,
@@ -1337,7 +1341,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         release: Option<Release>,
         trace: &Arc<Trace>,
         chain: &mut Chain,
-    ) -> Result<(Staged, Vec<u8>), Failed> {
+    ) -> Result<(Staged, Vec<u8>, Vec<shikumi_witness::AsFound>), Failed> {
         let Running {
             unit,
             action,
@@ -1349,6 +1353,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             tool,
         } = running;
         let mut printed = Vec::new();
+        let mut as_found = Vec::new();
         let Lending {
             staging,
             placement,
@@ -1397,7 +1402,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         step(SetupPart::RunDirectory);
         let mut lent = slots.take(owned, dir.as_str(), &closure).await;
         step(SetupPart::SlotChoice);
-        // the program writes its output into this directory on disk, bound at its output path in
+        // the program writes its output into this run directory, bound at its output path in
         // the slot's view for the run.
         let written = run_dir.join(path.base_name());
         let making = written.clone();
@@ -1410,16 +1415,24 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         }
         step(SetupPart::OutputDirectory);
         let sources = staging.located(closure.iter(), dir);
-        // the difference from the slot's last run grows with the closure and the named inputs,
-        // so it's worked out off the runtime's workers.
+        let shown_sorted: Vec<Entry> = action
+            .sorted_inputs()
+            .iter()
+            .map(|path| Entry {
+                name: OsString::from(path.base_name()),
+                source: sources.of(path),
+            })
+            .collect();
         let (handed, sources, named, entries) = {
             let (handed, closure) = (std::mem::take(&mut lent.handed), Arc::clone(&closure));
+            let sorted = action.sorted_inputs().clone();
+            // the difference from the slot's last run, which grows with the closure.
             blocking(move || {
                 let named: BTreeMap<OsString, PathBuf> = named
                     .into_iter()
                     .map(|(entry, path)| (entry, sources.of(&path)))
                     .collect();
-                let entries = handed.entries(&closure, &sources, &named);
+                let entries = handed.entries(&closure, &sorted, &sources, &named);
                 (handed, sources, named, entries)
             })
             .await
@@ -1456,6 +1469,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 name: OsString::from(path.base_name()),
                 source: written.clone(),
             }),
+            sorted: shown_sorted,
             files: owned.files.clone(),
             dirs: vec![PathBuf::from(builder::BUILD_DIR)],
             cwd: PathBuf::from(builder::BUILD_DIR),
@@ -1471,20 +1485,13 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             setting_up,
             trace.now(),
         );
-        // the build slot is the process's alone. everything before this and after its exit works
-        // outside it, so nothing that waits on a disk or the daemon holds a slot meant for a
-        // compiler.
+        // docs/architecture/scheduling.md says what the slot, the place and the admission each
+        // cover, and why each goes back where it does here.
         let holder = Holder { trace, unit };
-        // the place for unit work covers the work around the process, not the wait for a slot or
-        // the process itself, so a unit set up and waiting keeps no other unit from its setup.
         if let Some(place) = place.as_deref_mut() {
             place.give_back();
         }
-        // a unit set up and waiting keeps its admission until its slot. nothing takes one back, so
-        // nothing it set up is done again.
         let build_slot = build_slot.take(Resource::BuildSlot, chain, holder).await;
-        // admission bounds the units set up and waiting for a slot, so it goes back as the slot is
-        // granted.
         admitted.give_back();
         let writing = counted.map(crate::reserve::InMemory::writing);
         // a program whose plan says it takes its tool's token itself holds one only while its tool
@@ -1647,6 +1654,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                             closure: Arc::clone(&closure),
                             staged: sources.staged,
                             named,
+                            sorted: action.sorted_inputs().clone(),
                             runs: lent.handed.runs + 1,
                         };
                         slots.give_back(lent);
@@ -1661,6 +1669,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 Ok((ran, full)) => {
                     let t = ran.times;
                     printed = ran.log.clone();
+                    as_found = ran.as_found.iter().map(|(_, why)| *why).collect();
                     // the slot's setup on this side, working out the binds and emptying its view,
                     // and then in its process, either side of the process taking the run.
                     let of = Some(unit);
@@ -1720,7 +1729,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             }
         };
         let staged = addressing.await?;
-        Ok((stage(staging, number, staged), printed))
+        Ok((stage(staging, number, staged), printed, as_found))
     }
 
     /// the environment a program runs with in the owned sandbox. the jobserver is what a program
@@ -1786,7 +1795,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
     }
 
     /// writes a node into a run directory of its own and stages it, as a run's output is, for
-    /// the units that read it to bind until the store has it. it names what it refers to, so
+    /// the units that read it to bind while the build runs. it names what it refers to, so
     /// nothing asks the store about its closure.
     pub(crate) async fn write_node(
         &self,
@@ -1870,8 +1879,7 @@ struct Read {
 /// (Rust 1.99.0 and 1.100.0, library/alloc/src/io/buffered/bufwriter.rs, `BufWriter::write_cold`
 /// and `write_all_cold`), sending those short chunks down the serial path.
 ///
-/// one stream's SHA-256 is one core's work, and it's the longest step of a large output, so
-/// nothing else waits behind it. from the first full chunk on, the passes run on a thread of
+/// from the first full chunk on, the passes run on a thread of
 /// their own while this one reads the next chunk. an output shorter than a chunk, as most are,
 /// starts no thread.
 struct Reading<'scope, 'env, H, S> {
@@ -2209,9 +2217,6 @@ mod tests {
         StorePath::from_base_name(&format!("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-{name}")).unwrap()
     }
 
-    // a run is handed what changed since its slot's last: the paths that came and went, and a
-    // path bound from another place than before, which goes and comes again. a run with the last
-    // one's closure and sources is handed nothing, and every run counts the ones before it.
     #[test]
     fn a_ready_unit_goes_to_the_slot_whose_last_closure_differs_least() {
         let set =
@@ -2230,6 +2235,9 @@ mod tests {
         assert!(differing(&far, &wanted, 0) > 0);
     }
 
+    // a run is handed what changed since its slot's last: the paths that came and went, and a
+    // path bound from another place than before, which goes and comes again. a run with the last
+    // one's closure and sources is handed nothing, and every run counts the ones before it.
     #[test]
     fn a_run_is_handed_what_changed_since_its_slot_s_last() {
         let dir = StoreDir::default();
@@ -2257,7 +2265,12 @@ mod tests {
         let mut handed = Handed::default();
         let first = closure(&["a", "b", "c"]);
         let none = BTreeMap::new();
-        let all = handed.entries(&first, &on_disk(&[("b", "/run/0/b")]), &none);
+        let all = handed.entries(
+            &first,
+            &BTreeSet::new(),
+            &on_disk(&[("b", "/run/0/b")]),
+            &none,
+        );
         assert_eq!((all.after, all.removed.len()), (0, 0));
         assert_eq!(added(&all), ["a", "b", "c"]);
         assert_eq!(all.added[1].source, PathBuf::from("/run/0/b"));
@@ -2265,13 +2278,27 @@ mod tests {
             closure: Arc::clone(&first),
             staged: on_disk(&[("b", "/run/0/b")]).staged,
             named: BTreeMap::new(),
+            sorted: BTreeSet::new(),
             runs: 1,
         };
-        let same = handed.entries(&first, &on_disk(&[("b", "/run/0/b")]), &none);
+        let same = handed.entries(
+            &first,
+            &BTreeSet::new(),
+            &on_disk(&[("b", "/run/0/b")]),
+            &none,
+        );
         assert!(same.removed.is_empty() && same.added.is_empty() && same.after == 1);
         // `b` is in the store now, `a` went and `d` came.
         let next = closure(&["b", "c", "d"]);
-        let changed = handed.entries(&next, &on_disk(&[]), &none);
+        // a path the last run had as an entry that's shown as a sorted copy now goes, and one that
+        // came as a copy is no entry.
+        let copied = |names: &[&str]| -> BTreeSet<StorePath> {
+            names.iter().map(|name| path(name)).collect()
+        };
+        let sorted = handed.entries(&next, &copied(&["b", "d"]), &on_disk(&[]), &none);
+        assert_eq!(names(&sorted.removed), ["a", "b"]);
+        assert!(sorted.added.is_empty());
+        let changed = handed.entries(&next, &copied(&[]), &on_disk(&[]), &none);
         assert_eq!(names(&changed.removed), ["a", "b"]);
         assert_eq!(added(&changed), ["d", "b"]);
         assert_eq!(
@@ -2302,12 +2329,13 @@ mod tests {
             closure: Arc::clone(&closure),
             staged: HashMap::new(),
             named: before.clone(),
+            sorted: BTreeSet::new(),
             runs: 3,
         };
-        let same = handed.entries(&closure, &on_disk, &before);
+        let same = handed.entries(&closure, &BTreeSet::new(), &on_disk, &before);
         assert!(same.removed.is_empty() && same.added.is_empty());
         let rebuilt = named(&[(".shikumi-lib", "/nix/store/y-lib")]);
-        let changed = handed.entries(&closure, &on_disk, &rebuilt);
+        let changed = handed.entries(&closure, &BTreeSet::new(), &on_disk, &rebuilt);
         let mut removed: Vec<&OsString> = changed.removed.iter().collect();
         removed.sort();
         assert_eq!(removed, [".shikumi-lib", ".shikumi-old"]);
@@ -2381,9 +2409,9 @@ mod tests {
         );
     }
 
-    // a staged output is read from its run directory by every reader, whether the store has it
-    // yet or not, since no run directory goes while the build runs. one staged twice is read from
-    // the first.
+    // a staged output is read from its run directory by every reader, whether the store has it yet
+    // or not, since no run directory that staged one goes while the build runs. one staged twice is
+    // read from the first.
     #[test]
     fn a_staged_output_is_read_from_its_run_directory_until_the_build_returns() {
         let (_database, leasing) = leasing();
@@ -2573,6 +2601,7 @@ mod tests {
                 name: OsString::from("out"),
                 source: output.clone(),
             }),
+            sorted: Vec::new(),
             files: Vec::new(),
             dirs: vec![PathBuf::from("/build")],
             cwd: PathBuf::from("/build"),
@@ -2674,6 +2703,7 @@ mod tests {
             }],
             entries: None,
             output: None,
+            sorted: Vec::new(),
             files: Vec::new(),
             dirs: vec![PathBuf::from("/build")],
             cwd: PathBuf::from("/build"),

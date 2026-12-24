@@ -1,8 +1,6 @@
-//! what asking for units that are ready together costs the run that asks. a build that releases
-//! many units at once asks for each in turn, so whatever an ask costs is paid once per unit before
-//! the last unit is asked for. the build here runs on a current-thread runtime, so every ask is
-//! made on its one thread. it's a binary of its own because it counts every allocation that thread
-//! makes.
+//! what asking for units that are ready together costs the run that asks. the build here runs on a
+//! current-thread runtime, so every ask is made on its one thread. it's a binary of its own because
+//! it counts every allocation that thread makes.
 
 mod common;
 #[path = "common/config.rs"]

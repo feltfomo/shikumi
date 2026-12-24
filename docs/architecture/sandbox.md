@@ -48,11 +48,11 @@ the slot's life. The host's filesystems never see it, so binding and taking down
 nothing to disk. Shikumi reaches it through a descriptor of a detached copy of the same tmpfs, which
 shows the entries' mountpoints as the empty directories and files they are.
 
-Its output isn't in it, so what it holds in memory is its entries' mountpoints and whatever a
-program writes in the store directory beside its output, which a daemon's builder would leave behind
-unread. That's 64 MiB at most, and an inode for each KiB of that. The Rust builder's link leaves
-nearly all of it, since rustc works inside the output, or, stopped at its metadata, in the run's own
-`/build`, which goes with the run.
+Its output isn't in it, so what it holds in memory is its entries' mountpoints, the run's sorted
+copies and whatever a program writes in the store directory beside its output, which a daemon's
+builder would leave behind unread. That's 64 MiB at most, and an inode for each KiB of that. The
+Rust builder's link leaves nearly all of what the copies don't take, since rustc works inside the
+output, or, stopped at its metadata, in the run's own `/build`, which goes with the run.
 
 A program that writes more bytes or more files is refused with ENOSPC, and its unit fails naming the
 bound it reached beside its output. A slot whose view can't mount can't start, as any step of its
@@ -61,6 +61,29 @@ names that step; there's no view on disk to fall back to.
 
 No other bind may lie in the view, or in any writable bind, since only the view is emptied between
 runs.
+
+## Sorted copies
+
+A disk lists a directory in an order of its own, so a program that lists its source could make other
+bytes on another machine. An action names each input its program may list, and either executor shows
+the program a copy of that input at the input's own store path, on a memory filesystem, whose every
+directory lists in name order. One function in `shikumi-witness` makes the copy for both. It asks
+the filesystem which order it gives back, fills the copy to suit, and reads each directory again
+before it calls the copy sorted.
+
+The program can't write the copy under either executor. Under a derivation, the program every
+derivation starts with mounts it read-only in a mount namespace of its own. In the owned sandbox the
+engine fills it in the slot's view before the run, the slot binds it read-only for the run, and the
+next run's clearing takes it away.
+
+One unit's copies hold at most 32 MiB and 32,768 files, directories and links together, counted from
+the inputs themselves, so an input is sorted under both executors or neither. One that doesn't fit,
+or that no copy could be made of, is shown as the store or the tree has it. The build warns once,
+naming the first unit that read one and why.
+
+A process can't leave a user namespace it has made. So under a derivation a child tries the
+namespace and a mount first, and where the machine refuses either, the unit runs in the namespaces
+its daemon gave it, on its inputs as they are.
 
 ## What a program can still touch
 

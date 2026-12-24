@@ -137,98 +137,6 @@ pub enum Input {
     Fetched(Box<StoreDerivation>),
 }
 
-/// the sources [`Plan::listed`] names.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Listed {
-    /// the plan's inputs among them, by their places in [`Plan::inputs`]. each is an added one.
-    pub inputs: Vec<usize>,
-    /// the units whose outputs are among them, by their places in the plan.
-    pub units: Vec<usize>,
-}
-
-/// [`Listed`] checked against its plan, with which units wait for its batch.
-#[derive(Debug, Default)]
-pub(crate) struct Listing {
-    pub(crate) inputs: Vec<usize>,
-    pub(crate) units: Vec<usize>,
-    /// by unit, whether it starts only once the batch has landed. that's one that compiles, and
-    /// that no listed unit reads, however indirectly, since a listed unit waiting on it would never
-    /// start.
-    pub(crate) waits: Vec<bool>,
-}
-
-impl Listing {
-    /// `listed` checked against the plan's `units` and its `inputs`, with `compiles` saying which
-    /// units run a compiler. linear in units and edges.
-    pub(crate) fn new(
-        units: &[Unit],
-        inputs: &[Input],
-        listed: Listed,
-        compiles: impl Fn(usize) -> bool,
-    ) -> Result<Self, EngineError> {
-        let Listed {
-            inputs: mut listed_inputs,
-            units: mut listed_units,
-        } = listed;
-        for listed in [&mut listed_inputs, &mut listed_units] {
-            listed.sort_unstable();
-            listed.dedup();
-        }
-        for &input in &listed_inputs {
-            match inputs.get(input) {
-                Some(Input::Added { .. }) => {}
-                Some(Input::Fetched(drv)) => {
-                    return Err(EngineError::Plan(format!(
-                        "the plan lists {}, a fetch, among the sources its programs list; only an \
-                         added input is one",
-                        drv.path()
-                    )));
-                }
-                None => {
-                    return Err(EngineError::Plan(format!(
-                        "the plan lists its input {input} among the sources its programs list, \
-                         and it has {} inputs",
-                        inputs.len()
-                    )));
-                }
-            }
-        }
-        if let Some(&unit) = listed_units.iter().find(|&&unit| unit >= units.len()) {
-            return Err(EngineError::Plan(format!(
-                "the plan lists unit {unit}'s output among the sources its programs list, and it \
-                 has {} units",
-                units.len()
-            )));
-        }
-        if listed_inputs.is_empty() && listed_units.is_empty() {
-            return Ok(Self {
-                waits: vec![false; units.len()],
-                ..Self::default()
-            });
-        }
-        let mut below = vec![false; units.len()];
-        let mut stack = listed_units.clone();
-        while let Some(unit) = stack.pop() {
-            if !std::mem::replace(&mut below[unit], true) {
-                stack.extend(&units[unit].inputs);
-            }
-        }
-        let waits = (0..units.len())
-            .map(|unit| !below[unit] && compiles(unit))
-            .collect();
-        Ok(Self {
-            inputs: listed_inputs,
-            units: listed_units,
-            waits,
-        })
-    }
-
-    /// whether the build has a batch to add before its first compile.
-    pub(crate) fn batches(&self) -> bool {
-        !self.inputs.is_empty() || !self.units.is_empty()
-    }
-}
-
 /// a directory laid out as an added input's NAR, with whatever keeps it from changing or going.
 /// it can only be made with that keeper, which every clone holds, so the directory stays as it
 /// is for as long as anything that can show it lives. the keeper is a shared lock on the file
@@ -340,7 +248,7 @@ pub trait Plan: Send + Sync + 'static {
     /// the warm state `unit` keeps, given its inputs' outputs, the action they made and the
     /// environment the sandbox gives its program, if it keeps any. it may read the inputs'
     /// outputs, from where `on_disk` says each is. an output the build made is in its run's
-    /// directory until the store has it. the engine calls it off the runtime's threads.
+    /// directory while the build runs. the engine calls it off the runtime's threads.
     fn warm(
         &self,
         _unit: usize,
@@ -381,21 +289,6 @@ pub trait Plan: Send + Sync + 'static {
     /// so the worktree's generation roots it.
     fn placed(&self) -> &[usize] {
         &[]
-    }
-
-    /// the sources a program of the plan's may list, such as a build script reading its package's
-    /// directory. the owned sandbox shows each at its store path, since only a store path lists as
-    /// a derivation's does on every filesystem. so the build adds those the store lacks in one
-    /// batch before any unit [`Plan::compiles`] starts. none for a plan whose programs list no
-    /// source.
-    fn listed(&self) -> Listed {
-        Listed::default()
-    }
-
-    /// whether `unit`'s program runs a compiler. such a unit starts only once every source
-    /// [`Plan::listed`] names is in the store. one that only copies or unpacks starts beside them.
-    fn compiles(&self, _unit: usize) -> bool {
-        true
     }
 
     /// whether a warm directory whose run read `reads` suits work given `env`. if not, the error

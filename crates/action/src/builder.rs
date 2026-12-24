@@ -4,8 +4,7 @@
 //! and the chroot setup in `src/libstore/unix/build/derivation-builder.cc` and
 //! `linux/build/linux-derivation-builder.cc`), which Determinate Nix 3.24.2 shares, and from Lix
 //! 2.95.4 and 2.96.0 (`initEnv` and `initTmpDir` in `lix/libstore/build/local-derivation-goal.cc`),
-//! for a build user with one uid, with the default `sandbox-build-dir`. the conformance checks
-//! compare what a program sees under both executors on every implementation.
+//! for a build user with one uid, with the default `sandbox-build-dir`.
 //!
 //! docs/architecture/sandbox.md, "What the program sees", says where the owned sandbox differs.
 

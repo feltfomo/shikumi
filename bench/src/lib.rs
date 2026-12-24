@@ -524,7 +524,8 @@ mod tests {
                         "version": { "major": 1, "minor": 0 },
                         "sandboxed": false,
                         "unlike": [{ "what": "mount", "at": "/etc/a" }],
-                        "more": 0
+                        "more": 0,
+                        "as_found": [{ "at": "/nix/store/a", "why": "space" }]
                     })
                     .to_string(),
                 ],

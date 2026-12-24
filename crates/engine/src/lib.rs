@@ -68,7 +68,7 @@ pub use ingest::{
     Ingested, KeptRuns, Owner, Running, adopt, running, running_lock, wait as wait_for_owner,
 };
 pub use owned::NO_SPACE;
-pub use plan::{Input, Listed, Node, Pair, Plan, ToolRun, Tree, Unit, Warm, WarmWork};
+pub use plan::{Input, Node, Pair, Plan, ToolRun, Tree, Unit, Warm, WarmWork};
 pub use ready::ready_to_run;
 pub use reserve::{Drained, MARGIN, RUN_CHARGE, near_reserve};
 pub use shikumi_state::Confirmation;
@@ -86,7 +86,7 @@ pub enum Choice {
     /// the edit loop: the owned sandbox where it can start, and one derivation per unit where it
     /// can't.
     Edit,
-    /// one derivation per unit, the only executor whose outputs are built: CI, the push path,
+    /// one derivation per unit, the only executor whose outputs can be built: CI, the push path,
     /// and confirmation.
     Derivations,
 }
@@ -228,8 +228,8 @@ pub enum EngineError {
         unit: String,
         detail: String,
     },
-    /// a confirmation whose derivation reads paths the store lacks, such as a source the store
-    /// lost after the edit build added it.
+    /// a confirmation whose derivation reads paths that neither the store, the cache nor the plan's
+    /// inputs have.
     Unadded {
         unit: String,
         missing: Vec<StorePath>,
@@ -285,9 +285,8 @@ impl fmt::Display for EngineError {
                     write!(f, " {path}")?;
                 }
                 f.write_str(
-                    "; the store lost them after the build that added them, and the cache holds \
-                     none of these; building again, or a build of derivations such as push's, \
-                     adds every one",
+                    "; the cache and what the build reads have none of these either; building \
+                     again, or a build of derivations such as push's, adds every one",
                 )
             }
             Self::Unrunnable { unit, missing } => {
@@ -428,7 +427,7 @@ pub struct Produced {
     pub output: StorePath,
     pub outcome: Outcome,
     /// the output's NAR bytes sent to the store for it. it's zero when its address was already
-    /// valid.
+    /// valid, and for an output that went only to the cache.
     pub sent: u64,
 }
 
@@ -445,19 +444,18 @@ pub struct Rooting {
     /// docs/architecture/execution.md, under "A build asked to stop", says what the build does
     /// then.
     pub interrupt: Option<tokio::sync::watch::Receiver<bool>>,
-    /// whether the build may leave the worktree's owner what it can't finish without the store.
-    /// that's its runs' keeps, and a generation whose store part changed. without it, the build
-    /// does that work itself before it returns.
+    /// whether the build may leave the worktree's owner work to finish. that's its runs' keeps, and
+    /// a generation whose store part changed. without it, the build does that work itself before it
+    /// returns.
     pub owner: bool,
-    /// the worktree's registration, which the engine waits for before it writes the build's
-    /// roots.
+    /// the worktree's registration, which the engine waits for before a unit runs and before
+    /// it writes the build's roots.
     pub registered: Registered,
 }
 
 /// a worktree's registration in the state database, which eviction reads to leave the
-/// worktree's generations alone. it only has to have landed once the build has roots for
-/// eviction to leave alone. so a build starts it beside its own setup, and the engine waits for
-/// it just before it writes them.
+/// worktree's generations alone. a build starts it beside its own setup. the
+/// engine waits for it before the first unit runs, or before the roots of a build that runs none.
 #[derive(Debug, Clone)]
 pub struct Registered {
     landed: tokio::sync::watch::Receiver<Option<Result<(), String>>>,
@@ -562,8 +560,8 @@ pub enum Asked {
     /// from the guards alone. every unit was found, and its outputs are rooted as they'd be, so
     /// the store wasn't asked anything.
     Guards,
-    /// from the store, in one query. that's a build that roots nothing, or one whose rooting this
-    /// guard failed for.
+    /// not from the guards alone, since the build roots nothing or this guard failed. only a build
+    /// of derivations then asks the store, in one query.
     Store(Option<Guard>),
 }
 
@@ -614,8 +612,8 @@ pub struct Built<H> {
     /// what released the build's end, its last steps, which releases whatever the caller does
     /// with what it built.
     pub chain: Chain,
-    /// the transport's own hold, which keeps every unit's output valid until the caller drops it,
-    /// once it has rooted them.
+    /// the transport's own hold, which keeps every output whose home is the store valid until
+    /// the caller drops it, once it has rooted them.
     pub hold: H,
     /// the outputs in the store a build in the owned sandbox reused, open so no collection takes
     /// one. whoever roots them drops these after.
@@ -790,8 +788,6 @@ pub(crate) struct Probe {
     /// the unit that fails as its work begins after its admission, if one does, so a test can
     /// fail a run whatever its store builds.
     pub(crate) failing: std::sync::Mutex<Option<usize>>,
-    /// how many times the engine's builds asked the gatherer for their listed sources' batch.
-    pub(crate) batches: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(test)]
@@ -997,8 +993,8 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
 
     /// [`Engine::build`], rooting what it built in `rooting`'s generations before the hold is
     /// handed back. when every guard holds, nothing is asked of the store and no connection is
-    /// opened. otherwise the store is opened and asked once about the inputs, what the walk
-    /// found and what the generations name.
+    /// opened. otherwise a build of derivations opens the store and asks it once about the inputs,
+    /// what the walk found and what the generations name.
     pub async fn build_rooted<P: Plan>(
         &self,
         plan: Arc<P>,

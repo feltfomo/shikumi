@@ -194,7 +194,6 @@ The store is filled when something asks it for a store path, and only with what 
 
 - a unit built as a derivation, for its inputs, on either executor. So a build of derivations that
   reuses an output an owned build left here publishes it for the units that read it;
-- a source a program may list, before the first compile, as [cutoff](cutoff.md) says;
 - a confirmation or a push's check, for its derivations' input sources.
 
 Each is published from its copy with what it refers to, under the address that gives its own path: a

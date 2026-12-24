@@ -1,7 +1,4 @@
-//! how a plan's inputs come to be where a build's units read them. a build of derivations reads the
-//! store: it adds each source its hold found missing before any unit starts, and has the daemon
-//! build each fetch before a unit reads it. a build in the owned sandbox reads disk: it shows each
-//! source from its tree, and `homing` downloads each fetch.
+//! how a plan's inputs come to be where a build's units read them.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
@@ -54,9 +51,12 @@ pub(crate) fn on_disk(inputs: &[Input], owned: bool) -> HashMap<StorePath, HeldB
 /// inputs the store has to be asked about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reads {
-    /// the store, where a daemon's build reads. everything a unit reads has to be there.
+    /// the store, where a daemon's build reads. everything a unit reads has to be there: each
+    /// source the hold found missing is added before any unit starts, and the daemon builds each
+    /// fetch before a unit reads it.
     Store,
-    /// disk, where the owned sandbox shows it. only what a program may list has to be in the store.
+    /// disk, where the owned sandbox shows it: each source from its tree, and each fetch once
+    /// `homing` has downloaded it. nothing has to be in the store.
     Disk,
 }
 
@@ -70,19 +70,17 @@ impl Reads {
         }
     }
 
-    /// what the build holds in the store before its units, each once: the sources a program may
-    /// `list`, or, where units read from the store, every input, what was `found` there and what
-    /// the worktree's generations root.
+    /// what the build holds in the store before its units, each once: where units read from the
+    /// store, every input, what was `found` there and what the worktree's generations root.
     pub(crate) fn held<'a>(
         self,
         inputs: &'a [Input],
-        listed: &BTreeSet<StorePath>,
         found: impl Iterator<Item = &'a StorePath>,
         rooted: &'a [StorePath],
     ) -> Vec<StorePath> {
         let every: BTreeSet<StorePath> = match self {
             Self::Store => found.chain(held(inputs)).chain(rooted).cloned().collect(),
-            Self::Disk => listed.clone(),
+            Self::Disk => BTreeSet::new(),
         };
         every.into_iter().collect()
     }
@@ -151,22 +149,6 @@ pub(crate) struct Unfetched {
     pub(crate) landing: mpsc::Receiver<StorePath>,
 }
 
-/// the added inputs another step of the build adds rather than [`add`].
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Apart<'a> {
-    /// those the owned sandbox shows from their trees on disk, added only for what reads them from
-    /// the store.
-    pub(crate) on_disk: &'a HashMap<StorePath, HeldBy>,
-    /// those a program may list, added in the batch before the first compile.
-    pub(crate) listed: &'a BTreeSet<StorePath>,
-}
-
-impl Apart<'_> {
-    pub(crate) fn holds(&self, path: &StorePath) -> bool {
-        self.on_disk.contains_key(path) || self.listed.contains(path)
-    }
-}
-
 /// what each fetch of `inputs` gives.
 pub(crate) fn fetched(inputs: &[Input]) -> impl Iterator<Item = &StorePath> {
     inputs.iter().filter_map(|input| match input {
@@ -206,20 +188,21 @@ pub(crate) fn placing<'a>(
 }
 
 /// adds every source of `inputs` the store lacks, by `valid`, what the build's hold found, apart
-/// from those `apart` holds, and returns the paths and the NAR bytes it sent. it's one request,
-/// before any unit starts, since an add is a write no compiler may run beside.
+/// from those `on_disk`, which the owned sandbox shows from their trees, and returns the paths and
+/// the NAR bytes it sent. it's one request, before any unit starts, since an add is a write no
+/// compiler may run beside.
 pub(crate) async fn add<T: StoreTransport>(
     store: &T,
     inputs: &[Input],
     valid: &BTreeSet<StorePath>,
-    apart: Apart<'_>,
+    on_disk: &HashMap<StorePath, HeldBy>,
     mut steps: Steps<'_>,
 ) -> Result<(Vec<StorePath>, u64), EngineError> {
     let adds: Vec<SourceNar> = inputs
         .iter()
         .filter(|input| match input {
             Input::Added { address, .. } => {
-                !valid.contains(address.path()) && !apart.holds(address.path())
+                !valid.contains(address.path()) && !on_disk.contains_key(address.path())
             }
             Input::Fetched(_) => false,
         })
@@ -408,25 +391,6 @@ where
     Ok(())
 }
 
-/// what adds each input at `listed`, by its place in `inputs`, that `valid`, what the build's hold
-/// found, says the store lacks. they're the sources a program may list, which the batch before the
-/// first compile adds beside the listed units' outputs.
-pub(crate) fn listed_sources(
-    inputs: &[Input],
-    listed: &[usize],
-    valid: &BTreeSet<StorePath>,
-) -> Vec<SourceNar> {
-    listed
-        .iter()
-        .map(|&at| &inputs[at])
-        .filter(|input| match input {
-            Input::Added { address, .. } => !valid.contains(address.path()),
-            Input::Fetched(_) => false,
-        })
-        .filter_map(nar_of)
-        .collect()
-}
-
 /// what adds `input` to the store, if it's an added one.
 pub(crate) fn nar_of(input: &Input) -> Option<SourceNar> {
     match input {
@@ -524,18 +488,17 @@ mod tests {
         }
     }
 
-    // a source a program may list goes in the batch before the first compile, with the listed
-    // units' outputs, and nothing adds it twice. one the store has goes in neither.
+    // a source the units are shown from its tree goes to the store only for what reads it there,
+    // and one the store has isn't sent again.
     #[test]
-    fn a_listed_input_is_added_by_the_batch_alone() {
-        let inputs = [added("listed"), added("plain"), added("held")];
+    fn a_source_on_disk_and_one_the_store_has_are_not_added() {
+        let inputs = [added("shown"), added("plain"), added("held")];
         let valid = BTreeSet::from([path_of(&inputs[2])]);
-        let on_disk = HashMap::new();
-        let listed = BTreeSet::from([path_of(&inputs[0]), path_of(&inputs[2])]);
-        let apart = Apart {
-            on_disk: &on_disk,
-            listed: &listed,
+        let shown = HeldBy::Tree {
+            input: 0,
+            at: "/tree".into(),
         };
+        let on_disk = HashMap::from([(path_of(&inputs[0]), shown)]);
         let store = MemoryStore::default();
         let trace = Trace::start();
         let (added, _) = runtime()
@@ -543,20 +506,11 @@ mod tests {
                 &store,
                 &inputs,
                 &valid,
-                apart,
+                &on_disk,
                 Steps::new(&trace, &mut Chain::start()),
             ))
             .unwrap();
-        assert_eq!(
-            added,
-            [path_of(&inputs[1])],
-            "what's added before the batch"
-        );
-        let batch: Vec<StorePath> = listed_sources(&inputs, &[0, 2], &valid)
-            .iter()
-            .map(|source| source.address.path().clone())
-            .collect();
-        assert_eq!(batch, [path_of(&inputs[0])], "what the batch adds");
+        assert_eq!(added, [path_of(&inputs[1])]);
     }
 
     fn runtime() -> tokio::runtime::Runtime {

@@ -330,10 +330,10 @@ const RELEASED: &str = "metadata written";
 /// binary linking the codegen unit's output with the dependent's.
 ///
 /// each of the pair is given `exposed`, which its program writes into the metadata both outputs
-/// hold. rustc hashes what a crate makes of its source into its crate hash the same way (its HIR
-/// at 1.99.0, its encoded metadata at 1.100.0). each is also given `notes`, which neither reads.
-/// the metadata unit's runs say what they read. the codegen unit's do only where `codegen_reads`
-/// says, as an rlib that names its source's store path doesn't.
+/// hold. rustc hashes what a crate makes of its source into its crate hash the same way. each is
+/// also given `notes`, which neither reads. the metadata unit's runs say what they read. the
+/// codegen unit's do only where `codegen_reads` says, as an rlib that names its source's store path
+/// doesn't.
 struct Paired {
     store: common::Store,
     units: Vec<Unit>,

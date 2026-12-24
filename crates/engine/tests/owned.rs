@@ -1,8 +1,6 @@
 //! the engine driving the owned sandbox, against a store held in memory that keeps its paths on
-//! disk, where a unit binds them as it would a daemon's. the tests here cover the schedule, reuse,
-//! early cutoff, cancellation, downloads, what the build keeps on disk or puts in the store, and
-//! the fallback's report. what a daemon's sandbox gives a derivation, and confirmation, are checked
-//! in the conformance VMs.
+//! disk, where a unit binds them as it would a daemon's. what a daemon's sandbox gives a derivation
+//! is checked in the conformance VMs.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroUsize;
@@ -56,6 +54,8 @@ struct Shells {
     files: BTreeSet<usize>,
     /// each unit's inputs whose outputs it runs when it's run, as a test runs its binaries.
     runs: Vec<(usize, usize)>,
+    /// whether the units that read the source may list it, so they're shown its sorted copy.
+    lists: bool,
     /// the units whose outputs the build places for a person.
     placed: Vec<usize>,
     /// busybox, which every unit runs, and what it refers to, which is nothing.
@@ -99,6 +99,7 @@ impl Shells {
             fetch: None,
             files: BTreeSet::new(),
             runs: Vec::new(),
+            lists: false,
             placed: Vec::new(),
             tools: (
                 vec![world.store.busybox.clone()],
@@ -179,6 +180,12 @@ impl Shells {
     /// the same units, with `unit`'s output placed for a person, as an executable's is.
     fn placing(mut self, unit: usize) -> Self {
         self.placed.push(unit);
+        self
+    }
+
+    /// the same units, with those that read the source declaring they may list it.
+    fn listing(mut self) -> Self {
+        self.lists = true;
         self
     }
 
@@ -393,6 +400,11 @@ impl Plan for Shells {
         .arg("-c")
         .arg(Template::text(script));
         let fetched = fetched.filter(|_| unit + 1 == self.units.len());
+        if self.lists
+            && let Some(source) = source
+        {
+            action = action.sorted(source.clone());
+        }
         for input in source.into_iter().chain(fetched).chain(inputs) {
             action = action.input(input.clone());
         }
@@ -2058,8 +2070,7 @@ fn a_build_s_lines_say_each_unit_s_lookup_and_when_its_records_committed() {
     });
 }
 
-// a build never checkpoints the state database before it returns. a checkpoint is bookkeeping, and
-// one joined with the steps `results` waits on held `results` for its whole length. the WAL is left
+// a build never checkpoints the state database before it returns. the WAL is left
 // to the worktree's owner, whose checkpoint is the only one.
 #[test]
 fn a_build_runs_no_checkpoint_before_it_returns() {
@@ -2293,9 +2304,9 @@ fn a_free_slot_goes_to_the_head_of_the_longest_chain_however_late_it_asks() {
     );
 }
 
-// no run directory goes while its build runs, so no removal is beside a unit's compile. with a
-// and b done and c running, all three run directories are still there. here c never ends, so the
-// build can't have reached the end that sets them aside.
+// no run directory that staged an output goes while its build runs, so no removal is beside a
+// unit's compile. with a and b done and c running, all three run directories are still there. here
+// c never ends, so the build can't have reached the end that sets them aside.
 #[test]
 fn no_run_directory_goes_while_its_build_runs() {
     let world = World::new();
@@ -2647,8 +2658,8 @@ fn a_failed_build_s_trace_keeps_a_pair_stopped_after_its_line() {
     );
 }
 
-// the pair's process takes one slot, its codegen unit's, from the moment the pair starts until
-// the process exits. with one slot, the pair still runs, and the reader of its metadata waits for
+// the pair's process takes one slot, its codegen unit's, from the process's start until it
+// exits. with one slot, the pair still runs, and the reader of its metadata waits for
 // the slot until the process has ended.
 #[test]
 fn a_fused_pair_holds_one_slot_from_its_start_to_its_process_s_exit() {
@@ -3087,8 +3098,9 @@ fn an_ended_engine_s_leftovers_go_with_the_next_engine() {
 }
 
 // a program may leave its output, and its store directory, without the owner's permissions, as
-// `chmod -R a-w $out` does, which a daemon's builder may. the output is moved out of the slot's
-// view and read whatever the program left, and a unit that reads it sees it as a daemon's would.
+// `chmod -R a-w $out` does, which a daemon's builder may. the output is read where it was
+// written, once its permissions are given back, and a unit that reads it sees it as a daemon's
+// would.
 #[test]
 fn an_output_its_program_locked_is_taken_and_read() {
     let world = World::new();
@@ -3608,16 +3620,19 @@ fn naming_its_source(world: &World, tree: &Path) -> Shells {
 }
 
 // a person may run a placed program the moment its build returns, so the source it names is in the
-// store by then, with its row, added once no unit runs. an output nobody places is Shikumi's own,
-// and asks nothing of the store.
+// store by then, with its row, added once no unit runs. that holds of a source its unit was shown
+// as a sorted copy too. an output nobody places is Shikumi's own, and asks nothing of the store.
 #[test]
 fn a_placed_program_s_source_is_in_the_store_once_its_build_returns() {
-    for placed in [true, false] {
+    for (placed, lists) in [(true, false), (true, true), (false, false), (false, true)] {
         let world = World::new();
         let tree = tempfile::tempdir().unwrap();
         let mut plan = naming_its_source(&world, tree.path());
         if placed {
             plan = plan.placing(0);
+        }
+        if lists {
+            plan = plan.listing();
         }
         let source = plan.source().unwrap().clone();
         runtime().block_on(async {
@@ -3660,8 +3675,8 @@ fn a_placed_program_s_source_is_in_the_store_once_its_build_returns() {
 }
 
 // a store that can't be reached fails nothing the owned sandbox made. the build says which source a
-// placed program will miss, and leaves the push owed in a file, so a crash loses none of it. an
-// owner that can't reach the store either leaves it owed, and the first that can makes it.
+// placed program will miss, and leaves the generation owed in a file, so a crash loses none of it.
+// an owner that can't reach the store either leaves it owed, and the first that can makes it.
 #[test]
 fn a_push_the_store_can_t_take_stays_owed_until_an_owner_makes_it() {
     let world = World::new();
@@ -4079,8 +4094,8 @@ fn a_build_of_derivations_writes_only_what_s_excepted_beside_a_compiler() {
     });
 }
 
-// confirming an output whose action reads a source the store has lost since the edit build added
-// it is refused before anything is built, naming the source, rather than left to the daemon's
+// confirming an output whose action reads a source that neither the store, the cache nor the plan
+// has is refused before anything is built, naming the source, rather than left to the daemon's
 // refusal of the derivation, which doesn't say why.
 #[test]
 fn confirming_what_reads_an_unadded_source_names_the_source() {

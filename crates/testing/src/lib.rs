@@ -258,6 +258,25 @@ pub fn mount_memory(at: &std::path::Path, bytes: u64) -> std::io::Result<()> {
     .map_err(std::io::Error::from)
 }
 
+/// in a test [`rerun_with_memory`] runs, makes `/proc` read-only for the test and what it starts,
+/// so a user namespace can be made and never mapped, as where a machine refuses its capabilities.
+/// the mount goes with the namespace.
+pub fn read_only_proc() -> std::io::Result<()> {
+    use rustix::mount::MountFlags;
+    // with what's mounted below it, which a namespace of less privilege can't take apart.
+    rustix::mount::mount_bind_recursive("/proc", "/proc")?;
+    rustix::mount::mount_remount(
+        "/proc",
+        MountFlags::BIND
+            | MountFlags::RDONLY
+            | MountFlags::NOSUID
+            | MountFlags::NODEV
+            | MountFlags::NOEXEC,
+        c"",
+    )?;
+    Ok(())
+}
+
 /// in a test [`rerun_with_memory`] runs, the size of the memory filesystem its namespace mounted
 /// over [`MEMORY`], which [`in_memory_of_its_own`] checks for.
 const MEMORY_GIVEN: &str = "SHIKUMI_TESTING_MEMORY";

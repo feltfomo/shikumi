@@ -1,6 +1,7 @@
 //! the engine driving one derivation per unit against a store held in memory, which builds a
-//! derivation by registering its outputs. what the daemon's sandbox does with a unit is checked in
-//! the conformance VMs. this checks what the engine pays around each build.
+//! derivation by registering its outputs. it checks what the engine pays around each build, what
+//! vouches for an output, and what a derivation's hash rests on. what the daemon's sandbox does
+//! with a unit is checked in the conformance VMs.
 
 use std::collections::BTreeSet;
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -8,7 +9,7 @@ use std::sync::Arc;
 
 use shikumi_action::{Action, Family, Program, Work, Writes};
 use shikumi_derivation::{StoreDir, StoreName, StorePath};
-use shikumi_engine::{Choice, Config, Engine, Executor, Plan, Unit};
+use shikumi_engine::{Choice, Config, Engine, Executor, Node, Plan, Unit};
 use shikumi_state::Database;
 use shikumi_testing::runtime;
 use shikumi_trace::{Step, Trace};
@@ -566,7 +567,7 @@ fn work_holding_one_worker_keeps_no_ready_step_waiting() {
 
 // the wait rule is held where the gate runs. every worker held while a step's data is ready shows
 // as that step starting late, named, in a real build's trace. the bound the test asks for is far
-// above any scheduling noise, so it doesn't flake on a loaded machine.
+// above any scheduling noise.
 #[test]
 fn work_holding_every_worker_while_a_step_could_start_is_named_late() {
     let held = std::time::Duration::from_millis(100);
@@ -820,18 +821,23 @@ fn built_with(slots: usize, store: MemoryStore) -> (BTreeSet<StorePath>, BTreeSe
     (store.derivation_paths(), store.told())
 }
 
-/// what one build of a two-unit chain came to in a database of its own: each unit's origin, whether
-/// its output's record says built, and what the build warned of.
+/// what one build of a chain came to in a database of its own: each unit's origin, whether its
+/// output's record says built, and what the build warned of.
 struct Vouched {
     origins: Vec<shikumi_state::Origin>,
     built: Vec<bool>,
     warnings: Vec<String>,
 }
 
+/// a chain of two units built from `store`.
 fn vouched(store: &Arc<MemoryStore>) -> Vouched {
+    vouched_chain(store, 2)
+}
+
+fn vouched_chain(store: &Arc<MemoryStore>, length: usize) -> Vouched {
     let directory = tempfile::tempdir().unwrap();
     let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
-    let plan = Arc::new(Graph::chain(2));
+    let plan = Arc::new(Graph::chain(length));
     runtime().block_on(async {
         let (engine, _) = Engine::new(
             store.clone(),
@@ -851,12 +857,13 @@ fn vouched(store: &Arc<MemoryStore>) -> Vouched {
             .await
             .unwrap();
         let outputs: Vec<StorePath> = built.units.iter().map(|unit| unit.output.clone()).collect();
-        let first = plan.action(0, &[]).unwrap();
-        let second = plan.action(1, &outputs[..1]).unwrap();
-        let drvs = [first, second].map(|action| {
-            let drv = action.derivation(&StoreDir::default()).unwrap();
-            drv.path().clone()
-        });
+        let drvs: Vec<StorePath> = (0..length)
+            .map(|unit| {
+                let action = plan.action(unit, &outputs[unit.saturating_sub(1)..unit]);
+                let drv = action.unwrap().derivation(&StoreDir::default()).unwrap();
+                drv.path().clone()
+            })
+            .collect();
         let (origins, records) = database
             .read(|read| Ok((read.origins(&drvs)?, read.outputs(&outputs)?)))
             .unwrap();
@@ -873,7 +880,7 @@ fn vouched(store: &Arc<MemoryStore>) -> Vouched {
 
 /// a word naming one difference, at `at`.
 fn unlike(at: &str) -> String {
-    shikumi_witness::line(&[(shikumi_witness::Unlike::Mount, at.to_owned())])
+    shikumi_witness::line(&[(shikumi_witness::Unlike::Mount, at.to_owned())], &[])
 }
 
 // a unit the store built, whose build said it was sandboxed, is built here, and so is what's built
@@ -887,8 +894,9 @@ fn a_sandboxed_build_s_output_is_built_here() {
     assert_eq!(vouched.warnings, Vec::<String>::new());
 }
 
-// a build that could see past its sandbox, one that said nothing, and one the store never ran for
-// this request each leave their outputs asserted. the build says so once, with the reason.
+// a build that could see past its sandbox, one that said nothing or spoke a version this Shikumi
+// doesn't read, and one the store never ran for this request each leave their outputs asserted. the
+// build says so once, with the reason and what ends it.
 #[test]
 fn a_build_that_does_not_vouch_for_itself_leaves_its_output_asserted() {
     use shikumi_state::Origin::Asserted;
@@ -896,9 +904,18 @@ fn a_build_that_does_not_vouch_for_itself_leaves_its_output_asserted() {
     seeing.says(Some(&unlike("/etc/planted")));
     let silent = holding_program();
     silent.says(None);
+    let later = holding_program();
+    later.says(Some(
+        &shikumi_witness::line(&[], &[]).replace("\"minor\":0", "\"minor\":7"),
+    ));
     let had = holding_program();
     vouched(&had);
     for (store, why) in [
+        (
+            &later,
+            "in version 1.7, and this Shikumi reads 1.0. nothing here is wrong with them. to share \
+             them, build with a toolchain and a Shikumi of one release",
+        ),
         (&seeing, "/etc/planted was mounted in it"),
         (&silent, "its build said nothing of what it could see"),
         (&had, "the store had it already"),
@@ -915,11 +932,217 @@ fn a_build_that_does_not_vouch_for_itself_leaves_its_output_asserted() {
     }
 }
 
+// a unit whose own build vouches for it, over an output that can't be shared yet, can't be shared
+// either, and is counted with it. where the build found that output, it's what the warning names.
+#[test]
+fn an_output_built_from_an_asserted_one_is_counted_too() {
+    use shikumi_state::Origin::Asserted;
+    let store = holding_program();
+    vouched_chain(&store, 1);
+    let vouched = vouched(&store);
+    assert_eq!(vouched.origins, [Asserted, Asserted]);
+    assert!(
+        matches!(&vouched.warnings[..], [one]
+            if one.starts_with("the outputs of u0 and 1 other unit can't be shared yet: the store")
+                && one.ends_with("to share them, confirm each one a push names, which builds it again")),
+        "{:?}",
+        vouched.warnings
+    );
+}
+
+/// a chain of three whose second unit is a node naming the first's output, so the third reads that
+/// output only through it.
+struct Through {
+    graph: Graph,
+    /// what the node was given to list.
+    listed: std::sync::Mutex<Vec<StorePath>>,
+}
+
+impl Through {
+    fn chain() -> Self {
+        Self {
+            graph: Graph::chain(3),
+            listed: std::sync::Mutex::default(),
+        }
+    }
+}
+
+impl Plan for Through {
+    fn units(&self) -> &[Unit] {
+        self.graph.units()
+    }
+
+    fn node(&self, unit: usize, inputs: &[StorePath]) -> Result<Option<Node>, String> {
+        if unit != 1 {
+            return Ok(None);
+        }
+        self.listed.lock().unwrap().extend_from_slice(inputs);
+        Ok(Some(Node {
+            text: StoreDir::default().display(&inputs[0]),
+            others: inputs.to_vec(),
+            ..Node::default()
+        }))
+    }
+
+    fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {
+        self.graph.action(unit, inputs)
+    }
+}
+
+// a node counts as the outputs it lists. no action made it, so where one of those can't be shared,
+// it's a unit reading the node that rests on it, in a build and in that unit's confirmation.
+#[test]
+fn a_unit_rests_on_what_the_nodes_it_reads_list() {
+    use shikumi_state::{Confirmation, Provenance::Asserted, Provenance::Built};
+    let build = |store: Arc<MemoryStore>| {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+        let plan = Arc::new(Through::chain());
+        runtime().block_on(async {
+            let config = config(
+                StoreDir::default(),
+                directory.path(),
+                NonZeroUsize::MIN,
+                Choice::Derivations,
+            );
+            let (engine, _) = Engine::new(store, database.clone(), config).await.unwrap();
+            let trace = Arc::new(Trace::start());
+            let built = engine
+                .build(plan.clone(), &trace, shikumi_trace::Chain::start())
+                .await
+                .unwrap();
+            let output = built.units[2].output.clone();
+            let recorded = database
+                .read(|read| read.outputs([&output]))
+                .unwrap()
+                .remove(&output);
+            let action = plan.action(2, &[built.units[1].output.clone()]).unwrap();
+            let (confirmed, _) = engine
+                .confirm(&output, &action, &[], &trace, shikumi_trace::Chain::start())
+                .await
+                .unwrap();
+            (recorded.unwrap().facts.provenance, confirmed)
+        })
+    };
+    assert_eq!(
+        build(holding_program()),
+        (Built, Confirmation::AlreadyBuilt)
+    );
+    let had = holding_program();
+    vouched_chain(&had, 1);
+    let (recorded, confirmed) = build(had);
+    assert_eq!(recorded, Asserted);
+    assert!(
+        matches!(&confirmed, Confirmation::Unvouched { why }
+            if why == "something it was built from can't be shared yet itself"),
+        "{confirmed:?}"
+    );
+}
+
+// a node is given each output it lists at the address of the output's own bytes, never at the path
+// the daemon built it at. what a node is worth is remembered on that, whatever rows change.
+#[test]
+fn a_node_lists_outputs_only_by_their_content_s_address() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+    let plan = Arc::new(Through::chain());
+    let dir = StoreDir::default();
+    let drv = plan.action(0, &[]).unwrap().derivation(&dir).unwrap();
+    runtime().block_on(async {
+        let config = config(
+            dir.clone(),
+            directory.path(),
+            NonZeroUsize::MIN,
+            Choice::Derivations,
+        );
+        let (engine, _) = Engine::new(holding_program(), database, config)
+            .await
+            .unwrap();
+        let trace = Arc::new(Trace::start());
+        engine
+            .build(plan.clone(), &trace, shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+    });
+    // what the store holds for a derivation's output is the derivation's own path.
+    let nar = shikumi_derivation::NarNode::regular(false, drv.path().to_string().into_bytes())
+        .to_nar()
+        .unwrap();
+    let address = dir
+        .source_address(
+            &StoreName::new("u0").unwrap(),
+            nar.hash,
+            shikumi_derivation::References::default(),
+        )
+        .unwrap();
+    let listed = plan.listed.lock().unwrap();
+    assert!(
+        !listed.is_empty() && listed.iter().all(|path| path == address.path()),
+        "{listed:?} isn't {}",
+        address.path()
+    );
+}
+
+/// a graph whose units' program says when its tool ran.
+struct Tooled(Graph);
+
+impl Plan for Tooled {
+    fn units(&self) -> &[Unit] {
+        self.0.units()
+    }
+
+    fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {
+        self.0.action(unit, inputs)
+    }
+
+    fn tool_ran(&self, line: &str) -> Option<shikumi_engine::ToolRun> {
+        (line == "tool ran").then(|| shikumi_engine::ToolRun {
+            start_ns: 1,
+            end_ns: 2,
+            steps: Vec::new(),
+            release: None,
+            finished: false,
+        })
+    }
+}
+
+// the line a unit's program prints to say when its tool ran is the engine's. a failed derivation's
+// error quotes its log twice, and has it in neither place, as a build that succeeds doesn't show
+// it.
+#[test]
+fn a_failed_derivation_s_error_leaves_out_when_its_tool_ran() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+    let store = holding_program();
+    let plan = Arc::new(Tooled(Graph::chain(1)));
+    let drv = plan.action(0, &[]).unwrap();
+    let drv = drv.derivation(&StoreDir::default()).unwrap();
+    store.prints(drv.path(), &["tool ran", "error: no such crate"]);
+    store.fails(drv.path());
+    let error = runtime().block_on(async {
+        let config = config(
+            StoreDir::default(),
+            directory.path(),
+            NonZeroUsize::MIN,
+            Choice::Derivations,
+        );
+        let (engine, _) = Engine::new(store, database, config).await.unwrap();
+        let trace = Arc::new(Trace::start());
+        engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await
+            .unwrap_err()
+            .to_string()
+    });
+    assert_eq!(error.matches("error: no such crate").count(), 2, "{error}");
+    assert!(!error.contains("tool ran"), "{error}");
+}
+
 // only the first line is a build's word. a unit's program that prints the same words after a build
 // that saw more than its sandbox changes nothing, and nor does one that prints them after nothing.
 #[test]
 fn a_program_that_prints_the_word_itself_vouches_for_nothing() {
-    let sandboxed = shikumi_witness::line(&[]);
+    let sandboxed = shikumi_witness::line(&[], &[]);
     for word in [
         Some(unlike("/etc/planted")),
         Some("a program's own line".to_owned()),

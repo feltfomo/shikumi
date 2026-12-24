@@ -43,6 +43,7 @@ pub(crate) fn spec(args: &[&str], mut binds: Vec<Bind>) -> Spec {
         binds,
         entries: None,
         output: None,
+        sorted: Vec::new(),
         files: Vec::new(),
         dirs: vec![PathBuf::from("/build")],
         cwd: PathBuf::from("/build"),

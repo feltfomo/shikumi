@@ -34,6 +34,7 @@ its program left on it.
 
 | Limit | Value |
 | --- | --- |
+| a source a unit's own code may list | read as a copy that lists in name order, at most 32 MiB; a larger one is read as the disk has it, and the build says so |
 | an owned run's output | a directory the engine makes before the program starts; an action that writes a file as its output is built as a derivation, and the build says so |
 | what a program writes in the store directory beside its output | at most 64 MiB and an inode per KiB of that; past either, the program fails naming the bound it reached |
 

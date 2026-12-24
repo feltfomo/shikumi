@@ -226,6 +226,28 @@ pub(crate) async fn build<T: StoreTransport + Send + Sync + 'static>(
         .map_err(engine_error)
 }
 
+/// builds `plan`, the workspace at `root`'s, as `shikumi build` does, rooted in its generations
+/// with no owner to leave work to. so what its outputs name, such as the source a test reads as it
+/// runs, is in the store when it returns.
+async fn build_rooted<T: StoreTransport + Send + Sync + 'static>(
+    engine: &shikumi_engine::Engine<T>,
+    plan: Arc<RustPlan>,
+    root: &Path,
+    trace: &Arc<Trace>,
+) -> Result<shikumi_engine::Built<T::Hold>, HarnessError> {
+    let rooting = shikumi_engine::Rooting {
+        generations: shikumi_outputs::Generations::for_worktree(root, std::num::NonZeroUsize::MIN),
+        cached: false,
+        interrupt: None,
+        owner: false,
+        registered: shikumi_engine::Registered::done(),
+    };
+    engine
+        .build_rooted(plan, trace, shikumi_trace::Chain::start(), &rooting)
+        .await
+        .map_err(engine_error)
+}
+
 /// the first line of a failed build's error that names a compiler error, or `failed`.
 pub(crate) fn first_error(error: &str) -> String {
     error
@@ -680,17 +702,36 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
     // the binary's output changes, so it's rebuilt at a new store path, and its test, compiled
     // again from its seeded session, has to run that binary and see the change.
     let shout = scripted.join("shout.txt");
-    std::fs::write(&shout, "second\n").map_err(io(&shout))?;
+    // naming the toolchain, since a source the other's run already added isn't added again.
+    let second = format!("second, by {}\n", toolchain.rustc.store_name().as_str());
+    std::fs::write(&shout, second).map_err(io(&shout))?;
     drop(plan);
     let edited = self::plan(context, toolchain, &root).await?;
-    let seeded = owned
-        .build(
-            edited.clone(),
-            &Arc::new(Trace::start()),
-            shikumi_trace::Chain::start(),
-        )
-        .await
-        .map_err(engine_error)?;
+    let trace = Arc::new(Trace::start());
+    let seeded = build_rooted(&owned, edited.clone(), &root, &trace).await?;
+    // the edit reaches the crate whose build script and proc macro list its source. they read a
+    // copy of it, so nothing goes to the store for them. the source goes there once the compilers
+    // are done, since that crate's runtime test names it.
+    report.push(
+        "rust-listed-sources",
+        "when the edit's owned build added a source to the store",
+        AFTER_COMPILES,
+        added_when(&trace.finish().map_err(engine_error)?.spans),
+    );
+    for (executor, warnings) in [
+        ("derivations'", &built.warnings),
+        ("owned", &sandboxed.warnings),
+    ] {
+        report.push(
+            "rust-listed-sources",
+            format!("sources the first {executor} build showed as found"),
+            "none",
+            warnings
+                .iter()
+                .find(|warning| warning.contains("read a source in the order its disk lists it"))
+                .map_or("none", String::as_str),
+        );
+    }
     // every unit the edit made run its own process and that keeps a session, a codegen unit, a
     // build script's compile or a test harness, starts from the session the first build kept in
     // the cache, the build script's crate included. a pair's metadata unit is released by its
@@ -773,14 +814,7 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
     let notes = scripted.join("NOTES.md");
     std::fs::write(&notes, "unread\n").map_err(io(&notes))?;
     let unread = self::plan(context, toolchain, &root).await?;
-    let again = owned
-        .build(
-            unread.clone(),
-            &Arc::new(Trace::start()),
-            shikumi_trace::Chain::start(),
-        )
-        .await
-        .map_err(engine_error)?;
+    let again = build_rooted(&owned, unread.clone(), &root, &Arc::new(Trace::start())).await?;
     report.push(
         "rust-reads",
         "units an edit to a file nothing reads ran, besides the harness naming its source",
@@ -966,6 +1000,35 @@ async fn lints<T: StoreTransport + Send + Sync + 'static>(
         );
     }
     Ok(())
+}
+
+/// what [`added_when`] says of a build that added a source only once its compilers were done.
+const AFTER_COMPILES: &str = "after its last compile";
+
+/// when a build whose trace has `spans` first added a source to the store, beside its compiles.
+fn added_when(spans: &[shikumi_trace::Span]) -> &'static str {
+    use shikumi_trace::Step;
+    let compiles = || {
+        spans
+            .iter()
+            .filter(|span| matches!(span.step(), Step::Compile | Step::Link))
+    };
+    let added = spans
+        .iter()
+        .filter(|span| span.step() == Step::SourceAdd)
+        .map(|span| span.start_ns())
+        .min();
+    match (
+        added,
+        compiles().map(|span| span.start_ns()).min(),
+        compiles().map(|span| span.end_ns()).max(),
+    ) {
+        (None, ..) => "never",
+        (_, None, _) | (_, _, None) => "in a build that compiled nothing",
+        (Some(added), Some(first), _) if added < first => "before its first compile",
+        (Some(added), _, Some(last)) if added < last => "beside a compile",
+        _ => AFTER_COMPILES,
+    }
 }
 
 /// whether rustc's words name `dead_code`, which it spells as the flag that set it.

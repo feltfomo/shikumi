@@ -38,6 +38,9 @@ nothing records `Signed` yet: signatures are a target.
 - **A record on the same bytes vouches for no binding but its own.** Another action's daemon build
   of the same bytes makes the output's record built. It says nothing of what this action gives, so
   this action's binding stays asserted.
+- **A node is worth the least of the outputs it lists.** A build looks each node up once, when every
+  output it lists has a record, and remembers what it was worth. The outputs are content-addressed,
+  so what a build once showed of one stays true for the rest of the build.
 
 ## What a build says of itself
 
@@ -56,8 +59,12 @@ An output is built here when all of these hold:
 
 Anything less is asserted. An output the daemon substituted or already had is, since no build for
 this request says what it could see, and so is one whose build printed no such line. A build warns
-once with how many of its outputs can't be shared yet, and the first one's reason. Only the log's
-first line is read, so a unit's program that prints the line vouches for nothing.
+once with how many of the outputs it built can't be shared yet, the first one's reason and what ends
+it. A unit whose own build vouches for it, over an input that can't be shared, is counted too.
+
+A line in a version this Shikumi doesn't read vouches for nothing, and the reason names both
+versions. Only the log's first line is read, so a unit's program that prints the line vouches for
+nothing.
 
 A confirmation has the daemon build again what the store already holds. The output is built here on
 that build's own line and equal bytes. Where the build can't vouch for itself, the confirmation says

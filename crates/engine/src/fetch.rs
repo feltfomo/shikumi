@@ -255,6 +255,7 @@ fn spec(
                 .collect(),
         }),
         output: None,
+        sorted: Vec::new(),
         files,
         dirs: vec![PathBuf::from(builder::BUILD_DIR)],
         cwd: PathBuf::from(builder::BUILD_DIR),

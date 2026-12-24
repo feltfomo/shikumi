@@ -1,5 +1,6 @@
-//! what a build that roots its outputs in a worktree asks the store, and when it opens it. the
-//! store is held in memory and on disk, and registers roots as a daemon does.
+//! what a build that roots its outputs in a worktree asks the store and records of what it adds,
+//! when it opens it, and what it does while its units compile. the store is held in memory and on
+//! disk, and registers roots as a daemon does.
 
 use std::collections::BTreeSet;
 use std::io::Cursor;
@@ -201,11 +202,9 @@ impl World {
     }
 }
 
-// a part of the build that fails while a unit waits on it, here the add of the source the first
-// unit reads, stops the build's other parts, and the build returns that failure once every unit's
-// task has ended, never finding one still holding the build.
+// a source the store refuses fails the build with that error, before any unit starts.
 #[test]
-fn a_failed_source_add_returns_its_error_once_the_units_waiting_on_it_end() {
+fn a_failed_source_add_returns_its_error_before_any_unit_starts() {
     let world = World::new();
     let mut plan = Sourced::new(&world.store, 3, "source");
     let Input::Added { nar, nar_size, .. } = &mut plan.inputs[0] else {
@@ -467,10 +466,10 @@ fn an_edited_source_is_added_by_the_engine_before_its_unit_runs() {
     );
 }
 
-// the worktree's registration lands while the build runs, and the build's roots wait for it. a
-// unit runs before it lands, and the generation's write starts only once it has.
+// the worktree's registration lands while the build's walk is under way. no unit's build starts
+// before it lands, and nor does the generation's write.
 #[test]
-fn a_build_s_roots_wait_for_its_worktree_s_registration_and_its_units_don_t() {
+fn a_build_s_units_and_roots_wait_for_its_worktree_s_registration() {
     let world = World::new();
     let (registering, registered) = shikumi_engine::Registered::pending();
     let rooting = Rooting {
@@ -493,12 +492,14 @@ fn a_build_s_roots_wait_for_its_worktree_s_registration_and_its_units_don_t() {
     let finished = Arc::into_inner(trace).unwrap().finish().unwrap();
     let start = finished.header.started_at_monotonic_ns;
     let at = |span: &shikumi_trace::Span| start + span.start_ns();
+    let builds: Vec<_> = finished
+        .spans
+        .iter()
+        .filter(|span| span.step() == shikumi_trace::Step::Build)
+        .collect();
     assert!(
-        finished
-            .spans
-            .iter()
-            .any(|span| span.unit().is_some() && at(span) < landed),
-        "no unit ran before the registration landed"
+        !builds.is_empty() && builds.iter().all(|span| at(span) >= landed),
+        "a unit's build started before the registration landed"
     );
     let writing = finished
         .spans

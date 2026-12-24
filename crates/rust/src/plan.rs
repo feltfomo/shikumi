@@ -65,9 +65,9 @@ pub struct RustPlan {
     /// the names of the store paths a compile's value can carry that a rebuild moves: each source
     /// added by content, and each binary a test reads at its store path.
     path_names: HashSet<String>,
-    /// the sources a build script's run or a proc macro may list, which every unit reads at its
-    /// store path.
-    listed: shikumi_engine::Listed,
+    /// the packages whose source a build script's run or a proc macro may list, by their places
+    /// among `packages`. every unit of one is shown the source's sorted copy.
+    listing: BTreeSet<usize>,
 }
 
 /// a variable a build script declared with `rerun-if-env-changed` that the caller's environment
@@ -884,56 +884,6 @@ fn listing(units: &[Unit], recipes: &[Recipe]) -> BTreeSet<usize> {
         .collect()
 }
 
-/// the sources of the packages in `listing`, for the engine to put in the store before the first
-/// compile, with `inputs` less the tree of each one read from disk. the owned sandbox then shows
-/// it at its store path, as it does a registry crate's that its unpack unit makes. why is in
-/// docs/architecture/rust-sources.md, under Which units see a tree.
-fn listed(
-    packages: &[Pkg],
-    listing: &BTreeSet<usize>,
-    inputs: Vec<Input>,
-) -> (Vec<Input>, shikumi_engine::Listed) {
-    let read_from_disk: HashSet<&StorePath> = listing
-        .iter()
-        .filter_map(|&pkg| match &packages[pkg].source {
-            PkgSource::Store { path, .. } => Some(path),
-            PkgSource::Unit(_) => None,
-        })
-        .collect();
-    let mut listed = shikumi_engine::Listed {
-        inputs: Vec::new(),
-        units: listing
-            .iter()
-            .filter_map(|&pkg| match &packages[pkg].source {
-                PkgSource::Unit(unpack) => Some(*unpack),
-                PkgSource::Store { .. } => None,
-            })
-            .collect(),
-    };
-    let inputs = inputs
-        .into_iter()
-        .enumerate()
-        .map(|(at, input)| match input {
-            Input::Added {
-                address,
-                nar_size,
-                nar,
-                ..
-            } if read_from_disk.contains(address.path()) => {
-                listed.inputs.push(at);
-                Input::Added {
-                    address,
-                    nar_size,
-                    nar,
-                    tree: None,
-                }
-            }
-            input => input,
-        })
-        .collect();
-    (inputs, listed)
-}
-
 impl RustPlan {
     /// the plan of what Cargo and rustc answered, `asked`, with each package's source.
     pub(crate) fn new(
@@ -1088,7 +1038,7 @@ impl RustPlan {
                 .map(|(input, _)| units[*input].name.clone())
         });
         let path_names = sources.chain(binaries).collect();
-        let (inputs, listed) = listed(&packages, &listing(&units, &recipes), inputs);
+        let listing = listing(&units, &recipes);
         let is_placed = |recipe: &Recipe| {
             matches!(&recipe.what, What::Compile(compiled)
                 if matches!(compiled.kind, Kind::Bin | Kind::Test))
@@ -1113,7 +1063,7 @@ impl RustPlan {
             inputs,
             fixed_paths,
             path_names,
-            listed,
+            listing,
         })
     }
 
@@ -1340,18 +1290,6 @@ impl Plan for RustPlan {
 
     fn takes_tokens(&self) -> bool {
         true
-    }
-
-    fn listed(&self) -> shikumi_engine::Listed {
-        self.listed.clone()
-    }
-
-    // an unpack runs tar, and a node is a file the engine writes.
-    fn compiles(&self, unit: usize) -> bool {
-        match self.recipes[unit].what {
-            What::Compile(_) | What::RunBuildScript { .. } => true,
-            What::Unpack { .. } | What::Node => false,
-        }
     }
 
     // an integration test starts each binary `CARGO_BIN_EXE_<name>` names, at its store path.
@@ -1841,12 +1779,19 @@ impl RustPlan {
         // a source added by content is an input of every unit of its package, as an unpacked
         // registry crate is through its unit.
         let action = match &self.packages[recipe.pkg].source {
+            PkgSource::Store { path, .. } if self.listing.contains(&recipe.pkg) => {
+                action.sorted(path.clone())
+            }
             PkgSource::Store { path, .. } => action.input(path.clone()),
             PkgSource::Unit(_) => action,
         };
         Ok(inputs
             .iter()
-            .fold(action, |action, input| action.input(input.clone())))
+            .zip(&recipe.roles)
+            .fold(action, |action, (input, role)| match role {
+                Role::Source if self.listing.contains(&recipe.pkg) => action.sorted(input.clone()),
+                _ => action.input(input.clone()),
+            }))
     }
 
     /// a rustc compile under the builder: `action` is the builder, given nothing yet.

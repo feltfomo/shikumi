@@ -1882,8 +1882,7 @@ fn a_sibling_s_failure_leaves_every_seeded_unit_its_session() {
 }
 
 // while any of a build's compilers runs, Shikumi writes nothing of its own beside it. with one
-// unit held open and the others run, none of their outputs is in the store, and no session is
-// kept in its slot.
+// unit held open and the others run, no session is kept in its slot.
 #[test]
 fn nothing_of_shikumi_s_own_is_written_while_a_unit_still_runs() {
     let world = World::new();
@@ -2114,7 +2113,7 @@ fn a_dropped_build_leaves_every_seeded_unit_its_session() {
 }
 
 // a build that hands its runs' keeps to its owner, an owner killed before it keeps them, or whose
-// sessions went with the machine's memory, leaves each slot as a killed run's keep does. the next
+// sessions directory is gone, leaves each slot as a killed run's keep does. the next
 // build seeds no run from a session its keep never recorded, starting it from nothing instead, and
 // keeps what that run leaves, so the build after seeds from it.
 #[test]
@@ -2169,7 +2168,7 @@ fn a_handed_keep_its_owner_never_made_costs_a_seed_never_an_unchecked_session() 
 }
 
 // a build that fails still finishes what its finished units left warm before it returns. a
-// publish under way when the failure comes is recorded by the time the error is.
+// keep under way when the failure comes is recorded by the time the error is.
 #[test]
 fn a_failed_build_returns_once_its_warm_work_is_done() {
     let world = World::new();

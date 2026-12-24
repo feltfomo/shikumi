@@ -429,7 +429,7 @@ impl MemoryStore {
             .lock()
             .expect("the store's lock is never poisoned")
             .clone()
-            .unwrap_or_else(|| Some(shikumi_witness::line(&[])));
+            .unwrap_or_else(|| Some(shikumi_witness::line(&[], &[])));
         if let Some(word) = word.filter(|_| witnessed) {
             log.push(&word);
         }

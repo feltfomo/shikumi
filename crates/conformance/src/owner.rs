@@ -145,8 +145,12 @@ pub(crate) async fn window(
             format!("warnings from {name}'s first build"),
             &first.warnings,
             // an earlier case's workspace has crates of the same bytes, whose derivations the
-            // store has built already, so this build can't say what they could see.
-            |warning| warning.contains("the store had it already"),
+            // store has built already, so this build can't say what they could see, or what's built
+            // from them.
+            |warning| {
+                warning.contains("the store had it already")
+                    || warning.contains("something it was built from can't be shared yet")
+            },
         );
         drop(first);
         shikumi_engine::wait_for_owner(&generations)

@@ -142,6 +142,34 @@ impl World {
     }
 }
 
+// an edit sends the store nothing where every source keeps its tree, one a build script or a proc
+// macro may list included. every unit of such a package is shown the source sorted, so a slot never
+// has it one way and then the other, and no other package's unit is.
+#[test]
+fn every_source_keeps_its_tree_and_one_its_package_may_list_is_shown_sorted() {
+    let world = World::new();
+    let plan = runtime().block_on(world.plan());
+    for input in plan.inputs() {
+        let shikumi_engine::Input::Added { address, tree, .. } = input else {
+            panic!("a workspace of path packages fetches nothing");
+        };
+        assert!(tree.is_some(), "{} has no tree", address.path());
+    }
+    let mut seen = BTreeSet::new();
+    for unit in (0..plan.units().len()).filter(|&unit| runs(&plan, unit)) {
+        let name = &plan.units()[unit].name;
+        let action = plan.action(unit, &built(&plan, unit)).unwrap();
+        // `core` runs a build script, and every compile of `app` loads `derive`'s proc macro.
+        let (package, sorted) = [("core-lib", 1), ("app", 1), ("derive", 0)]
+            .into_iter()
+            .find(|(package, _)| name.starts_with(package))
+            .unwrap_or_else(|| panic!("{name} is of no package here"));
+        assert_eq!(action.sorted_inputs().len(), sorted, "{name}");
+        seen.insert(package);
+    }
+    assert_eq!(seen.len(), 3, "a package had no unit: {seen:?}");
+}
+
 // planning's program starts, its reading of what Cargo printed and its read set's cover each run
 // off the runtime's thread, each a job from its own call. the reading and the cover are made once,
 // so a plan's trace has at most one job from each. the starts, each through shikumi-parallel's

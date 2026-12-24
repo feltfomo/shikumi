@@ -127,10 +127,9 @@ that answer without asking again. The inputs it found missing are added before a
 built beside the units. Each download is a build of its own, at most half the store's operations at
 once, since each holds one for its whole download.
 
-The sources a program may list, such as those a build script's run reads, are in the store under
-both. Those it lacks go in one add with the outputs of the units that make them, which run first,
-and no compile starts until it lands. So every unit reads them at their store paths, which list as a
-derivation's do on every filesystem.
+A source a program may list, such as one a build script's run reads, is shown as a
+[sorted copy](sandbox.md#sorted-copies) under both, so it goes to the store only where a
+derivation reads it.
 
 ## The source-reads index
 

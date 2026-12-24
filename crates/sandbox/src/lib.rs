@@ -5,9 +5,6 @@
 //! that holds between runs.
 //!
 //! it runs on Linux only. anywhere else [`Sandbox::probe`] says it's unavailable.
-//!
-//! [`count`] is the measurements' counterpart. it confines nothing, and counts the filesystem,
-//! mount and connection calls a piece of work makes, through the same kernel's seccomp.
 
 mod after_drop;
 mod cause;
@@ -54,6 +51,11 @@ pub struct Spec {
     /// program writes its output. so the output never takes the view's memory. the slot checks
     /// after the run that it's still that directory there, and takes it down.
     pub output: Option<Entry>,
+    /// host directories each shown read-only at its name in the view, for this run alone, as its
+    /// sorted copy: one the slot makes in the view, whose every directory lists in name order. one
+    /// no copy could be made of is shown as the host has it, and [`Ran::as_found`] names it. no
+    /// entry and no output has the name of one.
+    pub sorted: Vec<Entry>,
     /// files created in the sandbox's root with these contents, such as `/etc/passwd`.
     pub files: Vec<(PathBuf, Vec<u8>)>,
     /// directories created in the root that aren't bind targets, such as `/build`.
@@ -71,8 +73,8 @@ pub struct Spec {
 
 /// host paths bound read-only into the slot's [`View`], each at its name there. they're handed as
 /// the difference from the entries the slot's last run had. a view at the store's directory with a
-/// run's inputs as its entries gives a program a store that holds only its inputs, and that it can
-/// write its output into. a slot keeps every entry it was handed until a later run removes it.
+/// run's inputs as its entries gives a program a store that holds only its inputs. a slot keeps
+/// every entry it was handed until a later run removes it, or hands no entries at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entries {
     /// how many runs of the slot have taken entries before this one. the slot refuses a run
@@ -189,6 +191,8 @@ pub struct Ran {
     /// the view's bound that was reached when the run ended, if one was. a program that failed
     /// for want of room there failed for that bound, not for anything of its own.
     pub full: Option<Full>,
+    /// each of [`Spec::sorted`] the program was shown as the host has it, by name, and why.
+    pub as_found: Vec<(OsString, shikumi_witness::AsFound)>,
 }
 
 /// which of a [`View`]'s two bounds is reached.
@@ -286,9 +290,10 @@ impl SandboxError {
 impl std::error::Error for SandboxError {}
 
 /// a slot's view, a writable directory at `target` in the sandbox. it's a tmpfs the slot mounts in
-/// its own namespace and keeps for its whole life. it holds its entries' mountpoints and what its
-/// programs write there beside their outputs, which are bound in from their run directories. the
-/// slot empties it but for its entries before every run but the first.
+/// its own namespace and keeps until it's dropped or starts again. it holds its entries'
+/// mountpoints, the run's sorted copies, and what its programs write there beside their outputs,
+/// which are bound in from their run directories. the slot empties it but for its entries before
+/// every run but the first.
 ///
 /// it holds at most `size` bytes and [`View::inodes`] files, directories and links. a program
 /// past either is refused with ENOSPC, and its run's [`Ran::full`] says which.
@@ -338,10 +343,10 @@ impl Sandbox {
         self.slot_in(view, Network::Callers)
     }
 
-    /// a build slot's sandbox, which keeps its namespaces, its root and its `view` from its
-    /// first run until it's dropped, and changes the root between runs by what each run binds
-    /// differently. it empties the view, and puts it back as it first was, before every run but
-    /// the first, so nothing a run leaves there reaches the next.
+    /// a build slot's sandbox, which keeps its namespaces, its root and its `view` from its first
+    /// run until it's dropped or starts again, and changes the root between runs by what each run
+    /// binds differently. it empties the view, and puts it back as it first was, before every run
+    /// but the first, so nothing a run leaves there reaches the next.
     pub fn slot(&self, view: View) -> Slot {
         self.slot_in(view, Network::Own)
     }

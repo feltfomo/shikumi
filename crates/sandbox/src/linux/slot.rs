@@ -17,6 +17,8 @@ use rustix::fs::{IFlags, Timestamps, XattrFlags};
 use rustix::io::Errno;
 use shikumi_parallel::thread::Dedicated;
 use shikumi_tree::Keep;
+use shikumi_witness::AsFound;
+use shikumi_witness::copy::Room;
 
 use super::{
     Check, Descriptors, InScratch, Leaks, Life, Message, Mode, Mount, Output, Prepared, Reach, Run,
@@ -368,9 +370,7 @@ impl Members {
             self.bound.insert(name, Member { source, directory });
         }
         // a mountpoint a removed entry leaves is renamed to the one an added entry of its kind
-        // needs, so the view keeps its mountpoints across runs, and its directory work is the
-        // difference between closures. that's a name changed, rather than one removed and one
-        // made.
+        // needs, so the view keeps its mountpoints across runs.
         let mut reusable = Reusable::default();
         for (at, unmount) in taken.unmounts.iter().enumerate() {
             reusable.of(unmount.directory).push(at);
@@ -383,7 +383,7 @@ impl Members {
             taken.mounts.push(Mount {
                 source: c(&member.source)?,
                 target,
-                // the directory they're in is bound before them.
+                // the view they're in is mounted when the slot's process starts.
                 ancestors: Vec::new(),
                 directory: member.directory,
                 read_only: true,
@@ -423,8 +423,8 @@ struct Recorded {
     flags: Option<IFlags>,
 }
 
-/// what the slot's process and the thread that waits for it share, the slot's setup and the run it
-/// was last sent, which stay alive until the process has ended.
+/// what the slot's process and the thread that waits for it share, the slot's setup, which stays
+/// alive until the process has ended, and the run it was last sent, until the next is worked out.
 struct Shared {
     prepared: Prepared,
     run: Mutex<Option<Arc<Run>>>,
@@ -534,7 +534,7 @@ enum State {
 }
 
 /// a build slot's sandbox, one user namespace and its mount namespaces, kept from the slot's first
-/// run until it's dropped, which ends them and everything in them.
+/// run until it's dropped or starts again, which ends them and everything in them.
 pub(crate) struct Slot {
     root: PathBuf,
     view: crate::View,
@@ -646,8 +646,8 @@ fn every_above(root: &Path, target: &Target) -> Result<Vec<CString>, SandboxErro
 
 /// the mounts that make `binds`, in order, with the directories each needs made first, each made
 /// once in a run. one made by an earlier run is still there, and making it again is fine. a bind
-/// may lie only below read-only ones (see [`plan`]), where nothing can be made, so a target a later
-/// bind covers lands at a directory that bind's source has, or its mount fails.
+/// may lie only below read-only ones (see [`plan`]), where nothing can be made, so a target
+/// under an earlier bind lands at a directory that bind's source has, or its mount fails.
 fn mounts(root: &Path, binds: &[&Applied]) -> Result<Vec<Mount>, SandboxError> {
     let mut made = BTreeSet::new();
     let mut mounts = Vec::with_capacity(binds.len());
@@ -711,6 +711,8 @@ fn kept_by(previous: &Lasting, next: &Lasting, held: &[Option<usize>]) -> Kept {
 /// a run's changes to the slot, and the binds the slot then has.
 struct Planned {
     run: Run,
+    /// each of the spec's sorted directories that's shown as the host has it, and why.
+    as_found: Vec<(OsString, AsFound)>,
     lasting: Lasting,
     written: Written,
 }
@@ -741,7 +743,7 @@ struct Carried<'a> {
 }
 
 /// works out a run of `spec` on a slot whose last run left `previous`, with its view at `view`,
-/// and empties the view of what that run left.
+/// empties the view of what that run left, and makes this run's sorted copies in it.
 fn plan(
     root: &Path,
     view: &Target,
@@ -861,6 +863,46 @@ fn plan(
         reach.names = members.names.clone();
         reach
     };
+    let (mut shown, mut as_found) = (Vec::new(), Vec::new());
+    let mut room = Room::of_a_unit();
+    for Entry { name, source } in spec.sorted {
+        let target = Members::target(view, name.as_bytes());
+        if !one_name(name.as_bytes()) || members.has(name.as_bytes()) {
+            return Err(invalid(
+                &target,
+                "a directory shown sorted is one name in the view that no entry has",
+            ));
+        }
+        let metadata = std::fs::symlink_metadata(&source).map_err(at(&source))?;
+        if !metadata.is_dir() {
+            return Err(invalid(&source, "only a directory is shown sorted"));
+        }
+        let copied = match previous.view {
+            Some(opened) => sorted_copy(opened, &name, &source, &mut room),
+            None => Err(AsFound::Refused),
+        };
+        let at = c_under(root, &target)?;
+        // the copy is bound over itself, so its program can't write it either.
+        let (from, identity) = match copied {
+            Ok(identity) => (at.clone(), identity),
+            Err(why) => {
+                as_found.push((name, why));
+                (c(&source)?, (metadata.dev(), metadata.ino()))
+            }
+        };
+        let mount = Mount {
+            source: from,
+            target: at,
+            ancestors: Vec::new(),
+            directory: true,
+            read_only: true,
+        };
+        let check = Check {
+            target: target.below_root()?,
+            identity,
+        };
+        shown.push((mount, check));
+    }
     let mut unmounts = taken.unmounts;
     for (bind, _) in had
         .list
@@ -991,6 +1033,7 @@ fn plan(
             }
             None => None,
         },
+        shown,
         view_in_scratch: if dirs.iter().any(|dir| view.within(dir)) {
             Some(InScratch {
                 ancestors: every_above(root, view)?,
@@ -1021,6 +1064,7 @@ fn plan(
     };
     Ok(Planned {
         run,
+        as_found,
         lasting,
         written: Written {
             files: next_files,
@@ -1210,6 +1254,30 @@ fn clear(opened: &Opened, entries: &Members) -> io::Result<()> {
     rustix::fs::fchmod(directory, rustix::fs::Mode::from_raw_mode(recorded.mode))?;
     rustix::fs::futimens(directory, &recorded.times)?;
     Ok(())
+}
+
+/// makes the sorted copy of the directory `source` at `name` in the view, which the next run's
+/// [`clear`] takes away, and gives what tells its directory from any other. it's made through the
+/// view's own descriptor, so the slot's process, which can't allocate, does nothing for it. one
+/// that can't be made leaves nothing at `name`.
+fn sorted_copy(
+    opened: &Opened,
+    name: &OsStr,
+    source: &Path,
+    room: &mut Room,
+) -> Result<(u64, u64), AsFound> {
+    let view = &*opened.fd;
+    rustix::fs::mkdirat(view, name, rustix::fs::Mode::from_raw_mode(0o755))
+        .map_err(|_| AsFound::Refused)?;
+    let into = Path::new(&format!("/proc/self/fd/{}", view.as_raw_fd())).join(name);
+    let made = shikumi_witness::copy::fill(source, &into, room).and_then(|()| {
+        let metadata = std::fs::symlink_metadata(&into).map_err(|_| AsFound::Refused)?;
+        Ok((metadata.dev(), metadata.ino()))
+    });
+    if made.is_err() {
+        shikumi_tree::remove_tree(&into).map_err(|_| AsFound::Refused)?;
+    }
+    made
 }
 
 /// the view's tmpfs options, its directory's mode and its two bounds.
@@ -1470,7 +1538,7 @@ struct Done {
 enum Next {
     /// as the run left it, to run again.
     Idle,
-    /// to start again, since a bind a program could reach changed.
+    /// to start again, since a bind a program could reach changed, or the output's moved.
     Fresh,
     /// ended, since a step failed and its state is unknown.
     Ended,
@@ -1530,6 +1598,7 @@ impl Live {
         (self.members, self.watched) = carried;
         let Planned {
             run,
+            as_found,
             lasting,
             written,
         } = planned?;
@@ -1606,6 +1675,7 @@ impl Live {
                 log: log.map_err(SandboxError::Run)?,
                 unwatched: reported.unwatched,
                 full,
+                as_found,
             })
         });
         Ok(Done { ran, next })
@@ -1627,8 +1697,7 @@ impl Process {
     }
 }
 
-/// what a run's processes reported, read once. that's why setup failed, why the program couldn't
-/// start, when setup started and ended, and how the first process ended.
+/// what a run's processes reported, read once.
 #[derive(Debug, Default)]
 struct Reported {
     failed: Option<(Setup, i32)>,
@@ -1697,7 +1766,7 @@ impl Reported {
         if self.output_moved {
             return Err(SandboxError::Run(io::Error::other(
                 "the program removed or moved its output directory, which the slot binds from \
-                 disk, so what it wrote isn't there",
+                 its run directory, so what it wrote isn't there",
             )));
         }
         let Some(times) = self.ready else {
@@ -1742,6 +1811,7 @@ pub(crate) async fn probe(root: &Path) -> Result<(), Cause> {
         ],
         entries: None,
         output: None,
+        sorted: Vec::new(),
         files: vec![(PathBuf::from("/etc/probe"), b"probe\n".to_vec())],
         dirs: vec![PathBuf::from("/build")],
         cwd: PathBuf::from("/build"),
@@ -2132,6 +2202,7 @@ mod tests {
                 binds,
                 entries: None,
                 output: None,
+                sorted: Vec::new(),
                 files: vec![(PathBuf::from("/etc/passwd"), b"root:x:0:0::/:/\n".to_vec())],
                 dirs: vec![PathBuf::from("/build")],
                 cwd: PathBuf::from("/build"),
@@ -2646,9 +2717,110 @@ mod tests {
                 assert!(ran.exit.success(), "run {run}: {log}");
                 assert_eq!(log, "aaaa-aaaaa-a\nout\n", "run {run} saw the wrong view");
                 let written = std::fs::read_to_string(output.join("f")).unwrap();
-                assert_eq!(written, "written\n", "run {run}'s output isn't on disk");
+                assert_eq!(
+                    written, "written\n",
+                    "run {run}'s output isn't in its directory"
+                );
             }
         });
+    }
+
+    // a directory asked for sorted lists in name order at its name in the view, whatever order its
+    // own entries were made in, and its program can't write there, as it can't under a derivation.
+    #[test]
+    fn a_sorted_directory_is_a_copy_its_program_can_t_write() {
+        let bb = bb();
+        let world = World::new();
+        let source = world.store.join("aaaa-s");
+        std::fs::create_dir_all(&source).unwrap();
+        for name in ["m", "a", "z", "b"] {
+            std::fs::write(source.join(name), name).unwrap();
+        }
+        let mut slot = world.slot(Leaks::default());
+        let script = format!(
+            "cd /nix/store/aaaa-s; {bb} find . -type f; {bb} cat z; \
+             (echo x > planted) 2> /dev/null || echo refused; \
+             {bb} rm -f a 2> /dev/null || echo refused"
+        );
+        shikumi_testing::runtime().block_on(async {
+            for run in 0..2 {
+                let mut spec = world.spec(&script, Vec::new());
+                spec.sorted = vec![Entry {
+                    name: OsString::from("aaaa-s"),
+                    source: source.clone(),
+                }];
+                let ran = slot.run(spec, Mode::Run, None).await.unwrap();
+                let log = String::from_utf8_lossy(&ran.log).into_owned();
+                assert_eq!(ran.as_found, [], "run {run}");
+                assert!(ran.exit.success(), "run {run}: {log}");
+                assert_eq!(log, "./a\n./b\n./m\n./z\nzrefused\nrefused\n", "run {run}");
+            }
+        });
+        assert_eq!(std::fs::read_dir(&source).unwrap().count(), 4);
+    }
+
+    // a directory too large to copy is bound read-only as the host has it, for that run alone, and
+    // the run says so. the slot isn't sent back to start for it.
+    #[test]
+    fn a_directory_no_copy_could_be_made_of_is_shown_as_found() {
+        let bb = bb();
+        let world = World::new();
+        let source = world.store.join("aaaa-s");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("large"), vec![1; 2 << 20]).unwrap();
+        let view = crate::View {
+            target: PathBuf::from("/store"),
+            size: std::num::NonZeroU64::new(1 << 20).unwrap(),
+        };
+        let mut slot = Slot::leaky(world.root.clone(), view, Leaks::default());
+        shikumi_testing::runtime().block_on(async {
+            let script = format!(
+                "{bb} stat -c %s /store/aaaa-s/large; \
+                 (echo x > /store/aaaa-s/planted) 2> /dev/null || echo refused"
+            );
+            let mut spec = world.spec(&script, Vec::new());
+            spec.sorted = vec![Entry {
+                name: OsString::from("aaaa-s"),
+                source: source.clone(),
+            }];
+            let ran = slot.run(spec, Mode::Run, None).await.unwrap();
+            assert_eq!(ran.as_found, [(OsString::from("aaaa-s"), AsFound::Space)]);
+            assert_eq!(String::from_utf8_lossy(&ran.log), "2097152\nrefused\n");
+            assert!(
+                matches!(slot.state, State::Idle(_)),
+                "the slot started again"
+            );
+            let spec = world.spec(&format!("{bb} ls /store"), Vec::new());
+            let ran = slot.run(spec, Mode::Run, None).await.unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&ran.log),
+                "",
+                "it stayed for the next run"
+            );
+        });
+    }
+
+    // a directory of more files than a unit's copies may hold is shown as the host has it, though
+    // the view has room for them, since a derivation's build would be shown it so too.
+    #[test]
+    fn a_directory_of_too_many_files_is_shown_as_found() {
+        let world = World::new();
+        let source = world.store.join("aaaa-s");
+        std::fs::create_dir_all(&source).unwrap();
+        for file in 0..=shikumi_witness::copy::COPY_ENTRIES {
+            std::fs::write(source.join(file.to_string()), "").unwrap();
+        }
+        let mut slot = world.slot(Leaks::default());
+        let mut spec = world.spec("true", Vec::new());
+        spec.sorted = vec![Entry {
+            name: OsString::from("aaaa-s"),
+            source,
+        }];
+        let ran = shikumi_testing::runtime().block_on(slot.run(spec, Mode::Run, None));
+        assert_eq!(
+            ran.unwrap().as_found,
+            [(OsString::from("aaaa-s"), AsFound::Space)]
+        );
     }
 
     // an input the slot's previous run had and this one doesn't is gone, and the store lists
@@ -3051,6 +3223,7 @@ mod tests {
             binds,
             entries: None,
             output: None,
+            sorted: Vec::new(),
             files: Vec::new(),
             dirs: vec![PathBuf::from("/build")],
             cwd: PathBuf::from("/build"),
@@ -3420,8 +3593,8 @@ mod tests {
     /// what a program making its own system calls can do to its store view. in a user and mount
     /// namespace of its own, it keeps the view as its working directory, pivots into a tmpfs and
     /// lets go of the slot's tree, so the input's mountpoint is no mountpoint of its namespace. it
-    /// can then remove that directory, which takes the input's bind from every namespace (Linux
-    /// fs/namespace.c, `detach_mounts`), and leave a tree of its own at the input's name. a user
+    /// can then remove that directory, which takes the input's bind from every namespace (Linux 7.3
+    /// fs/namespace.c, `__detach_mounts`), and leave a tree of its own at the input's name. a user
     /// namespace takes a process with one thread, so the steps run in a forked child, with system
     /// calls only, and its exit code is the step it stopped at.
     fn plant(planting: Planting) {
@@ -3517,7 +3690,8 @@ mod tests {
         unsafe { libc::_exit(0) }
     }
 
-    /// the keyrings `add_key` and `keyctl` name by these numbers (`include/uapi/linux/keyctl.h`).
+    /// the keyrings `add_key` and `keyctl` name by these numbers (Linux 7.3
+    /// `include/uapi/linux/keyctl.h`).
     const KEY_SPEC_SESSION_KEYRING: libc::c_long = -3;
     const KEY_SPEC_USER_KEYRING: libc::c_long = -4;
     const KEYCTL_SEARCH: libc::c_long = 10;
@@ -3829,8 +4003,8 @@ mod tests {
         }
     }
 
-    // a program that renames and removes files of its own in the store view is heard as well.
-    // the slot then finds every bind where it was and goes on with the same process.
+    // a program that renames and removes files of its own in the store view changes no entry, so
+    // the slot goes on with the same process.
     #[test]
     fn a_run_that_renames_its_own_files_keeps_its_slot() {
         let bb = bb();
@@ -4259,6 +4433,7 @@ mod tests {
             binds,
             entries,
             output: None,
+            sorted: Vec::new(),
             files: Vec::new(),
             dirs: vec![PathBuf::from("/build")],
             cwd: PathBuf::from("/build"),

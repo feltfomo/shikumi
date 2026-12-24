@@ -3,7 +3,12 @@
 //! shikumi-closed's alone, so it takes no crate that takes another.
 //! docs/architecture/sandbox.md, "What a build says of its sandbox", says what the line can't tell.
 
+pub mod copy;
+pub mod show;
+
 use std::fmt::Write as _;
+
+pub use show::AsFound;
 
 /// the line's `schema`, which tells it from anything else a builder prints.
 pub const SCHEMA: &str = "shikumi.witness";
@@ -41,33 +46,20 @@ const MOUNTS: &[&str] = &[
     "/proc",
 ];
 
-/// every name a daemon's Linux sandbox puts in the directories it makes, beside its store, for a
-/// build that isn't a fetch. read from the sources of CppNix 2.35.3, Determinate Nix 3.24.2, and
-/// Lix 2.95.4 and 2.96.0.
+/// every other name a daemon's Linux sandbox puts in the directories it makes, beside [`MOUNTS`]
+/// and its store, for a build that isn't a fetch. read from the sources of CppNix 2.35.3,
+/// Determinate Nix 3.24.2, and Lix 2.95.4 and 2.96.0.
 const NAMES: &[&str] = &[
     "/bin",
-    "/bin/sh",
-    BUILD_DIR,
     "/dev",
     "/dev/fd",
-    "/dev/full",
-    "/dev/kvm",
-    "/dev/null",
-    "/dev/ptmx",
-    "/dev/pts",
-    "/dev/random",
-    "/dev/shm",
     "/dev/stderr",
     "/dev/stdin",
     "/dev/stdout",
-    "/dev/tty",
-    "/dev/urandom",
-    "/dev/zero",
     "/etc",
     "/etc/group",
     "/etc/hosts",
     "/etc/passwd",
-    "/proc",
     "/tmp",
 ];
 
@@ -203,7 +195,8 @@ pub fn added(store: &str, listings: &[Listing]) -> Vec<Difference> {
 /// whether a daemon's sandbox puts something at `at`: one of its own names, a directory above the
 /// store, the store, or a store path in it.
 fn is_named_for_a_builder(store: &str, at: &str) -> bool {
-    NAMES.contains(&at)
+    MOUNTS.contains(&at)
+        || NAMES.contains(&at)
         || store
             .strip_prefix(at)
             .is_some_and(|below| below.starts_with('/'))
@@ -265,8 +258,15 @@ pub fn is_in(text: &str) -> bool {
     text.contains(&format!("{{\"schema\":\"{SCHEMA}\""))
 }
 
-/// the line a build with these differences prints, ending in a newline.
-pub fn line(differences: &[Difference]) -> String {
+/// what comes before each source the program shows as its sorted copy, among its own arguments.
+pub const SORTED: &str = "--sorted";
+
+/// a source a unit was shown as the store has it: its path, and why.
+pub type Found = (String, AsFound);
+
+/// the line a build with these differences prints, ending in a newline, with each source it was
+/// told to show sorted and couldn't.
+pub fn line(differences: &[Difference], as_found: &[Found]) -> String {
     let mut out = format!(
         "{{\"schema\":\"{SCHEMA}\",\"version\":{{\"major\":{MAJOR},\"minor\":{MINOR}}},\
          \"sandboxed\":{},\"unlike\":[",
@@ -283,7 +283,18 @@ pub fn line(differences: &[Difference]) -> String {
         out.push_str("\"}");
     }
     let more = differences.len().saturating_sub(NAMED);
-    out.push_str(&format!("],\"more\":{more}}}\n"));
+    out.push_str(&format!("],\"more\":{more},\"as_found\":["));
+    for (index, (at, why)) in as_found.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"at\":\"");
+        escape(at, &mut out);
+        out.push_str("\",\"why\":\"");
+        out.push_str(why.name());
+        out.push_str("\"}");
+    }
+    out.push_str("]}\n");
     out
 }
 
@@ -503,13 +514,13 @@ mod tests {
     #[test]
     fn a_line_is_one_line_of_json_and_counts_what_it_leaves_out() {
         assert_eq!(
-            line(&[]),
+            line(&[], &[]),
             "{\"schema\":\"shikumi.witness\",\"version\":{\"major\":1,\"minor\":0},\
-             \"sandboxed\":true,\"unlike\":[],\"more\":0}\n"
+             \"sandboxed\":true,\"unlike\":[],\"more\":0,\"as_found\":[]}\n"
         );
         let odd = "/etc/a \"b\"\\\n\u{1}";
         let differences = vec![(Unlike::Mount, odd.to_owned()); NAMED + 3];
-        let written = line(&differences);
+        let written = line(&differences, &[(odd.to_owned(), AsFound::Space)]);
         assert_eq!(written.matches('\n').count(), 1);
         let read: serde_json::Value = serde_json::from_str(&written).unwrap();
         assert_eq!(read["sandboxed"], false);
@@ -517,6 +528,8 @@ mod tests {
         assert_eq!(read["unlike"].as_array().unwrap().len(), NAMED);
         assert_eq!(read["unlike"][0]["what"], "mount");
         assert_eq!(read["unlike"][0]["at"], odd);
+        assert_eq!(read["as_found"][0]["at"], odd);
+        assert_eq!(read["as_found"][0]["why"], "space");
         assert!(is_in(&format!("  > {written}")) && !is_in("{\"schema\":\"other\"}"));
     }
 }

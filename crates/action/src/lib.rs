@@ -153,7 +153,7 @@ impl Program {
 
 /// a derivation for `system` that starts with the program of `witness`, Shikumi's own, which says
 /// what the build could see and then becomes `program`. what the caller gives the derivation as
-/// arguments after this are `program`'s.
+/// arguments after this are `program`'s, and it's shown each path of `sorted` as its sorted copy.
 /// docs/architecture/provenance.md, "What a build says of itself", says why every derivation starts
 /// so.
 pub fn witnessed(
@@ -162,10 +162,15 @@ pub fn witnessed(
     name: StoreName,
     outputs: Outputs,
     system: &str,
+    sorted: &BTreeSet<StorePath>,
     program: &str,
 ) -> Derivation {
     let builder = format!("{}/{}", dir.display(witness), shikumi_witness::PROGRAM);
     let mut drv = Derivation::new(name, outputs, system, builder);
+    for source in sorted {
+        drv.arg(shikumi_witness::SORTED);
+        drv.arg(dir.display(source));
+    }
     drv.arg(program);
     drv.input_source(witness.clone());
     drv
@@ -177,7 +182,14 @@ pub fn unit_program(drv: &StoreDerivation) -> (&str, &[String]) {
     let witnessed = drv
         .builder()
         .ends_with(&format!("/{}", shikumi_witness::PROGRAM));
-    match drv.args() {
+    let mut args = drv.args();
+    while let [word, _, rest @ ..] = args
+        && witnessed
+        && word == shikumi_witness::SORTED
+    {
+        args = rest;
+    }
+    match args {
         [program, args @ ..] if witnessed => (program, args),
         args => (drv.builder(), args),
     }
@@ -196,6 +208,8 @@ pub struct Action {
     inputs: BTreeSet<StorePath>,
     /// inputs the program sees at [`named_path`], by name.
     named: BTreeMap<String, StorePath>,
+    /// inputs the program sees as their sorted copies.
+    sorted: BTreeSet<StorePath>,
     writes: Writes,
     /// what the action's derivation starts with. the owned sandbox runs none, so it's no input.
     witness: StorePath,
@@ -225,6 +239,7 @@ impl Action {
             args: Vec::new(),
             env: BTreeMap::new(),
             named: BTreeMap::new(),
+            sorted: BTreeSet::new(),
             witness,
         }
     }
@@ -276,6 +291,19 @@ impl Action {
         Ok(self)
     }
 
+    /// declares an input, a directory, that the program may list, so either executor shows it as
+    /// its sorted copy at its own store path.
+    pub fn sorted(mut self, path: StorePath) -> Self {
+        self.inputs.insert(path.clone());
+        self.sorted.insert(path);
+        self
+    }
+
+    /// the inputs the program sees as their sorted copies.
+    pub fn sorted_inputs(&self) -> &BTreeSet<StorePath> {
+        &self.sorted
+    }
+
     /// the inputs the program sees at a path of their name's, by name.
     pub fn named_inputs(&self) -> &BTreeMap<String, StorePath> {
         &self.named
@@ -324,6 +352,7 @@ impl Action {
             self.name.clone(),
             Outputs::InputAddressed(BTreeSet::from([output().clone()])),
             &self.system,
+            &self.sorted,
             &self.program.absolute(dir),
         );
         for arg in &self.args {
@@ -353,9 +382,9 @@ impl Action {
 
     /// the action's identity with `exposed`, one of its inputs, stood in for by a fixed name,
     /// wherever it's an input or its path is written. two actions that differ only in which store
-    /// path they're given there have one key. the destructuring names every field, so a field
-    /// added to an action fails to build here until it's keyed.
+    /// path they're given there have one key.
     pub fn key_standing_in(&self, dir: &StoreDir, exposed: &StorePath) -> Sha256 {
+        // every field by name, so one added to an action fails to build here until it's keyed.
         let Self {
             name,
             family,
@@ -366,6 +395,7 @@ impl Action {
             env,
             inputs,
             named,
+            sorted,
             writes,
             witness,
         } = self;
@@ -398,6 +428,9 @@ impl Action {
         for (name, input) in named {
             key.field("named", name);
             key.field("as", &stand_in(&dir.display(input)));
+        }
+        for input in sorted {
+            key.field("sorted", &stand_in(&dir.display(input)));
         }
         key.finish()
     }

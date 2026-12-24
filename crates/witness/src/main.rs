@@ -1,18 +1,29 @@
-//! `shikumi-witness PROGRAM [ARGUMENT...]`: looks at what this build can see of its sandbox and
-//! prints one line that says it. then it becomes `PROGRAM`, with its arguments, environment and
-//! standard streams as they came.
+//! `shikumi-witness [--sorted SOURCE]... PROGRAM [ARGUMENT...]`: looks at what this build can see
+//! of its sandbox, shows each `SOURCE` as its sorted copy, and prints one line that says both. then
+//! it becomes `PROGRAM`, with its arguments, environment and standard streams as they came.
 
 use std::ffi::OsString;
 use std::io::Write as _;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-use shikumi_witness::{Listing, Sight, added, judged_directories, line};
+use shikumi_witness::copy::Room;
+use shikumi_witness::{
+    AsFound, Found, Listing, SORTED, Sight, added, judged_directories, line, show,
+};
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
-    let Some(program) = args.next() else {
-        eprintln!("shikumi-witness: no program was named to run");
-        return ExitCode::FAILURE;
+    let mut sources = Vec::new();
+    let program = loop {
+        match args.next() {
+            Some(word) if word == SORTED => sources.extend(args.next().map(PathBuf::from)),
+            Some(program) => break program,
+            None => {
+                eprintln!("shikumi-witness: no program was named to run");
+                return ExitCode::FAILURE;
+            }
+        }
     };
     let read = |path: &str| std::fs::read(path).ok().map(|text| lossy(&text));
     let working_directory = std::env::current_dir().ok();
@@ -32,11 +43,19 @@ fn main() -> ExitCode {
     };
     // in one write, so nothing of the unit's can come before its end. a build whose log takes no
     // write has said nothing, which vouches for nothing, and the unit's own output still counts.
+    // the view is judged before anything is mounted, so no mount made here counts against it.
     let mut differences = sight.differences();
     if differences.is_empty() {
         differences = added(&store, &listings(&store));
     }
-    let _ = std::io::stderr().write_all(line(&differences).as_bytes());
+    let as_found = match shown_sorted(&sources) {
+        Ok(as_found) => as_found,
+        Err(error) => {
+            eprintln!("shikumi-witness: making a namespace for the sources' copies: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let _ = std::io::stderr().write_all(line(&differences, &as_found).as_bytes());
     let error = become_program(&program, args);
     eprintln!("shikumi-witness: running {}: {error}", program.display());
     ExitCode::FAILURE
@@ -58,6 +77,24 @@ fn listings(store: &str) -> Vec<Listing> {
             (at, names)
         })
         .collect()
+}
+
+/// shows each of `sources` as its sorted copy, and gives those it couldn't, each with why. an error
+/// leaves this process where no unit may run.
+fn shown_sorted(sources: &[PathBuf]) -> std::io::Result<Vec<Found>> {
+    if sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let owned = show::own_namespace()?;
+    let mut room = Room::of_a_unit();
+    let mut shown = |source: &PathBuf| match owned {
+        true => show::sorted(source, &mut room),
+        false => Err(AsFound::Refused),
+    };
+    Ok(sources
+        .iter()
+        .filter_map(|source| Some((source.display().to_string(), shown(source).err()?)))
+        .collect())
 }
 
 fn lossy(text: &[u8]) -> String {

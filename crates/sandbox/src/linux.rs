@@ -1,6 +1,4 @@
-//! the sandbox on Linux, built from unprivileged namespaces in the order bubblewrap 0.11.2 and
-//! Bazel 9.3.2's linux-sandbox take them: namespaces, `setgroups` denied, the identity maps, then a
-//! private root and `pivot_root`.
+//! the sandbox on Linux, built from unprivileged namespaces.
 //!
 //! a slot's process, its namespaces and what a run sees, outlives and ends with are in
 //! docs/architecture/sandbox.md. the run namespace is pivoted into the slot's root, a tmpfs the
@@ -15,13 +13,9 @@
 //! neither process is a fork: each shares its parent's memory, as a `posix_spawn` child does, for
 //! the reason at [`spawn_and_wait`]. the slot's process never execs, so it shares Shikumi's memory
 //! for its whole life. so the two processes may only make system calls on memory prepared before
-//! they use it, through [`sys`] or, in [`Changes`], rustix, and write nothing but their own
-//! stacks and the slot's [`Life`].
-//!
-//! the slot's setup is built when it starts, each run's when the run is sent, and both stay alive
-//! until the slot's process has ended. they report back through a pipe with fixed-size messages
-//! written in one call each. no signal handler of Shikumi's runs in them. every signal stays
-//! blocked, and every handled one is reset before the first can arrive.
+//! they use it, and write nothing but their own stacks, the slot's [`Life`] and the atomics a
+//! [`Run`] has for its times. they report back through a pipe, in [`Message`]s written in one call
+//! each.
 //!
 //! it needs Linux 5.12 or later, for `mount_setattr` and `close_range`'s close-on-exec flag.
 
@@ -138,7 +132,7 @@ impl Message {
         (bytes, 1 + size)
     }
 
-    /// the message `tag` and its `body` make, or `None` where the body names no step there is.
+    /// the message `tag` and its `body` make, or `None` where no message has that tag and body.
     fn decode(tag: u8, body: &[u8]) -> Option<Self> {
         let word = |at: usize| i32::from_le_bytes(body[at..at + 4].try_into().expect("four bytes"));
         let long =
@@ -266,9 +260,10 @@ const AT_RECURSIVE: libc::c_int = 0x8000;
 /// `open_tree`'s flag for a detached copy of the tree rather than the tree itself (Linux 5.2
 /// `include/uapi/linux/mount.h`).
 const OPEN_TREE_CLONE: libc::c_uint = 1;
-/// `move_mount`'s flag for a source given as a descriptor (Linux 5.2).
+/// `move_mount`'s flag for a source given as a descriptor (Linux 5.2 `include/uapi/linux/mount.h`).
 const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x4;
-/// `close_range` marks the descriptors close-on-exec rather than closing them (Linux 5.11).
+/// `close_range` marks the descriptors close-on-exec rather than closing them (Linux 5.11
+/// `include/uapi/linux/close_range.h`).
 const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
 
 const DOT: &CStr = c".";
@@ -372,11 +367,9 @@ impl Leaks {
         !self.shared_keyrings
     }
 
-    /// the namespaces a run's first process is cloned into. the network namespace is the slot's,
-    /// made once with it, since making and tearing down one per run was most of a run's clone. a
-    /// run has no capability over it, since the slot's user namespace owns it and the run's is a
-    /// child. so its loopback stays down, and what a run can leave there is a socket, which goes
-    /// with the run's processes.
+    /// the namespaces a run's first process is cloned into. the network namespace is the slot's, or
+    /// the caller's for a fetch. a run has no capability over either, since the user namespace that
+    /// owns it is above the run's.
     fn run_namespaces(self) -> libc::c_int {
         let mut namespaces = libc::CLONE_NEWUTS;
         if self.own_user_namespace() {
@@ -475,6 +468,10 @@ struct Run {
     /// scratch directories.
     view_in_scratch: Option<InScratch>,
     output: Option<Output>,
+    /// the directories asked for sorted, bound for this run: each one's copy, over itself, or the
+    /// host's own where no copy could be made. each has the check that it's still that directory
+    /// there after the run.
+    shown: Vec<(Mount, Check)>,
     /// the links standing for inputs that are links, each after the directories it needs, its
     /// target and what it says, made once every mount is.
     links: Vec<(Vec<CString>, CString, CString)>,
@@ -625,22 +622,21 @@ struct Held {
 ///   `vfs_rmdir`, each calling `fsnotify_move` or `fsnotify_unlink` and `fsnotify_rmdir`, which
 ///   7.3 reaches through `d_delete_notify`). an event the kernel couldn't queue, for want of
 ///   room or memory, leaves an overflow event in its place (fs/notify/inotify/inotify_fsnotify.c,
-///   `inotify_handle_inode_event`), and any event at all counts here.
+///   `inotify_handle_inode_event`). an event counts where it names an entry or a name on the way to
+///   the view, is of a watched directory itself, or says events were lost.
 /// - `mounts`, the control namespace's `mountinfo`, which polls as changed once a mount has
 ///   left the namespace (fs/namespace.c, `umount_tree` calling `__touch_mnt_namespace`;
 ///   fs/proc_namespace.c, `mounts_poll`). a mountpoint removed from any namespace takes its
-///   mounts out of every one that way (`__detach_mounts`). the poll compares the low 32 bits of
-///   a counter every mount change on the machine moves, so alone it could be wound back to
-///   where it stood. a program can only take a kept bind's mount away by removing its
-///   mountpoint's name, which `names` hears.
+///   mounts out of every one that way (`__detach_mounts`). the poll's count can wrap, so
+///   `names` is heard too.
 ///
-/// neither says what changed, only that the binds have to be looked up again. it lives on the
-/// slot's process's stack, the one memory that process may write. a failure of its calls only
+/// it lives on the slot's process's stack. a failure of its calls only
 /// decides what's looked up, so no setup step reports it. they go through rustix, whose raw
 /// system calls report failure in their return and leave errno alone. that process shares errno
 /// with the thread it was cloned from.
 struct Changes {
-    /// none before the first run, and while no instance could be made.
+    /// none before the first run, for a run with nothing to watch, and while no instance could be
+    /// made.
     names: Option<OwnedFd>,
     /// none where `/proc` has no such file.
     mounts: Option<OwnedFd>,
@@ -832,8 +828,7 @@ fn enter(p: &Prepared) -> ! {
         fail(p, Setup::PrivateMounts);
     }
     // the root holds the binds and nothing else. it has no `/proc`, since the program needs none
-    // to compile, and mounting one is refused under container runtimes that mask parts of the
-    // host's, which would make the sandbox unavailable there for nothing. it's the one mount the
+    // to compile. it's the one mount the
     // two namespaces share, so a mount the control namespace makes in it reaches the run
     // namespace, and nothing else does.
     let tmpfs_flags = libc::MS_NOSUID | libc::MS_NODEV;
@@ -887,8 +882,9 @@ fn enter(p: &Prepared) -> ! {
     let mut changes = Changes::open(proc);
     loop {
         let (pointer, log) = receive(p);
-        // SAFETY: the run a command names stays alive until this process has ended, held by the
-        // thread waiting for it, and nothing writes it once it's sent.
+        // SAFETY: the thread waiting for the run a command names holds it until this process has
+        // reported the run's end and the next is worked out, or has ended. once it's sent only its
+        // atomics are written, by this process.
         let run = unsafe { &*(pointer as *const Run) };
         apply(p, run, &held, &mut changes, log);
     }
@@ -1088,9 +1084,8 @@ fn bind(p: &Prepared, mount: &Mount) {
 }
 
 /// one run, in the slot's process. it changes the root to the run's, starts the run's first
-/// process in the run namespace and waits for it. then it checks the binds a program could reach,
-/// takes the scratch down and reports the run's end. a step that fails ends the slot, whose state
-/// is then unknown.
+/// process in the run namespace, waits for it, takes down what was the run's alone and checks the
+/// binds a program could reach. a step that fails ends the slot, whose state is then unknown.
 fn apply(p: &Prepared, run: &Run, held: &Held, changes: &mut Changes, log: RawFd) {
     let start = now_ns();
     let stamp =
@@ -1148,6 +1143,9 @@ fn apply(p: &Prepared, run: &Run, held: &Held, changes: &mut Changes, log: RawFd
         ) {
             fail(p, Setup::Bind);
         }
+    }
+    for (mount, _) in &run.shown {
+        bind(p, mount);
     }
     stamp(4);
     for (ancestors, dir) in run.scratch.iter().filter(|_| run.fresh_scratch) {
@@ -1244,6 +1242,14 @@ fn apply(p: &Prepared, run: &Run, held: &Held, changes: &mut Changes, log: RawFd
     if let Some(output) = &run.output {
         take_down(p, held, output);
     }
+    for (mount, check) in &run.shown {
+        // one the program moved is bound under a name the slot never made, as an entry can be.
+        if !intact(held.root, check) {
+            say(p.report, Message::Changed);
+        } else if !sys::umount2(&mount.target, libc::MNT_DETACH) {
+            fail(p, Setup::Unmount);
+        }
+    }
     let taken_down = p.leaks.scratch_taken_down();
     for (_, dir) in run.scratch.iter().rev().filter(|_| taken_down) {
         if !sys::umount2(dir, libc::MNT_DETACH) {
@@ -1277,7 +1283,7 @@ fn apply(p: &Prepared, run: &Run, held: &Held, changes: &mut Changes, log: RawFd
 /// view, and the copy keeps the view's peer group (Linux 7.3 fs/namespace.c, `clone_mnt` given
 /// neither `CL_SLAVE` nor `CL_PRIVATE` by `__do_loopback`), so its bind of the output is a peer of
 /// the slot's own. taking the scratch down takes the slot's bind with the copy's (fs/pnode.c,
-/// `gather_candidates`), and the check would find the bind gone. the view's own `out` directory is
+/// `gather_candidates`), and the check would find the bind gone. the output's mountpoint is
 /// left for the next run's emptying of the view.
 fn take_down(p: &Prepared, held: &Held, output: &Output) {
     if p.leaks.unchecked_output {
@@ -1302,8 +1308,7 @@ fn take_down(p: &Prepared, held: &Held, output: &Output) {
 /// whether the target of a bind is still the slot's bind of its source. looked up from the slot's
 /// root without following a link anywhere on the way, it's the source's own directory or file. a
 /// link a program put on the way makes the lookup fail, where following it in the control
-/// namespace, where host paths resolve, could find the source somewhere else. no two live inodes on
-/// a device share a number, and the source is live while the slot binds it.
+/// namespace, where host paths resolve, could find the source somewhere else.
 fn intact(root: RawFd, check: &Check) -> bool {
     let fd = sys::open_beneath(root, &check.target);
     if fd < 0 {
@@ -1403,9 +1408,7 @@ struct Start<'a> {
     outer: AtomicI32,
 }
 
-/// the slot's process from its first instruction. it ties its life to the thread holding it,
-/// publishes its PID, unless the slot was dropped before it started, takes its standard streams,
-/// resets every signal handler, and enters the slot.
+/// the slot's process from its first instruction to its slot.
 extern "C" fn slot_process(arg: *mut libc::c_void) -> libc::c_int {
     // SAFETY: `arg` is the `Start` the spawning thread passed, which stays alive since that thread
     // is held until this process ends.

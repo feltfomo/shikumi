@@ -4,6 +4,13 @@
   "description": "what a build said it could see.",
   "type": "object",
   "properties": {
+    "as_found": {
+      "description": "each source the unit lists that it was shown as the store has it, where a sorted copy\ncouldn't be shown.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Found"
+      }
+    },
     "more": {
       "description": "how many more there were.",
       "type": "integer",
@@ -34,7 +41,8 @@
     "version",
     "sandboxed",
     "unlike",
-    "more"
+    "more",
+    "as_found"
   ],
   "$defs": {
     "Difference": {
@@ -53,6 +61,24 @@
       "required": [
         "what",
         "at"
+      ]
+    },
+    "Found": {
+      "description": "a source a unit was shown as the store has it, not as a sorted copy.",
+      "type": "object",
+      "properties": {
+        "at": {
+          "description": "the source's store path.",
+          "$ref": "#/$defs/Text"
+        },
+        "why": {
+          "$ref": "#/$defs/Why"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "at",
+        "why"
       ]
     },
     "Schema": {
@@ -77,6 +103,15 @@
         "mount",
         "added",
         "unread"
+      ]
+    },
+    "Why": {
+      "description": "why, by the name [`shikumi_witness::AsFound`] gives it.",
+      "type": "string",
+      "enum": [
+        "order",
+        "space",
+        "refused"
       ]
     },
     "WordVersion": {

@@ -1,8 +1,6 @@
 //! confirmation. an asserted output becomes built when a sandboxed derivation of the action that
-//! produced it, in its own output family, gives the bytes its record holds. a build in another
-//! family is refused before anything is built, since it couldn't vouch for the output whatever it
-//! gave. a build that gives other bytes leaves the output asserted, and the action index then
-//! names the built output instead.
+//! produced it, in its own output family, gives the bytes its record holds.
+//! docs/architecture/provenance.md, "What's current", says what any other build leaves.
 
 use std::sync::Arc;
 
@@ -37,6 +35,7 @@ pub(crate) async fn confirm<T: StoreTransport + Send + Sync + 'static>(
             if record.facts.provenance == Provenance::Asserted
                 && !record.facts.confirmable_by(Some(&family)) =>
         {
+            // it couldn't vouch for the output whatever it gave.
             return Ok((
                 Confirmation::OtherFamily {
                     recorded: record.facts.family,
@@ -93,10 +92,7 @@ pub(crate) async fn confirm<T: StoreTransport + Send + Sync + 'static>(
     }
     let asserted = asserted.clone();
     // a confirmation's build runs beside whatever else runs on the engine, so it counts as a
-    // unit does. it takes room for its work around the build, and a build slot for the build
-    // itself. on an engine whose owned sandbox shares a pool of the machine's cores, it also takes
-    // the tokens for the cores the derivation is told, while it's told any. it's one claim,
-    // ordered among the engine's builds by when it started.
+    // unit does, one claim ordered among the engine's builds by when it started.
     let priority = crate::queue::Priority {
         build: started,
         stage: crate::queue::Stage::Starting,
@@ -114,6 +110,8 @@ pub(crate) async fn confirm<T: StoreTransport + Send + Sync + 'static>(
         crate::queue::Holder { trace, unit: &unit },
     )
     .await;
+    // the derivation is told how many cores to use, so where the owned sandbox shares a pool of the
+    // machine's, the build takes a token for each.
     let pool = match &engine.owned {
         Some(owned) if engine.store.local() => Some(owned.pool()?),
         _ => None,
@@ -134,6 +132,7 @@ pub(crate) async fn confirm<T: StoreTransport + Send + Sync + 'static>(
                 tokens: pool
                     .as_deref()
                     .map(|pool| (pool, engine.cores.get() as usize)),
+                nodes: Vec::new(),
                 listed,
                 again: true,
             },
@@ -154,10 +153,10 @@ pub(crate) async fn confirm<T: StoreTransport + Send + Sync + 'static>(
         )
         .await?;
     let answer = answer.unwrap_or_else(|| Confirmation::Unvouched {
-        why: derived.unvouched.map_or_else(
-            || "something it was built from isn't confirmed itself".to_owned(),
-            |why| why.to_string(),
-        ),
+        why: derived
+            .unvouched
+            .expect("an output recorded asserted says why")
+            .to_string(),
     });
     Ok((answer, hold))
 }

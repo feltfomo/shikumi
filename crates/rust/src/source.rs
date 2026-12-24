@@ -1143,6 +1143,7 @@ pub fn download(
             sha256,
         }),
         &toolchain.system,
+        &BTreeSet::new(),
         &format!("{}/bin/curl", dir.display(&toolchain.curl)),
     );
     let placeholder = shikumi_action::output().placeholder();

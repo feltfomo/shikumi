@@ -19,6 +19,7 @@ shikumi-contract.workspace = true
 shikumi-descriptors.workspace = true
 shikumi-parallel.workspace = true
 shikumi-tree.workspace = true
+shikumi-witness.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

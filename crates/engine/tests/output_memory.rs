@@ -1,5 +1,5 @@
 //! what the owned sandbox holds in memory for an output. however large the output, addressing it
-//! and adding it to the store keeps a buffer, never the whole output. it's a binary of its own
+//! and handing it to the cache keeps a buffer, never the whole output. it's a binary of its own
 //! because it counts every allocation the process makes.
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -144,6 +144,6 @@ fn an_output_is_addressed_and_handed_over_without_being_held_whole() {
     );
     assert!(
         above < (OUTPUT / 4) as isize,
-        "building a {OUTPUT}-byte output held {above} bytes beyond the store's copy"
+        "building a {OUTPUT}-byte output held {above} bytes above what it had before"
     );
 }

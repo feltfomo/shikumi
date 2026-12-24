@@ -11,7 +11,7 @@ How it works: [Rust sources](../architecture/rust-sources.md).
 | A package's source: the files Git tracks, and any file its sources name | Current |
 | A compile built again only when a file it read changes | Current |
 | A source's files hashed only when their stat changes | Current |
-| An edit sends none of its package's source unless an output names it or its own code may list it | Current |
+| An edit sends none of its package's source unless an output names it | Current |
 
 ## The source
 
@@ -78,12 +78,12 @@ asserted, local only, until it's built from the unit's own action.
 ## Sources on disk and in the store
 
 In the owned sandbox, a unit reads a source an edit changed from a tree on disk, made in its NAR's
-order, unless its package's own code may list the source.
+order, or from a sorted copy of it where its package's own code may list the source.
 
 | A package | Its units read the source | An edit to it |
 | --- | --- | --- |
 | with no build script, and no compile that loads a proc macro | from its tree on disk | sends the store nothing |
-| that runs a build script, or a compile of it that loads a proc macro | at its store path, since that code may list the source | is sent to the store |
+| that runs a build script, or a compile of it that loads a proc macro | from a copy that lists in name order | sends the store nothing |
 
 Either way a program that reads its package at run time, right after a build, finds the package's
 source in the store, whichever executor built it. Confirming an output whose sources the store has

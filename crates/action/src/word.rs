@@ -62,12 +62,41 @@ impl fmt::Display for Difference {
     }
 }
 
+/// a source a unit was shown as the store has it, not as a sorted copy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Found {
+    /// the source's store path.
+    pub at: Text,
+    pub why: Why,
+}
+
+/// why, by the name [`shikumi_witness::AsFound`] gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Why {
+    Order,
+    Space,
+    Refused,
+}
+
+impl From<Why> for shikumi_witness::AsFound {
+    fn from(why: Why) -> Self {
+        match why {
+            Why::Order => Self::Order,
+            Why::Space => Self::Space,
+            Why::Refused => Self::Refused,
+        }
+    }
+}
+
 /// what a build said it could see.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "RawWord", into = "RawWord")]
 pub struct Word {
     unlike: Vec<Difference>,
     more: u32,
+    as_found: Vec<Found>,
 }
 
 /// the word as written, before its rule.
@@ -84,6 +113,9 @@ struct RawWord {
     unlike: Vec<Difference>,
     /// how many more there were.
     more: u32,
+    /// each source the unit lists that it was shown as the store has it, where a sorted copy
+    /// couldn't be shown.
+    as_found: Vec<Found>,
 }
 
 impl TryFrom<RawWord> for Word {
@@ -107,6 +139,7 @@ impl TryFrom<RawWord> for Word {
         Ok(Self {
             unlike: raw.unlike,
             more: raw.more,
+            as_found: raw.as_found,
         })
     }
 }
@@ -119,19 +152,65 @@ impl From<Word> for RawWord {
             sandboxed: word.sandboxed(),
             unlike: word.unlike,
             more: word.more,
+            as_found: word.as_found,
+        }
+    }
+}
+
+/// what a builder's first line is. nothing a unit's own program prints later is ever read as one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Said {
+    Word(Word),
+    /// a word in a version this reader doesn't take. the repository's toolchain pins the program
+    /// that writes it, and whichever Shikumi is installed reads it, so the two can differ.
+    Version {
+        major: u32,
+        minor: u32,
+    },
+    /// no word, or none at all.
+    Nothing,
+}
+
+/// as much of a line as says it's a word and in which version.
+#[derive(Deserialize)]
+struct Heading {
+    #[serde(rename = "schema")]
+    _schema: Schema,
+    version: Numbers,
+}
+
+#[derive(Deserialize)]
+struct Numbers {
+    major: u32,
+    minor: u32,
+}
+
+impl Said {
+    pub fn read(first: Option<&str>) -> Self {
+        let Some(line) = first else {
+            return Self::Nothing;
+        };
+        if let Ok(word) = serde_json::from_str(line) {
+            return Self::Word(word);
+        }
+        match serde_json::from_str(line) {
+            Ok(Heading {
+                version: Numbers { major, minor },
+                ..
+            }) if (major, minor) != (MAJOR, MINOR) => Self::Version { major, minor },
+            Ok(_) | Err(_) => Self::Nothing,
         }
     }
 }
 
 impl Word {
-    /// the word in a builder's first line. none where that line isn't one, so nothing a unit's own
-    /// program prints later is ever read as one.
-    pub fn read(first: Option<&str>) -> Option<Self> {
-        serde_json::from_str(first?).ok()
-    }
-
     pub fn sandboxed(&self) -> bool {
         self.unlike.is_empty()
+    }
+
+    /// each source the unit was shown as the store has it.
+    pub fn as_found(&self) -> &[Found] {
+        &self.as_found
     }
 
     /// each way the build's view differed from a daemon's sandbox, the first few of them.
@@ -162,17 +241,24 @@ pub fn word_schema() -> schemars::Schema {
 
 #[cfg(test)]
 mod tests {
-    use shikumi_witness::Unlike;
+    use shikumi_witness::{AsFound, Unlike};
 
     use super::*;
+
+    fn word(line: &str) -> Word {
+        match Said::read(Some(line)) {
+            Said::Word(word) => word,
+            other => panic!("{other:?}: {line}"),
+        }
+    }
 
     // the program writes the line by hand, since it takes no crate that could. so every kind of
     // difference it can write reads back here, whole, and every field the contract has is written.
     #[test]
     fn every_line_the_witness_writes_reads_back() {
         for unlike in Unlike::ALL {
-            let line = shikumi_witness::line(&[(*unlike, "/etc/a \"b\"".to_owned())]);
-            let word = Word::read(Some(line.trim_end())).unwrap_or_else(|| panic!("{line}"));
+            let line = shikumi_witness::line(&[(*unlike, "/etc/a \"b\"".to_owned())], &[]);
+            let word = self::word(line.trim_end());
             assert!(!word.sandboxed());
             assert_eq!(word.unlike().len(), 1);
             assert_eq!(
@@ -180,19 +266,26 @@ mod tests {
                 serde_json::from_str::<serde_json::Value>(&line).unwrap()
             );
         }
+        for why in AsFound::ALL {
+            let line = shikumi_witness::line(&[], &[("/nix/store/a".to_owned(), *why)]);
+            let word = self::word(line.trim_end());
+            assert!(word.sandboxed());
+            assert_eq!(word.as_found().len(), 1);
+            assert_eq!(
+                serde_json::to_value(&word).unwrap(),
+                serde_json::from_str::<serde_json::Value>(&line).unwrap()
+            );
+        }
         let many = vec![(Unlike::Mount, "/etc/a".to_owned()); NAMED + 2];
-        let word = Word::read(Some(&shikumi_witness::line(&many))).unwrap();
+        let word = self::word(&shikumi_witness::line(&many, &[]));
         assert_eq!(word.unlike().len(), NAMED);
         assert_eq!(
             word.to_string(),
             "/etc/a was mounted in it, and 17 more differences from a sandbox"
         );
-        assert!(
-            Word::read(Some(&shikumi_witness::line(&[])))
-                .unwrap()
-                .sandboxed()
-        );
-        let written: serde_json::Value = serde_json::from_str(&shikumi_witness::line(&[])).unwrap();
+        assert!(self::word(&shikumi_witness::line(&[], &[])).sandboxed());
+        let written: serde_json::Value =
+            serde_json::from_str(&shikumi_witness::line(&[], &[])).unwrap();
         let schema = serde_json::to_value(word_schema()).unwrap();
         let fields = |value: &serde_json::Value| -> Vec<String> {
             value.as_object().unwrap().keys().cloned().collect()
@@ -204,20 +297,34 @@ mod tests {
     // nothing.
     #[test]
     fn a_line_that_is_not_a_whole_word_is_none() {
-        let whole = shikumi_witness::line(&[]);
+        let whole = shikumi_witness::line(&[], &[]);
         let cases = [
             whole.replace("true", "false"),
             whole.replace("\"more\":0", "\"more\":1"),
-            whole.replace("\"minor\":0", "\"minor\":7"),
             whole.replace("\"more\":0", "\"more\":0,\"also\":1"),
             whole.replace("shikumi.witness", "another"),
             "warning: unused variable".to_owned(),
             String::new(),
         ];
         for line in cases {
-            assert_eq!(Word::read(Some(&line)), None, "{line}");
+            assert_eq!(Said::read(Some(&line)), Said::Nothing, "{line}");
         }
-        assert_eq!(Word::read(None), None);
+        assert_eq!(Said::read(None), Said::Nothing);
+    }
+
+    // a word of another version vouches for nothing either, and is told from silence, whatever else
+    // that version has.
+    #[test]
+    fn a_word_of_another_version_says_which() {
+        let whole = shikumi_witness::line(&[], &[]);
+        let later = whole.replace("\"minor\":0", "\"minor\":7");
+        for line in [later.replace("\"more\":0", "\"also\":{}"), later] {
+            assert_eq!(
+                Said::read(Some(&line)),
+                Said::Version { major: 1, minor: 7 },
+                "{line}"
+            );
+        }
     }
 
     // the tracked schema is generated from [`Word`], and `shikumi-bench schema --write .` from the

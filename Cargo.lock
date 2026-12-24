@@ -1083,6 +1083,7 @@ dependencies = [
  "shikumi-parallel",
  "shikumi-testing",
  "shikumi-tree",
+ "shikumi-witness",
  "tempfile",
  "tokio",
 ]
