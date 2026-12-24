@@ -190,10 +190,26 @@ impl CargoTools {
 }
 
 /// refuses a Cargo config in `dir` or any directory above it that sets what the baseline can't
-/// override.
+/// override. Cargo looks for its configs from its working directory up, by the path the kernel
+/// gives for it, so the walk follows that path however `dir` was given.
 fn refuse_configs(dir: &Path) -> Result<(), BaselineError> {
-    dir.ancestors()
+    resolved(dir)
+        .map_err(io_error(format!("resolving {}", dir.display())))?
+        .ancestors()
         .try_for_each(|ancestor| refuse_config_in(&ancestor.join(".cargo")))
+}
+
+/// the nearest directory at or above `dir` that exists, from the root and through no link. a bar
+/// is refused before it makes its work directory, and what doesn't exist yet holds no config.
+fn resolved(dir: &Path) -> io::Result<PathBuf> {
+    let absolute = std::path::absolute(dir)?;
+    for ancestor in absolute.ancestors() {
+        match ancestor.canonicalize() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            found => return found,
+        }
+    }
+    Ok(absolute)
 }
 
 /// refuses a Cargo config directly in `dir`, as Cargo reads one from `.cargo` or a home.
@@ -762,6 +778,27 @@ mod tests {
         }
         let clean = tempfile::tempdir().unwrap();
         assert!(refuse_configs(clean.path()).is_ok());
+    }
+
+    // the bar checks its work directory before making it, and Cargo reads the configs above where
+    // a link leads, so both are held to what's above the real directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_work_directory_not_made_yet_or_behind_a_link_is_held_to_the_configs_above_it() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join(".cargo")).unwrap();
+        std::fs::write(
+            root.path().join(".cargo/config.toml"),
+            "[build]\nrustflags = [\"-g\"]\n",
+        )
+        .unwrap();
+        assert!(refuse_configs(&root.path().join("not/made/yet")).is_err());
+        let real = root.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let link = elsewhere.path().join("work");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(refuse_configs(&link).is_err());
     }
 
     // the Nix build sandbox vendors crates through a Cargo config in `/build/.cargo`, above every
