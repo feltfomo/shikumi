@@ -6,6 +6,7 @@ use std::io::{self, BufRead, BufWriter, Write};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 
@@ -1083,6 +1084,16 @@ struct BarArgs {
     rounds: u32,
     #[arg(
         help = concat!(
+            "The executor every Shikumi build is timed under, as a trace names it; a bar of ",
+            "derivations has no row in a copy of its own"
+        ),
+        long,
+        default_value = "owned-sandbox",
+        value_parser = named::<shikumi_trace::Executor>
+    )]
+    executor: shikumi_trace::Executor,
+    #[arg(
+        help = concat!(
             "Rounds after the timed ones whose builds' calls are counted, which slows them, so ",
             "they give counts and no records"
         ),
@@ -1090,6 +1101,14 @@ struct BarArgs {
         default_value = "1"
     )]
     counted_rounds: u32,
+    #[arg(
+        help = concat!(
+            "Start no round, timed or counted, this many seconds after the first one started; ",
+            "the first always runs, and a round that started always finishes"
+        ),
+        long
+    )]
+    start_rounds_within: Option<u64>,
     #[arg(
         help = "A JSON lines file to append each counted build's operation counts to",
         long
@@ -2525,7 +2544,7 @@ fn bar(command: BarCommand) -> Result<(), String> {
     } else {
         Toolchain::Rust
     };
-    let rows = shikumi_bench::bar::rows_chosen(&args.rows)?;
+    let rows = shikumi_bench::bar::rows_under(args.executor, &args.rows)?;
     // each checkout takes Nix several evaluations, so both are read at once.
     let checkouts: Vec<(&Path, &Path)> =
         std::iter::once((&*args.shikumi.checkout, &*args.shikumi.toolchain))
@@ -2548,6 +2567,7 @@ fn bar(command: BarCommand) -> Result<(), String> {
         fixture,
         rounds: args.rounds,
         counted_rounds: args.counted_rounds,
+        start_within: args.start_rounds_within.map(Duration::from_secs),
         cargo,
         work_dir,
         shikumi,
@@ -2555,6 +2575,7 @@ fn bar(command: BarCommand) -> Result<(), String> {
         session_manifests: args.session_manifests,
         cargo_paths: args.cargo_paths.is_some(),
         rows,
+        executor: args.executor,
         additions: match args.leave_added {
             true => shikumi_bench::bar::Additions::Left,
             false => shikumi_bench::bar::Additions::Deleted {

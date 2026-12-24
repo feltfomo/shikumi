@@ -498,10 +498,7 @@ pub(crate) async fn row(
     parts.next(Part::Record);
     let model = job.fixture.model().map_err(|e| e.to_string())?;
     let units = model.graph.units;
-    let mechanism = match job.executor {
-        Executor::OwnedSandbox => Mechanism::OwnedSandbox,
-        Executor::Derivation => Mechanism::DerivationPerUnit,
-    };
+    let mechanism = mechanism(job.executor);
     let expected = job
         .scenario
         .expected_built(&model, mechanism)
@@ -946,6 +943,14 @@ pub(crate) async fn lead(
     )
     .await
     .map(drop)
+}
+
+/// what a record calls a build under `executor`.
+pub(crate) fn mechanism(executor: Executor) -> Mechanism {
+    match executor {
+        Executor::OwnedSandbox => Mechanism::OwnedSandbox,
+        Executor::Derivation => Mechanism::DerivationPerUnit,
+    }
 }
 
 /// the traces a [`row`] whose job's trace is `trace` has its builds write: the timed build's, then

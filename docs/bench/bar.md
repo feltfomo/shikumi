@@ -143,6 +143,13 @@ A round's paths follow from its seed or salt. So until they're deleted, a later 
 reach the same one finds them, and its cold build isn't cold. Give it a seed or salt that's clear of
 the first bar's rounds.
 
+### A time limit between rounds
+
+`bar --start-rounds-within <seconds>` starts no round, timed or counted, that many seconds after
+the first one started. The first round always runs, and one that started always finishes, so the bar
+ends later than its limit by up to a round and its clean. It says which round it didn't start, and
+exits as a bar that ran them all does, so read how many rounds its records hold.
+
 ### A disk stop
 
 `bar --stop-at-used <path>=<bytes>` holds a round back from that many bytes in use on the filesystem
@@ -155,6 +162,12 @@ with as many bytes added as the most any round before it added, reach it.
   fails naming the stop.
 
 The stop makes room by deleting, so `--stop-at-used` and `--leave-added` are refused together.
+
+## Timing the derivation executor
+
+`bar --executor derivation` times every Shikumi build as one derivation per unit, as CI and the push
+path build, against the same Cargo builds. It runs the rows of the round's own copy alone, since the
+others measure an owner's work and the memory root, which such a build has neither of.
 
 ## Timing only some rows
 

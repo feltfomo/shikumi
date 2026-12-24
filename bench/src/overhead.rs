@@ -772,7 +772,7 @@ pub async fn again(
 }
 
 /// makes the directory traces are written to.
-fn made(traces: &Path) -> Result<(), String> {
+pub(crate) fn made(traces: &Path) -> Result<(), String> {
     std::fs::create_dir_all(traces).map_err(|e| format!("creating {}: {e}", traces.display()))
 }
 

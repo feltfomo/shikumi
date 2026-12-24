@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use shikumi_contract::{Identifier, Text};
 use shikumi_derivation::StoreDir;
@@ -73,6 +74,9 @@ pub struct Bar {
     /// rounds after the timed ones whose builds are counted rather than timed, each giving one
     /// [`Counted`] line per build.
     pub counted_rounds: u32,
+    /// how long after the first round started another one, timed or counted, may still start. with
+    /// none, every round runs.
+    pub start_within: Option<Duration>,
     /// the Cargo and rustc Cargo's side builds with, the first Shikumi build's toolchain's.
     pub cargo: CargoTools,
     pub work_dir: PathBuf,
@@ -90,14 +94,22 @@ pub struct Bar {
     /// whether each timed round builds Cargo's side again, untimed, with `--timings`, in a copy of
     /// its own, for Cargo's critical path, a [`CargoPath`] line per build.
     pub cargo_paths: bool,
-    /// the rows each round times, in [`ROWS`]' order, as [`rows_chosen`] gives them.
+    /// the rows each round times, in [`ROWS`]' order, as [`rows_under`] gives them.
     pub rows: Vec<Scenario>,
+    /// the executor every Shikumi build is timed under. its reference builds with the other.
+    pub executor: Executor,
     pub additions: Additions,
     /// the memory filesystem the builds' memory root is on, which each round's end sweeps.
     pub memory: PathBuf,
     /// the isolation every Cargo build of the bar runs under, made by the caller from the command
     /// line.
     pub isolation: Isolation,
+}
+
+/// whether round `round` may start `since` the first one did, under the bar's `within`. the first
+/// always may, and a round once started is never cut short.
+fn may_start(round: u32, since: Duration, within: Option<Duration>) -> bool {
+    round == 0 || within.is_none_or(|within| since < within)
 }
 
 /// what becomes of the store paths a bar's rounds added.
@@ -249,12 +261,31 @@ fn store_bytes(paths: &[String]) -> u64 {
     bytes
 }
 
+/// the rows a bar whose builds run under `executor` times, of those `chosen`, or every row it has
+/// where none is. the rows in copies of their own measure an owner's work and the memory root,
+/// which a build of derivations has neither of, so it has none of them.
+pub fn rows_under(executor: Executor, chosen: &[Scenario]) -> Result<Vec<Scenario>, String> {
+    let rows = rows_chosen(chosen)?;
+    let own = |row: &&Scenario| OWN_COPY.contains(*row);
+    match executor {
+        Executor::OwnedSandbox => Ok(rows),
+        Executor::Derivation => match rows.iter().find(own).filter(|_| !chosen.is_empty()) {
+            Some(row) => Err(format!(
+                "{} measures what only the owned sandbox has, so a bar of derivations doesn't run \
+                 it",
+                row.name()
+            )),
+            None => Ok(rows.iter().filter(|row| !own(row)).copied().collect()),
+        },
+    }
+}
+
 /// the rows a round times, from those `chosen`, in [`ROWS`]' order, or every row where none is
 /// chosen. a row in the round's own copy starts from what the rows before it left there, so one
 /// may be chosen only with every row before it in that copy. the cold row always runs, since the
 /// rows in a copy of their own measure against it, a short-memory row sizing its filesystem from
 /// its sessions.
-pub fn rows_chosen(chosen: &[Scenario]) -> Result<Vec<Scenario>, String> {
+fn rows_chosen(chosen: &[Scenario]) -> Result<Vec<Scenario>, String> {
     if chosen.is_empty() {
         return Ok(ROWS
             .iter()
@@ -718,12 +749,23 @@ pub async fn measure(
     // every round's store paths go together once the rounds end, whether they finished or returned
     // an error, unless the disk stop needs them gone sooner. a panic unwinds past that and leaves
     // them, in the lists of the rounds before it.
-    let lists = bar.traces.as_deref().unwrap_or(&bar.work_dir);
+    let lists = kept_in(bar.traces.as_deref(), &bar.work_dir)?;
     let mut gathered = crate::store::Gathered::default();
     // what the next round is expected to add to the store: the most any round before it did.
     let mut expected = 0;
     let rounds = async {
+        let began = Instant::now();
         for round in 0..bar.rounds + bar.counted_rounds {
+            let since = began.elapsed();
+            if !may_start(round, since, bar.start_within) {
+                say(format_args!(
+                    "bar: round {round} doesn't start, {} s after the first did, so the bar ends \
+                     with {round} of its {} rounds",
+                    since.as_secs(),
+                    bar.rounds + bar.counted_rounds
+                ));
+                break;
+            }
             if let Some(stop) = bar.additions.stop() {
                 let gathered = &mut gathered;
                 let flushing = move || async move {
@@ -849,6 +891,16 @@ pub async fn measure(
     let ending = (gathered, &bar.additions, lists);
     end_bar(rounds, ending, shikumi_cleanup::delete_command()).await?;
     closed
+}
+
+/// where a bar keeps its rounds' lists: beside its `traces`, or in `work` where it keeps none. the
+/// traces' directory is made here, before the first round, since a build's output is written there
+/// only once it's been timed.
+fn kept_in<'a>(traces: Option<&'a Path>, work: &'a Path) -> Result<&'a Path, String> {
+    if let Some(traces) = traces {
+        crate::overhead::made(traces)?;
+    }
+    Ok(traces.unwrap_or(work))
 }
 
 /// keeps the store paths round `round` added in a list of its own in `lists`, beside its traces, so
@@ -1428,7 +1480,9 @@ async fn measure_round(
                     refuse_held_sources(
                         &trees.shikumi[at],
                         &round.workspace,
-                        &run.shikumi[at],
+                        // a source is named by its files, whichever toolchain builds it, and this
+                        // program plans with the first build's, which is its own checkout's.
+                        &run.shikumi[0],
                         home,
                         &trees.dir,
                     )
@@ -1720,14 +1774,14 @@ async fn time_shikumi(
 ) -> Result<(Pending, Option<Counts>, u32), String> {
     let run = timing.run;
     let expected = scenario
-        .expected_built(timing.model, Mechanism::OwnedSandbox)
+        .expected_built(timing.model, backend::mechanism(run.bar.executor))
         .expect("every row is a build");
     ran.traces.extend(backend::row_traces(&target.trace));
     let job = Job {
         root: target.root,
         state: target.state,
         trace: &target.trace,
-        executor: Executor::OwnedSandbox,
+        executor: run.bar.executor,
         scenario,
         fixture: &timing.round.fixture,
         crates: &timing.round.prefixes,
@@ -3185,6 +3239,49 @@ mod tests {
                 && refused.contains("690000000000"),
             "{refused}"
         );
+    }
+
+    // a bar given a trace directory that isn't there makes it before its first round, rather than
+    // lose the round to it once a build has been timed.
+    #[test]
+    fn a_bar_makes_the_directory_it_keeps_its_traces_in() {
+        let directory = tempfile::tempdir().unwrap();
+        let work = directory.path().join("work");
+        let traces = directory.path().join("kept/traces");
+        assert_eq!(kept_in(Some(&traces), &work).unwrap(), traces);
+        let (_, kept) = list_added(&traces, 0, &[]);
+        kept.unwrap();
+        assert_eq!(kept_in(None, &work).unwrap(), work);
+        assert!(
+            !work.exists(),
+            "a bar that keeps no traces made its work directory"
+        );
+    }
+
+    // a bar under a limit still times its first round and starts a later one only before the limit.
+    // with none it starts them all.
+    #[test]
+    fn a_round_starts_only_within_the_bar_s_limit_and_the_first_always() {
+        let within = Some(Duration::from_secs(900));
+        assert!(may_start(0, Duration::from_secs(900), within));
+        assert!(may_start(1, Duration::from_millis(899_999), within));
+        assert!(!may_start(1, Duration::from_secs(900), within));
+        assert!(may_start(4, Duration::MAX, None));
+    }
+
+    // a bar of derivations times the rows of the round's own copy, and one asked for a row only the
+    // owned sandbox has says so by name rather than time something else.
+    #[test]
+    fn a_bar_of_derivations_has_no_row_in_a_copy_of_its_own() {
+        let rows = rows_under(Executor::Derivation, &[]).unwrap();
+        assert!(rows.contains(&Scenario::Cold) && rows.contains(&Scenario::OneFunctionEdit));
+        assert!(rows.iter().all(|row| !OWN_COPY.contains(row)), "{rows:?}");
+        let refused = rows_under(Executor::Derivation, &[Scenario::EditAfterCold]).unwrap_err();
+        assert!(
+            refused.contains(&Scenario::EditAfterCold.name()),
+            "{refused}"
+        );
+        assert_eq!(rows_under(Executor::OwnedSandbox, &[]), rows_chosen(&[]));
     }
 
     // chosen rows run in the round's order with the cold row they measure against, no choice runs
