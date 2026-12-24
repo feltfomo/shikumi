@@ -22,7 +22,7 @@ use std::{env, fs, thread};
 
 use admit::{Checks, Job, Room};
 use memory::{Sources, mib};
-use nixlog::Event;
+use shikumi_nixlog::Event;
 use times::{Kept, Times, Timing};
 
 /// where a green run's times are kept, under the checkout's root. `.runtime/` is gitignored.
@@ -296,13 +296,14 @@ impl Relay {
 
     /// one line a Nix wrote, which came `at` after the gate started.
     fn line(&mut self, line: &[u8], at: Duration) {
-        let event = nixlog::event(line);
+        let event = shikumi_nixlog::event(line);
         self.out.clear();
         match &event {
             None => self.out.extend_from_slice(line),
             Some(_) if self.shown == Shown::AsNixWrote => self.out.extend_from_slice(line),
             Some(event) => {
-                if let Some(text) = nixlog::shown(event, |id| self.timing.running_name(id)) {
+                if let Some(text) = shikumi_nixlog::shown(event, |id| self.timing.running_name(id))
+                {
                     self.out.extend_from_slice(text.as_bytes());
                 }
             }

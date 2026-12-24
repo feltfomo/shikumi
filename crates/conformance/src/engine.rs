@@ -545,7 +545,7 @@ async fn build_cores<T: StoreTransport + Send + Sync + 'static>(
         .build(std::slice::from_ref(&target), None)
         .await?
         .pop()
-        .and_then(|mut outputs| outputs.remove(OUTPUT))
+        .and_then(|mut answer| answer.outputs.remove(OUTPUT))
         .ok_or_else(|| engine_error("the daemon reported no output for a build told nothing"))?;
     let seen = cores_seen(store.as_ref(), &untold, &work.join("untold")).await?;
     report.push(

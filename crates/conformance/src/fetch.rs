@@ -127,7 +127,7 @@ pub(crate) async fn run<T: StoreTransport>(
         dir.display(output),
         built
             .iter()
-            .flat_map(|outputs| outputs.values())
+            .flat_map(|answer| answer.outputs.values())
             .map(|path| dir.display(path))
             .collect::<Vec<_>>()
             .join(" "),

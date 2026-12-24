@@ -6,7 +6,7 @@
 //! read and sent. nothing is inferred from what re-addressing is meant to do, so a broken step
 //! fails a check rather than passing one it never reached.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use shikumi_derivation::{
     Derivation, NarNode, OutputName, Outputs, References, Sha256, StoreDerivation, StoreDir,
@@ -70,9 +70,10 @@ pub(crate) async fn realise<T: StoreTransport>(
             None,
         )
         .await?;
-    let mut built: BTreeMap<OutputName, StorePath> = built.into_iter().next().unwrap_or_default();
     built
-        .remove("out")
+        .into_iter()
+        .next()
+        .and_then(|mut answer| answer.outputs.remove("out"))
         .ok_or_else(|| HarnessError::Usage(format!("the build of {} reported no out", drv.path())))
 }
 

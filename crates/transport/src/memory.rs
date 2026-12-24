@@ -12,15 +12,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use shikumi_derivation::{
-    ContentAddress, NarNode, OutputName, References, Sha256, SourceAddress, StoreDerivation,
-    StoreDir, StoreName, StorePath,
+    ContentAddress, NarNode, References, Sha256, SourceAddress, StoreDerivation, StoreDir,
+    StoreName, StorePath,
 };
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Notify, OnceCell};
 
 use crate::{
-    BuildTarget, ClientOptions, GcRoot, NarReader, PathInfo, SourceNar, StoreTransport, Told,
-    TransportError, Trust,
+    Answer, BuildLog, BuildTarget, Checked, ClientOptions, Did, GcRoot, NarReader, PathInfo,
+    SourceNar, StoreTransport, Told, TransportError, Trust,
 };
 
 #[derive(Debug, Default)]
@@ -42,6 +42,8 @@ pub struct MemoryStore {
     irreproducible: Mutex<BTreeSet<StorePath>>,
     /// how many builds of those derivations ran, which each build's bytes name.
     irreproducible_runs: AtomicU64,
+    /// set by [`MemoryStore::prints`].
+    printing: Mutex<BTreeMap<StorePath, Vec<String>>>,
     /// what each build was told, as a daemon would apply it.
     told: Mutex<BTreeSet<Option<Told>>>,
     /// set by [`MemoryStore::elsewhere`].
@@ -379,6 +381,29 @@ impl MemoryStore {
             .lock()
             .expect("the store's lock is never poisoned")
             .insert(derivation.clone());
+    }
+
+    /// makes every build of `derivation` print `lines`, a check of it included.
+    pub fn prints(&self, derivation: &StorePath, lines: &[&str]) {
+        self.printing
+            .lock()
+            .expect("the store's lock is never poisoned")
+            .insert(
+                derivation.clone(),
+                lines.iter().map(|&line| line.to_owned()).collect(),
+            );
+    }
+
+    fn log_of(&self, derivation: &StorePath) -> BuildLog {
+        let mut log = BuildLog::default();
+        let printing = self
+            .printing
+            .lock()
+            .expect("the store's lock is never poisoned");
+        for line in printing.get(derivation).into_iter().flatten() {
+            log.push(line);
+        }
+        log
     }
 
     /// the paths of every derivation added so far.
@@ -784,7 +809,7 @@ impl StoreTransport for MemoryStore {
         &self,
         targets: &[BuildTarget],
         told: Option<Told>,
-    ) -> Result<Vec<BTreeMap<OutputName, StorePath>>, TransportError> {
+    ) -> Result<Vec<Answer>, TransportError> {
         // a build registers each output it's asked for, with the derivation's path as its only
         // content, so a test can drive one derivation per unit without a sandbox.
         self.called(Operation::Build).await?;
@@ -815,6 +840,7 @@ impl StoreTransport for MemoryStore {
                     ))
                 })?;
             let mut outputs = BTreeMap::new();
+            let mut did = Did::Had;
             for name in &target.outputs {
                 let path = drv.output(name.as_str()).cloned().ok_or_else(|| {
                     TransportError::Unsupported(format!(
@@ -824,6 +850,7 @@ impl StoreTransport for MemoryStore {
                     ))
                 })?;
                 if !self.holds(&path) {
+                    did = Did::Built;
                     let mut bytes = drv.path().to_string().into_bytes();
                     if self
                         .irreproducible
@@ -842,12 +869,19 @@ impl StoreTransport for MemoryStore {
                 }
                 outputs.insert(name.clone(), path);
             }
-            built.push(outputs);
+            built.push(Answer {
+                outputs,
+                did,
+                log: match did {
+                    Did::Built => self.log_of(drv.path()),
+                    Did::Substituted | Did::Had => BuildLog::default(),
+                },
+            });
         }
         Ok(built)
     }
 
-    async fn check(&self, targets: &[BuildTarget]) -> Result<Vec<bool>, TransportError> {
+    async fn check(&self, targets: &[BuildTarget]) -> Result<Vec<Checked>, TransportError> {
         self.called(Operation::Build).await?;
         let derivations = self
             .derivations
@@ -876,7 +910,10 @@ impl StoreTransport for MemoryStore {
                         self.dir.display(&target.derivation)
                     )));
                 }
-                Ok(!differ.contains(&target.derivation))
+                Ok(Checked {
+                    same: !differ.contains(&target.derivation),
+                    log: self.log_of(&target.derivation),
+                })
             })
             .collect()
     }

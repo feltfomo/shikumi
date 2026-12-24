@@ -6,16 +6,17 @@
 //! output right after it's built. a build that only had the adding or building connection's
 //! temporary root on either path loses it, and fails.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use shikumi_action::{Action, Program, Template, Work, Writes};
-use shikumi_derivation::{OutputName, StoreDerivation, StoreDir, StoreName, StorePath};
+use shikumi_derivation::{StoreDerivation, StoreDir, StoreName, StorePath};
 use shikumi_engine::{Choice, Plan, Unit};
 use shikumi_trace::Trace;
 use shikumi_transport::{
-    BuildTarget, GcRoot, NarReader, PathInfo, SourceNar, StoreTransport, TransportError, Trust,
+    Answer, BuildTarget, Checked, GcRoot, NarReader, PathInfo, SourceNar, StoreTransport,
+    TransportError, Trust,
 };
 
 use crate::HarnessError;
@@ -121,11 +122,11 @@ impl<T: StoreTransport + Send + Sync + 'static> StoreTransport for Collecting<T>
         &self,
         targets: &[BuildTarget],
         told: Option<shikumi_transport::Told>,
-    ) -> Result<Vec<BTreeMap<OutputName, StorePath>>, TransportError> {
+    ) -> Result<Vec<Answer>, TransportError> {
         let built = self.inner.build(targets, told).await?;
         let outputs: Vec<StorePath> = built
             .iter()
-            .flat_map(|outputs| outputs.values().cloned())
+            .flat_map(|answer| answer.outputs.values().cloned())
             .collect();
         self.collect(Window::Output, &outputs).await;
         Ok(built)
@@ -134,7 +135,7 @@ impl<T: StoreTransport + Send + Sync + 'static> StoreTransport for Collecting<T>
     fn check(
         &self,
         targets: &[BuildTarget],
-    ) -> impl Future<Output = Result<Vec<bool>, TransportError>> + Send {
+    ) -> impl Future<Output = Result<Vec<Checked>, TransportError>> + Send {
         self.inner.check(targets)
     }
 

@@ -8,20 +8,21 @@ mod hold;
 mod implementation;
 pub(crate) mod process;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use shikumi_derivation::{OutputName, Sha256, StoreDerivation, StoreDir, StorePath};
+use shikumi_nixlog::Event;
 
 use self::implementation::Dialect;
-use self::process::{batches, describe, run, stream};
+use self::process::{Realised, batches, describe, realise, run, stream};
 use crate::binary_cache::{CacheEntry, Durability, FileCache};
 use crate::jobs::run_all;
 use crate::nar::{Lazy, Verified};
 use crate::{
-    BuildTarget, GcRoot, NarReader, PathInfo, SourceNar, StoreTransport, Told, TransportError,
-    Trust,
+    Answer, BuildLog, BuildTarget, Checked, Did, GcRoot, NarReader, PathInfo, SourceNar,
+    StoreTransport, Told, TransportError, Trust,
 };
 
 pub use self::hold::CliHold;
@@ -121,6 +122,59 @@ impl CliStore {
             .collect())
     }
 }
+
+/// what the commands of one call logged.
+#[derive(Debug, Default)]
+struct Logged {
+    /// what each derivation's builder printed, by the `.drv`'s path. one no builder ran for has no
+    /// entry.
+    built: HashMap<String, BuildLog>,
+    /// each store path a substituter gave.
+    substituted: HashSet<String>,
+}
+
+impl Logged {
+    fn read(&mut self, events: Vec<Event>) {
+        let mut running = HashMap::new();
+        for event in events {
+            match event {
+                Event::BuildStart { id, derivation } => {
+                    self.built.insert(derivation.clone(), BuildLog::default());
+                    running.insert(id, derivation);
+                }
+                Event::LogLine { id, text } => {
+                    if let Some(log) = running.get(&id).and_then(|drv| self.built.get_mut(drv)) {
+                        log.push(&text);
+                    }
+                }
+                Event::SubstituteStart { path } => {
+                    self.substituted.insert(path);
+                }
+                Event::Stop { .. } | Event::Message(_) | Event::Other => {}
+            }
+        }
+    }
+
+    /// what was done for `target`, and what its builder printed. only its own build's start says it
+    /// was built. a store that logged nothing of it had it, or didn't say.
+    fn of(&mut self, dir: &StoreDir, target: &BuildTarget, outputs: &Outputs) -> (Did, BuildLog) {
+        let derivation = dir.display(&target.derivation).to_string();
+        if let Some(log) = self.built.remove(&derivation) {
+            return (Did::Built, log);
+        }
+        let substituted = outputs
+            .values()
+            .any(|path| self.substituted.contains(&dir.display(path).to_string()));
+        let did = if substituted {
+            Did::Substituted
+        } else {
+            Did::Had
+        };
+        (did, BuildLog::default())
+    }
+}
+
+type Outputs = BTreeMap<OutputName, StorePath>;
 
 impl StoreTransport for CliStore {
     type Hold = CliHold;
@@ -253,7 +307,7 @@ impl StoreTransport for CliStore {
         &self,
         targets: &[BuildTarget],
         told: Option<Told>,
-    ) -> Result<Vec<BTreeMap<OutputName, StorePath>>, TransportError> {
+    ) -> Result<Vec<Answer>, TransportError> {
         // `drv!output` makes `nix-store --realise` print exactly one line per argument, in
         // argument order, on every implementation. that's what lets the lines be matched back.
         let wanted: Vec<(usize, &OutputName, String)> = targets
@@ -281,16 +335,22 @@ impl StoreTransport for CliStore {
                         batch.len().to_string(),
                     ]
                 });
-                let args: Vec<String> = std::iter::once("--realise".to_owned())
-                    .chain(told.into_iter().flatten())
+                let args: Vec<String> = told
+                    .into_iter()
+                    .flatten()
                     .chain(batch.iter().map(|(_, _, arg)| arg.clone()))
                     .collect();
-                async move { run("nix-store", &args, None).await }
+                async move {
+                    let Realised { paths, events } = realise(&args).await?;
+                    Ok((paths?, events))
+                }
             })
             .collect();
         let outputs = run_all(self.parallelism, jobs).await?;
-        let mut built: Vec<BTreeMap<OutputName, StorePath>> = vec![BTreeMap::new(); targets.len()];
-        for (batch, stdout) in batches.into_iter().zip(outputs) {
+        let mut built = vec![Outputs::new(); targets.len()];
+        let mut logged = Logged::default();
+        for (batch, (stdout, events)) in batches.into_iter().zip(outputs) {
+            logged.read(events);
             let command = "nix-store --realise";
             let text = String::from_utf8_lossy(&stdout);
             let lines: Vec<&str> = text.lines().collect();
@@ -304,22 +364,29 @@ impl StoreTransport for CliStore {
                 built[index].insert(output.clone(), self.parse_path(command, line)?);
             }
         }
-        Ok(built)
+        Ok(targets
+            .iter()
+            .zip(built)
+            .map(|(target, outputs)| {
+                let (did, log) = logged.of(&self.store_dir, target, &outputs);
+                Answer { outputs, did, log }
+            })
+            .collect())
     }
 
-    async fn check(&self, targets: &[BuildTarget]) -> Result<Vec<bool>, TransportError> {
+    async fn check(&self, targets: &[BuildTarget]) -> Result<Vec<Checked>, TransportError> {
         let jobs = targets
             .iter()
             .map(|target| {
-                let args: Vec<String> = std::iter::once("--realise".to_owned())
-                    .chain(["--check".to_owned()])
+                let args: Vec<String> = std::iter::once("--check".to_owned())
                     .chain(target.outputs.iter().map(|output| {
                         format!("{}!{output}", self.store_dir.display(&target.derivation))
                     }))
                     .collect();
                 async move {
-                    match run("nix-store", &args, None).await {
-                        Ok(_) => Ok(true),
+                    let Realised { paths, events } = realise(&args).await?;
+                    match paths {
+                        Ok(_) => Ok((true, events)),
                         // a check whose bytes differ fails the command with 104. Lix 2.95.4 exits
                         // 1 with this message instead. the conformance checks hold every
                         // implementation to one of the two.
@@ -327,14 +394,24 @@ impl StoreTransport for CliStore {
                             if status.code() == Some(104)
                                 || stderr.contains("may not be deterministic") =>
                         {
-                            Ok(false)
+                            Ok((false, events))
                         }
                         Err(error) => Err(error),
                     }
                 }
             })
             .collect();
-        run_all(self.parallelism, jobs).await
+        let checked = run_all(self.parallelism, jobs).await?;
+        Ok(targets
+            .iter()
+            .zip(checked)
+            .map(|(target, (same, events))| {
+                let mut logged = Logged::default();
+                logged.read(events);
+                let (_, log) = logged.of(&self.store_dir, target, &Outputs::new());
+                Checked { same, log }
+            })
+            .collect())
     }
 
     /// holds through a store server of the hold's own, which takes a temporary root on each path,

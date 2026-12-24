@@ -903,28 +903,55 @@ async fn lints<T: StoreTransport + Send + Sync + 'static>(
     let path = root.join("Cargo.toml");
     let warn = manifest("warn");
     shikumi_parallel::blocking(move || std::fs::write(&path, warn).map_err(io(&path))).await?;
-    let warned = owned
-        .build(
-            plan(context, toolchain, &root).await?,
-            &Arc::new(Trace::start()),
-            shikumi_trace::Chain::start(),
-        )
-        .await
-        .map_err(engine_error)?;
-    report.push(
-        "rust-lints",
-        "what the build hands back to show once the lint only warns",
-        "the compiler's warning naming dead_code",
-        if warned
-            .printed
-            .iter()
-            .any(|(_, printed)| names_the_lint(printed))
-        {
-            "the compiler's warning naming dead_code".to_owned()
-        } else {
-            "no warning naming dead_code".to_owned()
-        },
-    );
+    let derivations = rust_engine(
+        store,
+        &work.join("lints-derivations"),
+        Choice::Derivations,
+        None,
+    )
+    .await?;
+    for (engine, built_as, check) in [
+        (
+            &owned,
+            "owned",
+            "what the build hands back to show once the lint only warns",
+        ),
+        (
+            &derivations,
+            "derivation",
+            "what a build of derivations hands back to show once the lint only warns",
+        ),
+    ] {
+        // salted by the executor too, so neither takes the other's output.
+        let path = member.join("src/lib.rs");
+        let text = format!(
+            "pub const SALT: &str = \"{} {built_as}\";\n\nfn never_called() {{}}\n",
+            context.salt.as_str()
+        );
+        shikumi_parallel::blocking(move || std::fs::write(&path, text).map_err(io(&path))).await?;
+        let warned = engine
+            .build(
+                plan(context, toolchain, &root).await?,
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+            )
+            .await
+            .map_err(engine_error)?;
+        report.push(
+            "rust-lints",
+            check,
+            "the compiler's warning naming dead_code",
+            if warned
+                .printed
+                .iter()
+                .any(|(_, printed)| names_the_lint(printed))
+            {
+                "the compiler's warning naming dead_code".to_owned()
+            } else {
+                "no warning naming dead_code".to_owned()
+            },
+        );
+    }
     Ok(())
 }
 

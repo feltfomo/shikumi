@@ -21,13 +21,13 @@ use std::task::{Context, Poll, ready};
 use shikumi_derivation::{NarNode, OutputName, StoreDerivation, StoreDir, StorePath};
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 
-use self::connection::{Connection, Hello, Pool, Pooled, Writer};
+use self::connection::{Connection, Hello, Logs, Pool, Pooled, Writer};
 use self::wire::{BuildResult, Encoder, op};
 use crate::jobs::join_all;
 use crate::nar::{Lazy, Verified};
 use crate::{
-    BuildTarget, GcRoot, NarReader, PathInfo, SourceNar, StoreTransport, Told, TransportError,
-    Trust,
+    Answer, BuildTarget, Checked, GcRoot, NarReader, PathInfo, SourceNar, StoreTransport, Told,
+    TransportError, Trust,
 };
 
 pub use self::connection::{Endpoint, LOCAL_SOCKET};
@@ -404,13 +404,13 @@ impl WorkerStore {
     }
 
     /// sends one `BuildPathsWithResults` for `targets` in `mode`, and returns each target's key
-    /// with the result the daemon gave for it.
+    /// with the result the daemon gave for it, and what the targets' builders printed.
     async fn build_results(
         &self,
         targets: &[BuildTarget],
         told: Option<Told>,
         mode: Mode,
-    ) -> Result<(Vec<String>, HashMap<String, BuildResult>), TransportError> {
+    ) -> Result<Answered, TransportError> {
         let dir = self.dir();
         // `<drv>!<output>,<output>`, the form `DerivedPath` takes on the wire from 1.30.
         let keys: Vec<String> = targets
@@ -440,7 +440,12 @@ impl WorkerStore {
             .strings(keys.iter().map(String::as_str))
             .u64(mode as u64);
         connection.writer.flush().await?;
-        connection.reader.finish_work("build").await?;
+        let mut logs = Logs::of(
+            targets
+                .iter()
+                .map(|target| dir.display(&target.derivation).to_string()),
+        );
+        connection.reader.finish_builds("build", &mut logs).await?;
         let minor = connection.minor;
         let decoder = &mut connection.reader.decoder;
         let mut results: HashMap<String, BuildResult> = HashMap::with_capacity(keys.len());
@@ -449,40 +454,50 @@ impl WorkerStore {
             results.insert(key, decoder.build_result(dir, minor).await?);
         }
         connection.release();
-        Ok((keys, results))
+        Ok(Answered {
+            keys,
+            results,
+            logs,
+        })
     }
 
-    /// each target's output paths from a build's `results`, or every failure among them.
+    /// each target's answer from what the daemon answered a build, or every failure among them.
     fn built_outputs(
         &self,
         targets: &[BuildTarget],
-        keys: &[String],
-        results: &HashMap<String, BuildResult>,
-    ) -> Result<Vec<BTreeMap<OutputName, StorePath>>, TransportError> {
+        Answered {
+            keys,
+            results,
+            mut logs,
+        }: Answered,
+    ) -> Result<Vec<Answer>, TransportError> {
         let mut failures = Vec::new();
         let mut built = Vec::with_capacity(targets.len());
-        for (target, key) in targets.iter().zip(keys) {
+        for (target, key) in targets.iter().zip(&keys) {
             let Some(result) = results.get(key) else {
                 failures.push(format!("{key}: no result"));
-                built.push(BTreeMap::new());
                 continue;
             };
-            if !result.status.succeeded() {
+            let Some(did) = result.status.did() else {
                 failures.push(result_line(key, result));
-            }
+                continue;
+            };
             let mut outputs = BTreeMap::new();
             for name in &target.outputs {
                 match result.outputs.get(name.as_str()) {
                     Some(path) => {
                         outputs.insert(name.clone(), path.clone());
                     }
-                    None if result.status.succeeded() => {
+                    None => {
                         failures.push(format!("{key}: no path reported for output '{name}'"));
                     }
-                    None => {}
                 }
             }
-            built.push(outputs);
+            built.push(Answer {
+                outputs,
+                did,
+                log: logs.take(&self.dir().display(&target.derivation).to_string()),
+            });
         }
         if failures.is_empty() {
             Ok(built)
@@ -490,6 +505,14 @@ impl WorkerStore {
             Err(self.failed("build", failures))
         }
     }
+}
+
+/// what the daemon answered one build request.
+struct Answered {
+    /// each target's key, in the targets' order.
+    keys: Vec<String>,
+    results: HashMap<String, BuildResult>,
+    logs: Logs,
 }
 
 /// a build's mode as the worker protocol sends it. a check builds outputs that are already valid
@@ -583,15 +606,15 @@ impl StoreTransport for WorkerStore {
         &self,
         targets: &[BuildTarget],
         told: Option<Told>,
-    ) -> Result<Vec<BTreeMap<OutputName, StorePath>>, TransportError> {
+    ) -> Result<Vec<Answer>, TransportError> {
         if targets.is_empty() {
             return Ok(Vec::new());
         }
-        let (keys, results) = self.build_results(targets, told, Mode::Normal).await?;
-        self.built_outputs(targets, &keys, &results)
+        let answered = self.build_results(targets, told, Mode::Normal).await?;
+        self.built_outputs(targets, answered)
     }
 
-    async fn check(&self, targets: &[BuildTarget]) -> Result<Vec<bool>, TransportError> {
+    async fn check(&self, targets: &[BuildTarget]) -> Result<Vec<Checked>, TransportError> {
         if targets.is_empty() {
             return Ok(Vec::new());
         }
@@ -601,26 +624,34 @@ impl StoreTransport for WorkerStore {
         let checks = targets
             .iter()
             .map(|target| self.build_results(std::slice::from_ref(target), None, Mode::Check));
-        let mut keys = Vec::with_capacity(targets.len());
-        let mut results = HashMap::with_capacity(targets.len());
-        for (key, result) in join_all(checks.collect()).await? {
-            keys.extend(key);
-            results.extend(result);
-        }
         let mut failures = Vec::new();
-        let mut same = Vec::with_capacity(keys.len());
-        for key in &keys {
-            match results.get(key) {
-                Some(result) if result.status == wire::BuildStatus::NotDeterministic => {
-                    same.push(false);
+        let mut checked = Vec::with_capacity(targets.len());
+        for (target, answered) in targets.iter().zip(join_all(checks.collect()).await?) {
+            let Answered {
+                keys,
+                results,
+                mut logs,
+            } = answered;
+            let key = &keys[0];
+            let same = match results.get(key) {
+                Some(result) if result.status == wire::BuildStatus::NotDeterministic => false,
+                Some(result) if result.status.succeeded() => true,
+                Some(result) => {
+                    failures.push(result_line(key, result));
+                    continue;
                 }
-                Some(result) if result.status.succeeded() => same.push(true),
-                Some(result) => failures.push(result_line(key, result)),
-                None => failures.push(format!("{key}: no result")),
-            }
+                None => {
+                    failures.push(format!("{key}: no result"));
+                    continue;
+                }
+            };
+            checked.push(Checked {
+                same,
+                log: logs.take(&self.dir().display(&target.derivation).to_string()),
+            });
         }
         if failures.is_empty() {
-            Ok(same)
+            Ok(checked)
         } else {
             Err(self.failed("check", failures))
         }
@@ -1074,12 +1105,15 @@ mod tests {
     use std::num::NonZeroU32;
     use std::time::Duration;
 
-    use crate::ClientOptions;
+    use crate::{ClientOptions, Did};
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{UnixListener, UnixStream};
 
-    use super::wire::{MAGIC_DAEMON, STDERR_ERROR, STDERR_LAST, STDERR_NEXT, version_word};
+    use super::wire::{
+        ACTIVITY_BUILD, MAGIC_DAEMON, RESULT_BUILD_LOG_LINE, STDERR_ERROR, STDERR_LAST,
+        STDERR_NEXT, STDERR_RESULT, STDERR_START_ACTIVITY, version_word,
+    };
 
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
@@ -2339,6 +2373,132 @@ mod tests {
             let read = daemon.await.unwrap();
             assert_eq!(read, 0, "the untold build was sent on the told connection");
         });
+    }
+
+    /// one result of a `BuildPathsWithResults` reply at the version the fake daemon speaks: its
+    /// status, no error, and `out` at a path of its own for a build that gave one.
+    fn result(reply: &mut Encoder, key: &str, status: u64, out: Option<&str>) {
+        reply.string(key).u64(status).string("");
+        // times built, not deterministic, start and stop.
+        reply.u64(1).u64(0).u64(0).u64(0);
+        reply.u64(u64::from(out.is_some()));
+        if let Some(out) = out {
+            reply
+                .string(&format!("sha256:{}!out", "0".repeat(64)))
+                .string(&format!("{{\"outPath\":\"{out}\"}}"));
+        }
+    }
+
+    /// answers the request `store` sends for `targets` with `answer`, and gives what the store made
+    /// of it.
+    fn answered(
+        targets: &[BuildTarget],
+        answer: impl FnOnce(&mut Encoder) + Send + 'static,
+    ) -> Result<Vec<Answer>, TransportError> {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("socket");
+        runtime().block_on(async {
+            let listener = UnixListener::bind(&socket).unwrap();
+            let daemon = tokio::spawn(async move {
+                let (mut stream, op, others) = first_operation(&listener).await;
+                assert_eq!(op, op::BUILD_PATHS_WITH_RESULTS);
+                for _ in 0..read_op(&mut stream).await {
+                    let length = read_op(&mut stream).await;
+                    let mut text = vec![0; length.div_ceil(8) as usize * 8];
+                    stream.read_exact(&mut text).await.unwrap();
+                }
+                read_op(&mut stream).await;
+                let mut reply = Encoder::default();
+                answer(&mut reply);
+                stream.write_all(&reply.bytes).await.unwrap();
+                let mut rest = Vec::new();
+                let _ = stream.read_to_end(&mut rest).await;
+                drop(others);
+            });
+            let store = WorkerStore::connect(
+                Endpoint::Socket(socket.clone()),
+                StoreDir::default(),
+                NonZeroUsize::MIN,
+            )
+            .await
+            .unwrap();
+            let built = store.build(targets, None).await;
+            drop(store);
+            daemon.await.unwrap();
+            built
+        })
+    }
+
+    // the daemon interleaves the lines of builds that run together, one of them of something no
+    // target is, under one activity each. every target gets its own lines, whichever came first,
+    // and says whether it was built for this request, substituted or there already.
+    #[test]
+    fn each_target_of_a_build_gets_what_was_done_for_it_and_its_own_lines() {
+        let named = |letter: char| {
+            let base = format!("{}-{letter}", letter.to_string().repeat(32));
+            let target = BuildTarget {
+                derivation: StorePath::from_base_name(&format!("{base}.drv")).unwrap(),
+                outputs: BTreeSet::from([OutputName::new("out").unwrap()]),
+            };
+            (target, format!("/nix/store/{base}"))
+        };
+        let (targets, outs): (Vec<BuildTarget>, Vec<String>) =
+            ['a', 'b', 'c', 'd', 'f'].map(named).into_iter().unzip();
+        let built = answered(&targets, move |reply| {
+            let start = |reply: &mut Encoder, id: u64, drv: &str| {
+                // a build activity at info level. its fields are its `.drv`, a machine and a round.
+                reply
+                    .u64(STDERR_START_ACTIVITY)
+                    .u64(id)
+                    .u64(3)
+                    .u64(ACTIVITY_BUILD);
+                reply.string("building").u64(4);
+                reply.u64(1).string(drv).u64(1).string("");
+                reply.u64(0).u64(1).u64(0).u64(1).u64(0);
+            };
+            let line = |reply: &mut Encoder, id: u64, text: &str| {
+                reply
+                    .u64(STDERR_RESULT)
+                    .u64(id)
+                    .u64(RESULT_BUILD_LOG_LINE)
+                    .u64(1);
+                reply.u64(1).string(text);
+            };
+            start(reply, 7, &format!("{}.drv", outs[0]));
+            start(
+                reply,
+                9,
+                "/nix/store/gggggggggggggggggggggggggggggggg-g.drv",
+            );
+            line(reply, 9, "a dependency's line");
+            start(reply, 8, &format!("{}.drv", outs[1]));
+            line(reply, 8, "the first of b");
+            line(reply, 7, "the first of a");
+            line(reply, 7, "");
+            line(reply, 8, "the second of b");
+            line(reply, 7, "the third of a");
+            reply.u64(STDERR_LAST).u64(5);
+            for (out, status) in outs.iter().zip([0, 0, 1, 2, 13]) {
+                result(reply, &format!("{out}.drv!out"), status, Some(out));
+            }
+        })
+        .unwrap();
+        let said: Vec<(Did, &str)> = built
+            .iter()
+            .map(|answer| (answer.did, answer.log.text()))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                (Did::Built, "the first of a\n\nthe third of a\n"),
+                (Did::Built, "the first of b\nthe second of b\n"),
+                (Did::Substituted, ""),
+                (Did::Had, ""),
+                (Did::Had, ""),
+            ]
+        );
+        assert_eq!(built[1].log.first(), Some("the first of b"));
+        assert!(built.iter().all(|answer| answer.outputs.len() == 1));
     }
 
     // a build whose future is dropped, as a cancelled command's would be, must hang up on the

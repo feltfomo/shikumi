@@ -498,7 +498,7 @@ async fn check<T: StoreTransport + Send + Sync>(
     let built = store.build(&targets, None).await?;
     let outputs: Vec<StorePath> = built
         .iter()
-        .map(|outputs| outputs[shikumi_action::output()].clone())
+        .map(|answer| answer.outputs[shikumi_action::output()].clone())
         .collect();
     let infos = store.query_path_info(&outputs).await?;
     let hashes: HashMap<StorePath, shikumi_derivation::Sha256> = infos
@@ -518,10 +518,10 @@ async fn check<T: StoreTransport + Send + Sync>(
         }
     }
     let targets: Vec<BuildTarget> = again.iter().map(|(_, target)| target.clone()).collect();
-    let same = store.check(&targets).await?;
+    let checked = store.check(&targets).await?;
     let mut reproducible = Vec::new();
-    for ((drv, _), same) in again.into_iter().zip(same) {
-        if same {
+    for ((drv, _), checked) in again.into_iter().zip(checked) {
+        if checked.same {
             reproducible.push(drv);
         } else {
             differed.push(drv);

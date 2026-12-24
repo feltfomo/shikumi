@@ -15,6 +15,25 @@ the batch, and a NAR reader opens nothing until it's read, so a batch of them ho
 at a time. A NAR read from the store is held to the size and hash the daemon recorded, hashed a
 batch at a time on the data-parallel pool rather than on the runtime worker that reads it.
 
+## What a build answers
+
+A build answers for each target apart: its output paths, what the store did for it, and what its
+builder printed. A check build, which runs a target's builder again, answers whether the bytes were
+the same, and what it printed.
+
+- **What was done** is one of three. The store built the target for this request, took it from a
+  substituter, or had it already. Only the first ran anything, so only it can vouch for a sandbox.
+  A store that says nothing of a target counts as having had it.
+- **The log** is the target's own lines, both the builder's streams in the order the daemon read
+  them. It's kept from its first line up to 1 MiB, and says how many lines it dropped past that. The
+  daemon sends each build's lines under an activity that names its `.drv`, so builds that run
+  together don't mix. That holds whatever the daemon's own log settings are.
+
+A failed target still fails the request, in the daemon's words with its last 25 log lines.
+
+A build holds each log only until its unit is done. What that costs grows with the units building at
+once, never with the plan.
+
 ## Worker protocol
 
 `WorkerStore` works over the local daemon's unix socket or `ssh-ng`, which runs `nix-daemon --stdio`
@@ -89,6 +108,9 @@ included. A daemon error comes back in the daemon's words with its last log line
   content address, and `nix copy --from`; no other CLI command adds a path with references.
 - Builds, validity and path info use `nix-store` with many paths per invocation, NARs come from
   `nix-store --dump`, and roots from `nix-store --realise --add-root`.
+- A build reads its answers from `nix-store`'s structured log, `--log-format internal-json`,
+  through `shikumi-nixlog` in `crates/nixlog/`. A target counts as built only by its own build's
+  start there. A failure says what the command prints without the structured log.
 
 ## A third implementation
 

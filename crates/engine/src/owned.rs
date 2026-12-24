@@ -152,6 +152,29 @@ impl<P: crate::Plan> Tool for P {
     }
 }
 
+/// what a unit's program printed for the user, from its whole `log`. the line a pair's program says
+/// to release its metadata unit, `released`, and the one it says its tool ran in are the engine's.
+/// `ran` is given each run of its tool that it says.
+pub(crate) fn for_the_user(
+    log: &str,
+    released: Option<&str>,
+    tool: &dyn Tool,
+    mut ran: impl FnMut(crate::ToolRun),
+) -> String {
+    let mut kept = String::with_capacity(log.len());
+    for line in log.split_inclusive('\n') {
+        let bare = line.trim_end_matches('\n');
+        if released == Some(bare) {
+            continue;
+        }
+        match tool.tool_ran(bare) {
+            Some(run) => ran(run),
+            None => kept.push_str(line),
+        }
+    }
+    kept
+}
+
 /// what a fused pair's codegen unit hands its metadata unit.
 #[derive(Debug)]
 pub(crate) enum Handoff {
@@ -1497,21 +1520,12 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         // whether the program said its tool finished, and so whether a failure is its own work's.
         let finished = AtomicBool::new(false);
         let engine_s = |mut ran: shikumi_sandbox::Ran| {
-            let log = String::from_utf8_lossy(&ran.log).into_owned();
-            let mut kept = String::with_capacity(log.len());
-            for line in log.split_inclusive('\n') {
-                let bare = line.trim_end_matches('\n');
-                if said_line.as_deref() == Some(bare) {
-                    continue;
-                }
-                if let Some(run) = tool.tool_ran(bare) {
-                    finished.store(run.finished, Ordering::Relaxed);
-                    trace.tool(unit, run.start_ns, run.end_ns);
-                    program_parts(trace, unit, &run, ran.times.setup_end_ns, ran.times.exit_ns);
-                    continue;
-                }
-                kept.push_str(line);
-            }
+            let log = String::from_utf8_lossy(&ran.log);
+            let kept = for_the_user(&log, said_line.as_deref(), tool, |run| {
+                finished.store(run.finished, Ordering::Relaxed);
+                trace.tool(unit, run.start_ns, run.end_ns);
+                program_parts(trace, unit, &run, ran.times.setup_end_ns, ran.times.exit_ns);
+            });
             ran.log = kept.into_bytes();
             ran
         };

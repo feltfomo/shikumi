@@ -60,7 +60,7 @@ there, so run tests through Shikumi.
 | The dev profile's `lto`, `panic`, `strip`, `split-debuginfo`, `rpath`, `codegen-backend` and Cargo's unstable settings at any value but Cargo's default | Not supported: the plan is refused, naming each setting, its value and a unit that has it |
 | The dev profile's `incremental` | Not supported: whether a package keeps incremental state is Shikumi's choice, above, which changes how rustc caches a crate, not the program |
 | A test or bench that sets `harness = false`, built as its own program with `cfg(test)` | Current |
-| What a unit's compiler printed, such as its warnings, shown with the build | Current for the owned sandbox |
+| What a unit's compiler printed, such as its warnings, shown with the build | Current |
 
 ### Tests that use their checkout
 
@@ -83,8 +83,10 @@ lint is refused, naming the lint. A package outside the workspace builds with it
 
 ### What a compiler said
 
-A unit the owned sandbox ran prints what its compiler said, its warnings among them, before the
-build's summary. A unit built as a derivation, or reused, prints nothing of it.
+A unit that ran prints what its compiler said, its warnings among them, before the build's summary,
+whether it ran in the owned sandbox or as a derivation. A unit that was reused prints nothing of it.
+A build keeps the end of what a unit in the owned sandbox printed, up to 64 KiB, and the start of
+what a derivation's builder did, up to 1 MiB, and says when it left lines of the latter out.
 
 ### The plan cache
 

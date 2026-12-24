@@ -167,6 +167,7 @@ pub(crate) async fn run<T: StoreTransport>(
     for (case, built) in cases.iter().zip(built) {
         for (name, computed) in case.drv.outputs() {
             let daemon = built
+                .outputs
                 .get(name)
                 .map_or_else(|| "not built".to_owned(), |path| dir.display(path));
             report.push(

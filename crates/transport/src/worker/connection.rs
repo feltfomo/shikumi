@@ -1,7 +1,7 @@
 //! one daemon connection, from its handshake to its close, and the pool that bounds how many are
 //! open. docs/architecture/store-transport.md says when a connection is reused or closed.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -18,15 +18,60 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use super::served::{Local, Opened, Opening, Openings};
 use super::wire::{
-    Decoder, Encoder, MAGIC_ACCESS_DENIED, MAGIC_CLIENT, MAGIC_DAEMON, MINIMUM_MINOR,
-    OFFERED_MINOR, RESULT_BUILD_LOG_LINE, STDERR_ERROR, STDERR_LAST, STDERR_NEXT, STDERR_READ,
-    STDERR_RESULT, STDERR_START_ACTIVITY, STDERR_STOP_ACTIVITY, STDERR_WRITE, op, version_word,
+    ACTIVITY_BUILD, Decoder, Encoder, MAGIC_ACCESS_DENIED, MAGIC_CLIENT, MAGIC_DAEMON,
+    MINIMUM_MINOR, OFFERED_MINOR, RESULT_BUILD_LOG_LINE, STDERR_ERROR, STDERR_LAST, STDERR_NEXT,
+    STDERR_READ, STDERR_RESULT, STDERR_START_ACTIVITY, STDERR_STOP_ACTIVITY, STDERR_WRITE, op,
+    version_word,
 };
 use crate::options::{SetOptions, Told};
-use crate::{TransportError, Trust};
+use crate::{BuildLog, TransportError, Trust};
 
 /// how many of the daemon's last log lines an error carries.
 const LOG_LINES: usize = 25;
+
+/// what the builders of one request's targets printed, each by its target's `.drv`, as the daemon
+/// writes the path. a build of anything else the request needed isn't kept.
+#[derive(Debug, Default)]
+pub(crate) struct Logs {
+    of: HashMap<String, BuildLog>,
+    /// the target each of the daemon's running build activities is of.
+    running: HashMap<u64, String>,
+}
+
+impl Logs {
+    pub(crate) fn of(targets: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            of: targets
+                .into_iter()
+                .map(|target| (target, BuildLog::default()))
+                .collect(),
+            running: HashMap::new(),
+        }
+    }
+
+    /// a build activity `id` started for `derivation`. a target built twice in one request, as one
+    /// whose output is checked, keeps its last build's log, which is the one its answer is of.
+    fn started(&mut self, id: u64, derivation: String) {
+        if let Some(log) = self.of.get_mut(&derivation) {
+            *log = BuildLog::default();
+            self.running.insert(id, derivation);
+        }
+    }
+
+    fn line(&mut self, id: u64, line: &str) {
+        if let Some(log) = self
+            .running
+            .get(&id)
+            .and_then(|derivation| self.of.get_mut(derivation))
+        {
+            log.push(line);
+        }
+    }
+
+    pub(crate) fn take(&mut self, derivation: &str) -> BuildLog {
+        self.of.remove(derivation).unwrap_or_default()
+    }
+}
 /// big enough that a NAR goes out in few writes, small enough to cost nothing per connection.
 const BUFFER: usize = 64 * 1024;
 
@@ -102,6 +147,15 @@ impl Reader {
         &mut self,
         operation: &'static str,
     ) -> Result<(), TransportError> {
+        self.finish_builds(operation, &mut Logs::default()).await
+    }
+
+    /// [`Reader::finish_work`], keeping in `logs` what each of its targets' builders printed.
+    pub(crate) async fn finish_builds(
+        &mut self,
+        operation: &'static str,
+        logs: &mut Logs,
+    ) -> Result<(), TransportError> {
         loop {
             match self.decoder.u64().await? {
                 STDERR_LAST => {
@@ -122,23 +176,29 @@ impl Reader {
                     self.log(&line);
                 }
                 STDERR_START_ACTIVITY => {
-                    let _id = self.decoder.u64().await?;
+                    let id = self.decoder.u64().await?;
                     let _level = self.decoder.u64().await?;
-                    let _kind = self.decoder.u64().await?;
+                    let kind = self.decoder.u64().await?;
                     let _text = self.decoder.text().await?;
-                    self.decoder.fields().await?;
+                    let field = self.decoder.fields().await?;
                     let _parent = self.decoder.u64().await?;
+                    if kind == ACTIVITY_BUILD
+                        && let Some(derivation) = field
+                    {
+                        logs.started(id, derivation);
+                    }
                 }
                 STDERR_STOP_ACTIVITY => {
                     let _id = self.decoder.u64().await?;
                 }
                 STDERR_RESULT => {
-                    let _id = self.decoder.u64().await?;
+                    let id = self.decoder.u64().await?;
                     let kind = self.decoder.u64().await?;
                     let field = self.decoder.fields().await?;
                     if kind == RESULT_BUILD_LOG_LINE
                         && let Some(line) = field
                     {
+                        logs.line(id, &line);
                         self.log(&line);
                     }
                 }

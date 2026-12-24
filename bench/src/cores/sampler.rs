@@ -12,8 +12,8 @@ use std::process::{ChildStderr, Command, Stdio};
 use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
-use nixlog::Event;
 use shikumi_contract::Text;
+use shikumi_nixlog::Event;
 use shikumi_trace::monotonic_ns;
 
 use super::*;
@@ -1300,13 +1300,16 @@ fn relayed(line: &[u8], at_ns: u64, builds: &mut HashMap<u64, String>) -> Relaye
     if let Some(mark) = StepMark::parse(line) {
         return Relayed::Kept(Box::new(Line::Step(StepLine { at_ns, mark })));
     }
-    let Some(event) = nixlog::event(line) else {
+    let Some(event) = shikumi_nixlog::event(line) else {
         return Relayed::Passed;
     };
     match event {
         Event::BuildStart { id, derivation } => match Text::new(derivation) {
             Ok(derivation) => {
-                builds.insert(id, nixlog::shown_name(derivation.as_str()).to_owned());
+                builds.insert(
+                    id,
+                    shikumi_nixlog::shown_name(derivation.as_str()).to_owned(),
+                );
                 Relayed::Kept(Box::new(Line::BuildStart(BuildStart {
                     at_ns,
                     id,
@@ -1318,7 +1321,7 @@ fn relayed(line: &[u8], at_ns: u64, builds: &mut HashMap<u64, String>) -> Relaye
         Event::Stop { id } if builds.remove(&id).is_some() => {
             Relayed::Kept(Box::new(Line::BuildStop(BuildStop { at_ns, id })))
         }
-        event => match nixlog::shown(&event, |id| builds.get(&id).map(String::as_str)) {
+        event => match shikumi_nixlog::shown(&event, |id| builds.get(&id).map(String::as_str)) {
             Some(text) => Relayed::Shown(text),
             None => Relayed::Dropped,
         },

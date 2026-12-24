@@ -3656,6 +3656,16 @@ where
     T: StoreTransport + Send + Sync + 'static,
     P: Plan,
 {
+    /// hands back what unit `unit`'s program printed for the user, for the build to show.
+    fn show(&self, unit: usize, printed: String) {
+        if !printed.trim().is_empty() {
+            self.printed
+                .lock()
+                .expect("no panic holds what the build's programs printed")
+                .push((unit, printed));
+        }
+    }
+
     /// says `warning` once the build ends, beside its result or its error.
     fn warn(&self, warning: String) {
         self.warnings
@@ -4411,6 +4421,26 @@ where
                         move |write, _| write.forget_actions(lost.as_slice()),
                     )
                     .await?;
+                // a derivation runs a pair's two units apart, and its codegen unit's program says
+                // its release line all the same. a builder on another machine reads another clock,
+                // so when its tool ran is left out of the trace.
+                let released = self
+                    .plan
+                    .pairs()
+                    .iter()
+                    .find(|pair| pair.codegen == unit)
+                    .map(|pair| pair.line.as_str());
+                let mut printed =
+                    crate::owned::for_the_user(derived.log.text(), released, &*self.plan, |_| {});
+                if derived.log.dropped() > 0 {
+                    printed.push_str(&format!(
+                        "{} more lines weren't kept, past the {} KiB a build keeps of each unit's \
+                         log\n",
+                        derived.log.dropped(),
+                        shikumi_transport::LOG_BYTES >> 10
+                    ));
+                }
+                self.show(unit, printed);
                 let output = derived.readdressed.address.path().clone();
                 // a store reached over ssh-ng isn't on this machine's disk, and its outputs say
                 // nothing here.
@@ -4635,13 +4665,7 @@ where
             Err(error) => Err(crate::owned::Failed::from(error)),
         };
         let ran = ran.map(|(staged, printed)| {
-            let printed = String::from_utf8_lossy(&printed);
-            if !printed.trim().is_empty() {
-                self.printed
-                    .lock()
-                    .expect("no panic holds what the build's programs printed")
-                    .push((unit, printed.into_owned()));
-            }
+            self.show(unit, String::from_utf8_lossy(&printed).into_owned());
             staged
         });
         let staged = match (ran, warm) {

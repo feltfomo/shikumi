@@ -11,7 +11,7 @@ use shikumi_state::{
     Binding, Facts, Origin, OutputRecord, Provenance, Redistribution, StateError, Write,
 };
 use shikumi_trace::{Chain, Resource, SpanId, Step, Trace, UnitName};
-use shikumi_transport::{BuildTarget, ClientOptions, StoreTransport, Told};
+use shikumi_transport::{Answer, BuildLog, BuildTarget, ClientOptions, StoreTransport, Told};
 
 use crate::queue::Holder;
 use crate::{Core, EngineError};
@@ -23,6 +23,8 @@ pub(crate) struct Derived {
     pub(crate) built: OutputRecord,
     /// the output's content-addressed form.
     pub(crate) readdressed: Readdressed,
+    /// what the derivation's builder printed. empty where the daemon ran none.
+    pub(crate) log: BuildLog,
 }
 
 /// what one derivation build is of.
@@ -202,13 +204,14 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 .take_again(crate::queue::Stage::Finishing, chain)
                 .await;
         }
-        let output = reported
-            .pop()
-            .and_then(|mut outputs| outputs.remove(OUTPUT))
-            .ok_or_else(|| EngineError::Unit {
-                unit: unit.to_string(),
-                detail: format!("the daemon reported no output for {}", drv.path()),
-            })?;
+        let unreported = || EngineError::Unit {
+            unit: unit.to_string(),
+            detail: format!("the daemon reported no output for {}", drv.path()),
+        };
+        let Answer {
+            mut outputs, log, ..
+        } = reported.pop().ok_or_else(unreported)?;
+        let output = outputs.remove(OUTPUT).ok_or_else(unreported)?;
         // only what the store lacked before this build is its own to name.
         crate::added(
             trace,
@@ -271,7 +274,14 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             readdressed.address.path().clone(),
             readdressed.address.references(),
         );
-        Ok((Derived { built, readdressed }, within))
+        Ok((
+            Derived {
+                built,
+                readdressed,
+                log,
+            },
+            within,
+        ))
     }
 }
 

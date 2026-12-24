@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::time::Duration;
 
-use nixlog::shown_name;
 use shikumi_closed::ClosedSet;
+use shikumi_nixlog::shown_name;
 
 /// a part grows when it took more than this much longer than in the last green run, as a fraction.
 const GROWTH: f64 = 0.10;

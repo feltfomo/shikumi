@@ -5,9 +5,9 @@ gate, the benchmark harness, tests, dependencies and what Git ignores. [The
 philosophy](../philosophy.md) has the reasons behind these rules.
 
 The tree holds three things. The repository's own tooling: a dev shell, the gate, the benchmark
-harness in `bench/`, the gate's checks in `tools/repo-check/`, and the reader of Nix's internal-json
-log in `tools/nixlog/` that the gate and the harness share. The first crates of the core in
-`crates/`: derivation synthesis, the store transport over the worker protocol and the CLI,
+harness in `bench/`, and the gate's checks in `tools/repo-check/`. The first crates of the core in
+`crates/`: the reader of Nix's internal-json log that the gate, the harness and the CLI transport
+share, derivation synthesis, the store transport over the worker protocol and the CLI,
 re-addressing and root generations for built outputs, the per-user state database with its
 provenance records, Shikumi's own cache of outputs, the push path, the
 data-parallel pool their CPU-bound batches share, the stat cache the registry and the Rust backend

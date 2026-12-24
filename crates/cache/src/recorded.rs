@@ -1,15 +1,15 @@
 //! the record of what Shikumi put in the Nix store, a row for each path before its add.
 //! docs/architecture/roots-and-state.md#the-record-of-store-paths says what rests on it.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
-use shikumi_derivation::{OutputName, StoreDerivation, StorePath};
+use shikumi_derivation::{StoreDerivation, StorePath};
 use shikumi_state::{Database, Kind, Read, StateError, Write};
 use shikumi_transport::{
-    BuildTarget, ClientOptions, GcRoot, LocalRoots, NarReader, PathInfo, SourceNar, StoreTransport,
-    Told, TransportError, Trust,
+    Answer, BuildTarget, Checked, ClientOptions, GcRoot, LocalRoots, NarReader, PathInfo,
+    SourceNar, StoreTransport, Told, TransportError, Trust,
 };
 
 shikumi_closed::closed_set! {
@@ -193,11 +193,11 @@ impl<T: StoreTransport + Send + Sync> StoreTransport for Recording<T> {
         &self,
         targets: &[BuildTarget],
         told: Option<Told>,
-    ) -> Result<Vec<BTreeMap<OutputName, StorePath>>, TransportError> {
+    ) -> Result<Vec<Answer>, TransportError> {
         self.store.build(targets, told).await
     }
 
-    async fn check(&self, targets: &[BuildTarget]) -> Result<Vec<bool>, TransportError> {
+    async fn check(&self, targets: &[BuildTarget]) -> Result<Vec<Checked>, TransportError> {
         self.store.check(targets).await
     }
 

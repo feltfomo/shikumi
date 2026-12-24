@@ -14,6 +14,8 @@ use serde::Deserialize;
 use shikumi_derivation::{ContentAddress, Sha256, StoreDir, StorePath};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+use crate::Did;
+
 use crate::{PathInfo, TransportError};
 
 /// the worker protocol's greeting each way (CppNix 2.35.3 src/libstore/worker-protocol.hh,
@@ -40,6 +42,8 @@ pub(crate) const STDERR_START_ACTIVITY: u64 = 0x5354_5254;
 pub(crate) const STDERR_STOP_ACTIVITY: u64 = 0x5354_4f50;
 pub(crate) const STDERR_RESULT: u64 = 0x5253_4c54;
 
+/// `actBuild`, the activity of one derivation's build, whose first field is the `.drv`'s path.
+pub(crate) const ACTIVITY_BUILD: u64 = 105;
 /// `resBuildLogLine`, the activity result that carries one line of a builder's output.
 pub(crate) const RESULT_BUILD_LOG_LINE: u64 = 101;
 
@@ -187,11 +191,30 @@ impl BuildStatus {
         }
     }
 
+    /// what the daemon did, for a target it gave.
+    pub(crate) fn did(self) -> Option<Did> {
+        match self {
+            Self::Built => Some(Did::Built),
+            Self::Substituted => Some(Did::Substituted),
+            Self::AlreadyValid | Self::ResolvesToAlreadyValid => Some(Did::Had),
+            Self::PermanentFailure
+            | Self::InputRejected
+            | Self::OutputRejected
+            | Self::TransientFailure
+            | Self::CachedFailure
+            | Self::TimedOut
+            | Self::MiscFailure
+            | Self::DependencyFailed
+            | Self::LogLimitExceeded
+            | Self::NotDeterministic
+            | Self::NoSubstituters
+            | Self::Cancelled
+            | Self::Unknown(_) => None,
+        }
+    }
+
     pub(crate) fn succeeded(self) -> bool {
-        matches!(
-            self,
-            Self::Built | Self::Substituted | Self::AlreadyValid | Self::ResolvesToAlreadyValid
-        )
+        self.did().is_some()
     }
 }
 

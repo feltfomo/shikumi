@@ -6,6 +6,7 @@
 //! the transport never computes a store path. paths come from `shikumi-derivation`, and what the
 //! daemon reports comes back unchanged for the caller to compare.
 
+mod answer;
 pub mod binary_cache;
 mod cli;
 mod error;
@@ -18,7 +19,7 @@ mod nar;
 mod options;
 mod worker;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -27,6 +28,7 @@ use std::path::PathBuf;
 use shikumi_derivation::{OutputName, Sha256, SourceAddress, StoreDerivation, StorePath};
 use tokio::io::AsyncRead;
 
+pub use answer::{Answer, BuildLog, Checked, Did, LOG_BYTES};
 pub use cli::{CliHold, CliStore, Family, Implementation};
 pub use error::TransportError;
 pub use links::{is_temporary, make_links};
@@ -143,8 +145,8 @@ pub trait StoreTransport {
         sources: Vec<SourceNar>,
     ) -> impl Future<Output = Result<(), TransportError>> + Send;
 
-    /// builds the outputs and returns each target's output paths as the daemon reports them, in
-    /// input order.
+    /// builds the outputs and returns each target's answer in input order: its output paths as the
+    /// daemon reports them, whether it was built for this request, and what its builder printed.
     ///
     /// told, every target builds at once, each told the cores it may use in its `NIX_BUILD_CORES`.
     /// the daemon sets that variable and the derivation never names it. so the caller, not the
@@ -155,16 +157,16 @@ pub trait StoreTransport {
         &self,
         targets: &[BuildTarget],
         told: Option<Told>,
-    ) -> impl Future<Output = Result<Vec<BTreeMap<OutputName, StorePath>>, TransportError>> + Send;
+    ) -> impl Future<Output = Result<Vec<Answer>, TransportError>> + Send;
 
     /// builds each target, whose outputs are all valid, again, and says in input order whether its
-    /// bytes are the ones its valid outputs hold. this is the daemon's check mode, which keeps the
-    /// valid outputs whatever the rebuild gives. a target that fails to build fails the call, as
-    /// [`StoreTransport::build`] does.
+    /// bytes are the ones its valid outputs hold, and what its builder printed. this is the
+    /// daemon's check mode, which keeps the valid outputs whatever the rebuild gives. a target
+    /// that fails to build fails the call, as [`StoreTransport::build`] does.
     fn check(
         &self,
         targets: &[BuildTarget],
-    ) -> impl Future<Output = Result<Vec<bool>, TransportError>> + Send;
+    ) -> impl Future<Output = Result<Vec<Checked>, TransportError>> + Send;
 
     /// adds `paths` to `hold`, then says which of them are valid. the order makes the answer safe
     /// to act on. a collection already running sees the hold before the check, so a

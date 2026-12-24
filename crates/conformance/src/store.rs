@@ -3,13 +3,13 @@
 //! runs on the transport the run chose. a build instantiated per transport was the conformance
 //! binary's longest codegen unit.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 
-use shikumi_derivation::{OutputName, StoreDerivation, StorePath};
+use shikumi_derivation::{StoreDerivation, StorePath};
 use shikumi_transport::{
-    BuildTarget, CliHold, CliStore, ClientOptions, GcRoot, LocalRoots, NarReader, PathInfo,
-    SourceNar, StoreTransport, Told, TransportError, Trust, WorkerHold, WorkerStore,
+    Answer, BuildTarget, Checked, CliHold, CliStore, ClientOptions, GcRoot, LocalRoots, NarReader,
+    PathInfo, SourceNar, StoreTransport, Told, TransportError, Trust, WorkerHold, WorkerStore,
 };
 
 /// the transport a run chose.
@@ -111,14 +111,14 @@ impl StoreTransport for Store {
         &self,
         targets: &[BuildTarget],
         told: Option<Told>,
-    ) -> Result<Vec<BTreeMap<OutputName, StorePath>>, TransportError> {
+    ) -> Result<Vec<Answer>, TransportError> {
         match self {
             Self::Worker(store) => store.build(targets, told).await,
             Self::Cli(store) => store.build(targets, told).await,
         }
     }
 
-    async fn check(&self, targets: &[BuildTarget]) -> Result<Vec<bool>, TransportError> {
+    async fn check(&self, targets: &[BuildTarget]) -> Result<Vec<Checked>, TransportError> {
         match self {
             Self::Worker(store) => store.check(targets).await,
             Self::Cli(store) => store.check(targets).await,

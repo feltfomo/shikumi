@@ -819,6 +819,52 @@ fn built_with(slots: usize, store: MemoryStore) -> (BTreeSet<StorePath>, BTreeSe
     (store.derivation_paths(), store.told())
 }
 
+// what a derivation's builder printed, such as its compiler's warnings, comes back with the build
+// that ran it, by its unit, as a unit's of the owned sandbox does. a build that finds the output
+// runs nothing and has nothing to show.
+#[test]
+fn a_derivation_s_warnings_come_back_with_the_build_that_ran_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+    let store = holding_program();
+    let plan = Arc::new(Graph::wave(2));
+    let warned = plan
+        .action(1, &[])
+        .unwrap()
+        .derivation(&StoreDir::default())
+        .unwrap();
+    store.prints(
+        warned.path(),
+        &["warning: unused variable", "", "  --> lib.rs"],
+    );
+    let built = |database| {
+        let (store, plan) = (store.clone(), plan.clone());
+        let config = config(
+            StoreDir::default(),
+            directory.path(),
+            NonZeroUsize::MIN,
+            Choice::Derivations,
+        );
+        runtime().block_on(async move {
+            let (engine, _) = Engine::new(store, database, config).await.unwrap();
+            engine
+                .build(
+                    plan,
+                    &Arc::new(Trace::start()),
+                    shikumi_trace::Chain::start(),
+                )
+                .await
+                .unwrap()
+                .printed
+        })
+    };
+    assert_eq!(
+        built(database.clone()),
+        [(1, "warning: unused variable\n\n  --> lib.rs\n".to_owned())]
+    );
+    assert_eq!(built(database), []);
+}
+
 // a derivation's path is its identity in the action index and in every binary cache, so it has to
 // be the same on every machine. the cores a build may use differ with what it's given and its
 // slots, and reach the builder only through what the store is told beside the build. two engines

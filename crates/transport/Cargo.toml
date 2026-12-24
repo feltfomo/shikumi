@@ -17,6 +17,7 @@ shikumi-closed.workspace = true
 shikumi-contract.workspace = true
 shikumi-derivation.workspace = true
 shikumi-descriptors.workspace = true
+shikumi-nixlog.workspace = true
 shikumi-parallel.workspace = true
 shikumi-tree = { workspace = true, optional = true }
 tempfile.workspace = true

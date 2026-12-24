@@ -9,8 +9,8 @@ Everything in these pages is an accepted target unless it says it's current, and
 **open** are mechanisms still being chosen, each with what decides it. Five parts are current:
 
 - the repository's foundation: the gate, its checks in `tools/repo-check/`, the reader of Nix's
-  internal-json log in `tools/nixlog/` that the gate shares with the harness, and
-  [the benchmark harness](bench.md);
+  internal-json log in `crates/nixlog/` that the gate shares with the harness and the CLI transport,
+  and [the benchmark harness](bench.md);
 - the base the core builds on: the path computation of
   [derivation synthesis](cutoff.md#derivation-synthesis), both implementations of
   [the store transport](store-transport.md), and the re-addressing and rooting that

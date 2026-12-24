@@ -293,8 +293,8 @@ name = "gate"
 version = "0.1.0"
 dependencies = [
  "libc",
- "nixlog",
  "shikumi-closed",
+ "shikumi-nixlog",
  "shikumi-parallel",
  "tempfile",
 ]
@@ -421,13 +421,6 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys",
-]
-
-[[package]]
-name = "nixlog"
-version = "0.1.0"
-dependencies = [
- "serde_json",
 ]
 
 [[package]]
@@ -740,7 +733,6 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "libc",
- "nixlog",
  "object",
  "rusqlite",
  "rustc-demangle",
@@ -757,6 +749,7 @@ dependencies = [
  "shikumi-derivation",
  "shikumi-engine",
  "shikumi-fixtures",
+ "shikumi-nixlog",
  "shikumi-outputs",
  "shikumi-parallel",
  "shikumi-push",
@@ -919,6 +912,13 @@ dependencies = [
  "shikumi-derivation",
  "shikumi-descriptors",
  "tempfile",
+]
+
+[[package]]
+name = "shikumi-nixlog"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
@@ -1159,6 +1159,7 @@ dependencies = [
  "shikumi-contract",
  "shikumi-derivation",
  "shikumi-descriptors",
+ "shikumi-nixlog",
  "shikumi-parallel",
  "shikumi-testing",
  "shikumi-tree",

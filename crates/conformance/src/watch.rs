@@ -2,17 +2,17 @@
 //! line as each step starts, and a line as each store operation starts and as it ends or is
 //! dropped, numbered so operations running side by side pair up.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use shikumi_derivation::{OutputName, StoreDerivation, StorePath};
+use shikumi_derivation::{StoreDerivation, StorePath};
 use shikumi_transport::{
-    BuildTarget, ClientOptions, GcRoot, LocalRoots, NarReader, PathInfo, SourceNar, StoreTransport,
-    Told, TransportError, Trust,
+    Answer, BuildTarget, Checked, ClientOptions, GcRoot, LocalRoots, NarReader, PathInfo,
+    SourceNar, StoreTransport, Told, TransportError, Trust,
 };
 
 /// how long one store operation may go unanswered before it fails the run, naming its step and
@@ -312,11 +312,11 @@ impl<T: StoreTransport + Sync> StoreTransport for Watched<T> {
         &self,
         targets: &[BuildTarget],
         told: Option<Told>,
-    ) -> Result<Vec<BTreeMap<OutputName, StorePath>>, TransportError> {
+    ) -> Result<Vec<Answer>, TransportError> {
         watched("build", self.0.build(targets, told)).await
     }
 
-    async fn check(&self, targets: &[BuildTarget]) -> Result<Vec<bool>, TransportError> {
+    async fn check(&self, targets: &[BuildTarget]) -> Result<Vec<Checked>, TransportError> {
         watched("check", self.0.check(targets)).await
     }
 

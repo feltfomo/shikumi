@@ -77,7 +77,7 @@
         root = ./.;
         own = [
           "crates/parallel"
-          "tools/nixlog"
+          "crates/nixlog"
           "tools/gate"
         ];
       };

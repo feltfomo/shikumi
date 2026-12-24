@@ -50,7 +50,7 @@ fixed.
 | --- | --- | --- | --- |
 | Without a daemon, `shikumi build` fails on the missing socket | Ubuntu, single-user | the store transport | the build fails, naming the socket |
 | Where AppArmor restricts unprivileged user namespaces, the owned sandbox can't start | Ubuntu | the owned sandbox | every unit builds as a derivation, slower, and Shikumi says which restriction stopped it and how an administrator lifts it |
-| Under that fallback, a Rust build ends on a missing sessions directory in its linking case, and hands back no compiler warnings | Ubuntu with Lix | the Rust backend | the build fails, naming the directory; warnings aren't shown |
+| Under that fallback, a Rust build ends on a missing sessions directory in its linking case | Ubuntu with Lix | the Rust backend | the build fails, naming the directory |
 | Where Nix builds without its own sandbox, a derivation's builder finds no `/build` | Ubuntu, single-user | the engine's derivation executor | the unit's build fails |
 | Over `ssh-ng` to a single-user install, the far side's `nix-daemon` isn't on the PATH its shell gets | Ubuntu, single-user | the store transport | the connection fails with an early end of file |
 | A single-user install's user is trusted, and what Shikumi claims for an untrusted user isn't checked there | Ubuntu, single-user | the conformance harness's trust check | the harness reports the user as trusted, and fails its untrusted check |

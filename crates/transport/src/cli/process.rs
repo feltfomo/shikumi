@@ -3,9 +3,10 @@
 
 use std::io;
 use std::pin::Pin;
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 use std::task::{Context, Poll};
 
+use shikumi_nixlog::Event;
 use shikumi_parallel::process::{Child, ChildStdout, OnDrop};
 use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 
@@ -21,6 +22,60 @@ pub(crate) async fn run(
     args: &[String],
     stdin: Option<Vec<u8>>,
 ) -> Result<Vec<u8>, TransportError> {
+    let output = ended(program, args, stdin).await?;
+    if !output.status.success() {
+        return Err(TransportError::Failed {
+            command: describe(program, args),
+            status: output.status,
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
+    Ok(output.stdout)
+}
+
+/// what one `nix-store --realise` came to.
+#[derive(Debug)]
+pub(crate) struct Realised {
+    /// its stdout, the paths it realised. a failure says what Nix would have printed without the
+    /// structured log.
+    pub(crate) paths: Result<Vec<u8>, TransportError>,
+    /// what it logged, whether it failed or not.
+    pub(crate) events: Vec<Event>,
+}
+
+/// runs `nix-store --realise` with `args`, reading its log. an error is a command that never ran.
+pub(crate) async fn realise(args: &[String]) -> Result<Realised, TransportError> {
+    let program = "nix-store";
+    let args: Vec<String> = ["--realise", "--log-format", "internal-json"]
+        .map(str::to_owned)
+        .into_iter()
+        .chain(args.iter().cloned())
+        .collect();
+    let output = ended(program, &args, None).await?;
+    Ok(realised(output, describe(program, &args)))
+}
+
+fn realised(output: Output, command: String) -> Realised {
+    let lines = || output.stderr.split(|byte| *byte == b'\n');
+    let events = lines().filter_map(shikumi_nixlog::event).collect();
+    let paths = if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(TransportError::Failed {
+            command,
+            status: output.status,
+            stderr: lines().filter_map(shikumi_nixlog::plain).collect(),
+        })
+    };
+    Realised { paths, events }
+}
+
+/// runs a command to completion, whether it succeeds or not.
+async fn ended(
+    program: &str,
+    args: &[String],
+    stdin: Option<Vec<u8>>,
+) -> Result<Output, TransportError> {
     let mut command = shikumi_descriptors::command(program);
     command
         .args(args)
@@ -47,22 +102,16 @@ pub(crate) async fn run(
         }
     };
     let (fed, output) = tokio::join!(feed, child.wait_with_output());
-    let output = output.map_err(|source| TransportError::Spawn {
+    let failed = |source| TransportError::Spawn {
         program: program.to_owned(),
         source,
-    })?;
-    if !output.status.success() {
-        return Err(TransportError::Failed {
-            command: describe(program, args),
-            status: output.status,
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        });
+    };
+    let output = output.map_err(failed)?;
+    // a command that failed says why itself, whatever it left unread.
+    if output.status.success() {
+        fed.map_err(failed)?;
     }
-    fed.map_err(|source| TransportError::Spawn {
-        program: program.to_owned(),
-        source,
-    })?;
-    Ok(output.stdout)
+    Ok(output)
 }
 
 /// starts a command whose stdout is read as it's produced. the process is killed if the reader is
@@ -136,6 +185,44 @@ pub(crate) fn batches<T>(items: Vec<T>, arg_len: impl Fn(&T) -> usize) -> Vec<Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // a failed build says what `nix-store` prints without the structured log it's asked for, since
+    // that's what a person reads, and what tells a Lix check whose bytes differ. what its builders
+    // printed comes back beside the failure.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_realise_says_what_the_plain_command_prints() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let stderr = concat!(
+            r#"@nix {"action":"start","fields":["/nix/store/abc-a.drv","",1,1],"id":7,"level":3,"text":"building '/nix/store/abc-a.drv'","type":105}"#,
+            "\n",
+            r#"@nix {"action":"result","fields":["compiling"],"id":7,"type":101}"#,
+            "\n",
+            r#"@nix {"action":"msg","level":0,"msg":"error: derivation may not be deterministic"}"#,
+            "\n",
+        );
+        let output = Output {
+            // a wait status holds the exit code in its second byte.
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: stderr.as_bytes().to_vec(),
+        };
+        let Realised { paths, events } = realised(output, "nix-store --realise".to_owned());
+        let Err(TransportError::Failed { stderr, status, .. }) = paths else {
+            panic!("the command failed, and its paths came back: {paths:?}");
+        };
+        assert_eq!(status.code(), Some(1));
+        assert_eq!(
+            stderr,
+            "building '/nix/store/abc-a.drv'...\ncompiling\n\
+             error: derivation may not be deterministic\n"
+        );
+        assert!(events.contains(&Event::LogLine {
+            id: 7,
+            text: "compiling".to_owned()
+        }));
+    }
 
     #[test]
     fn batches_split_at_the_byte_budget_and_keep_order() {
