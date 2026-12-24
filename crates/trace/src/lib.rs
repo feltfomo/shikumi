@@ -4044,10 +4044,20 @@ mod tests {
             .unwrap();
         let trace = Arc::new(Trace::start());
         let hold = std::time::Duration::from_millis(30);
+        // the job ahead counts its hold from when the job behind has been handed to the pool, so
+        // the hop is the whole hold however late either starts.
+        let (handed, behind_handed) = std::sync::mpsc::channel();
+        let behind_at = line!() + 6;
         runtime.block_on(trace.watched(async move {
-            let ahead = shikumi_parallel::start_blocking(move || std::thread::sleep(hold));
+            let ahead = shikumi_parallel::start_blocking(move || {
+                behind_handed.recv().unwrap();
+                std::thread::sleep(hold);
+            });
             let behind = shikumi_parallel::blocking(move || std::thread::sleep(hold / 3));
-            let ((), ahead) = tokio::join!(behind, ahead);
+            // the job behind is handed over at its first poll, which join makes before this one.
+            let ((), ahead, ()) = tokio::join!(biased; behind, ahead, async move {
+                handed.send(()).unwrap();
+            });
             ahead.unwrap();
         }));
         let waits = trace.finish().unwrap().waits;
@@ -4062,8 +4072,12 @@ mod tests {
         }));
         let behind = jobs
             .iter()
-            .find(|job| job.ended_ns() - job.began_ns() < 25_000_000)
-            .expect("the job behind ran 10 ms of its own");
+            .find(|job| job.site().is_some_and(|site| site.line.get() == behind_at))
+            .expect("the job behind is named by the call that started it");
+        assert!(
+            behind.ended_ns() - behind.began_ns() >= 10_000_000,
+            "the job behind ran less than its own 10 ms: {behind:?}"
+        );
         assert!(
             behind.began_ns() - behind.asked_ns() >= 20_000_000,
             "the job behind waited no hop for the pool's one thread: {behind:?}"

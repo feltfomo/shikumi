@@ -761,16 +761,25 @@ mod tests {
         let holder = Database::open(&path).unwrap();
         let events = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&events);
-        let observer: Contention = Arc::new(move |busy| seen.lock().unwrap().push(busy));
+        let (slept, sleeps) = std::sync::mpsc::channel::<()>();
+        let slept = Mutex::new(slept);
+        let observer: Contention = Arc::new(move |busy| {
+            seen.lock().unwrap().push(busy);
+            if matches!(busy, Busy::Slept { .. }) {
+                let _ = slept.lock().unwrap().send(());
+            }
+        });
         let waiter = Database::open_with(&path, Some(observer)).unwrap();
-        let hold = Duration::from_millis(40);
+        // the holder keeps the lock for the waiter's first five sleeps, 31 ms at the least,
+        // however late the waiter asks for it.
+        let hold = 5;
         std::thread::scope(|scope| {
             let (holding, held) = std::sync::mpsc::channel();
             scope.spawn(move || {
                 holder
                     .write(move |_| {
                         holding.send(()).unwrap();
-                        std::thread::sleep(hold);
+                        assert_eq!(sleeps.iter().take(hold).count(), hold);
                         Ok(())
                     })
                     .unwrap();
@@ -789,7 +798,7 @@ mod tests {
             .sum();
         assert!(
             slept >= 20_000_000,
-            "the sleeps came to {slept} ns of a {hold:?} hold: {events:?}"
+            "the sleeps came to {slept} ns of a hold {hold} sleeps long: {events:?}"
         );
     }
 

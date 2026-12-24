@@ -1743,11 +1743,15 @@ mod tests {
         let trace = Arc::new(Trace::start());
         let lock = Arc::new(Mutex::new(()));
         let (taken, took) = std::sync::mpsc::channel();
+        // the holder counts its 30 ms from when the poll is about to ask for the lock, so the poll
+        // blocks for all of them however late its worker takes the task up.
+        let (asking, asked) = std::sync::mpsc::channel();
         let holder = {
             let lock = Arc::clone(&lock);
             std::thread::spawn(move || {
                 let _held = lock.lock().unwrap();
                 taken.send(()).unwrap();
+                asked.recv().unwrap();
                 spin(std::time::Duration::from_millis(30));
             })
         };
@@ -1765,7 +1769,10 @@ mod tests {
                             &mut crate::Chain::start(),
                             crate::Step::State,
                             None,
-                            async { drop(lock.lock().unwrap()) },
+                            async {
+                                asking.send(()).unwrap();
+                                drop(lock.lock().unwrap());
+                            },
                         )
                         .await;
                 }));

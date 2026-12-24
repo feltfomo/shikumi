@@ -736,6 +736,8 @@ mod tests {
         unrunnable: Option<&'static str>,
         /// how long each evaluation takes, so a test can see evaluations overlap.
         takes: std::time::Duration,
+        /// where each evaluation waits for the others that have to be running beside it.
+        beside: Option<std::sync::Barrier>,
         /// how many processes each evaluation stands for, as one under a store and its twin does.
         processes: usize,
         running: AtomicUsize,
@@ -760,6 +762,7 @@ mod tests {
                 garbage: false,
                 unrunnable: None,
                 takes: std::time::Duration::ZERO,
+                beside: None,
                 processes: 1,
                 running: AtomicUsize::new(0),
                 most_running: AtomicUsize::new(0),
@@ -939,6 +942,9 @@ mod tests {
                 return Err(ProduceError::NoEvaluator);
             }
             std::thread::sleep(self.takes);
+            if let Some(beside) = &self.beside {
+                beside.wait();
+            }
             let printed = self.respond(request);
             self.running.fetch_sub(1, Ordering::SeqCst);
             Ok(printed)
@@ -1416,11 +1422,12 @@ mod tests {
     }
 
     // the toolchain context's systems are evaluated side by side, as the catalog's are, each a
-    // whole package set.
+    // whole package set. each evaluation here ends only once all three run, so any run one after
+    // another would never end, and the suite's deadline fails it.
     #[test]
     fn every_systems_context_is_evaluated_at_once() {
         let mut scripted = Scripted::new(&[("a", Behaves::Evaluates, &[])]);
-        scripted.takes = std::time::Duration::from_millis(20);
+        scripted.beside = Some(std::sync::Barrier::new(3));
         let file = RelativePath::new("catalog/catalog.nix").unwrap();
         let systems = ["x86_64-linux", "aarch64-darwin", "unknown-system"].map(str::to_owned);
         let contexts = contexts(&scripted, &file, &systems, 3).unwrap();
